@@ -569,7 +569,7 @@ const v2Lines = (r: SdlcResult = V2, f: ReportFacts = FACTS): string[] => render
 describe("renderReport (v0.2.0, spec §11): the sections and their order", () => {
   test("the sections in order: Requirements before Slices, the Conceptual Shift Overview right after them, then Flags and Languages", () => {
     assert.deepEqual(v2Lines().filter((l) => l.startsWith("## ")), [
-      "## Message", "## Branches", "## Requirements", "## Slices", "## Conceptual Shift Overview", "## Flags", "## Languages",
+      "## Message", "## Tier", "## Branches", "## Requirements", "## Slices", "## Conceptual Shift Overview", "## Flags", "## Languages",
       "## Checks", "## Warnings", "## Cleanup", "## Evidence", "## Context files", "## Usage",
     ]);
   });
@@ -810,7 +810,7 @@ describe("M6.24 review: report survivors (R21, R30)", () => {
   test("R30: a listed flag with a line end cannot open a heading anywhere in the report", () => {
     const f = { ...FACTS, flags: [{ sliceId: "alpha", attempt: 0, hygiene: 1, tamper: 0, lines: ["hygiene (1):", "- a.ts:1: TODO: x\n## H\r## I\u2028## J"], failed: false }] };
     assert.deepEqual(v2Lines(V2, f).filter((l) => l.startsWith("## ")), [
-      "## Message", "## Branches", "## Requirements", "## Slices", "## Conceptual Shift Overview", "## Flags", "## Languages",
+      "## Message", "## Tier", "## Branches", "## Requirements", "## Slices", "## Conceptual Shift Overview", "## Flags", "## Languages",
       "## Checks", "## Warnings", "## Cleanup", "## Evidence", "## Context files", "## Usage",
     ]);
   });

@@ -57,10 +57,21 @@ export function ledgerJson(ledger: readonly LedgerEntry[], events: readonly Ledg
 
 const asker = (s: LedgerSource): string => `${s.sliceId}:${s.step}#${s.attempt}`;
 
+const eventLine = (v: LedgerEvent): string => {
+  switch (v.event) {
+    case "rotation": return `- consult ${v.consult}: rotation to generation ${v.generation} (${oneLine(v.reason)})`;
+    case "guardian_failed": return `- consult ${v.consult}: guardian failed ${code(v.code)}: ${oneLine(v.message)}`;
+    case "tier_question":
+      return `- tier question: recommended ${v.recommended} (${v.direction} from ${v.previous}): ${v.approved
+        ? `approved, the run continued at ${v.recommended}` : `rejected, the run continued at ${v.previous}`}`;
+    default: { const never: never = v; return never; }
+  }
+};
+
 /** `ledger.md` (§5.6): one table row per entry, in ledger order, then the rotation and failure events. */
 export function ledgerMarkdown(ledger: readonly LedgerEntry[], events: readonly LedgerEvent[]): string {
   const lines: string[] = ["# Decision ledger", ""];
-  if (ledger.length === 0) lines.push("No questions were asked.");
+  if (ledger.length === 0) lines.push("No worker questions were asked.");
   else {
     lines.push(
       "| q | asked by | kind | question | S | route | decision | decided by | baseline | shipped | scope |",
@@ -74,11 +85,7 @@ export function ledgerMarkdown(ledger: readonly LedgerEntry[], events: readonly 
   }
   lines.push("", "## Events", "");
   if (events.length === 0) lines.push("none");
-  for (const v of events) {
-    lines.push(v.event === "rotation"
-      ? `- consult ${v.consult}: rotation to generation ${v.generation} (${oneLine(v.reason)})`
-      : `- consult ${v.consult}: guardian failed ${code(v.code)}: ${oneLine(v.message)}`);
-  }
+  for (const v of events) lines.push(eventLine(v));
   return `${lines.join("\n")}\n`;
 }
 

@@ -7,6 +7,7 @@ import type { AttemptFlags, RunFacts } from "./state.ts";
 import { STEP_REGISTRY } from "./steps.ts";
 import { cell, code, fenceLines, firstLine, inline, oneLine } from "./text.ts";
 import { scoreTier } from "./scoring.ts";
+import { RISK_SIGNAL_KINDS } from "./types.ts";
 import type { LedgerEntry, LedgerEvent, Requirement, RiskSignalKind, SdlcResult, StartContextItem, Tier, TierQuestion, TierScore, UsageReport, UsageRow, UsageTotals } from "./types.ts";
 
 /** One AGENT record as the usage reader hands it over (spec §11): label, physical model, accounting. The reader
@@ -269,6 +270,28 @@ function languageLines(f: ReportFacts): string[] {
   return [`- run: ${names(f.languages)}`, ...f.slices.map((s) => `- ${code(s.id)}: ${names(s.languages)}`)];
 }
 
+/** (0) Tier: the design's, the owner's floor, the plan-time score and the question. */
+function tierLines(t: TierFacts): string[] {
+  const s = t.score;
+  if (s === null) return ["not scored"];
+  const levels = RISK_SIGNAL_KINDS.filter((k) => s.levels[k] !== 0)
+    .map((k) => `${code(k)} ${s.levels[k]} (+${t.points?.[k] ?? 0})`);
+  const q = t.question;
+  const shown = s.witnesses.slice(0, 50).map((w) => `- ${code(w.kind)} ${w.level} at ${code(w.path)}: ${w.rule} ${oneLine(w.detail)}`);
+  return [
+    `- proposed by the design: ${t.proposed ?? "-"}`,
+    `- owner floor: ${t.floor ?? "none"}`,
+    `- scored: ${s.tier} (score ${s.score}; standard from ${t.thresholds.standard}, critical from ${t.thresholds.critical})`,
+    `- vetoes: ${s.vetoes.length === 0 ? "none" : s.vetoes.map(code).join(", ")}`,
+    `- undecided: ${s.undecided === null ? "no" : oneLine(s.undecided)}`,
+    q === null ? "- question: none" : `- question: recommended ${q.recommended} (${q.direction} from ${q.previous}): ${q.approved ? "approved" : "rejected"}`,
+    `- levels: ${levels.length === 0 ? "none" : levels.join(", ")}`,
+    "### Witnesses",
+    ...(s.witnesses.length === 0 ? ["none"] : shown),
+    ...(s.witnesses.length > 50 ? [`- … ${s.witnesses.length - 50} more in the score evidence`] : []),
+  ];
+}
+
 /** The run's report as markdown (spec §9, §11): the same result, context and facts give the same text. `archive`, the launch
  * directory, the ledger and the rejected proposal appear only when set. */
 export function renderReport(result: SdlcResult, startContext: readonly StartContextItem[], facts: ReportFacts): string {
@@ -282,6 +305,7 @@ export function renderReport(result: SdlcResult, startContext: readonly StartCon
     ...(result.ledger === null ? [] : [`- ledger: ${code(result.ledger)}`]),
     ...(result.proposal === null ? [] : [`- proposal: ${code(result.proposal)}`]),
     "", "## Message", "", ...result.message.split(/\r\n|\r|\n/).map((l) => `> ${oneLine(l)}`).map((l) => l.trimEnd()),
+    "", "## Tier", "", ...tierLines(facts.tier),
     "", "## Branches", "",
     `- feature branch: ${result.featureBranch === null ? "none" : code(result.featureBranch)}`,
     `- partial branch: ${result.partialBranch === null ? "none" : code(result.partialBranch)}`,

@@ -157,9 +157,11 @@ export function initialFacts(input: RunInput, guardianOn: boolean): RunFacts {
 }
 
 /** The run keeps a question whose ledger no write holds yet (spec §5.6, M7): the end flush writes it before the usage. */
-export const hasLedger = (run: RunFacts): boolean => run.ledger.length > 0;
+/** Entries, or a tier question: what the ledger files hold. */
+export const hasLedger = (run: RunFacts): boolean =>
+  run.ledger.length > 0 || run.ledgerEvents.some((e) => e.event === "tier_question");
 
-export const ledgerUnwritten = (run: RunFacts): boolean => run.ledger.length > 0 && run.ledgerFile === null;
+export const ledgerUnwritten = (run: RunFacts): boolean => hasLedger(run) && run.ledgerFile === null;
 
 /** The id of the adjustment slice once one was opened (`run.adjust` set: the plan's last slice), else null. */
 export const adjustmentSlice = (run: RunFacts): string | null => (run.adjust === null ? null : run.plan?.slices.at(-1)?.id ?? null);

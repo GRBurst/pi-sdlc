@@ -33,7 +33,7 @@ import { isUsageReport, renderReport, reportFacts } from "./report.ts";
 import { checkTail } from "./signature.ts";
 import { assumptionBullets, signalBullet } from "./brief.ts";
 import { inline, oneLine, span } from "./text.ts";
-import { adjustmentSlice, finish, freshAgent, openedPlan, proceed, resultOf, sliceWorktreeName } from "./state.ts";
+import { adjustmentSlice, finish, freshAgent, hasLedger, openedPlan, proceed, resultOf, sliceWorktreeName } from "./state.ts";
 import type { Finished, OpenedPlan, Phase, PhaseAdvance, RunFacts, RunState, SliceWorktree } from "./state.ts";
 import { CLEANUP_OUTCOMES } from "./types.ts";
 import type { CleanupOutcome, Design, Effect, EffectResult, SdlcResult, Status, TddPlan, Tier, UsageReport } from "./types.ts";
@@ -392,7 +392,7 @@ const documents = (run: RunFacts, c: Ctx): [string, string][] => [
   ["overview.md", c.opened.overview.text],
   ["design.md", designMarkdown(c.opened.design, c.opened.tier)],
   ["plan.md", planMarkdown(c.opened.plan, adjustmentSlice(run))],
-  ...(run.ledger.length === 0 ? [] : [["ledger.md", ledgerMarkdown(run.ledger, run.ledgerEvents)] as [string, string]]),
+  ...(!hasLedger(run) ? [] : [["ledger.md", ledgerMarkdown(run.ledger, run.ledgerEvents)] as [string, string]]),
 ];
 
 function toArtifacts(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance {
@@ -410,7 +410,7 @@ function askArtifactsCommit(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): P
   const dir = `${artifactsDir(cfg)}/${run.input.slug}`;
   const docs = documents(run, c);
   const paths = docs.map(([name]) => q(`${dir}/${name}`)).join(" ");
-  const message = `sdlc(${run.input.slug}): ${run.ledger.length === 0 ? "overview, design and plan" : "overview, design, plan and ledger"}`;
+  const message = `sdlc(${run.input.slug}): ${!hasLedger(run) ? "overview, design and plan" : "overview, design, plan and ledger"}`;
   return inLast(
     run, { step: "artifacts_commit", fin }, c, cfg, "artifacts-commit:-:0",
     () => checkCmd(`git add -- ${paths} && git -c commit.gpgsign=false commit -q -m ${q(message)}`, cfg.timeouts.checkMs),
@@ -534,7 +534,7 @@ function afterUsage(state: RunState<Sub>, cfg: SdlcConfig, c: Ctx, fin: Fin): Ph
   if (cfg.artifacts.archiveDir === null) return conclude(at(run, { step: "usage", fin }), cfg, c, fin, null);
   const files = Object.fromEntries(documents(run, c));
   // The ledger's two files iff a question was kept (the launch dir has none otherwise), then every proposal the run wrote.
-  if (run.ledger.length > 0) files["ledger.json"] = ledgerJson(run.ledger, run.ledgerEvents);
+  if (hasLedger(run)) files["ledger.json"] = ledgerJson(run.ledger, run.ledgerEvents);
   for (const p of run.proposals) files[p.name] = p.text;
   // The report as the run stands before the archive write: its own dir and a later write failure are not in it.
   files["report.md"] = renderReport(conclude(state, cfg, c, fin, null).result, run.input.startContext, reportFacts(run, cfg));
