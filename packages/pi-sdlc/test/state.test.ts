@@ -3,7 +3,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { defaultConfig } from "./support/config-fixture.ts";
-import { capWarnings, freshAgent, initialFacts, ledgerUnwritten, resultOf, RESULT_MAX_BYTES, WARNINGS_MAX_BYTES, withEvidence } from "../src/core/state.ts";
+import { capWarnings, freshAgent, hasLedger, initialFacts, ledgerUnwritten, resultOf, RESULT_MAX_BYTES, WARNINGS_MAX_BYTES, withEvidence } from "../src/core/state.ts";
 import { utf8Bytes } from "../src/core/text.ts";
 import type { RunFacts } from "../src/core/state.ts";
 import { firstGeneration, nextGeneration, shouldRotate } from "../src/core/guardian.ts";
@@ -180,6 +180,32 @@ describe("ledgerUnwritten (spec §5.6 M7): a kept question whose ledger the last
     assert.equal(ledgerUnwritten(initialFacts(INPUT, true)), false);
     assert.equal(ledgerUnwritten({ ...initialFacts(INPUT, true), ledger: [one] }), true);
     assert.equal(ledgerUnwritten({ ...initialFacts(INPUT, true), ledger: [one], ledgerFile: "/l/ledger.md" }), false);
+  });
+});
+
+describe("CT-12 and AC-15: score, tierQuestion and hasLedger", () => {
+  const ask = { event: "tier_question", recommended: "critical", previous: "standard", direction: "raise", approved: true } as const;
+  const one: LedgerEntry = {
+    qid: "q1", ref: "a", sources: [{ step: "implement", sliceId: "alpha", attempt: 0, turn: "red", gate: null, chunk: null }],
+    question: { id: "a", blocking: false, kind: "gap", question: "?", evidence: "", proposedDefault: "" },
+    ruling: null, shift: null, route: "queue", decision: "unassessed", decidedBy: "machine", scopeDelta: [], consult: null, generation: null,
+  };
+  test("initialFacts: score and tierQuestion are null", () => {
+    const f = initialFacts(INPUT, true);
+    assert.equal(f.score, null);
+    assert.equal(f.tierQuestion, null);
+  });
+  test("hasLedger: entries, or a tier_question event; a rotation alone is not", () => {
+    const base = initialFacts(INPUT, true);
+    assert.equal(hasLedger(base), false);
+    assert.equal(hasLedger({ ...base, ledger: [one] }), true);
+    assert.equal(hasLedger({ ...base, ledgerEvents: [ask] }), true);
+    assert.equal(hasLedger({ ...base, ledgerEvents: [{ event: "rotation", consult: 1, generation: 2, reason: "sends" }] }), false);
+  });
+  test("ledgerUnwritten: a tier question alone is unwritten until the file is set", () => {
+    const base = { ...initialFacts(INPUT, true), ledgerEvents: [ask] };
+    assert.equal(ledgerUnwritten(base), true);
+    assert.equal(ledgerUnwritten({ ...base, ledgerFile: "/l/ledger.md" }), false);
   });
 });
 

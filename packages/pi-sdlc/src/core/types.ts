@@ -308,7 +308,8 @@ export interface LedgerEntry {
 /** A rotation or a guardian failure, in arrival order, with the consult it happened in. */
 export type LedgerEvent =
   | { event: "rotation"; consult: number; generation: number; reason: "sends" | "tokens" | "failure" }
-  | { event: "guardian_failed"; consult: number; code: string; message: string };
+  | { event: "guardian_failed"; consult: number; code: string; message: string }
+  | ({ event: "tier_question" } & TierQuestion);
 
 /** `SdlcResult.shifts` (counts only; null iff the guardian is off, which the caller decides). */
 export interface ShiftCounts {
@@ -469,5 +470,6 @@ export interface TierScore {
 export interface TierQuestion {
   recommended: Tier;
   previous: Tier;
-  answer: Tier;
+  direction: "raise" | "lower";
+  approved: boolean;
 }

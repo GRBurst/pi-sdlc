@@ -194,7 +194,7 @@ describe("ledgerJson", () => {
 
 describe("ledgerMarkdown", () => {
   test("an empty ledger says so", () => {
-    assert.match(ledgerMarkdown([], []), /No questions were asked\./);
+    assert.match(ledgerMarkdown([], []), /No worker questions were asked\./);
   });
   test("a queued entry shows route `queue` and decision `unassessed` (M7)", () => {
     const md = ledgerMarkdown([unassessed(7)], []);
@@ -261,6 +261,22 @@ describe("ledgerMarkdown", () => {
       const rows = md.split("\n").filter((x) => /^\| q\d+ /.test(x)).map((x) => x.split(" ")[1]);
       assert.deepEqual(rows, l.map((e) => e.qid), `seed ${seed}`);
     }
+  });
+});
+
+describe("AC-16: the tier_question event", () => {
+  const raise: LedgerEvent = { event: "tier_question", recommended: "critical", previous: "standard", direction: "raise", approved: true };
+  const lower: LedgerEvent = { event: "tier_question", recommended: "standard", previous: "critical", direction: "lower", approved: false };
+  test("ledger.md lists it under Events, approved and rejected", () => {
+    const md = ledgerMarkdown([], [raise, lower]).split("\n");
+    assert.ok(md.includes("- tier question: recommended critical (raise from standard): approved, the run continued at critical"), md.join("\n"));
+    assert.ok(md.includes("- tier question: recommended standard (lower from critical): rejected, the run continued at critical"), md.join("\n"));
+  });
+  test("with no entries the table area reads `No worker questions were asked.`", () => {
+    assert.ok(ledgerMarkdown([], [raise]).split("\n").includes("No worker questions were asked."));
+  });
+  test("ledger.json carries the event verbatim in `events`", () => {
+    assert.deepEqual(JSON.parse(ledgerJson([], [raise])), { entries: [], events: [raise] });
   });
 });
 

@@ -6,7 +6,8 @@ import { driftRate, isShift } from "./ledger.ts";
 import type { AttemptFlags, RunFacts } from "./state.ts";
 import { STEP_REGISTRY } from "./steps.ts";
 import { cell, code, fenceLines, firstLine, inline, oneLine } from "./text.ts";
-import type { LedgerEntry, LedgerEvent, Requirement, SdlcResult, StartContextItem, UsageReport, UsageRow, UsageTotals } from "./types.ts";
+import { scoreTier } from "./scoring.ts";
+import type { LedgerEntry, LedgerEvent, Requirement, RiskSignalKind, SdlcResult, StartContextItem, Tier, TierQuestion, TierScore, UsageReport, UsageRow, UsageTotals } from "./types.ts";
 
 /** One AGENT record as the usage reader hands it over (spec §11): label, physical model, accounting. The reader
  * passes agent records only: shell labels (`check:…`, `cleanup-head:…`) are not aggregated (spec §11). A missing
@@ -146,6 +147,16 @@ export interface ReportSlice {
   readonly adjustment: boolean;
 }
 
+/** What the `## Tier` section reads: the design's tier, the owner's floor, the plan-time score with its points and thresholds, the answer. */
+export interface TierFacts {
+  readonly proposed: Tier | null;
+  readonly floor: Tier | null;
+  readonly score: TierScore | null;
+  readonly points: Readonly<Record<RiskSignalKind, number>> | null;
+  readonly thresholds: { readonly standard: number; readonly critical: number };
+  readonly question: TierQuestion | null;
+}
+
 /** What the v0.2.0 sections read besides the result (spec §11: ledger, requirements, flags and languages taken from the state):
  * `slices` in plan order; `guardian` null with the guardian off. */
 export interface ReportFacts {
@@ -156,6 +167,7 @@ export interface ReportFacts {
   readonly guardian: { readonly consults: number; readonly generation: number } | null;
   readonly flags: readonly AttemptFlags[];
   readonly languages: readonly string[];
+  readonly tier: TierFacts;
 }
 
 /** The report's facts of a run: the design's requirements, the plan's slices (the last one the adjustment slice once one was
@@ -172,6 +184,11 @@ export function reportFacts(run: RunFacts, cfg: SdlcConfig): ReportFacts {
     guardian: run.guardianOn ? { consults: run.guardian.consults, generation: run.guardian.generation } : null,
     flags: run.flags,
     languages: run.languages,
+    tier: {
+      proposed: run.design?.tier ?? null, floor: run.input.tierFloor ?? null, score: run.score,
+      points: run.score === null ? null : scoreTier(run.score.levels, cfg.workflows.hybrid.scoring).points,
+      thresholds: cfg.workflows.hybrid.scoring.thresholds, question: run.tierQuestion,
+    },
   };
 }
 

@@ -2836,3 +2836,30 @@ describe("M6.25 review N1/N2: blank list items and the plan's model text", () =>
     assert.equal(lines.filter((l) => l.startsWith("#")).length, 2);
   });
 });
+
+describe("AC-15: a run whose only ledger content is a tier question (hasLedger)", () => {
+  const ASKED: Partial<RunFacts> = {
+    ledgerEvents: [{ event: "tier_question", recommended: "critical", previous: "standard", direction: "raise", approved: true }],
+  };
+
+  test("artifacts.commit: four files, ledger.md listing the event, the `… and ledger` subject", () => {
+    const { effects } = drive({}, { cfg: ARTIFACTS(), facts: ASKED });
+    const w = writeOf(effects, "worktree");
+    assert.ok(`${ART_DIR}/ledger.md` in w.files, Object.keys(w.files).join(", "));
+    assert.ok(w.files[`${ART_DIR}/ledger.md`]?.includes("- tier question: recommended critical (raise from standard): approved, the run continued at critical"));
+    assert.match(shellOf(effects, "artifacts-commit:-:0").cmd, /overview, design, plan and ledger/);
+  });
+
+  test("the archive holds ledger.json with the event and ledger.md", () => {
+    const files = writeOf(drive({}, { cfg: ARCHIVE(), facts: ASKED }).effects, "archive").files;
+    assert.deepEqual(JSON.parse(files["ledger.json"] ?? "null"), { entries: [], events: ASKED.ledgerEvents });
+    assert.ok("ledger.md" in files);
+  });
+
+  test("the end flush writes the ledger to the launch dir and the result names its ledger.md", () => {
+    const { result, effects } = drive({}, { cfg: ARCHIVE(), facts: ASKED });
+    assert.ok(Object.keys(writeOf(effects, "launch").files).includes("ledger.md"));
+    assert.notEqual(result.ledger, null);
+    assert.ok(result.ledger?.endsWith("ledger.md"));
+  });
+});

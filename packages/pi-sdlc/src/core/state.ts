@@ -11,7 +11,7 @@ import { roleAlias } from "./routing.ts";
 import { stepRetries, stepSchema } from "./steps.ts";
 import { utf8Bytes } from "./text.ts";
 import type {
-  Design, Effect, EffectResult, LedgerEntry, LedgerEvent, Role, RunInput, SdlcResult, Status, Step, TddPlan, Tier,
+  Design, Effect, EffectResult, LedgerEntry, LedgerEvent, Role, RunInput, SdlcResult, Status, Step, TddPlan, Tier, TierQuestion, TierScore,
 } from "./types.ts";
 
 /** The phase modules of spec §13, in run order. */
@@ -99,7 +99,7 @@ export interface RunFacts {
   readonly launchDir: string | null;
   readonly overview: Overview | null;
   readonly design: Design | null;
-  /** The effective tier: `max(design.tier, floor, signalFloor)` (spec §5.1), `critical` once C2 approved; null before the design. */
+  /** The effective tier: `max(design.tier, floor)` after the design phase, critical once C2 approved, then the plan-time decision (decideTier, the owner's answer); null before the design. */
   readonly tier: Tier | null;
   readonly warnings: readonly string[];
   /** The evidence effects that succeeded, in order, with their content: the archive's source (spec §9)
@@ -117,6 +117,10 @@ export interface RunFacts {
   readonly ledger: readonly LedgerEntry[];
   /** The rotations and guardian failures, in arrival order, each with its consult number (L1). */
   readonly ledgerEvents: readonly LedgerEvent[];
+  /** The plan-time tier score; null until the plan phase scored the planned files. */
+  readonly score: TierScore | null;
+  /** The owner's answer to the tier question; null when none was asked. */
+  readonly tierQuestion: TierQuestion | null;
   /** The qids of the ledger entries that wait for the queue or the assess-only consult, in ledger order (a non-blocking
    * question enters the ledger at once and the queue at the same time; the consult takes them out). */
   readonly queue: readonly string[];
@@ -147,12 +151,14 @@ export function initialFacts(input: RunInput, guardianOn: boolean): RunFacts {
   return {
     input, launchHead: null, launchDir: null, overview: null, design: null, tier: null, warnings: [], evidence: [],
     plan: null, worktrees: [], baseline: null, slices: [],
-    ledger: [], ledgerEvents: [], queue: [], questions: 0, guardian: { ...firstGeneration(), consults: 0 }, proposal: null, proposals: [],
+    ledger: [], ledgerEvents: [], score: null, tierQuestion: null, queue: [], questions: 0, guardian: { ...firstGeneration(), consults: 0 }, proposal: null, proposals: [],
     languages: [], adjust: null, ledgerFile: null, guardianOn, flags: [],
   };
 }
 
 /** The run keeps a question whose ledger no write holds yet (spec §5.6, M7): the end flush writes it before the usage. */
+export const hasLedger = (run: RunFacts): boolean => run.ledger.length > 0;
+
 export const ledgerUnwritten = (run: RunFacts): boolean => run.ledger.length > 0 && run.ledgerFile === null;
 
 /** The id of the adjustment slice once one was opened (`run.adjust` set: the plan's last slice), else null. */

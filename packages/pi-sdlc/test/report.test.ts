@@ -9,7 +9,7 @@ import { Rng } from "./support/sim.ts";
 import { normalise } from "../src/core/consult.ts";
 import { utf8Bytes } from "../src/core/text.ts";
 import type { RunFacts } from "../src/core/state.ts";
-import type { LedgerEntry, LedgerSource, Question, Ruling } from "../src/core/types.ts";
+import type { LedgerEntry, LedgerSource, Question, Ruling, Tier, TierQuestion, TierScore, Witness } from "../src/core/types.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import type { SdlcResult, UsageReport, UsageRow, UsageTotals } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
@@ -247,7 +247,8 @@ const RESULT: SdlcResult = {
   ledger: null, proposal: null, shifts: null,
 };
 /** The facts of a run without requirements, slices, questions, flags or languages (the guardian off). */
-const NONE: ReportFacts = { requirements: [], slices: [], ledger: [], events: [], guardian: null, flags: [], languages: [] };
+const NO_TIER: ReportFacts["tier"] = { proposed: null, floor: null, score: null, points: null, thresholds: { standard: 2, critical: 5 }, question: null };
+const NONE: ReportFacts = { requirements: [], slices: [], ledger: [], events: [], guardian: null, flags: [], languages: [], tier: NO_TIER };
 const CONTEXT = [{ path: "/agent/pi-sdlc/launch/n-1/0-notes.md", bytes: 1234 }, { path: "/agent/pi-sdlc/launch/n-1/1-spec.txt", bytes: 7 }];
 const lines = (r: SdlcResult = RESULT, c = CONTEXT): string[] => renderReport(r, c, NONE).split("\n");
 const has = (text: string, part: string): boolean => text.split(part).length > 1;
@@ -554,6 +555,7 @@ const FACTS: ReportFacts = {
   ledger: LEDGER,
   events: [{ event: "rotation", consult: 2, generation: 2, reason: "sends" }, { event: "guardian_failed", consult: 3, code: "AGENT_FAILED", message: "x" }],
   guardian: { consults: 3, generation: 2 },
+  tier: NO_TIER,
   flags: [
     { sliceId: "beta", attempt: 1, hygiene: 2, tamper: 0, lines: ["hygiene (2):", "- src/b.ts:1: TODO: a", "- src/b.ts:2: TODO: b"], failed: false },
     { sliceId: "beta", attempt: 0, hygiene: 0, tamper: 1, lines: ["removed_assertion (1):", "- test/b.test.ts:2: removed_assertion: assert(x)"], failed: true },
@@ -730,6 +732,7 @@ describe("reportFacts (spec §11: the facts taken from the state)", () => {
         { id: "adj", covers: ["AC-2"], languages: ["nix"], adjustment: true },
       ],
       ledger: LEDGER, events: FACTS.events, guardian: { consults: 3, generation: 2 }, flags: FACTS.flags, languages: ["nix", "typescript"],
+      tier: { proposed: "standard", floor: null, score: null, points: null, thresholds: { standard: 2, critical: 5 }, question: null },
     });
   });
   test("no adjustment slice unless one was opened (run.adjust); the guardian off: null; no design or plan: empty", () => {
@@ -816,5 +819,55 @@ describe("M6.24 review: report survivors (R21, R30)", () => {
     const s = sectionOf(v2Lines(V2, { ...FACTS, ledger: [ruledUnasked, LEDGER[3]] }), "Conceptual Shift Overview");
     assert.ok(s.includes("- q9: Question q9? (assessed: Ruled\\.)"), s.join("\n"));
     assert.ok(s.includes("- q4: Which port? (not assessed)"), s.join("\n"));
+  });
+});
+
+describe("AC-14: the `## Tier` section directly after `## Message`", () => {
+  const LEVELS = { high_fan_in: 2, public_or_wire_contract: 0, auth_security_trust: 0, schema_serialization_migration: 0, concurrency_unsafe_ffi: 0, thin_or_missing_tests: 1, destructive_irreversible: 0 } as const;
+  const wit = (i: number, over: Partial<Witness> = {}): Witness => ({ kind: "high_fan_in", level: 2, path: `src/f${i}.ts`, rule: "fan_in", detail: `${i} files`, ...over });
+  const score = (over: Partial<TierScore> = {}): TierScore => ({ levels: { ...LEVELS }, witnesses: [wit(1)], score: 4, vetoes: [], tier: "standard", undecided: null, ...over });
+  const POINTS = { high_fan_in: 3, public_or_wire_contract: 0, auth_security_trust: 0, schema_serialization_migration: 0, concurrency_unsafe_ffi: 0, thin_or_missing_tests: 1, destructive_irreversible: 0 };
+  const tierFacts = (sc: TierScore | null, question: TierQuestion | null = null, proposed: Tier | null = "standard", floor: Tier | null = null): ReportFacts =>
+    ({ ...NONE, tier: { proposed, floor, score: sc, points: sc === null ? null : POINTS, thresholds: { standard: 2, critical: 5 }, question } });
+  const section = (f: ReportFacts): string[] => sectionOf(renderReport(RESULT, CONTEXT, f).split("\n"), "Tier");
+
+  test("it follows the Message section and precedes Branches", () => {
+    const heads = renderReport(RESULT, CONTEXT, tierFacts(null)).split("\n").filter((l) => l.startsWith("## "));
+    assert.deepEqual(heads.slice(0, 3), ["## Message", "## Tier", "## Branches"]);
+  });
+  test("no score: the single line `not scored`", () => {
+    assert.deepEqual(section(tierFacts(null)), ["not scored"]);
+  });
+  test("a score: the eight lines in order, then Witnesses", () => {
+    assert.deepEqual(section(tierFacts(score())), [
+      "- proposed by the design: standard", "- owner floor: none", "- scored: standard (score 4; standard from 2, critical from 5)",
+      "- vetoes: none", "- undecided: no", "- question: none",
+      "- levels: `high_fan_in` 2 (+3), `thin_or_missing_tests` 1 (+1)",
+      "### Witnesses", "- `high_fan_in` 2 at `src/f1.ts`: fan_in 1 files",
+    ]);
+  });
+  test("floor, vetoes, undecided reason (one line) and an approved or rejected question", () => {
+    const sc = score({ vetoes: ["auth_security_trust"], tier: "critical", undecided: "read failed\nbadly", witnesses: [] });
+    const approved = section(tierFacts(sc, { recommended: "critical", previous: "standard", direction: "raise", approved: true }, "standard", "low"));
+    assert.ok(approved.includes("- owner floor: low"));
+    assert.ok(approved.includes("- vetoes: `auth_security_trust`"));
+    assert.ok(approved.includes("- undecided: read failed badly"));
+    assert.ok(approved.includes("- question: recommended critical (raise from standard): approved"));
+    assert.equal(approved.at(-1), "none");
+    const rejected = section(tierFacts(sc, { recommended: "low", previous: "standard", direction: "lower", approved: false }));
+    assert.ok(rejected.includes("- question: recommended low (lower from standard): rejected"));
+  });
+  test("all levels zero: `- levels: none`", () => {
+    const zero = score({ levels: Object.fromEntries(Object.keys(LEVELS).map((k) => [k, 0])) as TierScore["levels"], score: 0, tier: "low" });
+    assert.ok(section(tierFacts(zero)).includes("- levels: none"));
+  });
+  test("a witness's detail is one line; at most 50 witnesses, then the count of the rest", () => {
+    const many = score({ witnesses: Array.from({ length: 51 }, (_, i) => wit(i, i === 0 ? { detail: "a\nb" } : {})) });
+    const lines = section(tierFacts(many));
+    const at = lines.indexOf("### Witnesses");
+    const rest = lines.slice(at + 1);
+    assert.equal(rest.length, 51);
+    assert.equal(rest[0], "- `high_fan_in` 2 at `src/f0.ts`: fan_in a b");
+    assert.equal(rest[50], "- … 1 more in the score evidence");
   });
 });
