@@ -1,0 +1,123 @@
+// Bounded shell commands (spec §5.5). Pure: no node, pi or pew imports. Every shell effect the core
+// emits goes through one of three wrappers: a check (bounded by `timeout`, its output tailed through a
+// temp file), a read (its output printed only up to READ_CAP) or git plumbing (unwrapped). pew runs
+// the text with `spawn(cmd, {shell: true})` and resolves `{exitCode, stdout, stderr}` for any exit.
+import { CHECK_GRACE_MS, MAX_TIMER_MS } from "./config.ts";
+import type { Effect } from "./types.ts";
+
+export { CHECK_GRACE_MS };
+
+/** What a shell effect carries besides its label and worktree. */
+export type ShellCommand = Pick<Extract<Effect, { kind: "shell" }>, "cmd" | "timeoutMs">;
+
+/** What pew resolves for a shell effect; `exitCode` is null when a signal ended the shell. */
+export interface ShellOutput {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+export type CheckOutcome = "pass" | "fail" | "timeout" | "error";
+/** A classified check: `timeout` and `error` carry the gate's failure detail; a `fail` is told by its
+ * output. */
+export type CheckVerdict = { outcome: "pass" | "fail" } | { outcome: "timeout" | "error"; detail: string };
+export type ReadOutcome = "ok" | "oversized" | "error";
+
+/** A read prints at most this many bytes; more exits 125. */
+export const READ_CAP = 1024 * 1024;
+/** The last bytes of a read's stderr that reach pew. */
+export const READ_STDERR_BYTES = 8192;
+/** The bytes of a check's output (stdout and stderr together) that reach pew. */
+export const CHECK_OUTPUT_BYTES = 65536;
+/** `timeout -k`: seconds between TERM and KILL. */
+export const CHECK_KILL_AFTER_S = 10;
+export const READ_TIMEOUT_MS = 120000;
+export const GIT_TIMEOUT_MS = 120000;
+
+/** POSIX single-quote quoting: one shell word whose value is `s`. A NUL cannot be part of a shell
+ * word (nor of a spawn argument): RangeError. */
+export function q(s: string): string {
+  if (s.includes("\u0000")) throw new RangeError("q: a shell word cannot contain NUL");
+  return `'${s.replaceAll("'", "'\\''")}'`;
+}
+
+/** The whole milliseconds a check is bounded by: `ms` rounded up, in (0, MAX_TIMER_MS - CHECK_GRACE_MS]
+ * so that pew's `timeoutMs` stays a valid timer; anything else is a RangeError. */
+function checkMillis(ms: number): number {
+  const n = Math.ceil(ms);
+  if (!Number.isFinite(ms) || ms <= 0 || n > MAX_TIMER_MS - CHECK_GRACE_MS) {
+    throw new RangeError(`check timeout out of range: ${ms} ms`);
+  }
+  return n;
+}
+
+/** `<s>` of §5.5: the check's bound in seconds, in plain decimals (`1500` → `1.5`, `1` → `0.001`). */
+export function checkSeconds(ms: number): string {
+  return seconds(checkMillis(ms));
+}
+
+function seconds(n: number): string {
+  const frac = String(n % 1000).padStart(3, "0").replace(/0+$/, "");
+  return frac === "" ? String(Math.floor(n / 1000)) : `${Math.floor(n / 1000)}.${frac}`;
+}
+
+/** A check: bounded by `timeout -k 10 <s>` in the background, stdout and stderr into a temp file, its
+ * last 64 KiB printed, its exit code kept (125 when no temp file). `timeout` puts the check in its own
+ * process group, which pew's cancel kill would miss: a TERM to the wrapper is forwarded to that group,
+ * the temp file removed, and the wrapper exits 143. */
+export function checkCmd(cmd: string, ms: number): ShellCommand {
+  const n = checkMillis(ms);
+  return {
+    cmd: `f=$(mktemp) || exit 125; timeout -k ${CHECK_KILL_AFTER_S} ${seconds(n)} /bin/sh -c ${q(cmd)} >"$f" 2>&1 & ` +
+      `p=$!; trap 'kill -TERM -$p 2>/dev/null; rm -f "$f"; exit 143' TERM; wait $p; c=$?; ` +
+      `tail -c ${CHECK_OUTPUT_BYTES} "$f"; rm -f "$f"; exit $c`,
+    timeoutMs: n + CHECK_GRACE_MS,
+  };
+}
+
+/** A read: stdout into a temp file, printed iff it holds ≤ READ_CAP bytes, else exit 125; stderr into
+ * a second temp file, whose last READ_STDERR_BYTES go to stderr. 125 means oversized only: the
+ * command's own 125 becomes 1, and the wrapper's own failures (mktemp, wc, cat) exit 126. Any other
+ * failure keeps the command's exit code. Both files are removed on every exit, and on TERM (143). */
+export function readCmd(cmd: string): ShellCommand {
+  return {
+    cmd: `f=$(mktemp) || exit 126; e=$(mktemp) || { rm -f "$f"; exit 126; }; ` +
+      `trap 'rm -f "$f" "$e"; exit 143' TERM; /bin/sh -c ${q(cmd)} >"$f" 2>"$e"; c=$?; [ $c -eq 125 ] && c=1; ` +
+      `if [ $c -eq 0 ]; then if n=$(wc -c <"$f"); then if [ $n -le ${READ_CAP} ]; then cat "$f" || c=126; ` +
+      `else c=125; fi; else c=126; fi; fi; tail -c ${READ_STDERR_BYTES} "$e" >&2; rm -f "$f" "$e"; exit $c`,
+    timeoutMs: READ_TIMEOUT_MS,
+  };
+}
+
+/** Git plumbing: the command as it is, bounded by pew's timer only. */
+export function gitCmd(cmd: string): ShellCommand {
+  return { cmd, timeoutMs: GIT_TIMEOUT_MS };
+}
+
+/** A check's result, `ms` being the bound its checkCmd was built with (RangeError as there): 0 → pass;
+ * 124 (`timeout` sent TERM) → timeout; 137 (KILL: after `-k`, or the OOM killer) → timeout that does
+ * not assert the cause; 125, 126, 127 (mktemp, `timeout` or `sh` could not run the check) → error; any
+ * other code, or a signal → fail. */
+export function classifyCheck(r: ShellOutput, ms: number): CheckVerdict {
+  const s = checkSeconds(ms);
+  switch (r.exitCode) {
+    case 0:
+      return { outcome: "pass" };
+    case 124:
+      return { outcome: "timeout", detail: `timeout after ${s} s` };
+    case 137:
+      return { outcome: "timeout", detail: `killed after at most ${s} s (timeout or out of memory)` };
+    case 125:
+    case 126:
+    case 127:
+      return { outcome: "error", detail: `check could not run (exit ${r.exitCode})` };
+    default:
+      return { outcome: "fail" };
+  }
+}
+
+/** 0 → ok; 125 → oversized; any other code, or a signal → error. */
+export function classifyRead(r: ShellOutput): ReadOutcome {
+  if (r.exitCode === 0) return "ok";
+  return r.exitCode === 125 ? "oversized" : "error";
+}

@@ -1,0 +1,226 @@
+// An in-memory fake of the part of pew's `WorkflowFunctionContext` that the effect interpreter touches
+// (pi-extensible-workflows 6.4.0). It checks what pew checks at the call, with the same error codes:
+// the agent options (`validateAgentOptions`, `src/validation.ts:372`; not `INVALID_SCHEMA` nor the
+// model-thinking form), the handle rules of `agent.create` (`src/host-runtime.ts:371-389`: a duplicate
+// name per scope, a send only from the creating scope, `send` options only `outputSchema` and
+// `timeoutMs`, the create config merged into every send), the shell options and `checkpoint`
+// (M1.10b's `validateCheckpoint` mirror). Every call is recorded, with the options cloned as pew does;
+// a scripted `respond` answers or throws. M2.5: `run` (pew's run facts) and `withWorktree` (U6's `{path, branch}`,
+// the scope of the callback). Deliberate deviation from pew: a checkpoint or a nested `withWorktree` inside a scope
+// THROWS here, as a tripwire for the run loop (it never does either); pew allows both (`host-runtime.ts:415-418`).
+// A throw of this fake on those two calls says nothing about pew. Keep the rest equal to pew's text when the pin moves.
+import { PewValidationError, jsonValue, validateCheckpoint } from "./pew-validation.ts";
+
+export type FakeCall =
+  | { op: "agent"; prompt: string; options: Record<string, unknown> }
+  | { op: "create"; options: Record<string, unknown> }
+  | { op: "send"; handle: string; prompt: string; options: Record<string, unknown>; merged: Record<string, unknown> }
+  | { op: "shell"; command: string; options: Record<string, unknown> }
+  | { op: "phase"; name: string }
+  | { op: "evidence"; content: unknown }
+  | { op: "checkpoint"; input: unknown }
+  | { op: "withWorktree"; name: string };
+
+/** pew's `ctx.run` (`WorkflowRunContext`, `src/types.ts:244`) without the signal. */
+export interface FakeRun {
+  cwd: string;
+  sessionId: string;
+  runId: string;
+  workflow: { name: string };
+  args: unknown;
+}
+
+/** What pew's `withWorktree` passes its callback (runtime-facts U6). */
+export interface WorktreeRef {
+  path: string;
+  branch: string;
+}
+
+/** The answer of a call that reaches pew's bridge: a value, or a throw (`workflowError`); may be async. */
+export type Respond = (call: FakeCall) => unknown;
+
+export interface FakeHandle {
+  readonly name: string;
+  send(prompt: string, options?: Record<string, unknown>): Promise<unknown>;
+}
+
+export interface FakeCtx {
+  agent: ((prompt: string, options?: Record<string, unknown>) => Promise<unknown>) & {
+    create(options: Record<string, unknown>): FakeHandle;
+  };
+  shell(command: string, options?: Record<string, unknown>): Promise<unknown>;
+  phase(name: string): void;
+  evidence?: (content: unknown) => Promise<unknown>;
+  checkpoint(input: unknown): Promise<boolean>;
+  /** The scope entry (pew's `withWorktree` callback) creates and sends run in; `null` outside any. */
+  enterScope(scope: string | null): void;
+  readonly calls: FakeCall[];
+  run: FakeRun;
+  /** pew's `withWorktree` (U6): one `{path, branch}` per name (`<worktreeRoot>/<16 hex>`, branch
+   * `pi-extensible-workflows/<runId>/<16 hex>`), the same on re-entry; the callback runs in that scope. A nested entry
+   * throws (the run loop never nests); `respond` may throw for it, or answer another `{path, branch}`. */
+  withWorktree<T>(name: string, callback: (ref: WorktreeRef) => T | Promise<T>): Promise<T>;
+  /** The scope the next call would run in. */
+  readonly scope: string | null;
+  /** Every call as `<op>[ <name>] @<scope, - outside>`, in order. */
+  readonly trace: string[];
+}
+
+/** What pew throws for a failed operation: a `WorkflowError` with a code from its `ERROR_CODES`. */
+export const workflowError = (code: string, message: string): Error => new PewValidationError(code, message);
+
+const fail = (code: string, message: string): never => {
+  throw workflowError(code, message);
+};
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const positiveInteger = (v: unknown): boolean => typeof v === "number" && Number.isInteger(v) && v > 0;
+
+function checkAgentOptions(value: unknown): Record<string, unknown> {
+  if (!isObject(value) || !jsonValue(value)) return fail("INVALID_METADATA", "agent options must be a JSON object");
+  if ("thinking" in value) fail("INVALID_METADATA", "agent thinking is not supported; use model provider/model:thinking");
+  const { label, model, retries, timeoutMs } = value;
+  if (label !== undefined && (typeof label !== "string" || !label.trim())) fail("INVALID_METADATA", "agent label must be a non-empty string");
+  if (model !== undefined && (typeof model !== "string" || !model.trim())) fail("INVALID_METADATA", "agent model must be a non-empty string");
+  if (retries !== undefined && !(typeof retries === "number" && Number.isInteger(retries) && retries >= 0)) {
+    fail("INVALID_METADATA", "agent retries must be a non-negative integer");
+  }
+  if (timeoutMs !== undefined && timeoutMs !== null && !positiveInteger(timeoutMs)) {
+    fail("INVALID_METADATA", "agent timeoutMs must be null or a positive integer");
+  }
+  return value;
+}
+
+function checkShellOptions(value: unknown): Record<string, unknown> {
+  if (value === undefined) return {};
+  if (!isObject(value) || !jsonValue(value) || Object.keys(value).some((k) => k !== "timeoutMs" && k !== "env")) {
+    return fail("INVALID_METADATA", "shell options must contain only timeoutMs and env");
+  }
+  if (value.timeoutMs !== undefined && !positiveInteger(value.timeoutMs)) {
+    fail("INVALID_METADATA", "shell timeoutMs must be a positive integer");
+  }
+  return value;
+}
+
+const DEFAULTS: Record<FakeCall["op"], unknown> = {
+  agent: "answer",
+  create: null,
+  send: "answer",
+  shell: { exitCode: 0, stdout: "", stderr: "" },
+  phase: null,
+  evidence: { ref: "ref:sha256:0", sha256: "0", path: "/evidence/0.txt", bytes: 0 },
+  checkpoint: true,
+  withWorktree: null,
+};
+
+const isRef = (v: unknown): v is WorktreeRef => isObject(v) && typeof v.path === "string" && typeof v.branch === "string";
+
+export interface FakeCtxOptions {
+  respond?: Respond;
+  evidence?: boolean;
+  run?: Partial<FakeRun>;
+  /** Where `withWorktree` places its worktrees (default `/runs/<runId>/worktrees`). */
+  worktreeRoot?: string;
+}
+
+export function makeFakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
+  const calls: FakeCall[] = [];
+  const trace: string[] = [];
+  const handles = new Set<string>();
+  const refs = new Map<string, WorktreeRef>();
+  const run: FakeRun = { cwd: "/repo", sessionId: "s1", runId: "r1", workflow: { name: "sdlc-hybrid" }, args: null, ...opts.run };
+  let scope: string | null = null;
+  const record = (call: FakeCall): void => {
+    calls.push(call);
+    const name = call.op === "phase" || call.op === "withWorktree" ? ` ${call.name}` : "";
+    trace.push(`${call.op}${name} @${scope ?? "-"}`);
+  };
+  const answer = async (call: FakeCall): Promise<unknown> => {
+    record(call);
+    return opts.respond === undefined ? DEFAULTS[call.op] : await opts.respond(call);
+  };
+
+  const create = (created: unknown): FakeHandle => {
+    if (!isObject(created)) return fail("INVALID_METADATA", "agent.create requires one options object");
+    const { name, ...rest } = created;
+    if (typeof name !== "string" || !name.trim()) return fail("INVALID_METADATA", "agent.create requires a stable explicit name");
+    const config = structuredClone(checkAgentOptions(rest));
+    const owner = scope;
+    const key = JSON.stringify([owner, name]);
+    if (handles.has(key)) return fail("INVALID_METADATA", `Duplicate agent handle name: ${name}`);
+    handles.add(key);
+    record({ op: "create", options: structuredClone(created) });
+    return {
+      name,
+      async send(prompt, options) {
+        if (scope !== owner) fail("INVALID_METADATA", "Agent handle sends must run in the scope that created the handle");
+        const sendOptions = options === undefined ? {} : options;
+        if (!isObject(sendOptions) || Object.keys(sendOptions).some((k) => k !== "outputSchema" && k !== "timeoutMs")) {
+          fail("INVALID_METADATA", "send options must contain only outputSchema and timeoutMs");
+        }
+        const merged = structuredClone(checkAgentOptions({ ...config, ...sendOptions }));
+        return answer({ op: "send", handle: name, prompt, options: structuredClone(sendOptions), merged });
+      },
+    };
+  };
+
+  const agent = Object.assign(
+    async (prompt: string, options?: Record<string, unknown>) => {
+      const checked = checkAgentOptions(options === undefined ? {} : options);
+      return answer({ op: "agent", prompt, options: structuredClone(checked) });
+    },
+    { create },
+  );
+
+  const ctx: FakeCtx = {
+    agent,
+    async shell(command, options) {
+      const checked = checkShellOptions(options);
+      return answer({ op: "shell", command, options: structuredClone(checked) });
+    },
+    phase(name) {
+      const call: FakeCall = { op: "phase", name };
+      record(call);
+      // pew's phase never throws to the caller (`ownSideEffect`, host-runtime.ts:315): a failure is parked
+      // and rejects the whole function after it returns, so `respond` is not consulted.
+    },
+    enterScope(next) {
+      scope = next;
+    },
+    async checkpoint(input) {
+      if (scope !== null) throw new Error(`programming error: checkpoint inside the scope ${scope}`);
+      validateCheckpoint(input);
+      return (await answer({ op: "checkpoint", input: structuredClone(input) })) === true;
+    },
+    calls,
+    run,
+    async withWorktree(name, callback) {
+      if (scope !== null) throw new Error(`programming error: withWorktree(${name}) inside the scope ${scope}`);
+      const answered = await answer({ op: "withWorktree", name });
+      if (!refs.has(name)) {
+        const hex = (refs.size + 1).toString(16).padStart(16, "0");
+        const root = opts.worktreeRoot ?? `/runs/${run.runId}/worktrees`;
+        refs.set(name, { path: `${root}/${hex}`, branch: `pi-extensible-workflows/${run.runId}/${hex}` });
+      }
+      const ref = isRef(answered) ? answered : refs.get(name)!;
+      scope = name;
+      try {
+        return await callback(Object.freeze({ path: ref.path, branch: ref.branch }));
+      } finally {
+        scope = null;
+      }
+    },
+    get scope() {
+      return scope;
+    },
+    trace,
+  };
+  if (opts.evidence !== false) {
+    ctx.evidence = async (content) => {
+      if (typeof content !== "string" && !jsonValue(content)) {
+        fail("INVALID_METADATA", "Evidence content must be a string or JSON-compatible value");
+      }
+      return answer({ op: "evidence", content: structuredClone(content) });
+    };
+  }
+  return ctx;
+}

@@ -1,0 +1,624 @@
+// Step prompts (spec §3, §5.2, §5.3, §5.4, §7's starting context, §9's cleanup). Every builder
+// carries its inputs; the context listing appears only in recon, design and plan (the sentinel
+// property of AC4); a review prompt is the summary + one chunk + `k/n`, never truncated; a limit
+// that cuts says so in the prompt. Structural assertions, no whole-text goldens.
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  FIX_DIFF_MAX_BYTES,
+  REVIEW_STEP_INTRO,
+  cleanupPrompt,
+  contextListing,
+  designPrompt,
+  findingLine,
+  fixPrompt,
+  implementPrompt,
+  planPrompt,
+  planReviewPrompt,
+  reconPrompt,
+  reviewPrompt,
+} from "../src/core/prompts.ts";
+import { SLICE_ID } from "../src/core/plan.ts";
+import { chunkDiff } from "../src/core/review-chunks.ts";
+import type { ChunkedDiff, ReviewChunk } from "../src/core/review-chunks.ts";
+import { CHECK_TAIL_BYTES, checkTail } from "../src/core/signature.ts";
+import type { SdlcConfig } from "../src/core/config.ts";
+import { FAILURE_KINDS } from "../src/core/types.ts";
+import type { Design, FailureKind, Finding, ReviewGate, RunInput, Slice, TddPlan } from "../src/core/types.ts";
+import { defaultConfig } from "./support/config-fixture.ts";
+
+const bytes = (s: string): number => Buffer.byteLength(s, "utf8");
+const cfg: SdlcConfig = defaultConfig();
+/** A config whose every number differs from the default and from the others. */
+const oddCfg = (onExceed: "warn" | "reject"): SdlcConfig => ({
+  ...cfg,
+  maxSlices: 5,
+  slices: { ...cfg.slices, maxFiles: 4, maxImplLines: 123, mechanicalFactor: 3, onExceed },
+});
+
+const TASK = "Add a --context flag to /sdlc-hybrid";
+const INPUT: RunInput = { task: TASK, slug: "context-flag", seed: "ab12cd34", nonce: "n-1", startContext: [] };
+const withCtx = (): RunInput => ({ ...INPUT, startContext: [SENTINEL] });
+const RECON = "recon found modules/home-manager/features/ai/default.nix and checks/eval-assertions.nix";
+const DESIGN: Design = {
+  title: "A --context flag",
+  summary: "Copy each file into the launch dir and name it in the call.",
+  design: "Parse the flags, stat the files, copy them, list them in args.startContext.",
+  acceptance: ["--context a.md b.md copies both", "no context is a [] startContext"],
+  tier: "standard",
+  tierRationale: "The task names no tier.",
+};
+const SLICE: Slice = {
+  id: "ctx-flag",
+  goal: "Parse --context and copy the files",
+  files: ["src/adapter/launch-args.ts"],
+  tests: ["test/launch-args.test.ts"],
+  check: "node --test test/launch-args.test.ts",
+  estImplLines: 90,
+};
+const SLICE2: Slice = {
+  id: "ctx-copy",
+  goal: "Copy the files",
+  files: ["src/adapter/copy.ts", "src/adapter/launch-args.ts"],
+  tests: ["test/copy.test.ts"],
+  check: 'node --test --test-name-pattern="copy" test/copy.test.ts',
+  estImplLines: 40,
+};
+const SUITE = "node --test test/*.test.ts";
+const PLAN: TddPlan = { slices: [SLICE], suiteCheck: SUITE };
+const PLAN2: TddPlan = { slices: [SLICE, SLICE2], suiteCheck: SUITE };
+const SENTINEL = { path: "/agent/pi-sdlc/launch/n-1/context/1-SENTINEL-9f3a.md", bytes: 4096 };
+const LISTING = contextListing([SENTINEL]);
+const HEADER_LINE = LISTING.split("\n")[0];
+const FINDINGS: Finding[] = [
+  { severity: "blocker", file: "src/adapter/launch-args.ts", message: "a path with a blank is not quoted" },
+  { severity: "minor", file: "test/x.test.ts", message: "one assertion too few" },
+];
+const fail = (kind: FailureKind, detail = "boom") => ({ kind, detail });
+const diffOf = (path: string, lines: string[]): string =>
+  [`diff --git a/${path} b/${path}`, `--- a/${path}`, `+++ b/${path}`, `@@ -0,0 +1,${lines.length} @@`, ...lines.map((l) => `+${l}`)].join(
+    "\n",
+  ) + "\n";
+const DIFF = diffOf("src/adapter/launch-args.ts", ["one", "two", "three"]);
+const claimLabels = (p: string): number => p.split("Implementer's unchecked claim").length - 1;
+
+/** One file of 20 added lines per chunk: `chunkLines = 20` gives one chunk per file, in order. */
+function threeChunks(): { chunked: ChunkedDiff; chunk: ReviewChunk } {
+  const diff = ["a", "b", "c"]
+    .map((tag) => diffOf(`src/${tag}.ts`, Array.from({ length: 20 }, (_, i) => `${tag}${i}`)))
+    .join("");
+  const chunked = chunkDiff(diff, { ...cfg.review, chunkLines: 20 }, { goal: SLICE.goal, tests: SLICE.tests }, "done");
+  assert.equal(chunked.chunks.length, 3);
+  return { chunked, chunk: chunked.chunks[1] };
+}
+
+const GATE: ReviewGate = { name: "final2", step: "final_review", role: "finalReview2", when: "every_attempt", sample: 1 };
+
+/** Every prompt builder of M1.10, over one input each. */
+function allPrompts(input: RunInput): Record<string, string> {
+  const { chunked, chunk } = threeChunks();
+  return {
+    recon: reconPrompt(input),
+    design: designPrompt(input, RECON),
+    plan: planPrompt(input, DESIGN, cfg, "standard"),
+    planReview: planReviewPrompt(input, DESIGN, PLAN, [], cfg),
+    implement: implementPrompt(input, DESIGN, SLICE, "green", SUITE),
+    fix: fixPrompt(input, SLICE, fail("check_failed"), FINDINGS, DIFF, SUITE),
+    cleanup: cleanupPrompt(input, PLAN2),
+    review: reviewPrompt(GATE, chunked, chunk.index),
+  };
+}
+
+describe("contextListing", () => {
+  test("a fixed header line, then `<path> (<bytes> B)` per entry, in order; \"\" without context", () => {
+    assert.equal(contextListing([]), "");
+    const other = { path: "/x/y.md", bytes: 7 };
+    const a = contextListing([SENTINEL, other]);
+    const b = contextListing([other, SENTINEL]);
+    assert.deepEqual(a.split("\n").slice(1), [`- ${SENTINEL.path} (4096 B)`, `- ${other.path} (7 B)`]);
+    assert.deepEqual(b.split("\n").slice(1), [`- ${other.path} (7 B)`, `- ${SENTINEL.path} (4096 B)`]);
+    assert.equal(a.split("\n")[0], b.split("\n")[0]); // the header is fixed
+    assert.equal(a.split("\n")[0], HEADER_LINE);
+    assert.equal(a.split("\n").length, 3);
+  });
+});
+
+describe("every prompt carries its inputs", () => {
+  test("recon: the task, the listing, nothing else's", () => {
+    const p = reconPrompt(withCtx());
+    assert.ok(p.includes(TASK));
+    assert.ok(p.includes(LISTING));
+    assert.match(p, /skim/i);
+    assert.ok(!p.includes(JSON.stringify(DESIGN)));
+    assert.ok(!p.includes(JSON.stringify(SLICE)));
+  });
+
+  test("the duty line is a paragraph of its own, not a continuation of the last listed file (N1)", () => {
+    for (const p of [reconPrompt(withCtx()), designPrompt(withCtx(), RECON), planPrompt(withCtx(), DESIGN, cfg, "standard")]) {
+      assert.ok(p.includes(`- ${SENTINEL.path} (4096 B)\n\n`));
+    }
+  });
+
+  test("without a starting context, recon, design and plan name no context files and no duty (T5)", () => {
+    for (const p of [reconPrompt(INPUT), designPrompt(INPUT, RECON), planPrompt(INPUT, DESIGN, cfg, "standard")]) {
+      assert.ok(!p.includes(HEADER_LINE));
+      assert.ok(!/context files/i.test(p));
+    }
+  });
+
+  test("design: the task, the recon (as derived text), the listing, and it must read the context in full", () => {
+    const p = designPrompt(withCtx(), RECON);
+    assert.ok(p.includes(TASK));
+    assert.ok(p.includes(RECON));
+    assert.ok(p.includes(LISTING));
+    assert.ok(/in full/i.test(p));
+    assert.ok(!p.includes(JSON.stringify(SLICE)));
+  });
+
+  test("design: `acceptance` is an array, one criterion per entry (F3)", () => {
+    const p = designPrompt(INPUT, RECON);
+    assert.ok(/"acceptance" \(an array: one criterion per entry\)/.test(p));
+    assert.ok(!/per line/.test(p));
+  });
+
+  test("plan: the task, the design, the listing, and the duty to read the context in full (T5)", () => {
+    const p = planPrompt(withCtx(), DESIGN, cfg, "standard");
+    assert.ok(p.includes(TASK));
+    assert.ok(p.includes(JSON.stringify(DESIGN)));
+    assert.ok(p.includes(LISTING));
+    assert.ok(p.includes(`${LISTING}\n\nRead the context files in full before you plan.`));
+    assert.ok(!p.includes(FIX_DIFF_MAX_BYTES.toString())); // the diff cap is the fix prompt's
+  });
+
+  test("plan: the rules validatePlan enforces, from the config and the validator's own constants (F2, L3)", () => {
+    const c = oddCfg("warn");
+    const p = planPrompt(INPUT, DESIGN, c, "standard");
+    assert.ok(p.includes(SLICE_ID.source), "the id pattern");
+    assert.ok(/unique/i.test(p));
+    assert.ok(p.includes(`1 to ${c.maxSlices} slices`));
+    for (const word of ['"./"', '".."', "toplevel", "`tests`", "`files`", "disjoint", "estImplLines", "suiteCheck"]) {
+      assert.ok(p.includes(word), word);
+    }
+    assert.ok(/empty/i.test(p) && /"\."/.test(p)); // no empty segment, no "." segment in the middle
+    assert.ok(/fail[^.]*before/i.test(p), "a check must fail before the implementation exists");
+    assert.ok(/top level/i.test(p), "a check runs from the repository's top level");
+    assert.ok(p.includes('"mechanical"') && !p.includes("mechanical?"));
+  });
+
+  test("plan: a path is listed once within one slice's list, not plan-wide; the answer shape names startAtCloud (M1.10 spot S3, S6c)", () => {
+    for (const tier of ["standard", "critical"] as const) {
+      const p = planPrompt(INPUT, DESIGN, cfg, tier);
+      assert.ok(p.includes("a path is listed once within one slice's `files` or `tests`"), tier);
+      assert.ok(p.includes("two slices may list the same path"), tier);
+      assert.ok(!p.includes("a path is listed once."), tier);
+      assert.ok(p.includes('"mechanical" (optional boolean), "startAtCloud" (optional boolean, tier critical only)'), tier);
+    }
+  });
+
+  test("plan: the size numbers come from the config, not from literals (T3)", () => {
+    const p = planPrompt(INPUT, DESIGN, oddCfg("warn"), "standard");
+    assert.ok(p.includes("3 to 4 files"));
+    assert.ok(p.includes("123"));
+    assert.ok(p.includes("12 files")); // maxFiles × mechanicalFactor
+    assert.ok(!p.includes("400")); // the default maxImplLines is not hard-wired
+    const small = planPrompt(INPUT, DESIGN, { ...cfg, slices: { ...cfg.slices, maxFiles: 2, mechanicalFactor: 1 } }, "standard");
+    assert.ok(!/3 to 2/.test(small));
+    assert.ok(!/1 times/.test(small));
+  });
+
+  test("plan: an over-limit slice is a warning under `warn` and rejected under `reject` (F2)", () => {
+    const warn = planPrompt(INPUT, DESIGN, oddCfg("warn"), "standard");
+    const reject = planPrompt(INPUT, DESIGN, oddCfg("reject"), "standard");
+    assert.ok(/warning/i.test(warn) && !/rejected as invalid/.test(warn));
+    assert.ok(/rejected as invalid/.test(reject) && !/warning/i.test(reject));
+    assert.ok(/warning/i.test(planReviewPrompt(INPUT, DESIGN, PLAN, [], oddCfg("warn"))));
+  });
+
+  test("plan: startAtCloud is offered at tier critical only (F2)", () => {
+    const crit = planPrompt(INPUT, DESIGN, cfg, "critical");
+    const std = planPrompt(INPUT, DESIGN, cfg, "standard");
+    assert.ok(/"startAtCloud": true/.test(crit) && !/Do not set "startAtCloud"/.test(crit));
+    assert.ok(/Do not set "startAtCloud"/.test(std));
+  });
+
+  test("plan: a re-plan carries the rejected plan and its findings, strings included (F7)", () => {
+    const p = planPrompt(withCtx(), DESIGN, cfg, "standard", {
+      plan: PLAN,
+      findings: [...FINDINGS, "slice #1 (ctx-flag): files: path \"./x\" starts with \"./\""],
+    });
+    assert.ok(p.includes(JSON.stringify(PLAN)));
+    for (const f of FINDINGS) {
+      assert.ok(p.includes(f.severity) && p.includes(f.file) && p.includes(f.message));
+    }
+    assert.ok(p.includes('slice #1 (ctx-flag): files: path "./x" starts with "./"'));
+    const first = planPrompt(withCtx(), DESIGN, cfg, "standard");
+    assert.ok(!first.includes(FINDINGS[0].message) && !first.includes("rejected"));
+  });
+
+  test("plan review: the task, the design, the plan, the size warnings, no listing", () => {
+    const p = planReviewPrompt(withCtx(), DESIGN, PLAN, ["slice #1 (ctx-flag): files: 12 files exceed 8"], cfg);
+    assert.ok(p.includes(TASK));
+    assert.ok(p.includes(JSON.stringify(DESIGN)));
+    assert.ok(p.includes(JSON.stringify(PLAN)));
+    assert.ok(p.includes("slice #1 (ctx-flag): files: 12 files exceed 8"));
+    assert.ok(!p.includes(SENTINEL.path));
+    const none = planReviewPrompt(withCtx(), DESIGN, PLAN, [], cfg);
+    assert.ok(/Size warnings: none/.test(none));
+    assert.ok(!none.includes("12 files"));
+  });
+
+  test("plan review: every check command is listed raw, apart from the plan's JSON (T1)", () => {
+    const p = planReviewPrompt(INPUT, DESIGN, PLAN2, [], cfg);
+    assert.ok(p.includes(`slice ${SLICE.id}: ${SLICE.check}`));
+    assert.ok(p.includes(`slice ${SLICE2.id}: ${SLICE2.check}`)); // a quote JSON would escape
+    assert.ok(p.includes(`suiteCheck: ${SUITE}`));
+    assert.ok(/suiteCheck: none/.test(planReviewPrompt(INPUT, DESIGN, { slices: [SLICE], suiteCheck: null }, [], cfg)));
+  });
+
+  test("plan review: the size guidance comes from the config (T1, T3)", () => {
+    const p = planReviewPrompt(INPUT, DESIGN, PLAN, [], oddCfg("warn"));
+    assert.ok(p.includes("123") && p.includes("3 to 4 files"));
+  });
+
+  test("plan review: a rejection means re-plan, not a blocked slice or attempt (F4a)", () => {
+    const p = planReviewPrompt(INPUT, DESIGN, PLAN, [], cfg);
+    assert.ok(/re-plan/i.test(p));
+    assert.ok(!/slice is blocked|ends the attempt|gate's name/.test(p));
+  });
+
+  test("implement: the task, the design, the slice with its tests, the scope, the check, the claim", () => {
+    for (const turn of ["red", "green"] as const) {
+      const p = implementPrompt(INPUT, DESIGN, SLICE, turn, SUITE);
+      assert.ok(p.includes(TASK));
+      assert.ok(p.includes(JSON.stringify(DESIGN)));
+      assert.ok(p.includes(JSON.stringify(SLICE)));
+      assert.ok(p.includes('"tests"'));
+      for (const path of [...SLICE.files, ...SLICE.tests]) assert.ok(p.includes(`- ${path}\n`) || p.includes(`- ${path}`), path); // the scope list
+      assert.ok(p.includes(`\n  ${SLICE.check}\n`)); // the Check line (T1)
+      assert.ok(p.includes("claimedPassed"));
+      assert.ok(p.includes(turn === "red" ? "red turn" : "green turn"));
+    }
+    const red = implementPrompt(INPUT, DESIGN, SLICE, "red", SUITE);
+    const green = implementPrompt(INPUT, DESIGN, SLICE, "green", SUITE);
+    assert.notEqual(red, green);
+    assert.ok(!red.includes("Output of the red turn"));
+  });
+
+  test("implement and fix: no commit, no other branch: the machine commits (M1.12 review F1)", () => {
+    for (const p of [
+      implementPrompt(INPUT, DESIGN, SLICE, "red", SUITE),
+      implementPrompt(INPUT, DESIGN, SLICE, "green", SUITE),
+      fixPrompt(INPUT, SLICE, fail("check_failed"), [], DIFF, SUITE),
+    ]) {
+      assert.ok(p.includes("Do not commit or switch branches: the machine commits."), p.slice(0, 40));
+    }
+  });
+
+  test("implement: the scope list is its own list of paths (T1)", () => {
+    const p = implementPrompt(INPUT, DESIGN, SLICE, "green", null);
+    const lines = p.split("\n");
+    for (const path of [...SLICE.files, ...SLICE.tests]) assert.ok(lines.includes(`- ${path}`), path);
+  });
+
+  test("the claim covers the suite check when there is one: the machine runs both (F5c)", () => {
+    const green = implementPrompt(INPUT, DESIGN, SLICE, "green", SUITE);
+    assert.ok(green.includes(SUITE));
+    assert.ok(/suite check/i.test(green));
+    assert.ok(!implementPrompt(INPUT, DESIGN, SLICE, "green", null).includes("suite check"));
+    const SENTENCE = "when you ran the check and the suite check yourself and both exited 0: the machine runs both again";
+    assert.ok(green.includes(SENTENCE), "the claim sentence itself names the suite check");
+    assert.ok(implementPrompt(INPUT, DESIGN, SLICE, "green", null).includes("when you ran the check yourself and it exited 0: the machine runs it again"));
+    const fix = fixPrompt(INPUT, SLICE, fail("check_failed"), [], DIFF, SUITE);
+    assert.ok(fix.includes(SUITE) && /suite check/i.test(fix) && fix.includes(SENTENCE));
+    assert.ok(!fixPrompt(INPUT, SLICE, fail("check_failed"), [], DIFF, null).includes("suite check"));
+  });
+
+  test("the claim names tool_claim; the red turn expects the check to fail: claimedPassed false (T6, F6)", () => {
+    const green = implementPrompt(INPUT, DESIGN, SLICE, "green", null);
+    assert.ok(green.includes("(tool_claim)"));
+    const red = implementPrompt(INPUT, DESIGN, SLICE, "red", SUITE);
+    assert.ok(red.includes("not_red"));
+    assert.ok(/claimedPassed to false|claimedPassed should be false/.test(red));
+    assert.ok(!/suite check/i.test(red)); // the red turn has no suite to run
+  });
+
+  test("implement: the fallback green prompt carries the red turn's output, labelled as an earlier session's (F6)", () => {
+    const p = implementPrompt(INPUT, DESIGN, SLICE, "green", null, "the red run: 3 failures");
+    assert.ok(p.includes("the red run: 3 failures"));
+    assert.ok(p.includes("Output of the red turn's check"));
+    assert.ok(/earlier session/.test(p));
+    assert.ok(!/this same session/.test(p));
+  });
+
+  test("implement: the red output is capped like a check output, with the marker (F6)", () => {
+    const out = "é".repeat(20000); // 40 000 B
+    const p = implementPrompt(INPUT, DESIGN, SLICE, "green", null, out);
+    const tail = checkTail(out);
+    assert.ok(p.includes(tail) && !p.includes(out));
+    assert.ok(p.includes(`# output cut: at most its last ${CHECK_TAIL_BYTES} B are shown, ${bytes(out) - bytes(tail)} B not shown`));
+  });
+
+  test("fix: the task, the slice, the kind, the check tail, the findings, the diff, an instruction", () => {
+    const p = fixPrompt(INPUT, SLICE, fail("regression", "suite is red"), FINDINGS, DIFF, SUITE);
+    assert.ok(p.includes(TASK));
+    assert.ok(p.includes(JSON.stringify(SLICE)));
+    assert.ok(p.includes("Failure kind: regression"));
+    assert.ok(p.includes("suite is red"));
+    for (const f of FINDINGS) {
+      assert.ok(p.includes(f.severity) && p.includes(f.file) && p.includes(f.message));
+    }
+    assert.ok(p.includes(DIFF));
+    assert.ok(p.includes("claimedPassed"));
+    assert.ok(!p.includes(SENTINEL.path));
+    assert.ok(/Fix the failure/.test(p) && /do not weaken|never weaken/i.test(p)); // F5a
+    assert.ok(!fixPrompt(INPUT, SLICE, fail("empty_diff", ""), [], DIFF, null).includes(FINDINGS[0].message));
+  });
+
+  test("fix: the scope is its own list of paths, and the check its own line (M1.10 spot S4)", () => {
+    const p = fixPrompt(INPUT, SLICE, fail("check_failed"), [], DIFF, SUITE);
+    const lines = p.split("\n");
+    for (const path of [...SLICE.files, ...SLICE.tests]) assert.ok(lines.includes(`- ${path}`), path);
+    assert.ok(p.includes(`Check (the machine runs it, in the worktree, with a timeout):\n  ${SLICE.check}\n`));
+    assert.ok(lines.includes(`  ${SUITE}`) && lines.some((l) => l.startsWith("Suite check (")));
+  });
+
+  test("fix: the findings keep the order they were given (M1.10 spot S5)", () => {
+    const p = fixPrompt(INPUT, SLICE, fail("pre_review_blocked"), FINDINGS, DIFF, null);
+    assert.ok(p.indexOf(FINDINGS[0].message) >= 0 && p.indexOf(FINDINGS[0].message) < p.indexOf(FINDINGS[1].message));
+    const lines = p.split("\n");
+    assert.deepEqual(lines.filter((l) => FINDINGS.some((f) => l.includes(f.message))), FINDINGS.map((f) => `- ${findingLine(f)}`));
+  });
+
+  test("fix: every failure kind has a gloss and a labelled detail slot of its own (F5b)", () => {
+    const glosses = new Set<string>();
+    for (const kind of FAILURE_KINDS) {
+      const p = fixPrompt(INPUT, SLICE, fail(kind, `DETAIL-${kind}`), [], DIFF, null);
+      assert.ok(p.includes(`Failure kind: ${kind}`), kind);
+      assert.ok(p.includes(`DETAIL-${kind}`), kind);
+      const gloss = p.split("\n").find((l) => l.startsWith("What it means: "));
+      assert.ok(gloss !== undefined, `${kind} has a gloss`);
+      glosses.add(gloss);
+      assert.ok(!p.includes("Check output:") || ["check_failed", "tool_claim"].includes(kind), `${kind}: the label says what the detail is`);
+    }
+    assert.equal(glosses.size, FAILURE_KINDS.length);
+  });
+
+  test("fix: out_of_scope covers paths and the checkout; the one git command it allows is the switch back, against the scope rule's ban", () => {
+    const paths = fixPrompt(INPUT, SLICE, fail("out_of_scope", "docs/x.md"), [], DIFF, null);
+    const checkout = fixPrompt(INPUT, SLICE, fail("out_of_scope", "the checkout left branch sdlc/x/slice-a"), [], DIFF, null);
+    for (const p of [paths, checkout]) {
+      const lines = p.split("\n");
+      assert.ok(lines.includes("Detail:"), "the label says what the detail is: paths or a checkout");
+      assert.ok(!p.includes("Paths changed outside the scope:"));
+      const gloss = lines.find((l) => l.startsWith("What it means: ")) ?? "";
+      assert.ok(gloss.includes("paths outside the scope") && gloss.includes("checkout"), gloss);
+      assert.ok(gloss.includes("git switch <branch>") && /the one git command allowed/.test(gloss), gloss);
+      assert.ok(p.includes("Do not commit or switch branches: the machine commits."), "the scope rule is unchanged");
+    }
+  });
+
+  test("fix: an empty detail or diff says (empty); an unreadable diff says it is not available (L1)", () => {
+    const empty = fixPrompt(INPUT, SLICE, fail("empty_diff", ""), [], "", null);
+    assert.equal(empty.split("(empty)").length - 1, 2);
+    const gone = fixPrompt(INPUT, SLICE, fail("out_of_scope", "a/b"), [], null, null);
+    assert.ok(/not available/.test(gone));
+    assert.ok(!gone.includes("(empty)"));
+  });
+
+  test("cleanup: the task, the scope over every slice, every check and the suite check, no claim (F1)", () => {
+    const p = cleanupPrompt(INPUT, PLAN2);
+    const lines = p.split("\n");
+    assert.ok(p.includes(TASK));
+    const union = ["src/adapter/launch-args.ts", "test/launch-args.test.ts", "src/adapter/copy.ts", "test/copy.test.ts"];
+    for (const path of union) assert.equal(lines.filter((l) => l === `- ${path}`).length, 1, path); // once, though two slices own one
+    assert.ok(p.includes(`\n  ${SLICE.check}`) && p.includes(`\n  ${SLICE2.check}`));
+    assert.ok(lines.includes(`  ${SUITE}`) && lines.some((l) => l.startsWith("Suite check (")), "its own Suite check line, apart from the plan JSON");
+    assert.ok(!p.includes("claimedPassed")); // the cleanup step answers plain text (STEP_REGISTRY)
+  });
+
+  test("cleanup: it must not commit or switch branches: the machine commits (M1.14 review F5)", () => {
+    const lines = cleanupPrompt(INPUT, PLAN2).split("\n");
+    assert.equal(lines.filter((l) => l === "Do not commit or switch branches: the machine commits.").length, 1);
+  });
+
+  test("cleanup: a change outside the scope or a failing check discards it; nothing escalates (F1)", () => {
+    const p = cleanupPrompt(INPUT, { slices: [SLICE], suiteCheck: null });
+    assert.ok(/discard/i.test(p));
+    assert.ok(/nothing is retried|no retry|never retried/i.test(p));
+    assert.ok(!p.includes("out_of_scope") && !p.includes("attempt"));
+    assert.ok(!/suite check/i.test(p)); // none declared
+    assert.ok(p.includes(SLICE.check));
+  });
+
+  test("no prompt has a run of two blank lines (N5)", () => {
+    for (const [name, p] of Object.entries(allPrompts(withCtx()))) assert.ok(!p.includes("\n\n\n"), name);
+    assert.ok(!fixPrompt(INPUT, SLICE, fail("check_failed"), [], DIFF, null).includes("\n\n\n"));
+    assert.ok(!fixPrompt(INPUT, SLICE, fail("check_failed"), [], "", null).includes("\n\n\n"));
+  });
+
+  test("determinism: the same inputs give the same text", () => {
+    for (const [name, p] of Object.entries(allPrompts(withCtx()))) {
+      const again = allPrompts(withCtx())[name];
+      assert.equal(p, again, name);
+    }
+  });
+});
+
+describe("the context listing belongs to recon, design and plan only", () => {
+  test("a sentinel listing reaches no other builder (AC4)", () => {
+    assert.ok(LISTING !== "" && LISTING.includes(SENTINEL.path));
+    const prompts = allPrompts(withCtx());
+    for (const [name, p] of Object.entries(prompts)) {
+      if (name === "recon" || name === "design" || name === "plan") {
+        assert.ok(p.includes(LISTING), name);
+      } else {
+        assert.ok(!p.includes(LISTING), name);
+        assert.ok(!p.includes(HEADER_LINE), name);
+        assert.ok(!p.includes(SENTINEL.path), name);
+      }
+    }
+  });
+
+  test("the builders that need no context take only the task, so they cannot emit the listing", () => {
+    const taskOnly = { task: TASK };
+    planReviewPrompt(taskOnly, DESIGN, PLAN, [], cfg);
+    implementPrompt(taskOnly, DESIGN, SLICE, "red", null);
+    fixPrompt(taskOnly, SLICE, fail("check_failed"), [], DIFF, null);
+    cleanupPrompt(taskOnly, PLAN);
+  });
+});
+
+describe("review prompts", () => {
+  test("the header names the gate and k/n; the summary and the chunk go in whole", () => {
+    const { chunked, chunk } = threeChunks();
+    const p = reviewPrompt(GATE, chunked, 2);
+    assert.match(p, /^# review gate final2 \(final_review\): chunk 2\/3$/m);
+    assert.ok(p.includes(chunk.header)); // "chunk 2/3: src/b.ts"
+    assert.ok(p.includes(chunked.summary));
+    assert.ok(p.includes(chunk.body));
+    for (const other of [chunked.chunks[0], chunked.chunks[2]]) {
+      assert.ok(!p.includes(other.body), `chunk ${other.index} is not in chunk 2's prompt`);
+    }
+  });
+
+  test("a chunk index outside 1..n is a programming error", () => {
+    const { chunked } = threeChunks();
+    for (const k of [0, 4, 1.5]) assert.throws(() => reviewPrompt(GATE, chunked, k), RangeError);
+  });
+
+  test("the implementer's claim label comes from the summary alone, once (m1-notes, T6)", () => {
+    const { chunked } = threeChunks();
+    assert.equal(claimLabels(chunked.summary), 1);
+    assert.equal(claimLabels(reviewPrompt(GATE, chunked, 1)), 1);
+  });
+
+  test("nothing is truncated: no marker of a cut, however long the chunk (T4: a 24 KB one)", () => {
+    const lines = Array.from({ length: 220 }, (_, i) => `big${String(i).padStart(4, "0")}${"x".repeat(93)}`);
+    const chunked = chunkDiff(diffOf("src/big.ts", lines), { ...cfg.review, chunkLines: 1000 }, { goal: SLICE.goal, tests: SLICE.tests }, "done");
+    const body = chunked.chunks[0].body;
+    assert.ok(bytes(body) > 20000 && bytes(body) <= 24 * 1024, `a body of ${bytes(body)} B`);
+    const p = reviewPrompt(GATE, chunked, 1);
+    assert.ok(p.includes(body));
+    assert.ok(!p.includes("not shown"));
+    assert.ok(!p.includes("cut"));
+  });
+
+  test("the gate's step picks the text; the gate's name is the header's", () => {
+    const { chunked, chunk } = threeChunks();
+    for (const step of ["pre_review", "final_review", "audit"] as const) {
+      const p = reviewPrompt({ ...GATE, name: `g_${step}`, step }, chunked, chunk.index);
+      assert.ok(p.includes(REVIEW_STEP_INTRO[step]), step);
+      assert.ok(p.includes(`# review gate g_${step} (${step})`));
+      for (const other of ["pre_review", "final_review", "audit"] as const) {
+        if (other !== step) assert.ok(!p.includes(REVIEW_STEP_INTRO[other]), `${step} ≠ ${other}`);
+      }
+    }
+  });
+
+  test("the intros promise only what a gate agent has: the goal, the chunk, the repository (F4b, L4)", () => {
+    for (const step of ["pre_review", "final_review", "audit"] as const) {
+      const t = REVIEW_STEP_INTRO[step];
+      assert.ok(!/acceptance criteri|the plan and the design/i.test(t), step);
+    }
+    assert.ok(!/fast reviewer|slower gates/i.test(REVIEW_STEP_INTRO.pre_review));
+  });
+
+  test("a review answers with the review JSON; a gate's blocker ends the attempt as <step>_blocked (F4a)", () => {
+    const { chunked, chunk } = threeChunks();
+    const p = reviewPrompt(GATE, chunked, chunk.index);
+    assert.ok(p.includes('"verdict"') && p.includes('"findings"') && p.includes("blocker"));
+    assert.ok(p.includes("major") && p.includes("minor"));
+    assert.ok(p.includes("final_review_blocked"));
+    assert.ok(/fix attempt follows/i.test(p) && /stops for a human/.test(p), "and what happens when no rung is left (M1.10 spot S6b)");
+    assert.ok(/at least one finding/i.test(p)); // F4c
+  });
+
+  test("the reviewer is told what it does not see: one chunk, kept test lines, an unverified claim (L2)", () => {
+    const { chunked, chunk } = threeChunks();
+    const p = reviewPrompt(GATE, chunked, chunk.index);
+    assert.ok(/other chunks/i.test(p));
+    assert.ok(/test files/i.test(p));
+    assert.ok(/not verified|unverified|unchecked/i.test(p.replace(chunked.summary, "")));
+  });
+});
+
+describe("the markers where a limit cuts", () => {
+  const wide = (n: number): string => diffOf("src/wide.ts", Array.from({ length: n }, (_, i) => `${String(i).padStart(6, "0")}xxxxxxxxxx`));
+  const marker = (head: string, diff: string): string =>
+    `# diff cut: at most its first ${FIX_DIFF_MAX_BYTES} B are shown, ${bytes(diff) - bytes(head)} B not shown`;
+
+  test("the caps are the spec's numbers, not whatever the module says (T2)", () => {
+    assert.equal(FIX_DIFF_MAX_BYTES, 102400); // §5.2: 100 KiB
+    assert.equal(CHECK_TAIL_BYTES, 8192); // §5.2: 8 KiB
+  });
+
+  test("the fix diff is cut at 100 KiB, at a line boundary, and says how much went", () => {
+    const diff = wide(8000);
+    assert.ok(bytes(diff) > FIX_DIFF_MAX_BYTES);
+    // The oracle: whole lines while they fit, which for ASCII is the prompt's head.
+    const kept: string[] = [];
+    let used = 0;
+    for (const line of diff.split("\n")) {
+      if (used + bytes(line) + 1 > FIX_DIFF_MAX_BYTES) break;
+      used += bytes(line) + 1;
+      kept.push(line);
+    }
+    const head = kept.join("\n") + "\n";
+    const p = fixPrompt(INPUT, SLICE, fail("check_failed"), [], diff, null);
+    assert.ok(bytes(head) <= FIX_DIFF_MAX_BYTES && bytes(head) > FIX_DIFF_MAX_BYTES - 1024);
+    assert.ok(p.includes(head));
+    assert.ok(!p.includes(diff.slice(head.length).split("\n")[0]));
+    assert.ok(p.includes(marker(head, diff)));
+    assert.ok(!fixPrompt(INPUT, SLICE, fail("check_failed"), [], DIFF, null).includes("not shown"));
+  });
+
+  test("a diff of exactly the cap is whole, with no marker; one byte more is cut (T2)", () => {
+    const pad = (n: number): string => {
+      // A diff of exactly n bytes: one added line padded to fit.
+      const base = diffOf("src/p.ts", [""]);
+      return diffOf("src/p.ts", ["x".repeat(n - bytes(base))]);
+    };
+    const exact = pad(FIX_DIFF_MAX_BYTES);
+    assert.equal(bytes(exact), FIX_DIFF_MAX_BYTES);
+    const whole = fixPrompt(INPUT, SLICE, fail("check_failed"), [], exact, null);
+    assert.ok(whole.includes(exact) && !whole.includes("not shown"));
+    const over = pad(FIX_DIFF_MAX_BYTES + 2);
+    assert.ok(fixPrompt(INPUT, SLICE, fail("check_failed"), [], over, null).includes("not shown"));
+  });
+
+  test("the diff cap counts bytes, not characters: a multibyte diff stays within it (T2)", () => {
+    const diff = diffOf("src/m.ts", Array.from({ length: 1200 }, (_, i) => `${"€".repeat(40)}${i}`));
+    assert.ok(bytes(diff) > FIX_DIFF_MAX_BYTES && diff.length < FIX_DIFF_MAX_BYTES);
+    const p = fixPrompt(INPUT, SLICE, fail("check_failed"), [], diff, null);
+    const section = p.split("Diff of the attempt so far")[1];
+    const shown = section.split("\n").filter((l) => l.startsWith("+") && l.includes("€")).join("\n") + "\n";
+    assert.ok(bytes(shown) <= FIX_DIFF_MAX_BYTES);
+    assert.ok(/B not shown/.test(p));
+  });
+
+  test("the check output is cut to its last 8 KiB and says so", () => {
+    const out = Array.from({ length: 2000 }, (_, i) => `line ${i} ${"y".repeat(20)}`).join("\n");
+    assert.ok(bytes(out) > CHECK_TAIL_BYTES);
+    const tail = checkTail(out);
+    const p = fixPrompt(INPUT, SLICE, fail("check_failed", out), [], DIFF, null);
+    assert.ok(p.includes(tail));
+    assert.ok(!p.includes(out.split("\n")[0]));
+    assert.ok(p.includes(`# output cut: at most its last ${CHECK_TAIL_BYTES} B are shown, ${bytes(out) - bytes(tail)} B not shown`));
+    assert.ok(!fixPrompt(INPUT, SLICE, fail("check_failed"), [], DIFF, null).includes("not shown"));
+  });
+
+  test("the check output cap counts bytes: a multibyte output keeps its last 8192 B (T2)", () => {
+    const out = "é".repeat(10000); // 20 000 B, 10 000 characters
+    const p = fixPrompt(INPUT, SLICE, fail("check_failed", out), [], DIFF, null);
+    const kept = p.split("é").length - 1;
+    assert.ok(kept * 2 <= CHECK_TAIL_BYTES && kept * 2 > CHECK_TAIL_BYTES - 4, `kept ${kept} characters`);
+    assert.ok(p.includes(`${bytes(out) - kept * 2} B not shown`));
+  });
+});
+
+describe("findingLine: one finding as every prompt and message prints it", () => {
+  test("a reviewer's finding with its severity and file, a validatePlan error as it is", () => {
+    assert.equal(findingLine({ severity: "blocker", file: "plan", message: "beta has no red check" }), "[blocker] plan: beta has no red check");
+    assert.equal(findingLine('slice id: "Alpha" is no slice id'), 'slice id: "Alpha" is no slice id');
+  });
+});

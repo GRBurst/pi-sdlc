@@ -1,0 +1,13 @@
+{
+  "name": "pi-sdlc",
+  "version": "0.1.0",
+  "private": false,
+  "license": "MIT",
+  "type": "module",
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "peerDependencies": {
+    "pi-extensible-workflows": "6.x"
+  }
+}

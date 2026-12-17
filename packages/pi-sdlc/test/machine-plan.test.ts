@@ -1,0 +1,1056 @@
+// The plan phase (spec §3 phases 3 and 4, §5.3, §9, §15; plan M1.11a). The machine is scripted as in
+// machine-design.test.ts: a responder answers every effect in the shapes the adapter will give (spec
+// §14.3), and the tests read the effect sequence, the final result and the facts the next phase is
+// started with. A stand-in design phase hands over approved facts, so that these tests hold the plan
+// phase alone; one integration test runs the real design phase into it.
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { checkCmd, GIT_TIMEOUT_MS } from "../src/core/commands.ts";
+import type { SdlcConfig } from "../src/core/config.ts";
+import { findingValue, planValue, reviewValue, worktreeValue } from "../src/core/decode.ts";
+import { PHASES, createMachine } from "../src/core/machine.ts";
+import { phaseDesign } from "../src/core/phase-design.ts";
+import { phasePlan } from "../src/core/phase-plan.ts";
+import { validatePlan } from "../src/core/plan.ts";
+import { contextListing, planPrompt, planReviewPrompt } from "../src/core/prompts.ts";
+import { SCHEMAS } from "../src/core/schemas.ts";
+import { finish, handOver, initialFacts, openedPlan, proceed } from "../src/core/state.ts";
+import type { Advance, Phase, RunFacts, RunState } from "../src/core/state.ts";
+import { utf8Bytes } from "../src/core/text.ts";
+import type { Design, Effect, EffectResult, Finding, Review, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
+import { defaultConfig } from "./support/config-fixture.ts";
+import { USAGE } from "./support/usage-fixture.ts";
+
+const INPUT: RunInput = { task: "Add a --context flag to /sdlc-hybrid", slug: "context-flag", seed: "ab12cd34", nonce: "n-1", startContext: [] };
+const SENTINEL = { path: "/agent/pi-sdlc/launch/n-1/context/1-SENTINEL-9f3a.md", bytes: 4096 };
+const withContext: RunInput = { ...INPUT, startContext: [SENTINEL] };
+
+const HEAD = "0123456789abcdef0123456789abcdef01234567";
+const OTHER_HEAD = "fedcba9876543210fedcba9876543210fedcba98";
+const DESIGN: Design = {
+  title: "A --context flag",
+  summary: "Copy each file into the launch dir and name it in the call.",
+  design: "Parse the flags, stat the files, copy them, list them in args.startContext.",
+  acceptance: ["--context a.md b.md copies both", "no context is a [] startContext"],
+  tier: "standard",
+  tierRationale: "The task names no tier.",
+};
+const LAUNCH_DIR = "/agent/pi-sdlc/launch/n-1";
+const OVERVIEW = { path: `${LAUNCH_DIR}/overview.md`, text: "# A --context flag\n" };
+
+const slice = (id: string, over: Partial<Slice> = {}): Slice => ({
+  id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, ...over,
+});
+const PLAN: TddPlan = { slices: [slice("alpha"), slice("beta")], suiteCheck: "npm test" };
+const PLAN_B: TddPlan = { slices: [slice("gamma")], suiteCheck: null };
+const PASS: Review = { verdict: "pass", findings: [] };
+const BLOCKER: Finding = { severity: "blocker", file: "plan", message: "beta has no red check" };
+const MAJOR: Finding = { severity: "major", file: "plan", message: "alpha is two changes" };
+const FAIL: Review = { verdict: "fail", findings: [BLOCKER, MAJOR] };
+
+const ok = (value: unknown): EffectResult => ({ ok: true, value });
+const err = (code: string, message: string): EffectResult => ({ ok: false, code, message });
+const shell = (exitCode: number | null, stdout = "", stderr = ""): EffectResult => ok({ exitCode, stdout, stderr });
+const worktree = (name: string): EffectResult => ok({ path: `/runs/r1/${name}`, branch: `pi-extensible-workflows/r1/${name}` });
+
+/** What the responder answers per effect; the agents' answers depend on the round (the label's last part). */
+interface Answers {
+  phase: EffectResult;
+  plan: (round: number) => EffectResult;
+  review: (round: number) => EffectResult;
+  evidence: (label: string) => EffectResult;
+  open: (name: string) => EffectResult;
+  head: (name: string) => EffectResult;
+  baseline: EffectResult;
+  usage: EffectResult;
+}
+
+const happy = (): Answers => ({
+  phase: ok(null),
+  plan: () => ok(structuredClone(PLAN)),
+  review: () => ok(structuredClone(PASS)),
+  evidence: () => ok(null),
+  open: worktree,
+  head: () => shell(0, `${HEAD}\n`),
+  baseline: shell(0, "ok\n"),
+  usage: ok({ usage: USAGE, usageError: null }),
+});
+
+const roundOf = (label: string): number => Number(label.split(":")[2]);
+
+function respond(a: Answers, e: Effect): EffectResult {
+  switch (e.kind) {
+    case "phase": return a.phase;
+    case "agent":
+      if (e.step === "plan") return a.plan(roundOf(e.label));
+      if (e.step === "plan_review") return a.review(roundOf(e.label));
+      throw new Error(`the plan phase emitted an agent for step ${e.step}`);
+    case "evidence": return a.evidence(e.label);
+    case "openWorktree": return a.open(e.worktree);
+    case "shell": return e.cmd === "git rev-parse HEAD" ? a.head(e.worktree ?? "-") : a.baseline;
+    case "usage": return a.usage;
+    default: throw new Error(`the plan phase emitted a ${e.kind} effect`);
+  }
+}
+
+/** Each effect as one line: its kind, its label or name, and the scope it runs in. */
+function tag(e: Effect): string {
+  switch (e.kind) {
+    case "phase": return `phase ${e.name}`;
+    case "agent": return `agent ${e.label}`;
+    case "evidence": return `evidence ${e.label}`;
+    case "openWorktree": return `open ${e.worktree}`;
+    case "shell": return `shell ${e.label} @${e.worktree ?? "-"}`;
+    case "usage": return "usage";
+    default: return e.kind;
+  }
+}
+
+/** What the stand-in design phase hands over: an approved design, at `tier`. */
+const approved = (tier: Tier = "standard"): Partial<RunFacts> => ({
+  launchHead: HEAD, launchDir: LAUNCH_DIR, overview: OVERVIEW, design: DESIGN, tier,
+});
+
+function stubDesign(facts: Partial<RunFacts> = approved()): Phase {
+  return {
+    next: "plan",
+    start: (run) => handOver({ phase: "design", run: { ...run, ...facts }, sub: null }),
+    advance: (state) => finish(state, "failed", "the design stub is never advanced"),
+  };
+}
+
+/** A successor that records the facts it is started with and ends the run, usage read (as the slices phase will). */
+function recordingSlices(seen: RunFacts[]): Phase {
+  return {
+    next: null,
+    start(run) {
+      seen.push(run);
+      const done = finish({ phase: "slices", run, sub: null }, "completed", "slices stub");
+      return { ...done, result: { ...done.result, usage: USAGE } };
+    },
+    advance: (state) => finish(state, "failed", "the slices stub is never advanced"),
+  };
+}
+
+const planMachine = (seen: RunFacts[] = [], facts: Partial<RunFacts> = approved()) =>
+  createMachine({ design: stubDesign(facts), plan: phasePlan, slices: recordingSlices(seen) });
+
+interface Driven {
+  effects: Effect[];
+  trace: string[];
+  result: SdlcResult;
+  last: Advance;
+}
+
+function drive(a: Answers, cfg: SdlcConfig = defaultConfig(), input: RunInput = INPUT, m = planMachine()): Driven {
+  const effects: Effect[] = [];
+  let adv: Advance = m.start(input, cfg);
+  while (adv.effect !== null) {
+    assert.ok(effects.length < 60, "the run does not end");
+    effects.push(adv.effect);
+    adv = m.advance(adv.state, respond(a, adv.effect), cfg);
+  }
+  return { effects, trace: effects.map(tag), result: adv.result, last: adv };
+}
+
+/** Runs to the hand-over and returns what the slices phase was started with. */
+function handedOver(a: Answers, cfg: SdlcConfig = defaultConfig(), input: RunInput = INPUT, facts: Partial<RunFacts> = approved()) {
+  const seen: RunFacts[] = [];
+  const driven = drive(a, cfg, input, planMachine(seen, facts));
+  assert.equal(driven.result.message, "slices stub", `the run reached the slices phase: ${driven.result.message}`);
+  assert.equal(seen.length, 1);
+  return { ...driven, run: seen[0] };
+}
+
+const agentOf = (effects: readonly Effect[], step: string, round = 0): Extract<Effect, { kind: "agent" }> => {
+  const e = effects.find((x) => x.kind === "agent" && x.step === step && x.label === `${step}:-:${round}`);
+  if (e === undefined || e.kind !== "agent") throw new Error(`no agent effect for ${step} round ${round}`);
+  return e;
+};
+
+const HAPPY_TRACE = [
+  "phase plan",
+  "agent plan:-:0",
+  "agent plan_review:-:0",
+  "evidence plan-review-1",
+  "evidence plan",
+  "open slice-alpha",
+  "shell slice-head:alpha:0 @slice-alpha",
+  "open slice-beta",
+  "shell slice-head:beta:0 @slice-beta",
+  "shell baseline:alpha:0 @slice-alpha",
+];
+
+const deepFreeze = <T>(x: T): T => {
+  if (typeof x === "object" && x !== null && !Object.isFrozen(x)) {
+    Object.freeze(x);
+    for (const v of Object.values(x)) deepFreeze(v);
+  }
+  return x;
+};
+
+/** Per-tier aliases for the two plan roles, so that the tier a cell was read at shows. */
+function tieredConfig(): SdlcConfig {
+  const cfg = defaultConfig();
+  for (const role of ["plan", "planReview"]) {
+    cfg.workflows.hybrid.models[role] = { low: `${role}-low`, standard: `${role}-std`, critical: `${role}-crit` };
+  }
+  return cfg;
+}
+
+describe("the phase", () => {
+  test("the default machine has the plan phase, which hands over to slices", () => {
+    assert.equal(PHASES.plan, phasePlan);
+    assert.equal(phasePlan.next, "slices");
+  });
+
+  test("it starts with the phase effect, named plan, outside every scope", () => {
+    const adv = createMachine({ design: stubDesign(), plan: phasePlan }).start(INPUT, defaultConfig());
+    assert.deepEqual(adv.effect, { kind: "phase", name: "plan" });
+    assert.equal(adv.state.phase, "plan");
+  });
+
+  test("started without an approved design it fails the run and does not throw", () => {
+    const { result, trace } = drive(happy(), defaultConfig(), INPUT, planMachine([], {}));
+    assert.equal(result.status, "failed");
+    assert.equal(result.message, "plan phase: started without an approved design");
+    assert.deepEqual(trace, ["usage"]);
+  });
+
+  test("the happy path: plan, review, evidence, every slice opened and checked in order, the baseline, the hand-over", () => {
+    assert.deepEqual(handedOver(happy()).trace, HAPPY_TRACE);
+  });
+});
+
+describe("the plan step", () => {
+  test("the prompt is planPrompt at the effective tier, with the starting context listed", () => {
+    const cfg = defaultConfig();
+    const { effects } = handedOver(happy(), cfg, withContext);
+    const plan = agentOf(effects, "plan");
+    assert.equal(plan.prompt, planPrompt(withContext, DESIGN, cfg, "standard"));
+    assert.ok(plan.prompt.includes(contextListing([SENTINEL])));
+    assert.ok(plan.prompt.includes(SENTINEL.path));
+  });
+
+  test("a fresh session outside every scope, schema plan, no retry, the plan role at the tier", () => {
+    for (const tier of ["low", "standard", "critical"] as const) {
+      const cfg = tieredConfig();
+      const { effects } = handedOver(happy(), cfg, INPUT, approved(tier));
+      const plan = agentOf(effects, "plan");
+      assert.deepEqual(
+        { ...plan, prompt: "" },
+        { kind: "agent", label: "plan:-:0", step: "plan", model: `plan-${{ low: "low", standard: "std", critical: "crit" }[tier]}`,
+          prompt: "", schema: "plan", worktree: null, session: null, retries: 0 },
+      );
+    }
+  });
+
+  test("a plan the shape of which is wrong fails the run", () => {
+    for (const value of [null, "a plan", { slices: "x", suiteCheck: null }, { slices: [] }, { slices: [{ id: "a" }], suiteCheck: null }]) {
+      const { result, trace } = drive({ ...happy(), plan: () => ok(value) });
+      assert.equal(result.status, "failed");
+      assert.match(result.message, /^plan: unexpected result \(a TddPlan\)/);
+      assert.deepEqual(trace, ["phase plan", "agent plan:-:0", "usage"]);
+    }
+  });
+});
+
+describe("the plan review step", () => {
+  test("the prompt is planReviewPrompt: the checks and the size warnings, no context files", () => {
+    const cfg = defaultConfig();
+    const big: TddPlan = { slices: [slice("alpha", { estImplLines: 900 }), slice("beta")], suiteCheck: "npm test" };
+    const warnings = validatePlan(big, cfg, "standard").warnings;
+    assert.equal(warnings.length, 1);
+    const { effects } = handedOver({ ...happy(), plan: () => ok(structuredClone(big)) }, cfg, withContext);
+    const review = agentOf(effects, "plan_review");
+    assert.equal(review.prompt, planReviewPrompt(withContext, DESIGN, big, warnings, cfg));
+    assert.ok(review.prompt.includes("slice alpha: node --test test/alpha.test.ts"));
+    assert.ok(review.prompt.includes("suiteCheck: npm test"));
+    assert.ok(review.prompt.includes(warnings[0]));
+    assert.ok(!review.prompt.includes(SENTINEL.path), "no context file");
+    assert.ok(!review.prompt.includes(contextListing([SENTINEL])), "no context listing");
+  });
+
+  test("a fresh session outside every scope, schema review, the planReview role at the tier", () => {
+    const cfg = tieredConfig();
+    const { effects } = handedOver(happy(), cfg, INPUT, approved("critical"));
+    assert.deepEqual(
+      { ...agentOf(effects, "plan_review"), prompt: "" },
+      { kind: "agent", label: "plan_review:-:0", step: "plan_review", model: "planReview-crit", prompt: "",
+        schema: "review", worktree: null, session: null, retries: 0 },
+    );
+  });
+
+  test("the plan and the review both read the effective tier: startAtCloud is valid at critical only", () => {
+    const cloud: TddPlan = { slices: [slice("alpha", { startAtCloud: true })], suiteCheck: null };
+    const answers = { ...happy(), plan: () => ok(structuredClone(cloud)) };
+    const crit = handedOver(answers, defaultConfig(), INPUT, approved("critical"));
+    assert.equal(agentOf(crit.effects, "plan").prompt, planPrompt(INPUT, DESIGN, defaultConfig(), "critical"));
+    assert.deepEqual(crit.trace.slice(0, 3), ["phase plan", "agent plan:-:0", "agent plan_review:-:0"]);
+
+    const std = drive(answers);
+    const errors = validatePlan(cloud, defaultConfig(), "standard").errors;
+    assert.equal(errors.length, 1);
+    assert.equal(agentOf(std.effects, "plan", 1).prompt, planPrompt(INPUT, DESIGN, defaultConfig(), "standard", { plan: cloud, findings: errors }));
+    assert.ok(!std.trace.includes("agent plan_review:-:0"), "an invalid plan is not reviewed");
+  });
+
+  test("every review is kept as evidence, passing or not, before anything else happens", () => {
+    const a = { ...happy(), review: (n: number) => ok(n === 0 ? structuredClone(FAIL) : structuredClone(PASS)) };
+    const { trace, effects } = handedOver(a);
+    assert.deepEqual(trace.slice(0, 7), [
+      "phase plan", "agent plan:-:0", "agent plan_review:-:0", "evidence plan-review-1",
+      "agent plan:-:1", "agent plan_review:-:1", "evidence plan-review-2",
+    ]);
+    const evidence = effects.filter((e): e is Extract<Effect, { kind: "evidence" }> => e.kind === "evidence");
+    assert.deepEqual(JSON.parse(evidence[0].content), { round: 1, plan: PLAN, sizeWarnings: [], review: FAIL });
+    assert.deepEqual(JSON.parse(evidence[1].content), { round: 2, plan: PLAN, sizeWarnings: [], review: PASS });
+  });
+
+  test("a review's evidence holds the plan it judged and that plan's size warnings, so that a rejected plan is kept", () => {
+    const big: TddPlan = { slices: [slice("alpha", { estImplLines: 900 })], suiteCheck: null };
+    const cfg = defaultConfig();
+    const a = {
+      ...happy(),
+      plan: (n: number) => ok(structuredClone(n === 0 ? PLAN : big)),
+      review: (n: number) => ok(structuredClone(n === 0 ? FAIL : PASS)),
+    };
+    const { effects } = handedOver(a, cfg);
+    const reviews = effects.filter((e): e is Extract<Effect, { kind: "evidence" }> => e.kind === "evidence" && e.label.startsWith("plan-review-"));
+    assert.deepEqual(reviews.map((e) => e.label), ["plan-review-1", "plan-review-2"]);
+    const [first, second] = reviews.map((e) => JSON.parse(e.content));
+    assert.deepEqual(first.plan, PLAN);
+    assert.deepEqual(second.plan, big);
+    assert.deepEqual(second.sizeWarnings, validatePlan(big, cfg, "standard").warnings);
+    assert.equal(second.sizeWarnings.length, 1);
+  });
+
+  test("a review that is no review fails the run", () => {
+    for (const value of [null, { verdict: "maybe", findings: [] }, { verdict: "pass" }, { verdict: "fail", findings: [{ severity: "huge", file: "f", message: "m" }] }]) {
+      const { result, trace } = drive({ ...happy(), review: () => ok(value) });
+      assert.equal(result.status, "failed");
+      assert.match(result.message, /^plan review: unexpected result \(a Review\)/);
+      assert.deepEqual(trace, ["phase plan", "agent plan:-:0", "agent plan_review:-:0", "usage"]);
+    }
+  });
+});
+
+describe("rounds (spec §3 R2)", () => {
+  test("a failing review re-plans with the plan and every finding of the review", () => {
+    const cfg = defaultConfig();
+    const a = { ...happy(), review: (n: number) => ok(n === 0 ? structuredClone(FAIL) : structuredClone(PASS)) };
+    const { effects, trace, run } = handedOver(a, cfg);
+    assert.equal(agentOf(effects, "plan", 1).prompt, planPrompt(INPUT, DESIGN, cfg, "standard", { plan: PLAN, findings: [BLOCKER, MAJOR] }));
+    assert.ok(agentOf(effects, "plan", 1).prompt.includes(BLOCKER.message));
+    assert.equal(trace.filter((t) => t.startsWith("open ")).length, 2);
+    assert.deepEqual(run.plan, PLAN);
+  });
+
+  test("the plan of the last round is the one that is kept", () => {
+    const a = { ...happy(), plan: (n: number) => ok(structuredClone(n === 0 ? PLAN : PLAN_B)), review: (n: number) => ok(structuredClone(n === 0 ? FAIL : PASS)) };
+    const { run, trace } = handedOver(a);
+    assert.deepEqual(run.plan, PLAN_B);
+    assert.deepEqual(trace.filter((t) => t.startsWith("open ")), ["open slice-gamma"]);
+  });
+
+  test("a review passes iff it does not block: major findings do not, a blocker in a passing review does, a failing review always does", () => {
+    const cases: [string, Review, boolean][] = [
+      ["pass without findings", PASS, false],
+      ["pass with major and minor findings", { verdict: "pass", findings: [MAJOR, { ...MAJOR, severity: "minor" }] }, false],
+      ["pass with a blocker", { verdict: "pass", findings: [BLOCKER] }, true],
+      ["fail with only a minor finding", { verdict: "fail", findings: [{ ...MAJOR, severity: "minor" }] }, true],
+      ["fail without findings", { verdict: "fail", findings: [] }, true],
+    ];
+    for (const [name, review, blocks] of cases) {
+      const { trace } = drive({ ...happy(), review: () => ok(structuredClone(review)) });
+      assert.equal(trace.includes("agent plan:-:1"), blocks, name);
+    }
+  });
+
+  test("a failing review without findings is re-planned with a finding that says so", () => {
+    const { effects } = drive({ ...happy(), review: () => ok({ verdict: "fail", findings: [] }) });
+    assert.match(agentOf(effects, "plan", 1).prompt, /the plan review failed the plan without giving findings/);
+  });
+
+  test("rounds exhausted: plan_rejected, no worktree, tier and the last findings in the result", () => {
+    const { result, trace } = drive({ ...happy(), review: () => ok(structuredClone(FAIL)) });
+    assert.equal(result.status, "plan_rejected");
+    assert.equal(result.tier, "standard");
+    assert.match(result.message, /rejected in 2 rounds \(planReviewRounds 2\)/);
+    assert.ok(result.message.includes(BLOCKER.message));
+    assert.deepEqual(trace, [
+      "phase plan", "agent plan:-:0", "agent plan_review:-:0", "evidence plan-review-1",
+      "agent plan:-:1", "agent plan_review:-:1", "evidence plan-review-2", "usage",
+    ]);
+    assert.deepEqual(result.slices, []);
+    assert.equal(result.usage !== null, true);
+    assert.deepEqual(result.evidence, ["plan-review-1", "plan-review-2"]);
+  });
+
+  test("planReviewRounds is the number of plan+review rounds", () => {
+    for (const rounds of [1, 2, 3]) {
+      const cfg = defaultConfig();
+      cfg.workflows.hybrid.planReviewRounds = rounds;
+      const { trace, result } = drive({ ...happy(), review: () => ok(structuredClone(FAIL)) }, cfg);
+      assert.equal(result.status, "plan_rejected");
+      assert.equal(trace.filter((t) => t.startsWith("agent plan:")).length, rounds);
+      assert.equal(trace.filter((t) => t.startsWith("agent plan_review:")).length, rounds);
+    }
+  });
+
+  test("the last round may pass", () => {
+    const cfg = defaultConfig();
+    cfg.workflows.hybrid.planReviewRounds = 3;
+    const { run } = handedOver({ ...happy(), review: (n: number) => ok(structuredClone(n < 2 ? FAIL : PASS)) }, cfg);
+    assert.deepEqual(run.plan, PLAN);
+  });
+
+  test("a rejection names the findings, clipped, and no more than the cap", () => {
+    const long: Review = { verdict: "fail", findings: [{ severity: "blocker", file: "f", message: "é".repeat(50_000) }] };
+    const { result } = drive({ ...happy(), review: () => ok(structuredClone(long)) });
+    assert.equal(result.status, "plan_rejected");
+    assert.ok(utf8Bytes(result.message) < 2048, `${utf8Bytes(result.message)} bytes`);
+    assert.ok(result.message.endsWith("…"));
+  });
+
+  test("a rejection lists the blockers first, so that clipping cannot cut one away; the re-plan prompt keeps the reviewer's order", () => {
+    const cfg = defaultConfig();
+    const minor: Finding = { severity: "minor", file: "f", message: `a long minor finding ${"é".repeat(50_000)}` };
+    const second: Finding = { ...BLOCKER, message: "gamma has no test" };
+    const review: Review = { verdict: "fail", findings: [minor, MAJOR, BLOCKER, second] };
+    const { result, effects } = drive({ ...happy(), review: () => ok(structuredClone(review)) }, cfg);
+    assert.equal(result.status, "plan_rejected");
+    const at = (m: string): number => result.message.indexOf(m);
+    assert.ok(at(BLOCKER.message) > 0 && at(second.message) > at(BLOCKER.message), "the blockers, in the reviewer's order");
+    assert.ok(at(MAJOR.message) > at(second.message), "then the major finding");
+    assert.ok(at("a long minor finding") > at(MAJOR.message), "the minor one last, and the one that is clipped");
+    assert.ok(utf8Bytes(result.message) < 2048);
+    assert.equal(agentOf(effects, "plan", 1).prompt, planPrompt(INPUT, DESIGN, cfg, "standard", { plan: PLAN, findings: review.findings }));
+  });
+
+  test("one round is not \"1 rounds\"", () => {
+    const cfg = defaultConfig();
+    cfg.workflows.hybrid.planReviewRounds = 1;
+    const { result } = drive({ ...happy(), review: () => ok(structuredClone(FAIL)) }, cfg);
+    assert.equal(result.status, "plan_rejected");
+    assert.match(result.message, /^The plan was rejected in 1 round \(planReviewRounds 1\) at tier standard; /);
+  });
+
+  test("a review that failed the plan without findings is rejected with the finding that says so", () => {
+    const { result } = drive({ ...happy(), review: () => ok({ verdict: "fail", findings: [] }) });
+    assert.equal(result.status, "plan_rejected");
+    assert.match(result.message, /Last findings:\nthe plan review failed the plan without giving findings$/);
+  });
+});
+
+describe("an invalid plan is a failed round (spec §3 R2, §5.3)", () => {
+  const invalid: TddPlan = { slices: [slice("Alpha"), slice("beta", { files: [] })], suiteCheck: null };
+
+  test("it is not reviewed; the next round's prompt carries the plan and every validatePlan error", () => {
+    const cfg = defaultConfig();
+    const errors = validatePlan(invalid, cfg, "standard").errors;
+    assert.ok(errors.length >= 2);
+    const a = { ...happy(), plan: (n: number) => ok(structuredClone(n === 0 ? invalid : PLAN)) };
+    const { effects, trace, run } = handedOver(a, cfg);
+    assert.deepEqual(trace.slice(0, 5), ["phase plan", "agent plan:-:0", "evidence plan-invalid-1", "agent plan:-:1", "agent plan_review:-:1"]);
+    assert.equal(agentOf(effects, "plan", 1).prompt, planPrompt(INPUT, DESIGN, cfg, "standard", { plan: invalid, findings: errors }));
+    assert.deepEqual(run.plan, PLAN);
+  });
+
+  test("every round invalid: plan_rejected without a single review", () => {
+    const { result, trace } = drive({ ...happy(), plan: () => ok(structuredClone(invalid)) });
+    assert.equal(result.status, "plan_rejected");
+    assert.deepEqual(trace, [
+      "phase plan", "agent plan:-:0", "evidence plan-invalid-1", "agent plan:-:1", "evidence plan-invalid-2", "usage",
+    ]);
+    assert.match(result.message, /id: "Alpha"/);
+    assert.deepEqual(result.evidence, ["plan-invalid-1", "plan-invalid-2"]);
+  });
+
+  test("an invalid plan is kept as evidence with its round and every error, and the round's number names it", () => {
+    const cfg = defaultConfig();
+    const errors = validatePlan(invalid, cfg, "standard").errors;
+    const a = { ...happy(), plan: (n: number) => ok(structuredClone(n === 0 ? invalid : PLAN)) };
+    const { effects, run } = handedOver(a, cfg);
+    const e = effects.find((x) => x.kind === "evidence" && x.label === "plan-invalid-1");
+    assert.ok(e !== undefined && e.kind === "evidence");
+    assert.deepEqual(JSON.parse(e.content), { round: 1, plan: invalid, errors });
+    assert.deepEqual(run.evidence.map((x) => x.label), ["plan-invalid-1", "plan-review-2", "plan"], "each label carries the round's own number: no plan-review-1 here");
+  });
+
+  test("an invalid plan's evidence that fails fails the run", () => {
+    const a = {
+      ...happy(),
+      plan: () => ok(structuredClone(invalid)),
+      evidence: (l: string) => (l === "plan-invalid-1" ? err("EVIDENCE_FAILED", "full") : ok(null)),
+    };
+    const { result, trace } = drive(a);
+    assert.equal(result.status, "failed");
+    assert.match(result.message, /^evidence plan-invalid-1: EVIDENCE_FAILED: full/);
+    assert.deepEqual(trace, ["phase plan", "agent plan:-:0", "evidence plan-invalid-1", "usage"]);
+  });
+
+  test("an invalid round and a blocking review count against the same rounds", () => {
+    const a = { ...happy(), plan: (n: number) => ok(structuredClone(n === 0 ? invalid : PLAN)), review: () => ok(structuredClone(FAIL)) };
+    const { result, trace } = drive(a);
+    assert.equal(result.status, "plan_rejected");
+    assert.deepEqual(trace.filter((t) => t.startsWith("agent")), ["agent plan:-:0", "agent plan:-:1", "agent plan_review:-:1"]);
+  });
+
+  test("a size violation is invalid in reject mode (re-plan, then rejected) and a warning in warn mode", () => {
+    const big: TddPlan = { slices: [slice("alpha", { estImplLines: 900 })], suiteCheck: null };
+    const a = { ...happy(), plan: () => ok(structuredClone(big)) };
+
+    const reject = defaultConfig();
+    reject.slices.onExceed = "reject";
+    const rejected = drive(a, reject);
+    assert.equal(rejected.result.status, "plan_rejected");
+    assert.deepEqual(rejected.trace, [
+      "phase plan", "agent plan:-:0", "evidence plan-invalid-1", "agent plan:-:1", "evidence plan-invalid-2", "usage",
+    ]);
+    assert.match(agentOf(rejected.effects, "plan", 1).prompt, /exceeds maxImplLines 400/);
+
+    const warn = defaultConfig();
+    const { run, trace } = handedOver(a, warn);
+    assert.ok(trace.includes("agent plan_review:-:0"));
+    assert.deepEqual(run.warnings, validatePlan(big, warn, "standard").warnings);
+    assert.equal(run.warnings.length, 1);
+  });
+
+  test("a mechanical slice may have more files in reject mode, as validatePlan says", () => {
+    const files = Array.from({ length: 12 }, (_, i) => `src/f${i}.ts`);
+    const cfg = defaultConfig();
+    cfg.slices.onExceed = "reject";
+    const mech: TddPlan = { slices: [slice("alpha", { files, mechanical: true })], suiteCheck: null };
+    const plain: TddPlan = { slices: [slice("alpha", { files })], suiteCheck: null };
+    assert.ok(handedOver({ ...happy(), plan: () => ok(structuredClone(mech)) }, cfg).trace.includes("open slice-alpha"));
+    assert.equal(drive({ ...happy(), plan: () => ok(structuredClone(plain)) }, cfg).result.status, "plan_rejected");
+  });
+});
+
+describe("what the approved plan leaves for the next phase", () => {
+  test("the plan, the size warnings, the evidence labels and the baseline", () => {
+    const big: TddPlan = { slices: [slice("alpha", { estImplLines: 900 })], suiteCheck: null };
+    const { run } = handedOver({ ...happy(), plan: () => ok(structuredClone(big)) });
+    assert.deepEqual(run.plan, big);
+    assert.equal(run.warnings.length, 1);
+    assert.deepEqual(run.evidence.map((e) => e.label), ["plan-review-1", "plan"]);
+    assert.equal(run.baseline, "skipped");
+    assert.equal(run.tier, "standard");
+    assert.equal(run.launchHead, HEAD);
+  });
+
+  test("the plan evidence holds the plan, every check command and the size warnings", () => {
+    const big: TddPlan = { slices: [slice("alpha", { estImplLines: 900 }), slice("beta")], suiteCheck: "npm test" };
+    const { effects, run } = handedOver({ ...happy(), plan: () => ok(structuredClone(big)) });
+    const e = effects.find((x) => x.kind === "evidence" && x.label === "plan");
+    assert.ok(e !== undefined && e.kind === "evidence");
+    assert.ok(e.content.includes(JSON.stringify(big, null, 2)));
+    for (const c of ["node --test test/alpha.test.ts", "node --test test/beta.test.ts", "npm test"]) assert.ok(e.content.includes(c), c);
+    assert.ok(e.content.includes(run.warnings[0]));
+  });
+
+  test("the plan is stored without a size warning when there is none", () => {
+    const { run, effects } = handedOver(happy());
+    assert.deepEqual(run.warnings, []);
+    const e = effects.find((x) => x.kind === "evidence" && x.label === "plan");
+    assert.ok(e !== undefined && e.kind === "evidence");
+    assert.match(e.content, /Size warnings\nnone/);
+  });
+
+  test("openedPlan narrows the facts a slices phase starts from, and is null when any is missing", () => {
+    const { run } = handedOver(happy());
+    assert.deepEqual(openedPlan(run), {
+      launchHead: HEAD, launchDir: LAUNCH_DIR, overview: OVERVIEW, design: DESIGN, tier: "standard",
+      plan: PLAN, baseline: "green",
+      worktrees: [
+        { id: "alpha", name: "slice-alpha", path: "/runs/r1/slice-alpha", branch: "pi-extensible-workflows/r1/slice-alpha" },
+        { id: "beta", name: "slice-beta", path: "/runs/r1/slice-beta", branch: "pi-extensible-workflows/r1/slice-beta" },
+      ],
+    });
+    assert.equal(openedPlan(initialFacts(INPUT)), null);
+    assert.equal(openedPlan({ ...run, plan: null }), null);
+    assert.equal(openedPlan({ ...run, baseline: null }), null);
+    assert.equal(openedPlan({ ...run, design: null }), null);
+    assert.equal(openedPlan({ ...run, worktrees: run.worktrees.slice(1) }), null);
+    assert.equal(openedPlan({ ...run, worktrees: [...run.worktrees].reverse() }), null);
+  });
+});
+
+describe("every answered evidence is in the facts, content included: the archive's source (spec §9, §14.3)", () => {
+  const bad: TddPlan = { slices: [slice("Alpha")], suiteCheck: null };
+  const cases: [string, Answers][] = [
+    ["a plan that passes at once", happy()],
+    ["a failing review, then a passing one", { ...happy(), review: (n: number) => ok(structuredClone(n === 0 ? FAIL : PASS)) }],
+    ["an invalid plan, then a passing round", { ...happy(), plan: (n: number) => ok(structuredClone(n === 0 ? bad : PLAN)) }],
+    ["every round rejected", { ...happy(), review: () => ok(structuredClone(FAIL)) }],
+    ["a red baseline", { ...happy(), baseline: shell(1, "red") }],
+    ["the plan's evidence that fails", { ...happy(), evidence: (l: string) => (l === "plan" ? err("EVIDENCE_FAILED", "full") : ok(null)) }],
+  ];
+  for (const [name, a] of cases) {
+    test(name, () => {
+      const { effects, last } = drive(a);
+      const answeredOk = effects
+        .filter((e): e is Extract<Effect, { kind: "evidence" }> => e.kind === "evidence")
+        .filter((e) => a.evidence(e.label).ok)
+        .map((e) => ({ label: e.label, content: e.content }));
+      assert.ok(answeredOk.length > 0);
+      assert.deepEqual(last.state.run.evidence, answeredOk);
+      assert.ok(last.result !== null);
+      assert.deepEqual(last.result.evidence, answeredOk.map((e) => e.label));
+    });
+  }
+});
+
+describe("the worktrees a stopped run leaves in place are in its result (spec §9, §14.3, §15)", () => {
+  const kept = (...names: string[]) => names.map((name) => ({ name, path: `/runs/r1/${name}`, branch: `pi-extensible-workflows/r1/${name}` }));
+  const cases: [string, Answers, string[]][] = [
+    ["the plan is rejected: no worktree was opened", { ...happy(), review: () => ok(structuredClone(FAIL)) }, []],
+    ["the plan agent fails before any", { ...happy(), plan: () => err("AGENT_FAILED", "x") }, []],
+    ["the first worktree cannot be created", { ...happy(), open: () => err("WORKTREE_FAILED", "dirty") }, []],
+    ["the second cannot be created", { ...happy(), open: (n: string) => (n === "slice-beta" ? err("WORKTREE_FAILED", "dirty") : worktree(n)) }, ["slice-alpha"]],
+    ["the checkout changed at the first slice", { ...happy(), head: () => shell(0, `${OTHER_HEAD}\n`) }, ["slice-alpha"]],
+    ["the checkout changed at the second slice", { ...happy(), head: (n: string) => shell(0, `${n === "slice-beta" ? OTHER_HEAD : HEAD}\n`) }, ["slice-alpha", "slice-beta"]],
+    ["a red baseline", { ...happy(), baseline: shell(1, "red") }, ["slice-alpha", "slice-beta"]],
+    ["a baseline that could not run", { ...happy(), baseline: shell(127) }, ["slice-alpha", "slice-beta"]],
+  ];
+  for (const [name, a, names] of cases) {
+    test(`${name}: ${names.length === 0 ? "none listed" : names.join(", ")}`, () => {
+      const { result } = drive(a);
+      assert.notEqual(result.status, "completed");
+      assert.deepEqual(result.worktrees, kept(...names));
+    });
+  }
+
+  test("a baseline that cannot be bounded lists them too", () => {
+    const cfg = defaultConfig();
+    cfg.timeouts.checkMs = 0;
+    assert.deepEqual(drive(happy(), cfg).result.worktrees, kept("slice-alpha", "slice-beta"));
+  });
+});
+
+describe("opening the slices (spec §9)", () => {
+  test("every slice in plan order: openWorktree, then git rev-parse HEAD in its scope, before any slice work", () => {
+    const { effects } = handedOver(happy());
+    const from = effects.findIndex((e) => e.kind === "openWorktree");
+    assert.deepEqual(effects.slice(from, from + 4), [
+      { kind: "openWorktree", worktree: "slice-alpha" },
+      { kind: "shell", label: "slice-head:alpha:0", cmd: "git rev-parse HEAD", worktree: "slice-alpha", timeoutMs: GIT_TIMEOUT_MS },
+      { kind: "openWorktree", worktree: "slice-beta" },
+      { kind: "shell", label: "slice-head:beta:0", cmd: "git rev-parse HEAD", worktree: "slice-beta", timeoutMs: GIT_TIMEOUT_MS },
+    ]);
+    assert.ok(effects.slice(0, from).every((e) => e.kind !== "openWorktree"), "no worktree before the plan is approved");
+    assert.ok(effects.every((e) => e.kind !== "agent" || e.step === "plan" || e.step === "plan_review"), "no implementer");
+  });
+
+  test("a plan of one slice opens one", () => {
+    const { trace } = handedOver({ ...happy(), plan: () => ok(structuredClone(PLAN_B)) });
+    assert.deepEqual(trace.slice(5), ["open slice-gamma", "shell slice-head:gamma:0 @slice-gamma"]);
+  });
+
+  test("a HEAD that differs from the launch HEAD fails the run: the checkout changed during the run", () => {
+    for (const bad of ["alpha", "beta"]) {
+      const a = { ...happy(), head: (n: string) => shell(0, `${n === `slice-${bad}` ? OTHER_HEAD : HEAD}\n`) };
+      const { result, trace, last } = drive(a);
+      assert.equal(result.status, "failed");
+      assert.match(result.message, /^the checkout changed during the run/);
+      assert.ok(result.message.includes(OTHER_HEAD) && result.message.includes(HEAD) && result.message.includes(`slice-${bad}`));
+      assert.equal(trace.at(-1), "usage");
+      assert.ok(!trace.some((t) => t.startsWith("shell baseline")), "no baseline");
+      if (bad === "alpha") assert.ok(!trace.includes("open slice-beta"), "no slice after the first mismatch");
+      assert.deepEqual(last.state.run.worktrees.map((w) => w.name), bad === "alpha" ? ["slice-alpha"] : ["slice-alpha", "slice-beta"]);
+    }
+  });
+
+  test("WORKTREE_FAILED (e.g. a dirty tree) fails the run, naming the slice; what was opened stays in the state", () => {
+    const a = { ...happy(), open: (n: string) => (n === "slice-beta" ? err("WORKTREE_FAILED", "the caller tree is dirty") : worktree(n)) };
+    const { result, trace, last } = drive(a);
+    assert.equal(result.status, "failed");
+    assert.equal(result.message, "openWorktree slice-beta: WORKTREE_FAILED: the caller tree is dirty");
+    assert.equal(trace.at(-1), "usage");
+    assert.deepEqual(last.state.run.worktrees.map((w) => w.name), ["slice-alpha"]);
+  });
+
+  const failures: [string, Partial<Answers>, RegExp][] = [
+    ["the phase effect fails", { phase: err("CANCELLED", "stop") }, /^phase plan: CANCELLED: stop/],
+    ["the plan agent fails", { plan: () => err("AGENT_FAILED", "no plan") }, /^plan: AGENT_FAILED: no plan/],
+    ["the review agent fails", { review: () => err("AGENT_TIMEOUT", "slow") }, /^plan review: AGENT_TIMEOUT: slow/],
+    ["a review's evidence fails", { evidence: (l) => (l === "plan-review-1" ? err("EVIDENCE_FAILED", "full") : ok(null)) }, /^evidence plan-review-1: EVIDENCE_FAILED: full/],
+    ["the plan's evidence fails", { evidence: (l) => (l === "plan" ? err("EVIDENCE_FAILED", "full") : ok(null)) }, /^evidence plan: EVIDENCE_FAILED: full/],
+    ["a worktree value of the wrong shape", { open: () => ok({ path: "relative", branch: "" }) }, /^openWorktree slice-alpha: unexpected result \(a worktree/],
+    ["no value for a worktree", { open: () => ok(null) }, /^openWorktree slice-alpha: unexpected result/],
+    ["rev-parse cannot be spawned", { head: () => err("SHELL_FAILED", "spawn error") }, /^HEAD of slice-alpha: SHELL_FAILED: spawn error/],
+    ["rev-parse exits non-zero", { head: () => shell(128, "", "fatal: bad object") }, /^HEAD of slice-alpha: git rev-parse HEAD exited 128: fatal: bad object/],
+    ["rev-parse is ended by a signal", { head: () => shell(null) }, /^HEAD of slice-alpha: git rev-parse HEAD was ended by a signal/],
+    ["rev-parse prints no commit id", { head: () => shell(0, "HEAD\n") }, /^HEAD of slice-alpha: unexpected result \(a commit id\)/],
+    ["rev-parse gives no shell result", { head: () => ok("x") }, /^HEAD of slice-alpha: unexpected result \(a shell result\)/],
+    ["the baseline cannot be spawned", { baseline: err("SHELL_FAILED", "spawn error") }, /^suiteCheck baseline: SHELL_FAILED: spawn error/],
+    ["the baseline gives no shell result", { baseline: ok("x") }, /^suiteCheck baseline: unexpected result \(a shell result\)/],
+  ];
+  for (const [name, patch, message] of failures) {
+    test(`${name}: failed, then one usage read, nothing else`, () => {
+      const { result, trace } = drive({ ...happy(), ...patch });
+      assert.equal(result.status, "failed");
+      assert.match(result.message, message);
+      assert.equal(trace.filter((t) => t === "usage").length, 1);
+      assert.equal(trace.at(-1), "usage");
+      assert.deepEqual(trace.filter((t) => t.startsWith("agent")).filter((t) => !/plan/.test(t)), []);
+    });
+  }
+});
+
+describe("the suite baseline (spec §9)", () => {
+  test("without a suiteCheck: no baseline effect, baseline skipped, the hand-over follows the last HEAD", () => {
+    const { trace, run } = handedOver({ ...happy(), plan: () => ok({ ...structuredClone(PLAN), suiteCheck: null }) });
+    assert.deepEqual(trace.slice(-2), ["open slice-beta", "shell slice-head:beta:0 @slice-beta"]);
+    assert.equal(run.baseline, "skipped");
+  });
+
+  test("with one: the bounded suiteCheck runs once in the first slice's scope, after every slice is opened", () => {
+    const cfg = defaultConfig();
+    const { effects, run } = handedOver(happy(), cfg);
+    const bounded = checkCmd("npm test", cfg.timeouts.checkMs);
+    assert.deepEqual(effects.at(-1), { kind: "shell", label: "baseline:alpha:0", cmd: bounded.cmd, worktree: "slice-alpha", timeoutMs: bounded.timeoutMs });
+    assert.equal(effects.filter((e) => e.kind === "shell" && e.cmd === bounded.cmd).length, 1);
+    assert.equal(run.baseline, "green");
+  });
+
+  test("a suiteCheck is quoted, never run as a shell fragment of ours", () => {
+    const cmd = "npm test -- --grep 'it''s'; rm -rf /";
+    const { effects } = handedOver({ ...happy(), plan: () => ok({ ...structuredClone(PLAN), suiteCheck: cmd }) });
+    const e = effects.at(-1);
+    assert.ok(e !== undefined && e.kind === "shell");
+    assert.equal(e.cmd, checkCmd(cmd, defaultConfig().timeouts.checkMs).cmd);
+  });
+
+  const red: [string, EffectResult, RegExp][] = [
+    ["exit 1", shell(1, "FAIL one\nFAIL two\n"), /^suiteCheck red at launch HEAD \(exited 1\)\nFAIL one\nFAIL two/],
+    ["a signal", shell(null, "partial\n"), /^suiteCheck red at launch HEAD \(was ended by a signal\)\npartial/],
+    ["a timeout (124)", shell(124, "slow test\n"), /^suiteCheck red at launch HEAD: timeout after \d.*\nslow test/],
+    ["a kill (137)", shell(137, "out of memory\n"), /^suiteCheck red at launch HEAD: killed after at most \d.*\nout of memory/],
+  ];
+  for (const [name, answer, message] of red) {
+    test(`${name}: failed, with the output tail, and no implementer`, () => {
+      const { result, trace } = drive({ ...happy(), baseline: answer });
+      assert.equal(result.status, "failed");
+      assert.match(result.message, message);
+      assert.deepEqual(trace.slice(-2), [HAPPY_TRACE.at(-1), "usage"]);
+      assert.ok(trace.every((t) => !t.startsWith("agent") || /plan/.test(t)));
+      assert.equal(result.usage !== null, true);
+    });
+  }
+
+  test("a check that could not run is not called red", () => {
+    for (const code of [125, 126, 127]) {
+      const { result } = drive({ ...happy(), baseline: shell(code, "", "sh: not found") });
+      assert.equal(result.status, "failed");
+      assert.match(result.message, new RegExp(`^suiteCheck could not run at launch HEAD \\(exit ${code}\\)\\nsh: not found`));
+      assert.equal(result.message.split("could not run").length - 1, 1, "said once");
+      assert.ok(!result.message.includes("red"));
+    }
+  });
+
+  test("the output tail is its last kilobyte, whole code points, and the message stays small", () => {
+    const out = `${"é".repeat(20_000)}\nthe first red line\nthe last red line: 3 failed\n`;
+    const { result } = drive({ ...happy(), baseline: shell(1, out) });
+    assert.ok(result.message.includes("the last red line: 3 failed"));
+    assert.ok(utf8Bytes(result.message) < 1300, `${utf8Bytes(result.message)} bytes`);
+    assert.ok(!result.message.includes("\ufffd"));
+  });
+
+  test("a tail has the output's last bytes whichever of stdout and stderr holds them", () => {
+    const { result } = drive({ ...happy(), baseline: shell(1, "from stdout\n", "from stderr\n") });
+    assert.ok(result.message.includes("from stdout") && result.message.includes("from stderr"));
+  });
+
+  test("a red baseline keeps the size warnings, the evidence and the tier in its result", () => {
+    const big: TddPlan = { slices: [slice("alpha", { estImplLines: 900 })], suiteCheck: "npm test" };
+    const { result } = drive({ ...happy(), plan: () => ok(structuredClone(big)), baseline: shell(1, "red\n") });
+    assert.equal(result.warnings.length, 1);
+    assert.equal(result.tier, "standard");
+    assert.deepEqual(result.evidence, ["plan-review-1", "plan"]);
+    assert.equal(result.launchDir, LAUNCH_DIR);
+    assert.equal(result.overview, OVERVIEW.path);
+  });
+
+  test("a check that cannot be bounded fails the run instead of throwing", () => {
+    const cfg = defaultConfig();
+    cfg.timeouts.checkMs = 0;
+    const { result, trace } = drive(happy(), cfg);
+    assert.equal(result.status, "failed");
+    assert.match(result.message, /^suiteCheck baseline: .*check timeout out of range/);
+    assert.equal(trace.at(-1), "usage");
+  });
+});
+
+describe("usage on every terminal status of the phase (spec §11: the machine reads it)", () => {
+  const cases: [string, Answers, SdlcResult["status"]][] = [
+    ["plan_rejected", { ...happy(), review: () => ok(structuredClone(FAIL)) }, "plan_rejected"],
+    ["the checkout changed", { ...happy(), head: () => shell(0, `${OTHER_HEAD}\n`) }, "failed"],
+    ["WORKTREE_FAILED", { ...happy(), open: () => err("WORKTREE_FAILED", "dirty") }, "failed"],
+    ["a red baseline", { ...happy(), baseline: shell(1, "red") }, "failed"],
+    ["the plan agent failing", { ...happy(), plan: () => err("AGENT_FAILED", "x") }, "failed"],
+  ];
+  for (const [name, a, status] of cases) {
+    test(`${name}: exactly one usage effect, last, and the report in the result`, () => {
+      const { trace, result } = drive(a);
+      assert.deepEqual(trace.filter((t) => t === "usage"), ["usage"]);
+      assert.equal(trace.at(-1), "usage");
+      assert.equal(result.status, status);
+      assert.deepEqual(result.usage, USAGE);
+      assert.equal(result.usageError, null);
+    });
+  }
+
+  test("an unreadable usage sets usageError and leaves the status alone", () => {
+    const { result } = drive({ ...happy(), review: () => ok(structuredClone(FAIL)), usage: err("USAGE_UNREADABLE", "the store is gone") });
+    assert.equal(result.status, "plan_rejected");
+    assert.equal(result.usage, null);
+    assert.match(result.usageError ?? "", /^usage: USAGE_UNREADABLE: the store is gone/);
+  });
+});
+
+describe("hand-over to the slices phase", () => {
+  test("a machine without a slices phase fails the run with the machine's message", () => {
+    const m = createMachine({ design: stubDesign(), plan: phasePlan });
+    const { result, trace } = drive(happy(), defaultConfig(), INPUT, m);
+    assert.equal(result.status, "failed");
+    assert.equal(result.message, "phase slices (after plan) is not part of this machine");
+    assert.equal(trace.at(-1), "usage");
+  });
+
+  test("the slices phase is started once, with the plan phase's facts, and nothing else is emitted before it", () => {
+    const { run, trace } = handedOver(happy());
+    assert.deepEqual(trace, HAPPY_TRACE);
+    assert.equal(run.worktrees.length, 2);
+    assert.equal(run.baseline, "green");
+    assert.deepEqual(run.evidence.map((e) => e.label), ["plan-review-1", "plan"]);
+  });
+
+  test("a result that comes after the hand-over to a finished run revives nothing", () => {
+    const { last } = drive(happy());
+    const m = planMachine();
+    const again = m.advance(last.state, ok(null), defaultConfig());
+    assert.equal(again.effect, null);
+    assert.equal(again.result?.message, "slices stub");
+  });
+});
+
+describe("the real design phase into the plan phase (PHASES)", () => {
+  test("approval hands over, the plan phase starts with the launch HEAD, tier and overview of the design phase", () => {
+    const cfg = defaultConfig();
+    const seen: RunFacts[] = [];
+    const m = createMachine({ ...PHASES, slices: recordingSlices(seen) });
+    const reply = (e: Effect): EffectResult => {
+      switch (e.kind) {
+        case "shell": return e.label === "launch-head" ? shell(0, `${HEAD}\n`) : respond(happy(), e);
+        case "agent":
+          if (e.step === "recon") return ok("recon text");
+          if (e.step === "design") return ok({ ...DESIGN });
+          if (e.step === "brief") return ok({ overview: OVERVIEW.text });
+          return respond(happy(), e);
+        case "writeFiles": return ok({ dir: LAUNCH_DIR, files: [OVERVIEW.path] });
+        case "checkpoint": return ok({ approved: e.name === "sdlc-approve-design", viewWarning: null });
+        default: return respond(happy(), e);
+      }
+    };
+    const effects: Effect[] = [];
+    let adv: Advance = m.start(INPUT, cfg);
+    while (adv.effect !== null) {
+      effects.push(adv.effect);
+      adv = m.advance(adv.state, reply(adv.effect), cfg);
+      assert.ok(effects.length < 60);
+    }
+    assert.equal(adv.result.message, "slices stub");
+    const trace = effects.map(tag);
+    assert.equal(trace.indexOf("phase plan") > trace.findIndex((t) => t.startsWith("checkpoint")), true);
+    assert.deepEqual(trace.slice(trace.indexOf("phase plan")), HAPPY_TRACE);
+    assert.equal(seen[0].launchHead, HEAD);
+    assert.equal(seen[0].tier, "standard");
+    assert.deepEqual(seen[0].evidence.map((e) => e.label), ["design", "overview", "plan-review-1", "plan"]);
+    assert.equal(openedPlan(seen[0])?.baseline, "green");
+  });
+});
+
+describe("determinism", () => {
+  test("the same results give the same effects, on frozen inputs and a copied state", () => {
+    const run = (input: RunInput, cfg: SdlcConfig, a: Answers, copy: boolean) => {
+      const m = planMachine();
+      const effects: Effect[] = [];
+      let adv = m.start(input, cfg);
+      while (adv.effect !== null) {
+        effects.push(adv.effect);
+        const state = copy ? structuredClone(adv.state) : adv.state;
+        adv = m.advance(deepFreeze(state), respond(a, adv.effect), cfg);
+      }
+      return { effects, result: adv.result };
+    };
+    const answers = (): Answers => ({ ...happy(), review: (n: number) => ok(structuredClone(n === 0 ? FAIL : PASS)) });
+    const first = run(deepFreeze(structuredClone(withContext)), deepFreeze(defaultConfig()), deepFreeze(answers()), false);
+    const second = run(structuredClone(withContext), defaultConfig(), answers(), true);
+    assert.deepEqual(first, second);
+    assert.ok(first.effects.length > 12);
+  });
+
+  test("a result is strict JSON with exactly the schema's keys", () => {
+    for (const a of [{ ...happy(), review: () => ok(structuredClone(FAIL)) }, { ...happy(), baseline: shell(1, "red") }]) {
+      const { result } = drive(a);
+      assert.deepEqual(JSON.parse(JSON.stringify(result)), result);
+      assert.deepEqual(Object.keys(result).sort(), [...SCHEMAS.sdlcResult.required].sort());
+    }
+  });
+});
+
+describe("a malformed sub-state fails the run instead of throwing (the state is plain data an adapter may copy)", () => {
+  const cfg = defaultConfig();
+  const m = createMachine({ design: stubDesign(), plan: phasePlan, slices: recordingSlices([]) });
+  const facts: RunFacts = { ...initialFacts(INPUT), ...approved() } as RunFacts;
+  const settle = (state: RunState, r: EffectResult = ok(null)): SdlcResult => {
+    let adv = m.advance(state, r, cfg);
+    for (let i = 0; i < 3 && adv.effect !== null; i++) {
+      assert.deepEqual(adv.effect, { kind: "usage" });
+      adv = m.advance(adv.state, ok({ usage: USAGE, usageError: null }), cfg);
+    }
+    assert.equal(adv.effect, null);
+    return adv.result;
+  };
+  const bad: [string, unknown][] = [
+    ["an unknown step", { step: "bogus" }],
+    ["null", null],
+    ["a string", "plan"],
+    ["no step", {}],
+    ["a step that is no string", { step: 3 }],
+    ["an inherited key as the step", { step: "toString" }],
+    ["a plan step without its round", { step: "plan", rejected: null }],
+    ["a plan step with a negative round", { step: "plan", round: -1, rejected: null }],
+    ["a plan step with a rejected plan of no shape", { step: "plan", round: 1, rejected: { plan: "x", findings: [] } }],
+    ["a plan step with findings of no shape", { step: "plan", round: 1, rejected: { plan: PLAN, findings: [3] } }],
+    ["a review step without a plan", { step: "review", round: 0, warnings: [] }],
+    ["a review step with warnings of no shape", { step: "review", round: 0, plan: PLAN, warnings: [1] }],
+    ["a review evidence step without its flag", { step: "review_evidence", round: 0, plan: PLAN, warnings: [], findings: [], content: "" }],
+    ["a review evidence step without its content", { step: "review_evidence", round: 0, plan: PLAN, warnings: [], blocked: false, findings: [] }],
+    ["a plan evidence step without its content", { step: "plan_evidence" }],
+    ["a plan evidence step with a content of no shape", { step: "plan_evidence", content: 3 }],
+    ["an invalid-plan evidence step without its errors", { step: "invalid_evidence", round: 0, plan: PLAN, content: "" }],
+    ["an invalid-plan evidence step with errors of no shape", { step: "invalid_evidence", round: 0, plan: PLAN, errors: [1], content: "" }],
+    ["an invalid-plan evidence step without its content", { step: "invalid_evidence", round: 0, plan: PLAN, errors: [] }],
+    ["an open step without its index", { step: "open" }],
+    ["an open step with a fractional index", { step: "open", index: 0.5 }],
+  ];
+  for (const [name, sub] of bad) {
+    test(name, () => {
+      const result = settle({ phase: "plan", run: facts, sub });
+      assert.equal(result.status, "failed");
+      assert.match(result.message, /^plan phase: unknown sub-state/);
+    });
+  }
+
+  test("a step that needs the plan, in a state without it, fails", () => {
+    for (const sub of [{ step: "plan_evidence", content: "# Plan" }, { step: "open", index: 0 }, { step: "head", index: 0 }, { step: "baseline" }]) {
+      const result = settle({ phase: "plan", run: facts, sub });
+      assert.equal(result.status, "failed", sub.step);
+      assert.match(result.message, /^plan phase: the state has no plan/, sub.step);
+    }
+  });
+
+  test("a head or an open step past the plan's slices, or a head step without its worktree, fails", () => {
+    const planned: RunFacts = { ...facts, plan: PLAN };
+    for (const [sub, what] of [
+      [{ step: "open", index: 2 }, /no slice #3/],
+      [{ step: "head", index: 5 }, /no slice #6/],
+      [{ step: "head", index: 0 }, /no worktree for slice alpha/],
+    ] as const) {
+      const result = settle({ phase: "plan", run: planned, sub }, shell(0, `${HEAD}\n`));
+      assert.equal(result.status, "failed");
+      assert.match(result.message, /^plan phase: the state has/);
+      assert.match(result.message, what);
+    }
+  });
+
+  test("a head step whose worktree belongs to another slice fails", () => {
+    const planned: RunFacts = { ...facts, plan: PLAN, worktrees: [{ id: "beta", name: "slice-beta", path: "/p", branch: "b" }] };
+    const result = settle({ phase: "plan", run: planned, sub: { step: "head", index: 0 } }, shell(0, `${HEAD}\n`));
+    assert.equal(result.status, "failed");
+    assert.match(result.message, /^plan phase: the state has no worktree for slice alpha/);
+  });
+
+  test("a baseline answer read with another config than the one that built the command fails instead of throwing", () => {
+    const good = defaultConfig();
+    const bad = defaultConfig();
+    bad.timeouts.checkMs = 0;
+    const plain = planMachine();
+    let adv: Advance = plain.start(INPUT, good);
+    while (adv.effect !== null && !(adv.effect.kind === "shell" && adv.effect.label.startsWith("baseline:"))) {
+      adv = plain.advance(adv.state, respond(happy(), adv.effect), good);
+    }
+    assert.ok(adv.effect !== null, "the run reached its baseline");
+    let after = plain.advance(adv.state, shell(0, "ok\n"), bad);
+    assert.deepEqual(after.effect, { kind: "usage" });
+    after = plain.advance(after.state, ok({ usage: USAGE, usageError: null }), bad);
+    assert.equal(after.result?.status, "failed");
+    assert.match(after.result?.message ?? "", /^suiteCheck baseline: .*check timeout out of range/);
+  });
+
+  test("a state without the approved design fails at the first step that needs it", () => {
+    const result = settle({ phase: "plan", run: initialFacts(INPUT), sub: { step: "phase" } });
+    assert.equal(result.status, "failed");
+    assert.match(result.message, /^plan phase: the state has no approved design/);
+  });
+
+  test("a plan phase advanced after its hand-over fails", () => {
+    const result = settle({ phase: "plan", run: facts, sub: { step: "opened" } });
+    assert.equal(result.status, "failed");
+    assert.match(result.message, /advanced after its end/);
+  });
+
+  test("proceed and hand-over keep the state plain data", () => {
+    const adv = proceed({ phase: "plan", run: facts, sub: { step: "phase" } }, { kind: "usage" });
+    assert.deepEqual(JSON.parse(JSON.stringify(adv.state)), adv.state);
+  });
+});
+
+describe("decoders of the plan phase (spec §14.3)", () => {
+  test("planValue copies the plan, only its known fields, and leaves absent options absent", () => {
+    const raw = { slices: [{ ...slice("alpha"), extra: 1 }], suiteCheck: null, more: true };
+    const plan = planValue(raw);
+    assert.deepEqual(plan, { slices: [slice("alpha")], suiteCheck: null });
+    assert.ok(plan !== null);
+    assert.deepEqual(Object.keys(plan.slices[0]), ["id", "goal", "files", "tests", "check", "estImplLines"]);
+    plan.slices[0].files.push("x");
+    assert.deepEqual(raw.slices[0].files, ["src/alpha.ts"], "a copy");
+    assert.deepEqual(planValue({ slices: [slice("a", { mechanical: true, startAtCloud: false })], suiteCheck: "t" }),
+      { slices: [slice("a", { mechanical: true, startAtCloud: false })], suiteCheck: "t" });
+  });
+
+  test("planValue gives null for anything with a field of the wrong type, and takes shape only: constraints are validatePlan's", () => {
+    const s = slice("alpha");
+    const bad: unknown[] = [
+      null, [], "x", { slices: [s] }, { slices: s, suiteCheck: null }, { slices: [s], suiteCheck: 1 }, { slices: [null], suiteCheck: null },
+      { slices: [{ ...s, id: 1 }], suiteCheck: null }, { slices: [{ ...s, files: ["a", 2] }], suiteCheck: null },
+      { slices: [{ ...s, tests: "t" }], suiteCheck: null }, { slices: [{ ...s, estImplLines: "40" }], suiteCheck: null },
+      { slices: [{ ...s, estImplLines: Number.NaN }], suiteCheck: null }, { slices: [{ ...s, mechanical: "yes" }], suiteCheck: null },
+      { slices: [{ ...s, startAtCloud: null }], suiteCheck: null }, { slices: [{ ...s, check: undefined }], suiteCheck: null },
+    ];
+    for (const v of bad) assert.equal(planValue(v), null, JSON.stringify(v));
+    assert.deepEqual(planValue({ slices: [], suiteCheck: "" }), { slices: [], suiteCheck: "" });
+    assert.deepEqual(planValue({ slices: [{ ...s, files: [], estImplLines: -3 }], suiteCheck: null })?.slices[0].estImplLines, -3);
+  });
+
+  test("reviewValue and findingValue", () => {
+    assert.deepEqual(reviewValue({ verdict: "fail", findings: [{ ...BLOCKER, extra: 1 }] }), { verdict: "fail", findings: [BLOCKER] });
+    assert.deepEqual(reviewValue(PASS), PASS);
+    for (const v of [null, {}, { verdict: "pass" }, { verdict: "x", findings: [] }, { verdict: "pass", findings: [{}] }, { verdict: "pass", findings: "none" }]) {
+      assert.equal(reviewValue(v), null, JSON.stringify(v));
+    }
+    assert.deepEqual(findingValue(MAJOR), MAJOR);
+    assert.equal(findingValue({ severity: "major", file: "f" }), null);
+    assert.equal(findingValue("blocker"), null);
+  });
+
+  test("worktreeValue: an absolute path and a branch", () => {
+    assert.deepEqual(worktreeValue({ path: "/runs/r1/slice-a", branch: "b/c", more: 1 }), { path: "/runs/r1/slice-a", branch: "b/c" });
+    for (const v of [null, {}, { path: "/x" }, { path: "x", branch: "b" }, { path: "/x", branch: "" }, { path: 1, branch: "b" }, { path: "/x", branch: 2 }]) {
+      assert.equal(worktreeValue(v), null, JSON.stringify(v));
+    }
+  });
+});

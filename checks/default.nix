@@ -1,0 +1,231 @@
+# Nix checks of pi-sdlc. `checks` are the default set; `plants` are negative
+# cases (a broken copy of pew or of the repository, mutants of the resolver and of the module) that prove
+# the checks fail, and controls (`control-*`) that must stay green. They are exposed as
+# legacyPackages, so no `nix flake check` and no default build runs them.
+# Build them one at a time, with `--option eval-cache false`.
+{
+  pkgs,
+  pew,
+  home-manager,
+  homeModule,
+  setupModule,
+}: let
+  inherit (pkgs) lib;
+  # The repository as the checks see it (no git state, no build outputs).
+  root = lib.cleanSourceWith {
+    src = ../.;
+    name = "pi-sdlc-source";
+    filter = path: _: let
+      b = baseNameOf path;
+    in
+      !(b == ".git" || b == ".worktrees" || b == "node_modules" || b == "result" || lib.hasPrefix "result-" b);
+  };
+  # A copy of the repository with one shell edit applied.
+  planted = name: edit:
+    pkgs.runCommand "pi-sdlc-planted-${name}" {} ''
+      cp -r ${root} $out
+      chmod -R u+w $out
+      cd $out
+      ${edit}
+    '';
+
+  npm = import ./npm {inherit lib pkgs pew;};
+  typecheck = import ./typecheck.nix {
+    inherit pkgs;
+    modules = npm.withPew;
+  };
+  corePurity = import ./core-purity.nix {
+    inherit pkgs;
+    modules = npm.withPew;
+  };
+  boundary = import ./boundary.nix {inherit lib pkgs;};
+  pewValidation = import ./pew-validation.nix {
+    inherit pkgs;
+    modules = npm.withPew;
+  };
+  layout = p:
+    import ./pew-layout.nix {
+      inherit pkgs;
+      pew = p;
+    };
+  plantPew = edit: pew.overrideAttrs (o: {buildCommand = o.buildCommand + edit;});
+  format = r:
+    pkgs.runCommand "format" {nativeBuildInputs = [pkgs.alejandra];} ''
+      alejandra --check ${r}/flake.nix ${r}/checks ${r}/packages ${r}/modules
+      touch $out
+    '';
+  pkgOf = r: "${r}/packages/pi-sdlc";
+  plantsOf = check: lib.mapAttrs (n: edit: check (planted n edit));
+  # module-eval with Home Manager over `module` (the flake's module, or a mutant of it)
+  hmOf = module:
+    import ./lib/hm-eval.nix {
+      inherit (pkgs) lib;
+      inherit pkgs home-manager setupModule;
+      homeModule = module;
+    };
+  moduleEval = args:
+    import ./module-eval.nix ({
+        inherit pkgs;
+        hm = hmOf homeModule;
+      }
+      // args);
+  # the rendered config.json against parseConfig, with Home Manager over `module`
+  configParseWith = args: module:
+    import ./config-parse.nix ({
+        inherit pkgs;
+        hm = hmOf module;
+        core = "${root}/packages/pi-sdlc/src/core";
+      }
+      // args);
+  configParse = configParseWith {};
+
+  # A resolver mutant: models.nix with one literal piece of its text replaced (no regex; the
+  # text holds no store path, so toFile takes it). A replacement that matches nothing fails loudly.
+  modelsText = builtins.readFile ../modules/lib/models.nix;
+  mutant = name: from: to: let
+    text = builtins.replaceStrings [from] [to] modelsText;
+  in
+    assert text != modelsText || throw "mutant ${name}: ${from} does not occur in modules/lib/models.nix";
+      moduleEval {modelsFile = builtins.toFile "models-${name}.nix" text;};
+
+  # A module mutant: modules/pi-sdlc.nix with literal pieces replaced (each must occur) and its
+  # relative paths made store paths of the same files, evaluated as the module under test.
+  moduleText = builtins.readFile ../modules/pi-sdlc.nix;
+  mutantModule = name: edits: let
+    text =
+      pkgs.lib.foldl' (t: e: let
+        t' = builtins.replaceStrings [e.from] [e.to] t;
+      in
+        assert t' != t || throw "option mutant ${name}: ${e.from} does not occur in modules/pi-sdlc.nix"; t')
+      moduleText
+      edits;
+  in
+    builtins.toFile "pi-sdlc-${name}.nix" (builtins.replaceStrings ["./lib/models.nix" "../packages/"] ["${../modules/lib/models.nix}" "${../packages}/"] text);
+  optionMutant = name: edits:
+    import ./module-eval.nix {
+      inherit pkgs;
+      hm = hmOf (mutantModule name edits);
+    };
+  parseMutant = name: edits: configParse (mutantModule name edits);
+  # config-parse over the resolver with one piece replaced
+  parseResolverMutant = name: from: to: let
+    text = builtins.replaceStrings [from] [to] modelsText;
+  in
+    assert text != modelsText || throw "mutant ${name}: ${from} does not occur in modules/lib/models.nix";
+      configParseWith {modelsFile = builtins.toFile "models-${name}.nix" text;} homeModule;
+  edit = from: to: {inherit from to;};
+in {
+  checks = {
+    pew-layout = layout pew;
+    npm-deps = npm.check;
+    typecheck = typecheck (pkgOf root);
+    core-purity = corePurity.check root;
+    boundary = boundary.check root;
+    pew-validation = pewValidation root;
+    format = format root;
+    module-eval = moduleEval {};
+    config-parse = configParse homeModule;
+  };
+  plants =
+    {
+      pew-layout-missing-acorn = layout (plantPew "\nchmod -R u+w $out\nrm -r $out/node_modules/acorn\n");
+      pew-layout-with-typebox = layout (plantPew "\nchmod -R u+w $out\nmkdir -p $out/node_modules/typebox\n");
+      # the reporter: a fake wrong case
+      module-eval-wrong-count = moduleEval {
+        plantCases."planted wrong alias count" = {
+          expected = 20;
+          actual = 21;
+        };
+      };
+      # resolver mutants: each breaks one rule of the alias table or of the cell shapes
+      module-eval-mutant-collapse-standard-critical = mutant "collapse-standard-critical" "builtins.all (r: r == builtins.head refs) refs" "(builtins.elemAt refs 1 == builtins.elemAt refs 2)";
+      module-eval-mutant-collapse-low-critical = mutant "collapse-low-critical" "builtins.all (r: r == builtins.head refs) refs" "(builtins.head refs == lib.last refs)";
+      module-eval-mutant-collapse-raw-cells = mutant "collapse-raw-cells" "refs = map (x: x.r.value) rs;" "refs = map (x: e.cells.\${x.t}) rs;";
+      module-eval-mutant-rungs-from-low = mutant "rungs-from-low" "lib.genAttrs ts (t: builtins.elemAt lt.lists.\${t} n)" "lib.genAttrs ts (t: lib.last (lib.take (n + 1) (lt.lists.low ++ lt.lists.\${t})))";
+      module-eval-mutant-rungs-cut-to-shortest = mutant "rungs-cut-to-shortest" "lib.foldl' lib.max 0" "lib.foldl' lib.min 99";
+      module-eval-mutant-no-ladder-length = mutant "no-ladder-length" "lib.optional (n < 1 || n > maxRungs)" "lib.optional false";
+      module-eval-mutant-no-collision = mutant "no-collision" "builtins.length ss > 1" "false";
+      module-eval-mutant-levels = mutant "levels" "[\"off\" \"minimal\" \"low\"" "[\"low\"";
+      module-eval-mutant-no-thinking-suffix = mutant "no-thinking-suffix" "else if isLevel (lastSeg v)" "else if false";
+      module-eval-mutant-no-physical-shape = mutant "no-physical-shape" "isPhysical = matches \"\${providerModel}:(\${levelAlt})\";" "isPhysical = _: true;";
+      module-eval-mutant-any-role-name = mutant "any-role-name" "isRoleName = matches \"[a-z][A-Za-z0-9]*\";" "isRoleName = _: true;";
+      module-eval-mutant-no-error-path = mutant "no-error-path" "\"\${f.path}: \${f.r.error}\"" "\"\${f.r.error}\"";
+      # module mutants: each breaks one rule of the option surface
+      module-eval-option-models-whole-default = optionMutant "models-whole-default" [
+        (edit "type = types.submodule {\n          freeformType = types.attrsOf cellType;\n          options = {" "type = types.attrsOf cellType;\n        default = lib.mapAttrs (_: o: o.default) {")
+        (edit "          };\n        };\n        default = {};\n        description = \"The model of every role" "          };\n        description = \"The model of every role")
+      ];
+      module-eval-option-no-freeform = optionMutant "no-freeform" [(edit "          freeformType = types.attrsOf cellType;\n" "")];
+      module-eval-option-steps-whole-default = optionMutant "steps-whole-default" [
+        (edit "steps = lib.genAttrs stepNames stepOption;" "steps = mkOption {\n      type = types.attrsOf types.attrs;\n      default = lib.genAttrs stepNames (s: {\n        instructions = \"\${cfg.package}/steps/\${s}.md\";\n        skills = [];\n        contextFiles = [\"project\" \"cwd\"];\n      });\n    };")
+      ];
+      module-eval-option-instructions-path = optionMutant "instructions-path" [(edit "default = \"\${cfg.package}/steps/\${s}.md\";" "default = \"\${cfg.package}/\${s}.md\";")];
+      module-eval-option-default-cell = optionMutant "default-cell" [(edit "cleanup = role \"localFast:low\"" "cleanup = role \"localFast:high\"")];
+      module-eval-option-sample-float = optionMutant "sample-float" [(edit "type = types.numbers.between 0 1;" "type = types.float;")];
+      module-eval-option-audit-rate = optionMutant "audit-rate" [(edit "    maxSlices = mkOption {" "    auditRate = mkOption {\n      type = types.numbers.between 0 1;\n      default = 0.125;\n      description = \"revision 4\";\n    };\n    maxSlices = mkOption {")];
+      module-eval-option-retry-cap-unbounded = optionMutant "retry-cap-unbounded" [(edit "type = types.ints.between 1 8;" "type = types.ints.positive;")];
+      module-eval-option-aliases-writable = optionMutant "aliases-writable" [(edit "      type = types.attrsOf types.str;\n      readOnly = true;\n" "      type = types.attrsOf types.str;\n")];
+      module-eval-option-cloud-local-provider = optionMutant "cloud-local-provider" [(edit "[cfg.slots.localFast cfg.slots.localDeep]" "[cfg.slots.localFast cfg.slots.localDeep cfg.slots.cloudMid]")];
+      module-eval-option-dir-any-string = optionMutant "dir-any-string" [(edit "type = relative;" "type = types.str;")];
+      # M3.3 review: M1 (the table ignores the user's ladder), L1 (surviving mutants), M3, L2
+      module-eval-option-ladder-ignored = optionMutant "ladder-ignored" [(edit "inherit (hybrid) models ladder;" "inherit (hybrid) models;\n      ladder = [\"localDeep:xhigh\" \"cloudMid:medium\" \"cloudTop:high\" \"cloudTop:xhigh\"];")];
+      module-eval-option-instructions-str = optionMutant "instructions-str" [(edit "type = types.path;" "type = types.str;")];
+      module-eval-option-gate-name-camel = optionMutant "gate-name-camel" [(edit "types.strMatching \"[a-z][a-z0-9_]*\"" "types.strMatching \"[a-z][A-Za-z0-9_]*\"")];
+      module-eval-option-provider-greedy = optionMutant "provider-greedy" [(edit "builtins.match \"([^/]+)/.*\" v" "builtins.match \"(.*)/.*\" v")];
+      module-eval-option-cell-anything = optionMutant "cell-anything" [(edit "cellType = types.either types.str (types.attrsOf types.str);" "cellType = types.either types.str (types.attrsOf types.anything);")];
+      module-eval-option-sample-default = optionMutant "sample-default" [(edit "type = types.numbers.between 0 1;\n" "type = types.numbers.between 0 1;\n        default = 1;\n")];
+      module-eval-option-health-url-any = optionMutant "health-url-any" [(edit "types.nullOr (types.strMatching \"https?://[^[:space:]/:][^[:space:]/]*/[^[:space:]]*\")" "types.nullOr types.str")];
+      module-eval-option-install-name-any = optionMutant "install-name-any" [(edit "installName = types.strMatching installNameRe;" "installName = types.nonEmptyStr;")];
+      module-eval-option-link-dir-any = optionMutant "link-dir-any" [(edit "type = linkDirType;" "type = types.str;")];
+      # M3.4 render mutants: each breaks one rule of the rendering or one assertion
+      module-eval-render-retention = optionMutant "render-retention" [(edit "concurrency = 1;" "concurrency = 1;\n          retention.olderThanDays = 30;")];
+      module-eval-render-pi-sdlc-dir = optionMutant "render-pi-sdlc-dir" [(edit "\${pewLink}.source = cfg.pew.package;" "\${pewLink}.source = cfg.pew.package;\n        \"\${agentDir}/pi-sdlc\".source = cfg.package;")];
+      module-eval-render-recursive-link = optionMutant "render-recursive-link" [(edit "\${pewLink}.source = cfg.pew.package;" "\${pewLink} = {\n          source = cfg.pew.package;\n          recursive = true;\n        };")];
+      module-eval-render-registry-for-children = optionMutant "render-registry-for-children" [(edit "forChildren = false;" "forChildren = true;")];
+      module-eval-render-checkpath-package = optionMutant "render-checkpath-package" [(edit "checkPath = ../packages/pi-sdlc/index.ts;" "checkPath = \"\${cfg.package}/index.ts\";")];
+      module-eval-render-off-renders = optionMutant "render-off-renders" [(edit "(lib.mkIf cfg.enable {" "(lib.mkIf true {")];
+      # (mkIf on the list would give its empty value [], an equivalent mutant)
+      module-eval-render-entry-only-on = optionMutant "render-entry-only-on" [(edit "pewPackageEntry = {\n          source" "pewPackageEntry = lib.mkIf cfg.enable {\n          source")];
+      module-eval-render-selector-fixed-dir = optionMutant "render-selector-fixed-dir" [(edit "/\${cfg.extensionLinkDir}/\${name}/**" "/extensions/\${name}/**")];
+      module-eval-render-resolver-unasserted = optionMutant "render-resolver-unasserted" [(edit "problems = map resolverProblem table.errors ++ " "problems = ")];
+      module-eval-render-unnamed-slot-unasserted = optionMutant "render-unnamed-slot-unasserted" [(edit " ++ unnamedSlotProblems" "")];
+      module-eval-render-provider-rule-off = optionMutant "render-provider-rule-off" [(edit "lib.optional (routed != [] && !(builtins.elem name cfg.childExtensions.base))" "lib.optional false")];
+      module-eval-render-provider-research = optionMutant "render-provider-research" [(edit "!(builtins.elem name cfg.childExtensions.base))" "!(builtins.elem name (cfg.childExtensions.base ++ cfg.childExtensions.research)))")];
+      module-eval-render-gate-role-unasserted = optionMutant "render-gate-role-unasserted" [(edit "lib.optional (!(hybrid.models ? \${g.role}))" "lib.optional false")];
+      module-eval-render-gate-count-nine = optionMutant "render-gate-count-nine" [(edit "lib.optional (count > maxGates)" "lib.optional (count > 9)")];
+      module-eval-render-gate-repeat-twice = optionMutant "render-gate-repeat-twice" [(edit "(y: y == x) names) > 1)" "(y: y == x) names) > 2)")];
+      module-eval-render-gate-other-step-off = optionMutant "render-gate-other-step-off" [(edit "g.name != g.step)" "g.name != g.step && false)")];
+      module-eval-render-local-providers-unasserted = optionMutant "render-local-providers-unasserted" [(edit "lib.optional (cfg.localProviders == [])" "lib.optional false")];
+      # M3.4 review: M1 (an unset slot that no cell names is no problem), M2 (pi on), L1 (the provider is
+      # cut at the first slash), N1 (one line per problem)
+      module-eval-render-unnamed-null = optionMutant "render-unnamed-null" [(edit "lib.optional (cfg.slots.\${n} != null && !r.ok && !named)" "lib.optional (!r.ok && !named)")];
+      module-eval-render-provider-last-slash = optionMutant "render-provider-last-slash" [(edit "providerOfRef ref == provider" "lib.concatStringsSep \"/\" (lib.init (lib.splitString \"/\" ref)) == provider")];
+      module-eval-render-pi-unasserted = optionMutant "render-pi-unasserted" [(edit "lib.optional (!config.programs.pi.enable)" "lib.optional false")];
+      module-eval-render-problems-repeat = optionMutant "render-problems-repeat" [(edit "problems = lib.unique (" "problems = (")];
+      # config-parse mutants: a rendering parseConfig rejects, an HM verdict that parts from it
+      config-parse-ladder-physical = parseMutant "ladder-physical" [(edit "ladder = table.ladderAliases;" "ladder = lib.mapAttrs (_: map (a: table.aliases.\${a})) table.ladderAliases;")];
+      config-parse-no-version = parseMutant "no-version" [(edit "    version = 1;\n" "")];
+      config-parse-gate-role-unasserted = parseMutant "gate-role-unasserted" [(edit "lib.optional (!(hybrid.models ? \${g.role}))" "lib.optional false")];
+      config-parse-agree-prefix = parseMutant "agree-prefix" [(edit "types.strMatching \"[a-z0-9][a-z0-9_-]*(/[a-z0-9_-]+)*/\"" "types.strMatching \"[a-z0-9][a-z0-9/_-]*/\"")];
+      config-parse-agree-health-url = parseMutant "agree-health-url" [(edit "types.nullOr (types.strMatching \"https?://[^[:space:]/:][^[:space:]/]*/[^[:space:]]*\")" "types.nullOr types.str")];
+      config-parse-gate-count-unasserted = parseMutant "gate-count-unasserted" [(edit "lib.optional (count > maxGates)" "lib.optional false")];
+      config-parse-message-prefix = parseMutant "message-prefix" [(edit "\${toString count} gates, at most" "\${toString count} gate(s), at most")];
+      config-parse-agree-max-slices = parseMutant "agree-max-slices" [(edit "type = types.ints.between 1 50;" "type = types.ints.between 1 51;")];
+      config-parse-agree-retry-cap = parseMutant "agree-retry-cap" [(edit "type = types.ints.between 1 8;" "type = types.ints.between 1 9;")];
+      config-parse-agree-check-ms = parseMutant "agree-check-ms" [(edit "types.ints.between 1 (maxTimerMs - checkGraceMs)" "types.ints.between 1 maxTimerMs")];
+      config-parse-agree-chunk-lines = parseMutant "agree-chunk-lines" [(edit "type = intAtLeast 20;" "type = intAtLeast 19;")];
+      config-parse-refs-levels = parseResolverMutant "refs-levels" "[\"off\" \"minimal\" \"low\"" "[\"low\"";
+      control-config-parse-description = parseMutant "control-description" [(edit "description = \"The most slices a plan may have.\";" "description = \"At most this many slices.\";")];
+      # The type check reads pi's, pew's and the package's types: each plant is
+      # an error only when that type resolved (an unresolved import is `any`).
+      typecheck-test-file = typecheck (pkgOf (planted "typecheck-test-file" "echo 'export const planted: number = \"a\";' >> packages/pi-sdlc/test/steps.test.ts"));
+      typecheck-adapter = typecheck (pkgOf (planted "typecheck-adapter" "echo 'export const planted: number = \"a\";' >> packages/pi-sdlc/src/adapter/hook.ts"));
+      typecheck-pi-types = typecheck (pkgOf (planted "typecheck-pi-types" "echo 'export const planted: number = getMarkdownTheme;' >> packages/pi-sdlc/index.ts"));
+      typecheck-pew-types = typecheck (pkgOf (planted "typecheck-pew-types" "echo 'export const planted: number = RunStore;' >> packages/pi-sdlc/index.ts"));
+      pew-validation-prompt-cap = pewValidation (planted "pew-validation-prompt-cap" "sed -i 's/> 1024)/> 2048)/' packages/pi-sdlc/test/support/pew-validation.ts");
+      pew-validation-json-value = pewValidation (planted "pew-validation-json-value" "sed -i 's/return Number.isFinite(value)/return true/' packages/pi-sdlc/test/support/pew-validation.ts");
+      format-unformatted = format (planted "format-unformatted" "printf '{a=1;}\\n' > checks/unformatted.nix");
+    }
+    // plantsOf corePurity.check corePurity.plants
+    // plantsOf boundary.check boundary.plants;
+}

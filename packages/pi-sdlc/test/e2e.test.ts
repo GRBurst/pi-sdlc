@@ -1,0 +1,858 @@
+// M2.6, AC7: whole runs of `sdlcHybrid` on the real machine, a real git repository and real `/bin/sh`, with scripted agents
+// and owner (`test/support/git-ctx.ts`; every spawn goes through `gitSandbox`). The pew context is the in-memory fake plus
+// real worktrees (pew's sequence, U6) and pew's shell (own process group, timer, SIGTERM then SIGKILL). Also here, from the
+// M1.10a review (F1, F12): the read and check wrappers of `commands.ts` run for real, a cancel's TERM forwarding included.
+// Nothing under `src/` is changed by this file; a case that finds a production bug stays a `todo` with its name (none now).
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { createLaunchDir } from "../src/adapter/launch-dir.ts";
+import { createLaunchStore } from "../src/adapter/launch-store.ts";
+import { makeSdlcHybrid } from "../src/adapter/workflow.ts";
+import type { SdlcHybridDeps } from "../src/adapter/workflow.ts";
+import { CHECK_OUTPUT_BYTES, READ_CAP, READ_STDERR_BYTES, READ_TIMEOUT_MS, checkCmd, classifyCheck, q, readCmd } from "../src/core/commands.ts";
+import type { SdlcConfig } from "../src/core/config.ts";
+import { buildLaunchCall } from "../src/core/launch.ts";
+import { STATUS_CMD } from "../src/core/phase-slices.ts";
+import { contextListing } from "../src/core/prompts.ts";
+import { SCHEMAS } from "../src/core/schemas.ts";
+import type { Design, RunInput, SdlcResult, Slice, TddPlan } from "../src/core/types.ts";
+import { defaultConfig } from "./support/config-fixture.ts";
+import { makeGitCtx } from "./support/git-ctx.ts";
+import type { AgentCall, GitCtx, GitCtxOptions } from "./support/git-ctx.ts";
+import { gitSandbox } from "./support/git.ts";
+import type { GitSandbox } from "./support/git.ts";
+import { jsonValue, validateCheckpoint } from "./support/pew-validation.ts";
+import { schemaErrors } from "./support/schema-validate.ts";
+import { Rng, designOf, slice } from "./support/sim.ts";
+
+// --- the world: a toy repository, a two-slice plan whose checks are real shell scripts ---
+
+const TASK = "Add a context flag";
+/** Every `test/*.sh` of the stack, so the suite sees the slices below it. Green at the launch HEAD (no test there yet). */
+const SUITE = 'for t in test/*.sh; do [ -e "$t" ] || continue; sh "$t" || exit 1; done';
+const OVERVIEW = '# A context flag\n\nStart a run from notes: "quoted" and \'single\'.\n';
+const DESIGN: Design = {
+  ...designOf("standard"),
+  summary: "Copy each file into the launch dir and name it in the call.",
+  design: "Parse the flags, stat the files, copy them, list them in args.startContext.",
+};
+
+type Pair = readonly [path: string, content: string];
+interface SliceFiles {
+  test: Pair;
+  impl: Pair;
+}
+
+/** What the scripted implementer writes: the red turn the test, the green turn the code. Beta's test needs alpha's file
+ * (the stack), so a run that did not stack its slices fails beta's check. */
+const filesOf = (betaLines: number): Record<string, SliceFiles> => ({
+  alpha: { test: ["test/alpha.sh", "grep -q 'alpha ok' src/alpha.txt\n"], impl: ["src/alpha.txt", "alpha ok\n"] },
+  beta: {
+    test: ["test/beta.sh", "test -f src/alpha.txt && grep -q 'beta ok' src/beta.txt\n"],
+    impl: ["src/beta.txt", `${Array.from({ length: betaLines }, (_, i) => `beta ok ${i}`).join("\n")}\n`],
+  },
+});
+
+const planOf = (betaLines: number, alpha: Partial<Slice> = {}): TddPlan => ({
+  slices: [
+    slice("alpha", { files: ["src/alpha.txt"], tests: ["test/alpha.sh"], check: "sh test/alpha.sh", estImplLines: 1, ...alpha }),
+    slice("beta", { files: ["src/beta.txt"], tests: ["test/beta.sh"], check: "sh test/beta.sh", estImplLines: betaLines }),
+  ],
+  suiteCheck: SUITE,
+});
+
+const writeAt = (dir: string, [path, content]: Pair): void => {
+  mkdirSync(dirname(join(dir, path)), { recursive: true });
+  writeFileSync(join(dir, path), content);
+};
+
+interface Options {
+  /** Lines of beta's code (the diff of that slice; default 3). */
+  betaLines?: number;
+  alpha?: Partial<Slice>;
+  cfg?: (cfg: SdlcConfig) => void;
+  overview?: string;
+  /** The content of one `--context` file, copied into the launch dir as `/sdlc-hybrid` would. */
+  context?: string;
+  archive?: boolean;
+  /** Answers before the default script: `n` counts the calls of this label (1-based); `undefined` leaves the call to it. */
+  agent?: (c: AgentCall, n: number, s: Scenario) => unknown;
+  shell?: GitCtxOptions["shell"];
+}
+
+interface Scenario {
+  box: GitSandbox;
+  repo: string;
+  agentDir: string;
+  cfg: SdlcConfig;
+  input: RunInput;
+  launchHead: string;
+  g: GitCtx;
+  plan: TddPlan;
+  /** Every agent call, in order. */
+  calls: AgentCall[];
+  git: (...args: string[]) => string;
+  run(): Promise<SdlcResult>;
+}
+
+/** A RunStore of the calls the run made: one completed agent record each. */
+function runStoreOf(g: () => GitCtx) {
+  return class {
+    async loadStatus() {
+      const agents = g().log.flatMap((l) => (l.op === "agent" ? [l] : [])).map((l, i) => ({
+        id: `r1:${i + 1}`, name: `a${i + 1}`, label: l.label, state: "completed", attempts: 1,
+        model: { provider: "local", model: "fast", thinking: "high" },
+        accounting: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0.001 },
+      }));
+      return { agents, delivery: { mode: "foreground", state: "attached" } };
+    }
+  };
+}
+
+async function scenario(o: Options = {}): Promise<Scenario> {
+  const box = gitSandbox("sdlc-e2e-");
+  try {
+    const repo = box.dir;
+    const git = box.git(repo);
+    git("init", "-q", "-b", "main");
+    writeFileSync(join(repo, "README.md"), "# a toy project\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "init");
+    const launchHead = git("rev-parse", "HEAD");
+
+    const agentDir = join(box.home, ".pi", "agent");
+    const cfg = defaultConfig();
+    if (o.archive === true) cfg.artifacts.archiveDir = join(box.base, "archive");
+    o.cfg?.(cfg);
+    mkdirSync(join(agentDir, "pi-sdlc"), { recursive: true });
+    writeFileSync(join(agentDir, "pi-sdlc", "config.json"), JSON.stringify(cfg));
+
+    // the launch the command makes: the dir with the context snapshot, the recorded call, then the workflow's input
+    const contextFiles: string[] = [];
+    if (o.context !== undefined) {
+      contextFiles.push(join(box.base, "notes.md"));
+      writeFileSync(contextFiles[0], o.context);
+    }
+    const made = await createLaunchDir(agentDir, "n-1", contextFiles);
+    assert.ok(made.ok, made.ok ? "" : made.reason);
+    const call = buildLaunchCall({ task: TASK, seed: "ab12cd34", nonce: "n-1", startContext: made.startContext });
+    const launches = createLaunchStore({ agentDir, writeFile: (p, d) => writeFile(p, d) });
+    assert.equal((await launches.record(call)).ok, true);
+    const input = call.args;
+
+    const betaLines = o.betaLines ?? 3;
+    const plan = planOf(betaLines, o.alpha);
+    const files = filesOf(betaLines);
+    const counts = new Map<string, number>();
+    const calls: AgentCall[] = [];
+    let s!: Scenario;
+    const script = (c: AgentCall): unknown => {
+      calls.push(c);
+      const n = (counts.get(c.label) ?? 0) + 1;
+      counts.set(c.label, n);
+      const preempt = o.agent?.(c, n, s);
+      if (preempt !== undefined) return preempt;
+      switch (c.step) {
+        case "recon": return "The repo is a toy shell project; its checks are test/*.sh.";
+        case "design": return DESIGN;
+        case "brief": return { overview: o.overview ?? OVERVIEW };
+        case "plan": return plan;
+        case "plan_review":
+        case "pre_review":
+        case "final_review":
+        case "audit": return { verdict: "pass", findings: [] };
+        case "implement":
+        case "fix": {
+          const f = files[c.label.split(":")[1]];
+          const red = c.step === "implement" && n === 1;
+          writeAt(c.cwd, red ? f.test : f.impl);
+          return { claimedPassed: false, summary: red ? "wrote the test" : "wrote the code" };
+        }
+        case "cleanup": return "Nothing to clean up.";
+        default: throw new Error(`no script for the step ${c.step}`);
+      }
+    };
+    const g: GitCtx = makeGitCtx({
+      box,
+      run: { args: structuredClone(input) },
+      agent: script,
+      ...(o.shell === undefined ? {} : { shell: o.shell }),
+      checkpoint: (i) => i.name === "sdlc-approve-design", // C1 approved, C2 (raise to critical) declined
+    });
+    const deps: SdlcHybridDeps = {
+      io: { env: {}, home: box.home, readFile: (p) => readFile(p, "utf8") },
+      launches,
+      runs: new Set(),
+      budgetMarks: { take: () => undefined },
+      RunStore: runStoreOf(() => g),
+      sleep: async () => {},
+    };
+    const fn = makeSdlcHybrid(deps);
+    s = { box, repo, agentDir, cfg, input, launchHead, g, plan, calls, git, run: () => fn.run(structuredClone(input), g.ctx) };
+    return s;
+  } catch (e) {
+    box.remove();
+    throw e;
+  }
+}
+
+/** One scenario for the body, removed afterwards. */
+async function e2e(o: Options, body: (s: Scenario) => Promise<void>): Promise<void> {
+  const s = await scenario(o);
+  try {
+    await body(s);
+  } finally {
+    s.box.remove();
+  }
+}
+
+const FEATURE = "sdlc/add-a-context-flag";
+const BRANCH = /^pi-extensible-workflows\/r1\/[0-9a-f]{16}$/;
+
+/** The result is strict JSON (pew's `jsonValue`) and passes the function's output schema. */
+function assertStrict(r: SdlcResult): void {
+  assert.equal(jsonValue(r), true, "the result is a strict JSON value");
+  assert.deepEqual(schemaErrors(SCHEMAS.sdlcResult, r), []);
+}
+
+const lines = (text: string): string[] => (text === "" ? [] : text.split("\n"));
+const worktreePaths = (git: (...a: string[]) => string): string[] =>
+  lines(git("worktree", "list", "--porcelain")).filter((l) => l.startsWith("worktree ")).map((l) => l.slice(9));
+const heads = (git: (...a: string[]) => string): string[] => lines(git("for-each-ref", "--format=%(refname)", "refs/heads")).sort();
+
+/** The caller's checkout is what it was at launch. */
+function assertCallerUnchanged(s: Scenario): void {
+  assert.equal(s.git("rev-parse", "HEAD"), s.launchHead);
+  assert.equal(s.git("symbolic-ref", "HEAD"), "refs/heads/main");
+  assert.equal(s.git("status", "--porcelain", "--untracked-files=all"), "");
+  assert.equal(s.git("rev-parse", "refs/heads/main"), s.launchHead);
+}
+
+// --- AC7: a complete run ---
+
+describe("AC7: a whole run on a real repository", () => {
+  test("two slices opened from the launch HEAD, stacked, one scope entry per attempt, the feature branch at the last tip, worktrees and slice branches removed, the caller untouched", async () => {
+    await e2e({ betaLines: 200, archive: true }, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "completed", r.message);
+      assert.equal(r.message, `Feature branch ${FEATURE}: 2 slices accepted, cleanup skipped.`);
+      assert.deepEqual(r.warnings, ["cleanup made no change"]);
+      assertStrict(r);
+
+      // both worktrees were made by pew's sequence from the launch HEAD, before any slice ran
+      assert.deepEqual(s.g.created.map((c) => [c.name, c.base]), [["slice-alpha", s.launchHead], ["slice-beta", s.launchHead]]);
+      for (const c of s.g.created) {
+        assert.match(c.branch, BRANCH);
+        assert.equal(c.path, join(s.box.base, "pew", "worktrees", c.branch.split("/")[2]));
+      }
+      const firstSliceWork = s.g.log.findIndex((l) => l.op === "agent" && l.step === "implement");
+      const lastOpen = s.g.log.findLastIndex((l) => l.op === "withWorktree" && s.g.created.some((c) => c.name === l.name && c.entry === l.entry));
+      assert.ok(lastOpen !== -1 && lastOpen < firstSliceWork, "every worktree is made before the first slice's agent");
+
+      // the stack: the feature branch holds alpha's commit then beta's, on the launch HEAD, beta's test saw alpha's file
+      assert.equal(r.featureBranch, FEATURE);
+      assert.deepEqual(lines(s.git("log", "--reverse", "--format=%s", `${s.launchHead}..${FEATURE}`)), [
+        "sdlc(add-a-context-flag/alpha): Do alpha",
+        "sdlc(add-a-context-flag/beta): Do beta",
+      ]);
+      assert.equal(s.git("rev-parse", `${FEATURE}~2`), s.launchHead);
+      assert.equal(s.git("show", `${FEATURE}:src/alpha.txt`), "alpha ok");
+      assert.equal(s.git("show", `${FEATURE}:src/beta.txt`).split("\n").length, 200);
+      assert.equal(s.git("show", `${FEATURE}:test/beta.sh`), "test -f src/alpha.txt && grep -q 'beta ok' src/beta.txt");
+      assert.deepEqual(r.slices.map((x) => [x.id, x.attempts]), [["alpha", 1], ["beta", 1]]);
+      assert.deepEqual(r.checks, ["sh test/alpha.sh", "sh test/beta.sh", SUITE]);
+
+      // each slice's attempt (agents, review calls, the commit) in one scope entry of its own
+      for (const id of ["alpha", "beta"]) {
+        const agents = s.g.log.flatMap((l) => (l.op === "agent" && l.label.split(":")[1] === id ? [l] : []));
+        const commit = s.g.log.flatMap((l) => (l.op === "shell" && l.command.includes("commit -q -m") && l.command.includes(`sdlc(add-a-context-flag/${id})`) ? [l] : []));
+        assert.equal(commit.length, 1, `slice ${id} is committed once`);
+        const entries = new Set([...agents.map((a) => a.entry), commit[0].entry]);
+        assert.equal(entries.size, 1, `slice ${id}: every call of its attempt is in one scope entry (${[...entries].join(", ")})`);
+        const [entry] = [...entries];
+        assert.equal(s.g.entries[entry - 1], `slice-${id}`);
+      }
+
+      // one slice's diff over chunkLines → at least two review calls of each gate; the small slice has one
+      const reviews = (id: string, step: string): number =>
+        s.g.log.filter((l) => l.op === "agent" && l.step === step && l.label.split(":")[1] === id).length;
+      assert.ok(200 > s.cfg.review.chunkLines);
+      for (const gate of ["pre_review", "final_review"]) {
+        assert.ok(reviews("beta", gate) >= 2, `beta: ${gate} calls ${reviews("beta", gate)}`);
+        assert.equal(reviews("alpha", gate), 1);
+      }
+      const chunkOf = (label: string): string | undefined => s.calls.find((c) => c.label === label)?.prompt.match(/chunk (\d+)\/(\d+)/)?.[0];
+      assert.equal(chunkOf("pre_review:beta:0:1")?.startsWith("chunk 1/"), true);
+      assert.equal(chunkOf("pre_review:beta:0:2")?.startsWith("chunk 2/"), true);
+
+      // the pew-named worktrees and branches are REALLY gone (U6), the result lists none
+      assert.deepEqual(r.worktrees, []);
+      for (const c of s.g.created) assert.equal(existsSync(c.path), false, c.path);
+      assert.deepEqual(worktreePaths(s.git), [s.repo]);
+      assert.deepEqual(heads(s.git), ["refs/heads/main", `refs/heads/${FEATURE}`]);
+      assertCallerUnchanged(s);
+
+      // the launch dir: overview.md in the agent dir, named by C1; the archive; the usage
+      const overview = join(s.agentDir, "pi-sdlc", "launch", "n-1", "overview.md");
+      assert.equal(r.overview, overview);
+      assert.equal(readFileSync(overview, "utf8"), OVERVIEW);
+      const [c1, c2] = s.g.log.flatMap((l) => (l.op === "checkpoint" ? [l] : []));
+      assert.equal(c1.name, "sdlc-approve-design");
+      assert.ok(c1.prompt.includes(overview), c1.prompt);
+      assert.equal(c2.name, "sdlc-raise-critical");
+      assert.equal(r.tier, "standard");
+      assert.ok(r.archive !== null);
+      assert.equal(r.archive, join(s.box.base, "archive", `${s.input.slug}-r1`));
+      assert.deepEqual(readdirSync(r.archive).sort(), ["design.md", "evidence", "overview.md", "plan.md", "report.md"]);
+      assert.ok(readdirSync(join(r.archive, "evidence")).length > 5);
+      assert.equal(r.usageError, null);
+      assert.equal(r.usage?.total.input, 10 * s.g.log.filter((l) => l.op === "agent").length);
+    });
+  });
+
+  test("a commit on the caller's branch after the slices opened: every slice still stacks, the feature branch excludes the commit, finalize (1) fails the run and keeps the worktrees", async () => {
+    let owner = "";
+    await e2e({
+      agent: (c, n, s) => {
+        if (c.label !== "implement:alpha:0" || n !== 1) return undefined;
+        writeFileSync(join(s.repo, "OWNER.md"), "an edit of the owner\n");
+        s.git("add", "OWNER.md");
+        s.git("commit", "-q", "-m", "owner: a commit while the run works");
+        owner = s.git("rev-parse", "HEAD");
+        return undefined;
+      },
+    }, async (s) => {
+      const r = await s.run();
+      assert.notEqual(owner, "");
+      assert.equal(r.status, "failed");
+      assert.ok(r.message.includes(`the caller's checkout changed during the run: HEAD moved from ${s.launchHead} to ${owner}; every worktree is kept`), r.message);
+      assert.ok(r.message.includes(`feature branch ${FEATURE} created`), r.message);
+      assertStrict(r);
+      // both slices were accepted on the stack all the same: beta's check needs alpha's file, the ancestry holds
+      assert.deepEqual(r.slices.map((x) => x.id), ["alpha", "beta"]);
+      assert.equal(r.featureBranch, FEATURE);
+      assert.deepEqual(lines(s.git("log", "--reverse", "--format=%s", `${s.launchHead}..${FEATURE}`)), [
+        "sdlc(add-a-context-flag/alpha): Do alpha",
+        "sdlc(add-a-context-flag/beta): Do beta",
+      ]);
+      assert.equal(s.git("merge-base", FEATURE, "main"), s.launchHead);
+      assert.equal(s.git("rev-parse", FEATURE), s.git("rev-parse", r.worktrees[r.worktrees.length - 1].branch), "the feature branch is the last slice's tip");
+      assert.equal(s.box.sh(`git merge-base --is-ancestor ${owner} ${FEATURE}`, s.repo).status, 1, "the owner's commit is not on the feature branch");
+      assert.equal(s.box.sh(`git cat-file -e ${FEATURE}:OWNER.md`, s.repo).status !== 0, true);
+      // the worktrees and their branches are kept, listed by the result, on disk
+      assert.deepEqual(r.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta"]);
+      for (const w of r.worktrees) {
+        assert.equal(existsSync(w.path), true, w.path);
+        assert.equal(s.box.git(w.path)("symbolic-ref", "HEAD"), `refs/heads/${w.branch}`);
+      }
+      assert.deepEqual(worktreePaths(s.git).slice(1).sort(), r.worktrees.map((w) => w.path).sort());
+      assert.equal(s.git("rev-parse", "main"), owner, "the caller's branch is the owner's");
+      assert.equal(s.git("status", "--porcelain"), "");
+    });
+  });
+
+  test("a dirty caller tree when the first worktree is made fails the run before any slice work (pew's refusal), leaving no worktree and no branch", async () => {
+    await e2e({
+      agent: (c, _n, s) => {
+        if (c.step === "plan_review") writeFileSync(join(s.repo, "scratch.txt"), "the owner's unsaved thought\n");
+        return undefined;
+      },
+    }, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "failed");
+      assert.ok(/^openWorktree slice-alpha: WORKTREE_FAILED: repository .* has uncommitted changes at worktree creation; commit or stash them first: scratch\.txt/.test(r.message), r.message);
+      assert.deepEqual(s.g.created, []);
+      assert.equal(s.calls.some((c) => c.step === "implement"), false, "no slice work");
+      assert.deepEqual(worktreePaths(s.git), [s.repo]);
+      assert.deepEqual(heads(s.git), ["refs/heads/main"]);
+      assert.deepEqual(r.worktrees, []);
+      assertStrict(r);
+    });
+  });
+});
+
+// --- AC7: a hanging check ends as a slice failure ---
+
+describe("AC7: a hanging check", () => {
+  /** checkMs 1 s; the ladder cut to the local first rung and one cloud rung, no local retry: a check that always hangs ends in
+   * two attempts. */
+  const quick = (cfg: SdlcConfig): void => {
+    cfg.timeouts.checkMs = 1000;
+    cfg.workflows.hybrid.localRetryCap = 1;
+    for (const tier of ["low", "standard", "critical"] as const) cfg.workflows.hybrid.ladder[tier] = cfg.workflows.hybrid.ladder[tier].slice(1, 2);
+  };
+
+  test("`sleep 30` with checkMs = 1000 ends the slice as `human_stop` with `timeout after 1 s`, in seconds, not the run as `failed`", async () => {
+    await e2e({ alpha: { check: "sleep 30" }, cfg: quick }, async (s) => {
+      const t0 = Date.now();
+      const r = await s.run();
+      const seconds = (Date.now() - t0) / 1000;
+      assert.ok(seconds < 15, `the check was bounded by its timer: the run took ${seconds} s`);
+      assert.equal(r.status, "human_stop", r.message);
+      assert.ok(r.message.startsWith("slice alpha: attempt 1 failed with "), r.message);
+      assert.ok(r.message.includes("timeout after 1 s"), r.message);
+      assert.deepEqual(r.slices, [], "no slice was accepted");
+      assert.equal(r.featureBranch, null);
+      assert.deepEqual(r.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta"], "the worktrees are kept for the owner");
+      for (const w of r.worktrees) assert.equal(existsSync(w.path), true);
+      assert.equal(s.calls.some((c) => c.label.split(":")[1] === "beta"), false, "beta never started");
+      assert.equal(s.calls.filter((c) => c.step === "fix").length, 1, "one fix attempt on the next rung");
+      assertCallerUnchanged(s);
+      assertStrict(r);
+    });
+  });
+
+  test("a check that hangs once is a failed attempt: the fix turn is told `timeout after 1 s`, the run goes on and completes", async () => {
+    // alpha's check sleeps while the fix marker is absent; the fix turn writes the marker (a test path of the slice)
+    await e2e({
+      alpha: { tests: ["test/alpha.sh", "test/fixed"], check: "if [ -f src/alpha.txt ] && [ ! -f test/fixed ]; then sleep 30; fi; sh test/alpha.sh" },
+      cfg: (cfg) => {
+        cfg.timeouts.checkMs = 1000;
+      },
+      agent: (c) => {
+        if (c.step !== "fix") return undefined;
+        writeAt(c.cwd, ["test/fixed", "fixed\n"]);
+        return { claimedPassed: false, summary: "removed the hang" };
+      },
+    }, async (s) => {
+      const t0 = Date.now();
+      const r = await s.run();
+      assert.ok((Date.now() - t0) / 1000 < 15);
+      assert.equal(r.status, "completed", r.message);
+      assert.deepEqual(r.slices.map((x) => [x.id, x.attempts]), [["alpha", 2], ["beta", 1]]);
+      const fix = s.calls.find((c) => c.step === "fix");
+      assert.ok(fix !== undefined && fix.prompt.includes("timeout after 1 s"), fix?.prompt);
+      assert.equal(s.git("show", `${FEATURE}:test/fixed`), "fixed");
+      assert.deepEqual(worktreePaths(s.git), [s.repo]);
+      assertCallerUnchanged(s);
+    });
+  });
+});
+
+// --- [r5] the launch dir, the context listing, the overview ---
+
+describe("AC7 [r5, 5.1]: the launch dir, the context listing, a large overview", () => {
+  // 6 KiB of newlines, double and single quotes, backslashes, backticks and dollar signs
+  const BIG = (() => {
+    const row = (i: number): string => `- row ${i}: He said "run it", then 'quoted' \\ back \`tick\` $HOME {"k": "v"}\n\n`;
+    let text = "# A large overview\n\n";
+    for (let i = 0; Buffer.byteLength(text) < 6 * 1024; i++) text += row(i);
+    return text;
+  })();
+
+  test("a launch dir with one --context snapshot: its listing reaches the recon, design, brief and plan prompts and no other; the 6 KiB overview is written whole and C1 passes pew's validation", async () => {
+    await e2e({ context: "handover notes: keep it small\n", overview: BIG }, async (s) => {
+      assert.ok(Buffer.byteLength(BIG) >= 6 * 1024 && Buffer.byteLength(BIG) < 7 * 1024);
+      assert.equal(s.input.startContext.length, 1);
+      const [item] = s.input.startContext;
+      assert.equal(item.path, join(s.agentDir, "pi-sdlc", "launch", "n-1", "context", "1-notes.md"));
+      const r = await s.run();
+      assert.equal(r.status, "completed", r.message);
+
+      const listing = contextListing(s.input.startContext).split("\n");
+      const [header, entry] = listing;
+      const carries = (text: string): boolean => text.includes(header) || text.includes(entry);
+      const carrying = new Set(s.calls.filter((c) => carries(c.prompt)).map((c) => c.step));
+      assert.deepEqual([...carrying].sort(), ["brief", "design", "plan", "recon"]);
+      for (const step of ["recon", "design", "brief", "plan"]) {
+        assert.ok(s.calls.filter((c) => c.step === step).every((c) => carries(c.prompt)), `every ${step} prompt carries the listing`);
+      }
+      for (const l of s.g.log) if (l.op === "checkpoint") assert.equal(carries([l.prompt, ...(l.context as string[])].join("\n")), false, `checkpoint ${l.name}`);
+
+      // the call was bound to this run (G2)
+      const bound = JSON.parse(readFileSync(join(s.agentDir, "pi-sdlc", "launch", "n-1", "call.json"), "utf8")) as { runId: string };
+      assert.equal(bound.runId, "r1");
+
+      // the overview: byte for byte, and C1 as pew's validateCheckpoint takes it
+      assert.equal(readFileSync(join(s.agentDir, "pi-sdlc", "launch", "n-1", "overview.md"), "utf8"), BIG);
+      const c1 = s.g.log.find((l) => l.op === "checkpoint" && l.name === "sdlc-approve-design");
+      assert.ok(c1?.op === "checkpoint");
+      const input = { name: c1.name, prompt: c1.prompt, context: c1.context };
+      assert.deepEqual(validateCheckpoint(input), input);
+      assert.ok(c1.prompt.includes(r.overview ?? "no overview path"));
+      assert.ok(Buffer.byteLength(JSON.stringify(c1.context)) <= 4000);
+      assert.deepEqual(s.g.ctx.calls.filter((c) => c.op === "checkpoint").length, 2, "C1 and C2 both reached pew");
+      assertStrict(r);
+    });
+  });
+
+  test("without --context no prompt carries a listing header", async () => {
+    await e2e({}, async (s) => {
+      assert.deepEqual(s.input.startContext, []);
+      const r = await s.run();
+      assert.equal(r.status, "completed", r.message);
+      const header = contextListing([{ path: "/x/context/1-a.md", bytes: 1 }]).split("\n")[0];
+      assert.equal(s.calls.some((c) => c.prompt.includes(header)), false);
+    });
+  });
+});
+
+// --- a read that hangs; F11 ---
+
+describe("the run's failures at a git step", () => {
+  test("a status read that hangs past pew's timer is `SHELL_FAILED` and fails the run (reads carry no timeout of their own, pew's timer is the 120 s the read effect asks for)", async () => {
+    const hung = q(STATUS_CMD);
+    const timers: (number | undefined)[] = [];
+    await e2e({
+      shell: (call) => {
+        if (call.scope !== "slice-alpha" || !call.command.includes(hung)) return undefined;
+        timers.push(call.timeoutMs);
+        return { command: call.command.replace(hung, q("sleep 30")), timeoutMs: 300 };
+      },
+    }, async (s) => {
+      const t0 = Date.now();
+      const r = await s.run();
+      assert.ok((Date.now() - t0) / 1000 < 10);
+      assert.deepEqual(timers, [READ_TIMEOUT_MS], "the read effect carries pew's timer (the test shortens it for the hung command only)");
+      assert.equal(r.status, "failed");
+      assert.ok(r.message.startsWith("git status of slice alpha (attempt 0): SHELL_FAILED: Shell command timed out after 300ms"), r.message);
+      assert.deepEqual(r.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta"], "every worktree is kept");
+      assert.equal(s.git("branch", "--list", FEATURE), "", "no feature branch");
+      assertStrict(r);
+    });
+  });
+
+  // M2.11 (M1.14 review F11): the two halves of a removal are two effects, and the result says which one failed.
+  test("F11: `worktree remove` works but `branch -D` fails → status failed, a line that says the worktree was removed and the branch kept (naming it), and alpha is not listed in `worktrees` (its directory is gone)", async () => {
+    await e2e({
+      shell: (call, g) => {
+        const alpha = g.created.find((c) => c.name === "slice-alpha");
+        if (alpha === undefined || !call.command.includes("git worktree remove --force") || !call.command.includes(alpha.path)) return undefined;
+        // a ref lock that git cannot take: the branch survives the removal of its worktree
+        writeFileSync(join(g.repo, ".git", "refs", "heads", `${alpha.branch}.lock`), "");
+        return undefined;
+      },
+    }, async (s) => {
+      const r = await s.run();
+      const alpha = s.g.created[0];
+      const beta = s.g.created[1];
+      assert.equal(r.status, "failed", r.message);
+      const line = r.message.split("\n")[0];
+      assert.ok(line.startsWith(`the worktree of slice alpha was removed; deleting its branch ${alpha.branch} failed: git exited 1: `), r.message);
+      assert.ok(line.includes("lock"), r.message);
+      assert.equal(r.message.includes("removing the worktree"), false, "no line claims the worktree removal failed");
+      assert.equal(r.featureBranch, FEATURE);
+      assert.equal(existsSync(alpha.path), false, "alpha's directory is removed");
+      assert.equal(s.git("rev-parse", "--verify", `refs/heads/${alpha.branch}`).length, 40, "alpha's branch is left");
+      assert.equal(existsSync(beta.path), false);
+      assert.equal(s.box.sh(`git rev-parse --verify -q refs/heads/${beta.branch}`, s.repo).status, 1, "beta's branch is removed: the run went on");
+      // what the result lists: worktrees that are still there; the kept branch is in the message
+      assert.deepEqual(r.worktrees, []);
+      assertStrict(r);
+    });
+  });
+
+  test("F11: `worktree remove` fails (a locked worktree) → status failed, a line naming the worktree, its directory and branch kept and listed, no `branch -D` for it; the next slice is removed", async () => {
+    await e2e({
+      shell: (call, g) => {
+        const alpha = g.created.find((c) => c.name === "slice-alpha");
+        if (alpha === undefined || !call.command.includes("git worktree remove --force") || !call.command.includes(alpha.path)) return undefined;
+        // `worktree remove --force` (one --force) refuses a locked worktree
+        return { command: `git worktree lock ${q(alpha.path)} && ${call.command}` };
+      },
+    }, async (s) => {
+      const r = await s.run();
+      const alpha = s.g.created[0];
+      const beta = s.g.created[1];
+      assert.equal(r.status, "failed", r.message);
+      const line = r.message.split("\n")[0];
+      assert.ok(line.startsWith("removing the worktree of slice alpha failed: git exited "), r.message);
+      assert.ok(line.includes("locked"), r.message);
+      assert.equal(r.message.includes("was removed"), false);
+      assert.equal(r.featureBranch, FEATURE);
+      assert.equal(existsSync(alpha.path), true, "alpha's directory is kept");
+      assert.equal(s.git("rev-parse", "--verify", `refs/heads/${alpha.branch}`).length, 40, "alpha's branch is kept");
+      assert.equal(existsSync(beta.path), false);
+      assert.equal(s.box.sh(`git rev-parse --verify -q refs/heads/${beta.branch}`, s.repo).status, 1, "beta's branch is removed: the run went on");
+      assert.deepEqual(r.worktrees, [{ name: "slice-alpha", path: alpha.path, branch: alpha.branch }]);
+      assertStrict(r);
+    });
+  });
+});
+
+// --- the harness itself: pew's worktrees and shell ---
+
+describe("git-ctx: what the context does as pew does (U6)", () => {
+  const make = (box: GitSandbox, over: Partial<GitCtxOptions> = {}): GitCtx =>
+    makeGitCtx({ box, agent: () => { throw new Error("no agent here"); }, ...over });
+  const initRepo = (box: GitSandbox): string => {
+    const git = box.git();
+    git("init", "-q", "-b", "main");
+    writeFileSync(join(box.dir, "a.txt"), "a\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "one");
+    return git("rev-parse", "HEAD");
+  };
+
+  test("withWorktree makes `<root>/<16 hex>` on `pi-extensible-workflows/<runId>/<16 hex>` at the caller's current HEAD; shell runs in the scope; a re-entry finds the same worktree", async () => {
+    const box = gitSandbox("sdlc-gctx-");
+    try {
+      const one = initRepo(box);
+      const g = make(box);
+      const where = async (): Promise<string> => ((await g.ctx.shell("pwd -P")) as { stdout: string }).stdout.trim();
+      assert.equal(await where(), box.dir, "outside a scope: the caller's repository");
+      let path = "";
+      await g.ctx.withWorktree("w", async (ref) => {
+        path = ref.path;
+        assert.match(ref.branch, BRANCH);
+        assert.equal(ref.path, join(box.base, "pew", "worktrees", ref.branch.split("/")[2]));
+        assert.equal(await where(), ref.path);
+        assert.equal(box.git(ref.path)("rev-parse", "HEAD"), one);
+        assert.equal(box.git(ref.path)("symbolic-ref", "HEAD"), `refs/heads/${ref.branch}`);
+        return null;
+      });
+      // the caller moves on: the old worktree stays at the old commit, a new one starts at the new HEAD
+      writeFileSync(join(box.dir, "b.txt"), "b\n");
+      box.git()("add", "-A");
+      box.git()("commit", "-q", "-m", "two");
+      const two = box.git()("rev-parse", "HEAD");
+      await g.ctx.withWorktree("w", async (ref) => {
+        assert.equal(ref.path, path);
+        assert.equal(box.git(ref.path)("rev-parse", "HEAD"), one);
+        return null;
+      });
+      await g.ctx.withWorktree("x", async (ref) => {
+        assert.notEqual(ref.path, path);
+        assert.equal(box.git(ref.path)("rev-parse", "HEAD"), two);
+        return null;
+      });
+      assert.deepEqual(g.created.map((c) => [c.name, c.base, c.entry]), [["w", one, 1], ["x", two, 3]]);
+      assert.deepEqual(g.entries, ["w", "w", "x"]);
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("a dirty caller tree (a modified or an untracked file) refuses the worktree with WORKTREE_FAILED and leaves nothing behind", async () => {
+    const box = gitSandbox("sdlc-gctx-");
+    try {
+      initRepo(box);
+      const g = make(box);
+      for (const dirty of [() => writeFileSync(join(box.dir, "a.txt"), "changed\n"), () => writeFileSync(join(box.dir, "new.txt"), "n\n")]) {
+        dirty();
+        await assert.rejects(g.ctx.withWorktree("w", async () => null), (e: unknown) => {
+          assert.equal((e as { code?: string }).code, "WORKTREE_FAILED");
+          assert.match((e as Error).message, /uncommitted changes at worktree creation; commit or stash them first: (a|new)\.txt/);
+          return true;
+        });
+        assert.deepEqual(heads(box.git()), ["refs/heads/main"]);
+        assert.deepEqual(worktreePaths(box.git()), [box.dir]);
+        box.git()("checkout", "--", "a.txt");
+        box.sh("rm -f new.txt");
+      }
+      assert.deepEqual(g.created, []);
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("an agent answer that breaks its outputSchema is RESULT_INVALID, as pew's", async () => {
+    const box = gitSandbox("sdlc-gctx-");
+    try {
+      initRepo(box);
+      const g = make(box, { agent: () => ({ verdict: "pass" }) });
+      await assert.rejects(
+        g.ctx.agent("review it", { label: "r", model: "m", sdlcStep: "pre_review", outputSchema: SCHEMAS.review }),
+        (e: unknown) => (e as { code?: string }).code === "RESULT_INVALID",
+      );
+    } finally {
+      box.remove();
+    }
+  });
+});
+
+// --- the wrappers of commands.ts on a real sh ---
+
+describe("the check wrapper on a real sh (§5.5)", () => {
+  const sandbox = (): { box: GitSandbox; tmp: string } => {
+    const box = gitSandbox("sdlc-wrap-");
+    const tmp = join(box.base, "tmp");
+    mkdirSync(tmp);
+    return { box, tmp };
+  };
+  const leaked = (tmp: string): string[] => readdirSync(tmp);
+
+  test("`printf %s <s>` prints s for random s: quotes, newlines, `$`, backticks, backslashes, unicode, leading dashes", async () => {
+    const { box, tmp } = sandbox();
+    try {
+      const rng = new Rng(20261217);
+      const parts = ["'", '"', "\\", "$", "`", "\n", " ", "\t", "\r", "%s", "%", "é", "✓", "😀", "-", "--", ";", "&", "|", "*", "?", "!", "#", "~", "(", ")", "$(touch pwned)", "`touch pwned`", "a", "Z", "0"];
+      const fixed = ["", "'", "it's", "$(touch pwned)", "`touch pwned`", "a\nb\n", "-n", "--", "%s%d\\n", "\\n", "'; touch pwned; '"];
+      const random = Array.from({ length: 60 }, () => Array.from({ length: rng.int(1, 24) }, () => rng.pick(parts)).join(""));
+      for (const s of [...fixed, ...random]) {
+        const r = await box.exec(checkCmd(`printf %s ${q(s)}`, 10000).cmd, { env: { TMPDIR: tmp } });
+        assert.deepEqual([r.exitCode, r.stdout, r.stderr], [0, s, ""], JSON.stringify(s));
+      }
+      assert.equal(existsSync(join(box.dir, "pwned")), false, "no string ran as a command");
+      assert.deepEqual(leaked(tmp), []);
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("its exit codes and detail: 0 pass, any other fail, `timeout` 124 → `timeout after 0.3 s`; the output is the last 64 KiB of stdout and stderr together", async () => {
+    const { box, tmp } = sandbox();
+    try {
+      const run = (cmd: string, ms: number) => box.exec(checkCmd(cmd, ms).cmd, { env: { TMPDIR: tmp } });
+      assert.equal((await run("exit 3", 5000)).exitCode, 3);
+      assert.deepEqual(classifyCheck(await run("exit 3", 5000), 5000), { outcome: "fail" });
+      const hung = await run("sleep 5", 300);
+      assert.equal(hung.exitCode, 124);
+      assert.deepEqual(classifyCheck(hung, 300), { outcome: "timeout", detail: "timeout after 0.3 s" });
+      const loud = await run("head -c 100000 /dev/zero | tr '\\0' a; echo oops >&2", 10000);
+      assert.equal(loud.stdout.length, CHECK_OUTPUT_BYTES);
+      assert.ok(loud.stdout.endsWith("aaaoops\n") || loud.stdout.endsWith("oops\n"), "stderr is merged into the tail");
+      assert.deepEqual(leaked(tmp), []);
+    } finally {
+      box.remove();
+    }
+  });
+
+  /** A check that records its pid and sleeps; the wrapper is run through pew's shell, which is aborted once it has started. */
+  async function cancelled(box: GitSandbox, tmp: string, wrapper: (cmd: string) => string): Promise<{ pid: number; err: unknown }> {
+    const pidfile = join(box.base, "check.pid");
+    const ac = new AbortController();
+    const done = box.exec(wrapper(`echo $$ >${q(pidfile)}; exec sleep 60`), { signal: ac.signal, env: { TMPDIR: tmp } }).then(() => null, (e: unknown) => e);
+    for (let i = 0; i < 250 && !(existsSync(pidfile) && readFileSync(pidfile, "utf8").trim() !== ""); i++) await new Promise((r) => setTimeout(r, 20));
+    const pid = Number(readFileSync(pidfile, "utf8").trim());
+    assert.ok(pid > 1, "the check started");
+    ac.abort();
+    return { pid, err: await done };
+  }
+  const alive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return false;
+    }
+    try {
+      return !/^\d+ \(.*\) [ZX]/.test(readFileSync(`/proc/${pid}/stat`, "utf8")); // a zombie is gone
+    } catch {
+      return false;
+    }
+  };
+  const gone = async (pid: number): Promise<boolean> => {
+    for (let i = 0; i < 250 && alive(pid); i++) await new Promise((r) => setTimeout(r, 20));
+    return !alive(pid);
+  };
+
+  test("pew's cancel TERMs the wrapper's group: the wrapper forwards it to `timeout`'s own group, the check's process is gone and its temp file removed", async () => {
+    const { box, tmp } = sandbox();
+    let pid = 0;
+    try {
+      const out = await cancelled(box, tmp, (cmd) => checkCmd(cmd, 120000).cmd);
+      pid = out.pid;
+      assert.equal((out.err as { code?: string }).code, "CANCELLED");
+      assert.equal(await gone(pid), true, "the check really ended");
+      // pew's exec rejects at the abort; the wrapper's trap removes the file only after `wait` returns
+      for (let i = 0; i < 250 && leaked(tmp).length > 0; i++) await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(leaked(tmp), [], "the temp file is removed");
+    } finally {
+      if (pid > 1 && alive(pid)) process.kill(pid, "SIGKILL");
+      box.remove();
+    }
+  });
+
+  test("control: the same check under a wrapper without the trap survives pew's group kill (the test can fail)", async () => {
+    const { box, tmp } = sandbox();
+    let pid = 0;
+    try {
+      const out = await cancelled(box, tmp, (cmd) => `f=$(mktemp) || exit 125; timeout -k 10 120 /bin/sh -c ${q(cmd)} >"$f" 2>&1 & p=$!; wait $p; rm -f "$f"`);
+      pid = out.pid;
+      assert.equal((out.err as { code?: string }).code, "CANCELLED");
+      await new Promise((r) => setTimeout(r, 1500)); // past pew's own KILL of the wrapper's group
+      assert.equal(alive(pid), true, "timeout's group was never signalled");
+    } finally {
+      if (pid > 1 && alive(pid)) process.kill(pid, "SIGKILL");
+      box.remove();
+    }
+  });
+});
+
+describe("the read wrapper on a real sh (§5.5, M1.10a review F12)", () => {
+  const sandbox = (): { box: GitSandbox; tmp: string } => {
+    const box = gitSandbox("sdlc-read-");
+    const tmp = join(box.base, "tmp");
+    mkdirSync(tmp);
+    return { box, tmp };
+  };
+  const bytes = (n: number): string => `head -c ${n} /dev/zero | tr '\\0' x`;
+
+  test("stdout up to READ_CAP (1048576 bytes) is printed, one byte more is exit 125; the command's own 125 is 1; a failing command's stdout is dropped", async () => {
+    const { box, tmp } = sandbox();
+    try {
+      const run = (cmd: string, env: Record<string, string> = {}) => box.exec(readCmd(cmd).cmd, { env: { TMPDIR: tmp, ...env } });
+      assert.equal(READ_CAP, 1048576);
+      const exact = await run(bytes(READ_CAP));
+      assert.deepEqual([exact.exitCode, exact.stdout.length], [0, READ_CAP]);
+      const over = await run(bytes(READ_CAP + 1));
+      assert.deepEqual([over.exitCode, over.stdout], [125, ""]);
+      assert.equal((await run("exit 125")).exitCode, 1, "125 is the wrapper's: the command's own becomes 1");
+      const failing = await run("echo partial; echo why >&2; exit 3");
+      assert.deepEqual([failing.exitCode, failing.stdout, failing.stderr], [3, "", "why\n"]);
+      const ok = await run("echo fine; echo note >&2");
+      assert.deepEqual([ok.exitCode, ok.stdout, ok.stderr], [0, "fine\n", "note\n"]);
+      assert.deepEqual(readdirSync(tmp), [], "both temp files are removed on every exit");
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("only the last 8 KiB of stderr reach pew; a chatty read stays far below pew's 10 MB limit (125) while the bare command breaks it (RPC_LIMIT_EXCEEDED)", async () => {
+    const { box, tmp } = sandbox();
+    try {
+      const noisy = await box.exec(readCmd("i=0; while [ $i -lt 600 ]; do echo \"line $i of a noisy tool: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\" >&2; i=$((i+1)); done; echo done").cmd, { env: { TMPDIR: tmp } });
+      assert.equal(noisy.exitCode, 0);
+      assert.equal(noisy.stdout, "done\n");
+      assert.equal(noisy.stderr.length, READ_STDERR_BYTES);
+      assert.ok(noisy.stderr.trimEnd().endsWith("line 599 of a noisy tool: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+      const wrapped = await box.exec(readCmd(bytes(12 * 1024 * 1024)).cmd, { env: { TMPDIR: tmp } });
+      assert.deepEqual([wrapped.exitCode, wrapped.stdout], [125, ""]);
+      await assert.rejects(box.exec(bytes(12 * 1024 * 1024)), (e: unknown) => (e as { code?: string }).code === "RPC_LIMIT_EXCEEDED");
+      assert.deepEqual(readdirSync(tmp), []);
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("`wc` or `cat` failing inside the wrapper is exit 126, never a silent empty read", async () => {
+    const { box, tmp } = sandbox();
+    try {
+      for (const tool of ["wc", "cat"]) {
+        const bin = join(box.base, `bin-${tool}`);
+        mkdirSync(bin);
+        writeFileSync(join(bin, tool), "#!/bin/sh\nexit 1\n");
+        chmodSync(join(bin, tool), 0o755);
+        const r = await box.exec(readCmd("echo hi").cmd, { env: { TMPDIR: tmp, PATH: `${bin}:${process.env.PATH ?? ""}` } });
+        assert.equal(r.exitCode, 126, tool);
+      }
+      assert.deepEqual(readdirSync(tmp), []);
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("a read that hangs: pew's timer ends it as SHELL_FAILED, its group is killed (the wrapper's TERM trap removes both temp files, 143); a cancel is CANCELLED alike", async () => {
+    const { box, tmp } = sandbox();
+    try {
+      const wrapper = readCmd("echo started; exec sleep 60").cmd;
+      const t0 = Date.now();
+      await assert.rejects(box.exec(wrapper, { timeoutMs: 300, env: { TMPDIR: tmp } }), (e: unknown) => {
+        assert.equal((e as { code?: string }).code, "SHELL_FAILED");
+        assert.equal((e as Error).message, "Shell command timed out after 300ms");
+        return true;
+      });
+      assert.ok(Date.now() - t0 < 5000);
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 200);
+      await assert.rejects(box.exec(wrapper, { signal: ac.signal, env: { TMPDIR: tmp } }), (e: unknown) => (e as { code?: string }).code === "CANCELLED");
+      for (let i = 0; i < 100 && readdirSync(tmp).length > 0; i++) await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(readdirSync(tmp), [], "the temp files of a killed read are removed");
+    } finally {
+      box.remove();
+    }
+  });
+});

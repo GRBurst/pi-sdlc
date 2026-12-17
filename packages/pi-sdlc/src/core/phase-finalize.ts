@@ -1,0 +1,727 @@
+// The finalize phase (spec §3 row 8, §9 cleanup, artifacts and finalize (1)–(6), §11, §14.3, §15): every slice is
+// accepted. In the last slice's scope the cleanup agent runs (iff `finalizeCleanup`); the checkout is read as after an
+// implementer turn (its own commits are folded back), then the scope gate over every slice's files and tests, every
+// slice's check and the suiteCheck, the staged paths, and the commit `sdlc(<slug>): cleanup`; any failure there
+// discards the cleanup (`git reset --hard` to the commit it started from, `git clean`; a warning) and the run goes
+// on. Then the artifacts (iff `artifacts.commit`): overview.md, design.md and plan.md written into the worktree and
+// committed; a write or a commit that fails is reset, with a warning. Then, outside every scope: (1) the caller's
+// HEAD and tree (a change, or a read that cannot be trusted, is recorded, the run goes on, nothing is removed), (2)
+// every slice branch an ancestor of the last, (3) the feature branch, (4) iff (1) held, each slice's worktree removed,
+// then its branch deleted (two effects; the branch only once its worktree is gone, and a failure of either half is
+// named as that half), (5) the usage, (6) the archive iff `archiveDir`. A failing (2) or (3) ends the run `failed` with the
+// rest listed; the machine reads the usage then.
+//
+// Destructive git only ever touches the run's own worktrees and branches: the resets run in the last slice's scope
+// behind a guard that refuses any checkout not on that slice's branch, and a worktree is removed (and then its branch)
+// only when its branch is the one pew made for this slice and the worktree at the stored path is checked out on it
+// (tested in the removal's own command, so a wrong path in the state removes nothing, and no branch is deleted for it).
+// Pure: no node, pi or pew imports.
+import { READ_CAP, checkCmd, classifyCheck, classifyRead, gitCmd, q, readCmd } from "./commands.ts";
+import type { CheckVerdict, ShellCommand, ShellOutput } from "./commands.ts";
+import type { SdlcConfig } from "./config.ts";
+import { COMMIT_ID, clip, isObj, shellValue, textValue, usageRead, writeValue } from "./decode.ts";
+import { featureBranch } from "./plan.ts";
+import { STATUS_CMD, headCmd, parseHead, parseStatus } from "./phase-slices.ts";
+import { cleanupPrompt } from "./prompts.ts";
+import { isUsageReport, renderReport } from "./report.ts";
+import { checkTail } from "./signature.ts";
+import { finish, freshAgent, openedPlan, proceed, resultOf, sliceWorktreeName } from "./state.ts";
+import type { Finished, OpenedPlan, Phase, PhaseAdvance, RunFacts, RunState, SliceWorktree } from "./state.ts";
+import { CLEANUP_OUTCOMES } from "./types.ts";
+import type { CleanupOutcome, Design, Effect, EffectResult, SdlcResult, Status, TddPlan, Tier, UsageReport } from "./types.ts";
+
+/** What finalize has decided so far, carried from step to step: the cleanup's outcome, the commit the last slice's
+ * branch is at (its own commit, or the cleanup's once committed), the caller's change found by (1), the feature
+ * branch once created, the slices whose worktree directory is gone (its branch may still be there), the failed steps'
+ * lines and the usage read (5). */
+interface Fin {
+  readonly cleanup: CleanupOutcome | null;
+  readonly tip: string;
+  readonly mismatch: string | null;
+  readonly featureBranch: string | null;
+  readonly removed: readonly string[];
+  readonly problems: readonly string[];
+  readonly usage: UsageRead | null;
+}
+
+type UsageRead = { usage: UsageReport | null; usageError: string | null };
+
+/** Which effect the phase awaits. `cleanup_head` carries the agent's failure when it failed (the checkout is read all
+ * the same, then the cleanup is discarded); a reset carries the reason of its warning; `index` is a slice's position
+ * in the plan. */
+type Sub =
+  | { step: "phase"; fin: Fin }
+  | { step: "cleanup"; fin: Fin }
+  | { step: "cleanup_head"; fin: Fin; failure: string | null }
+  | { step: "cleanup_fold"; fin: Fin }
+  | { step: "cleanup_status"; fin: Fin }
+  | { step: "cleanup_check"; fin: Fin; index: number }
+  | { step: "cleanup_suite"; fin: Fin }
+  | { step: "cleanup_staged"; fin: Fin }
+  | { step: "cleanup_commit"; fin: Fin }
+  | { step: "cleanup_commit_id"; fin: Fin }
+  | { step: "cleanup_reset"; fin: Fin; reason: string }
+  | { step: "artifacts_write"; fin: Fin }
+  | { step: "artifacts_commit"; fin: Fin }
+  | { step: "artifacts_reset"; fin: Fin; reason: string }
+  | { step: "caller"; fin: Fin }
+  | { step: "ancestry"; fin: Fin; index: number }
+  | { step: "branch"; fin: Fin }
+  | { step: "remove"; fin: Fin; index: number }
+  | { step: "delete_branch"; fin: Fin; index: number }
+  | { step: "usage"; fin: Fin }
+  | { step: "archive"; fin: Fin };
+
+type Step = Sub["step"];
+
+const PLAIN: Readonly<Record<Step, "plain" | "index" | "failure" | "reason">> = {
+  phase: "plain", cleanup: "plain", cleanup_head: "failure", cleanup_fold: "plain", cleanup_status: "plain",
+  cleanup_check: "index", cleanup_suite: "plain", cleanup_staged: "plain", cleanup_commit: "plain", cleanup_commit_id: "plain",
+  cleanup_reset: "reason", artifacts_write: "plain", artifacts_commit: "plain", artifacts_reset: "reason", caller: "plain",
+  ancestry: "index", branch: "plain", remove: "index", delete_branch: "index", usage: "plain", archive: "plain",
+};
+
+const isStr = (v: unknown): v is string => typeof v === "string";
+const isStrs = (v: unknown): v is string[] => Array.isArray(v) && v.every(isStr);
+const isCount = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
+const orNull = (v: unknown, is: (x: unknown) => boolean): boolean => v === null || is(v);
+
+const isUsageRead = (u: unknown): u is UsageRead =>
+  isObj(u) && ((isUsageReport(u.usage) && u.usageError === null) || (u.usage === null && isStr(u.usageError)));
+
+function isFin(x: unknown): x is Fin {
+  if (!isObj(x) || !orNull(x.cleanup, (c) => CLEANUP_OUTCOMES.some((o) => o === c)) || !isStr(x.tip) || !COMMIT_ID.test(x.tip)) return false;
+  if (!orNull(x.mismatch, isStr) || !orNull(x.featureBranch, isStr) || !isStrs(x.removed) || !isStrs(x.problems)) return false;
+  return orNull(x.usage, isUsageRead);
+}
+
+/** A sub-state of this phase, as far as `advance` reads it. */
+function isSub(x: unknown): x is Sub {
+  if (!isObj(x) || !isStr(x.step) || !Object.hasOwn(PLAIN, x.step) || !isFin(x.fin)) return false;
+  switch (PLAIN[x.step as Step]) {
+    case "plain": return true;
+    case "index": return isCount(x.index);
+    case "failure": return "failure" in x && orNull(x.failure, isStr);
+    case "reason": return isStr(x.reason);
+  }
+}
+
+const at = (run: RunFacts, sub: Sub): RunState<Sub> => ({ phase: "finalize", run, sub });
+
+const lost = (state: RunState, fact: string): Finished => finish(state, "failed", `finalize phase: the state has no ${fact}`);
+
+const exited = (code: number | null): string => (code === null ? "was ended by a signal" : `exited ${code}`);
+
+/** The plan, its last slice's worktree, and the run's facts every step relies on. */
+interface Ctx {
+  readonly opened: OpenedPlan;
+  readonly last: SliceWorktree;
+}
+
+/** The context of a run whose slices are all accepted, in plan order; else the fact that is missing. */
+function look(run: RunFacts): Ctx | { missing: string } {
+  const opened = openedPlan(run);
+  if (opened === null) return { missing: "opened plan" };
+  const { slices } = opened.plan;
+  if (run.slices.length !== slices.length || run.slices.some((s, i) => s.id !== slices[i].id)) return { missing: "accepted slices" };
+  const last = opened.worktrees.at(-1);
+  return last === undefined ? { missing: "accepted slices" } : { opened, last };
+}
+
+const featureName = (cfg: SdlcConfig, run: RunFacts): string => featureBranch(cfg.featureBranchPrefix, run.input.slug);
+
+/** The checks the run kept to: every slice's check in plan order, then the suiteCheck (spec §14.3 `checks`). */
+const checksOf = (plan: TddPlan): string[] => [...plan.slices.map((s) => s.check), ...(plan.suiteCheck === null ? [] : [plan.suiteCheck])];
+
+/** How a failure names the effect that was awaited (spec §15). */
+function whatOf(sub: Sub, c: Ctx, cfg: SdlcConfig, run: RunFacts): string {
+  const id = c.last.id;
+  const idAt = (i: number): string => c.opened.plan.slices[i]?.id ?? "?";
+  switch (sub.step) {
+    case "phase": return "phase finalize";
+    case "cleanup": return "cleanup agent";
+    case "cleanup_head": return `checkout of slice ${id} after the cleanup`;
+    case "cleanup_fold": return `folding the cleanup's commits of slice ${id}`;
+    case "cleanup_status": return "git status of the cleanup";
+    case "cleanup_check": return `check of slice ${idAt(sub.index)} after the cleanup`;
+    case "cleanup_suite": return "suiteCheck after the cleanup";
+    case "cleanup_staged": return "staged paths of the cleanup";
+    case "cleanup_commit": return "cleanup commit";
+    case "cleanup_commit_id": return "HEAD after the cleanup commit";
+    case "cleanup_reset": return `reset of slice ${id} after the cleanup`;
+    case "artifacts_write": return "writing the artifacts";
+    case "artifacts_commit": return "artifacts commit";
+    case "artifacts_reset": return `reset of slice ${id} after the artifacts`;
+    case "caller": return "the caller's checkout";
+    case "ancestry": return `ancestry of slice ${idAt(sub.index)}`;
+    case "branch": return `feature branch ${featureName(cfg, run)}`;
+    case "remove": return `removal of the worktree of slice ${idAt(sub.index)}`;
+    case "delete_branch": return `the worktree of slice ${idAt(sub.index)} was removed; deleting its branch ${c.opened.worktrees[sub.index]?.branch ?? "?"}`;
+    case "usage": return "usage";
+    case "archive": return "archive";
+  }
+}
+
+/** The run's end, as finalize knows it: the fields of `resultOf` plus what finalize decided. The worktrees it did not
+ * remove are listed (spec §9: kept and listed): a worktree whose directory is gone is not, whatever became of its
+ * branch (a branch kept after its worktree was removed is named in the failure line); a completed run has removed them
+ * all. */
+function ended(state: RunState<Sub>, c: Ctx, fin: Fin, status: Status, message: string, archive: string | null = null): Finished {
+  const removed = new Set(fin.removed);
+  const result: SdlcResult = {
+    ...resultOf(state.run, status, message),
+    featureBranch: fin.featureBranch,
+    checks: checksOf(c.opened.plan),
+    worktrees: state.run.worktrees.filter((w) => !removed.has(w.id)).map(({ name, path, branch }) => ({ name, path, branch })),
+    cleanup: fin.cleanup,
+    usage: fin.usage?.usage ?? null,
+    usageError: fin.usage?.usageError ?? null,
+    archive,
+  };
+  return { state, effect: null, result };
+}
+
+/** The message of a run that finalize ends `failed`: the caller's change, the failed steps, the steps skipped, and the
+ * feature branch when it exists. */
+function failMessage(fin: Fin, skipped: readonly string[]): string {
+  return [
+    ...(fin.mismatch === null ? [] : [`${fin.mismatch}; every worktree is kept`]),
+    ...fin.problems,
+    ...(skipped.length === 0 ? [] : [`skipped: ${skipped.join(", ")}`]),
+    ...(fin.featureBranch === null ? [] : [`feature branch ${fin.featureBranch} created`]),
+  ].join("\n");
+}
+
+/** The run fails with `line` (and the steps it skips listed). */
+function failed(state: RunState<Sub>, c: Ctx, fin: Fin, line: string, skipped: readonly string[] = []): Finished {
+  const next = { ...fin, problems: [...fin.problems, line] };
+  return ended(state, c, next, "failed", failMessage(next, skipped));
+}
+
+/** The failure line of a shell effect that exited with a code the step does not handle; git's stderr clipped to `max`
+ * bytes (spec §11). */
+const exitLine = (what: string, out: ShellOutput, max?: number): string => {
+  const why = out.stderr.trim();
+  return `${what} ${exited(out.exitCode)}${why === "" ? "" : `: ${clip(why, max)}`}`;
+};
+
+/** A failed removal's stderr in the result: one line per slice and up to 50 slices, so that the result stays far below
+ * its 50 KiB (spec §11). */
+const REMOVAL_STDERR_BYTES = 200;
+
+/** The steps (2)–(6) that a failure at finalize step `from` (the ancestry check of slice `index`, for `ancestry`) skips
+ * (spec §9: a failing (2) or (3) lists the rest); the usage is never among them (the machine reads it). */
+function skippedAfter(from: "caller" | "ancestry" | "branch", c: Ctx, cfg: SdlcConfig, run: RunFacts, fin: Fin, index = 0): string[] {
+  const later = from === "ancestry" ? c.opened.worktrees.slice(index + 1, -1).map((w) => w.id) : [];
+  return [
+    ...(from === "caller" && c.opened.plan.slices.length > 1 ? ["the ancestry checks"] : []),
+    ...(later.length === 0 ? [] : [later.length === 1 ? `the ancestry check of slice ${later[0]}` : `the ancestry checks of slices ${later.join(", ")}`]),
+    ...(from === "branch" ? [] : [`the feature branch ${featureName(cfg, run)}`]),
+    ...(from === "caller" || fin.mismatch === null ? ["removing the worktrees"] : []),
+    ...(cfg.artifacts.archiveDir === null ? [] : ["the archive"]),
+  ];
+}
+
+/** What a failing removal of slice `index` skips: the removals after it and the archive. */
+function skippedRemovals(c: Ctx, cfg: SdlcConfig, index: number): string[] {
+  const rest = c.opened.plan.slices.slice(index + 1).map((s) => s.id);
+  const removals = rest.length === 0 ? [] : [rest.length === 1 ? `removing the worktree of slice ${rest[0]}` : `removing the worktrees of slices ${rest.join(", ")}`];
+  return [...removals, ...(cfg.artifacts.archiveDir === null ? [] : ["the archive"])];
+}
+
+/** The shell effect of step `sub` in `scope` (the last slice's, or none). A command the config cannot bound is a
+ * RangeError of the builders: the run fails instead of throwing, as in the other phases. */
+function ask(run: RunFacts, sub: Sub, c: Ctx, cfg: SdlcConfig, label: string, build: () => ShellCommand, scope: string | null): PhaseAdvance {
+  const state = at(run, sub);
+  try {
+    return proceed(state, { kind: "shell", label, worktree: scope, ...build() });
+  } catch (e) {
+    if (!(e instanceof RangeError)) throw e;
+    return failed(state, c, sub.fin, `${whatOf(sub, c, cfg, run)}: ${clip(e.message)}`);
+  }
+}
+
+const inLast = (run: RunFacts, sub: Sub, c: Ctx, cfg: SdlcConfig, label: string, build: () => ShellCommand): PhaseAdvance =>
+  ask(run, sub, c, cfg, label, build, c.last.name);
+const outside = (run: RunFacts, sub: Sub, c: Ctx, cfg: SdlcConfig, label: string, build: () => ShellCommand): PhaseAdvance =>
+  ask(run, sub, c, cfg, label, build, null);
+
+const withWarning = (run: RunFacts, warning: string): RunFacts => ({ ...run, warnings: [...run.warnings, clip(warning)] });
+
+/** A check's output as a warning shows it: stdout, then stderr, each trimmed. */
+const outputOf = (out: ShellOutput): string => [out.stdout, out.stderr].map((s) => s.trim()).filter((s) => s !== "").join("\n");
+
+/** Why a check or a commit did not pass, for a warning: the exit (or the classification's detail), then the last
+ * 512 bytes of its output. */
+function checkReason(name: string, v: CheckVerdict, out: ShellOutput): string {
+  const head = v.outcome === "timeout" || v.outcome === "error" ? `${name}: ${v.detail}` : `${name} ${exited(out.exitCode)}`;
+  const tail = checkTail(outputOf(out), 512).trim();
+  return tail === "" ? head : `${head}\n${tail}`;
+}
+
+/** A check's verdict, or the run's failure when the command cannot be classified with this config. */
+function classify(state: RunState<Sub>, c: Ctx, what: string, out: ShellOutput, cfg: SdlcConfig): CheckVerdict | Finished {
+  try {
+    return classifyCheck(out, cfg.timeouts.checkMs);
+  } catch (e) {
+    if (!(e instanceof RangeError)) throw e;
+    return failed(state, c, state.sub.fin, `${what}: ${clip(e.message)}`);
+  }
+}
+
+/** The paths among `paths` that no slice of the plan names, each once, sorted (spec §9: ∪ (files ∪ tests)). */
+function outsidePlan(plan: TddPlan, paths: readonly string[]): string[] {
+  const scope = new Set(plan.slices.flatMap((s) => [...s.files, ...s.tests]));
+  return [...new Set(paths.filter((p) => p !== "" && !scope.has(p)))].sort();
+}
+
+/** The paths `git diff --name-only -z` prints, each NUL-terminated; null for any other text. */
+function parseNames(text: string): string[] | null {
+  if (text === "") return [];
+  const names = text.split("\u0000");
+  if (names.pop() !== "" || names.some((n) => n === "")) return null;
+  return names;
+}
+
+/** Back to `base` on the last slice's branch, the tree and untracked files dropped (spec §9 discard). The guard
+ * refuses any checkout that is not on that branch, so the reset can never move a branch the run does not own. */
+function resetCmd(branch: string, base: string): ShellCommand {
+  return gitCmd(
+    `[ "$(git symbolic-ref -q HEAD)" = ${q(`refs/heads/${branch}`)} ] || { echo ${q(`the checkout is not on ${branch}: nothing was reset`)} >&2; exit 1; }; ` +
+      `git reset -q --hard ${q(base)} && git clean -fdq`,
+  );
+}
+
+const CALLER_CMD = "git rev-parse HEAD && git status --porcelain -z --untracked-files=normal";
+const STAGED_CMD = "git add -A && git diff --cached --name-only -z --no-renames";
+
+// --- the cleanup (spec §9), in the last slice's scope ---
+
+function askCleanup(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance {
+  const fresh = freshAgent(cfg, "cleanup", "cleanup", c.opened.tier, 0, cleanupPrompt(run.input, c.opened.plan));
+  const agent: Effect = fresh.kind === "agent" ? { ...fresh, worktree: c.last.name } : fresh;
+  return proceed(at(run, { step: "cleanup", fin }), agent);
+}
+
+/** The checkout after the cleanup agent (R3's read: the agent has bash too), against the last slice's commit. */
+const askHead = (run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, failure: string | null): PhaseAdvance =>
+  inLast(run, { step: "cleanup_head", fin, failure }, c, cfg, "cleanup-head:-:0", () => headCmd(fin.tip));
+
+const askStatus = (run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance =>
+  inLast(run, { step: "cleanup_status", fin }, c, cfg, "cleanup-status:-:0", () => readCmd(STATUS_CMD));
+
+function askCheck(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, index: number): PhaseAdvance {
+  const { slices, suiteCheck } = c.opened.plan;
+  const s = slices[index];
+  if (s !== undefined) {
+    return inLast(run, { step: "cleanup_check", fin, index }, c, cfg, `cleanup-check:${s.id}:0`, () => checkCmd(s.check, cfg.timeouts.checkMs));
+  }
+  if (suiteCheck !== null) {
+    return inLast(run, { step: "cleanup_suite", fin }, c, cfg, "cleanup-suite:-:0", () => checkCmd(suiteCheck, cfg.timeouts.checkMs));
+  }
+  return askStaged(run, cfg, c, fin);
+}
+
+const askStaged = (run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance =>
+  inLast(run, { step: "cleanup_staged", fin }, c, cfg, "cleanup-staged:-:0", () => readCmd(STAGED_CMD));
+
+/** Discards the cleanup (spec §9): the last slice's branch back to the commit the cleanup started from. */
+const askReset = (run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, reason: string): PhaseAdvance =>
+  inLast(run, { step: "cleanup_reset", fin, reason }, c, cfg, "cleanup-reset:-:0", () => resetCmd(c.last.branch, fin.tip));
+
+/** A cleanup that changed nothing: no commit, nothing to discard. */
+const noChange = (run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance =>
+  toArtifacts(withWarning(run, "cleanup made no change"), cfg, c, { ...fin, cleanup: "skipped" });
+
+// --- the artifacts (spec §9, OQ6), in the last slice's scope ---
+
+/** `artifacts.dir` as path segments: a trailing or doubled slash adds no empty segment. */
+const artifactsDir = (cfg: SdlcConfig): string => cfg.artifacts.dir.split("/").filter((s) => s !== "").join("/");
+
+/** design.md: the approved design, its acceptance and the effective tier with the proposed one. */
+function designMarkdown(d: Design, tier: Tier): string {
+  return [
+    `# ${d.title}`, "", d.summary, "", "## Design", "", d.design, "", "## Acceptance", "",
+    ...(d.acceptance.length === 0 ? ["none"] : d.acceptance.map((a) => `- ${a}`)), "",
+    "## Tier", "", `${tier} (proposed ${d.tier}): ${d.tierRationale}`, "",
+  ].join("\n");
+}
+
+/** plan.md: the suite check and every slice with its goal, paths and check. */
+function planMarkdown(plan: TddPlan): string {
+  const lines = ["# Plan", "", `Suite check: ${plan.suiteCheck ?? "none"}`, ""];
+  for (const s of plan.slices) {
+    lines.push(
+      `## Slice ${s.id}`, "", `- goal: ${s.goal}`, `- files: ${s.files.join(", ")}`, `- tests: ${s.tests.join(", ")}`, `- check: ${s.check}`,
+      `- estimated implementation lines: ${s.estImplLines}`,
+      ...(s.mechanical === true ? ["- mechanical: yes"] : []), ...(s.startAtCloud === true ? ["- starts at the cloud rung: yes"] : []), "",
+    );
+  }
+  return lines.join("\n");
+}
+
+/** The three texts of the artifacts and the archive, by file name (spec §9: exactly these three). */
+const documents = (c: Ctx): [string, string][] => [
+  ["overview.md", c.opened.overview.text],
+  ["design.md", designMarkdown(c.opened.design, c.opened.tier)],
+  ["plan.md", planMarkdown(c.opened.plan)],
+];
+
+function toArtifacts(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance {
+  if (!cfg.artifacts.commit) return askCaller(run, cfg, c, fin);
+  const dir = `${artifactsDir(cfg)}/${run.input.slug}`;
+  const files = Object.fromEntries(documents(c).map(([name, text]) => [`${dir}/${name}`, text]));
+  return proceed(at(run, { step: "artifacts_write", fin }), { kind: "writeFiles", target: "worktree", worktree: c.last.name, files });
+}
+
+/** Undoes a partial or refused artifacts step (spec §9): the last slice's branch back to the commit it was at. */
+const askArtifactsReset = (run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, reason: string): PhaseAdvance =>
+  inLast(run, { step: "artifacts_reset", fin, reason }, c, cfg, "artifacts-reset:-:0", () => resetCmd(c.last.branch, fin.tip));
+
+function askArtifactsCommit(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance {
+  const dir = `${artifactsDir(cfg)}/${run.input.slug}`;
+  const paths = documents(c).map(([name]) => q(`${dir}/${name}`)).join(" ");
+  const message = `sdlc(${run.input.slug}): overview, design and plan`;
+  return inLast(
+    run, { step: "artifacts_commit", fin }, c, cfg, "artifacts-commit:-:0",
+    () => checkCmd(`git add -- ${paths} && git -c commit.gpgsign=false commit -q -m ${q(message)}`, cfg.timeouts.checkMs),
+  );
+}
+
+// --- finalize (1)–(6) (spec §9), outside every scope ---
+
+const askCaller = (run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance =>
+  outside(run, { step: "caller", fin }, c, cfg, "caller:-:0", () => readCmd(CALLER_CMD));
+
+/** The paths of a listing, sorted, the first ten named and the rest counted. */
+function listed(paths: readonly string[]): string {
+  const all = [...new Set(paths)].sort();
+  const shown = all.slice(0, 10).join(", ");
+  return all.length > 10 ? `${shown} and ${all.length - 10} more` : shown;
+}
+
+const UNVERIFIED = "the caller's checkout could not be verified";
+
+/** What finalize (1) found: null when the caller's HEAD is the launch HEAD and its tree is clean, else the change. A
+ * read that cannot be trusted is a change too (a non-zero exit, an oversized or garbled answer, an effect that failed
+ * other than by cancellation, an answer of no shape): nothing is removed on a checkout no one verified. */
+function callerChange(out: ShellOutput, launchHead: string): string | null {
+  if (out.exitCode === 125) return `${UNVERIFIED}: its status lists more than ${READ_CAP} bytes`;
+  if (out.exitCode !== 0) return clip(exitLine(`${UNVERIFIED}: its read`, out));
+  const nl = out.stdout.indexOf("\n");
+  const head = nl === -1 ? "" : out.stdout.slice(0, nl);
+  const paths = nl === -1 ? null : parseStatus(out.stdout.slice(nl + 1));
+  if (!COMMIT_ID.test(head) || paths === null) return `${UNVERIFIED}: unexpected output`;
+  const changes = [
+    ...(head === launchHead ? [] : [`HEAD moved from ${launchHead} to ${head}`]),
+    ...(paths.length === 0 ? [] : [`uncommitted changes: ${listed(paths)}`]),
+  ];
+  return changes.length === 0 ? null : clip(`the caller's checkout changed during the run: ${changes.join("; ")}`);
+}
+
+/** Step (2) for slice `index`, or step (3) once every slice before the last is checked. */
+function askAncestry(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, index: number): PhaseAdvance {
+  const w = c.opened.worktrees[index];
+  if (w === undefined || index >= c.opened.worktrees.length - 1) {
+    const name = featureName(cfg, run);
+    return outside(run, { step: "branch", fin }, c, cfg, "branch:-:0", () => gitCmd(`git branch --no-track ${q(name)} ${q(c.last.branch)}`));
+  }
+  return outside(
+    run, { step: "ancestry", fin, index }, c, cfg, `ancestry:${w.id}:0`,
+    () => gitCmd(`git merge-base --is-ancestor ${q(w.branch)} ${q(c.last.branch)}`),
+  );
+}
+
+/** The root of every branch pew makes for a worktree: `<root>/<safePart(runId)>/<16 hex>` (`pew:store.ts:416`). The one
+ * spelling: the run loop builds its namespace `<root>/<runId>/` from it, after it has refused a runId that `safePart`
+ * would change (not a single `[A-Za-z0-9._-]+` segment), so the raw runId is pew's. */
+export const PEW_BRANCH_ROOT = "pi-extensible-workflows";
+
+/** The branch pew made for this slice's worktree, as its `openWorktree` answered it, has the shape of a run's own:
+ * `<PEW_BRANCH_ROOT>/<runId>/<16 hex>` (runtime-facts U6) or spec §9's `…/<runId>/slice-<id>`, a run id of one
+ * non-empty segment, and nothing after it. The core is runId-free: the run loop refuses an answer outside
+ * `<PEW_BRANCH_ROOT>/<runId>/` of its own run (M2.5). */
+function ownBranchShape(w: SliceWorktree): boolean {
+  const [root, runId, last, ...more] = w.branch.split("/");
+  return (
+    w.name === sliceWorktreeName(w.id) && root === PEW_BRANCH_ROOT && runId !== undefined && runId !== "" &&
+    (last === w.name || /^[0-9a-f]{16}$/.test(last ?? "")) && more.length === 0
+  );
+}
+
+/** Why the worktree of slice `index` is not removed, or null when it is: a branch of another shape is not one this run
+ * created; the same branch recorded by an earlier worktree is a duplicate record of the run's own (removed with the first). */
+function notRemoved(w: SliceWorktree, index: number, all: readonly SliceWorktree[]): string | null {
+  if (!ownBranchShape(w)) return `the worktree of slice ${w.id} was not removed: its branch ${w.branch} is not one this run created`;
+  const first = all.findIndex((o) => o.branch === w.branch);
+  if (first === index) return null;
+  return `the worktree of slice ${w.id} was not removed: slice ${all[first].id} records the same branch ${w.branch} (a duplicate record)`;
+}
+
+/** Removes the worktree, but only one that is checked out on that branch: the stored path is not trusted, and
+ * `worktree remove --force` would delete any linked worktree, uncommitted work included. */
+const removeCmd = (w: SliceWorktree): ShellCommand =>
+  gitCmd(
+    `[ "$(git -C ${q(w.path)} symbolic-ref -q HEAD 2>/dev/null)" = ${q(`refs/heads/${w.branch}`)} ] || ` +
+      `{ echo ${q(`the worktree ${w.path} is not on ${w.branch}: nothing was removed`)} >&2; exit 1; }; ` +
+      `git worktree remove --force ${q(w.path)}`,
+  );
+
+/** Deletes the branch of a worktree that `removeCmd` has just removed (an effect of its own: M1.14 review F11, so that
+ * a failure names the half that failed). The branch's shape was checked by `notRemoved`, and the guard of `removeCmd`
+ * has shown that the worktree was on exactly this branch. */
+const deleteBranchCmd = (w: SliceWorktree): ShellCommand => gitCmd(`git branch -D ${q(w.branch)}`);
+
+/** Step (4) from slice `index` on: each worktree is removed, then its branch deleted, except for one whose branch is not
+ * the run's (kept, and the run fails; a path that is not that branch's worktree is refused by the command itself, and
+ * then no branch is deleted); then step (5). */
+function askRemove(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, index: number): PhaseAdvance {
+  let next = fin;
+  for (let i = index; i < c.opened.worktrees.length; i++) {
+    const w = c.opened.worktrees[i];
+    const why = notRemoved(w, i, c.opened.worktrees);
+    if (why === null) {
+      return outside(
+        run, { step: "remove", fin: next, index: i }, c, cfg, `remove:${w.id}:0`,
+        () => removeCmd(w),
+      );
+    }
+    next = { ...next, problems: [...next.problems, why] };
+  }
+  return proceed(at(run, { step: "usage", fin: next }), { kind: "usage" });
+}
+
+/** The deletion of the branch of slice `index`, whose worktree was removed. */
+function askDeleteBranch(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, index: number): PhaseAdvance {
+  const w = c.opened.worktrees[index];
+  return outside(run, { step: "delete_branch", fin, index }, c, cfg, `delete-branch:${w.id}:0`, () => deleteBranchCmd(w));
+}
+
+/** Step (6) iff `archiveDir`, else the end. */
+function afterUsage(state: RunState<Sub>, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance {
+  const { run } = state;
+  if (cfg.artifacts.archiveDir === null) return conclude(at(run, { step: "usage", fin }), cfg, c, fin, null);
+  const files = Object.fromEntries(documents(c));
+  // The report as the run stands before the archive write: its own dir and a later write failure are not in it.
+  files["report.md"] = renderReport(conclude(state, cfg, c, fin, null).result, run.input.startContext);
+  for (const e of run.evidence) files[`evidence/${e.label.replaceAll(":", ".").replace(/[^A-Za-z0-9._-]/g, "_")}.txt`] = e.content;
+  return proceed(at(run, { step: "archive", fin }), { kind: "writeFiles", target: "archive", worktree: null, files });
+}
+
+/** The end of a run that went through every step: `completed` iff each held (spec §9). */
+function conclude(state: RunState<Sub>, cfg: SdlcConfig, c: Ctx, fin: Fin, archive: string | null): Finished {
+  if (fin.mismatch !== null || fin.problems.length > 0 || fin.featureBranch === null) {
+    return ended(state, c, fin, "failed", failMessage(fin, []), archive);
+  }
+  const n = state.run.slices.length;
+  const message = `Feature branch ${fin.featureBranch}: ${n} slice${n === 1 ? "" : "s"} accepted, cleanup ${fin.cleanup ?? "skipped"}.`;
+  return ended(state, c, fin, "completed", message, archive);
+}
+
+function start(run: RunFacts): PhaseAdvance {
+  const state: RunState = { phase: "finalize", run, sub: null };
+  const c = look(run);
+  if ("missing" in c) {
+    const why = c.missing === "opened plan" ? "started without an opened plan" : "started before every slice of the plan was accepted";
+    return finish(state, "failed", `finalize phase: ${why}`);
+  }
+  const tip = run.slices[run.slices.length - 1].commit;
+  const fin: Fin = { cleanup: null, tip, mismatch: null, featureBranch: null, removed: [], problems: [], usage: null };
+  return proceed(at(run, { step: "phase", fin }), { kind: "phase", name: "finalize" });
+}
+
+/** The agent failures of the cleanup that discard it (spec §15); any other code fails the run. */
+const AGENT_FAULTS: ReadonlySet<string> = new Set(["AGENT_FAILED", "AGENT_TIMEOUT", "RESULT_INVALID"]);
+
+function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseAdvance {
+  const unchecked: unknown = state.sub;
+  if (!isSub(unchecked)) return finish(state, "failed", "finalize phase: unknown sub-state");
+  const sub = unchecked;
+  const { run } = state;
+  const c = look(run);
+  if ("missing" in c) return lost(state, c.missing);
+  if ("index" in sub && c.opened.plan.slices[sub.index] === undefined) return lost(state, `slice #${sub.index + 1}`);
+  const { fin } = sub;
+  const what = whatOf(sub, c, cfg, run);
+  const fail = (line: string): Finished => failed(state, c, fin, line);
+
+  if (sub.step === "usage") return afterUsage(state, cfg, c, { ...fin, usage: usageRead(r) });
+  if (!r.ok) {
+    const line = `${what}: ${clip(`${r.code}: ${r.message}`)}`;
+    switch (sub.step) {
+      case "cleanup":
+        return AGENT_FAULTS.has(r.code) ? askHead(run, cfg, c, fin, `the cleanup agent failed: ${r.code}: ${r.message}`) : fail(line);
+      case "archive":
+        return conclude(state, cfg, c, { ...fin, problems: [...fin.problems, line] }, null);
+      case "artifacts_write":
+        return r.code === "CANCELLED" ? fail(line) : askArtifactsReset(run, cfg, c, fin, `the write failed: ${clip(`${r.code}: ${r.message}`)}`);
+      case "caller":
+        // A read that failed otherwise (a timeout, a spawn error) is a read nobody can trust: the mismatch, as for exit ≠ 0.
+        if (r.code !== "CANCELLED") return askAncestry(run, cfg, c, { ...fin, mismatch: clip(`${UNVERIFIED}: ${r.code}: ${r.message}`) }, 0);
+        return failed(state, c, fin, line, skippedAfter("caller", c, cfg, run, fin));
+      case "ancestry":
+        return failed(state, c, fin, line, skippedAfter("ancestry", c, cfg, run, fin, sub.index));
+      case "branch":
+        return failed(state, c, fin, line, skippedAfter("branch", c, cfg, run, fin));
+      case "remove":
+      case "delete_branch":
+        return failed(state, c, fin, line, skippedRemovals(c, cfg, sub.index));
+      default:
+        return fail(line);
+    }
+  }
+  const unexpected = (expected: string): string => `${what}: unexpected result (${expected})`;
+
+  switch (sub.step) {
+    case "phase":
+      return cfg.workflows.hybrid.finalizeCleanup ? askCleanup(run, cfg, c, fin) : toArtifacts(run, cfg, c, { ...fin, cleanup: "skipped" });
+    case "cleanup":
+      return textValue(r.value) === null ? fail(unexpected("the agent's text")) : askHead(run, cfg, c, fin, null);
+    case "artifacts_write":
+      return writeValue(r.value) === null ? askArtifactsReset(run, cfg, c, fin, "the write answered an unexpected result") : askArtifactsCommit(run, cfg, c, fin);
+    case "archive": {
+      const written = writeValue(r.value);
+      if (written === null) return conclude(state, cfg, c, { ...fin, problems: [...fin.problems, unexpected("{dir, files} with absolute paths")] }, null);
+      return conclude(state, cfg, c, fin, written.dir);
+    }
+    default:
+      break;
+  }
+
+  const out = shellValue(r.value);
+  if (out === null) {
+    const line = unexpected("a shell result");
+    switch (sub.step) {
+      case "caller":
+        return askAncestry(run, cfg, c, { ...fin, mismatch: `${UNVERIFIED}: unexpected result` }, 0);
+      case "ancestry":
+        return failed(state, c, fin, line, skippedAfter("ancestry", c, cfg, run, fin, sub.index));
+      case "branch":
+        return failed(state, c, fin, line, skippedAfter("branch", c, cfg, run, fin));
+      case "remove":
+      case "delete_branch":
+        return failed(state, c, fin, line, skippedRemovals(c, cfg, sub.index));
+      default:
+        return fail(line);
+    }
+  }
+
+  switch (sub.step) {
+    case "cleanup_head": {
+      if (out.exitCode !== 0) return fail(exitLine(what, out));
+      const read = parseHead(out.stdout);
+      if (read === null) return fail(unexpected("the branch, HEAD and ancestry"));
+      // A checkout off the last slice's branch: no reset could be confined to the run's own branch, so nothing is reset
+      // and the run keeps everything for the owner (accepted work is never thrown away).
+      if (read.ref !== `refs/heads/${c.last.branch}`) {
+        return fail(`cleanup: the checkout of slice ${c.last.id} left branch ${c.last.branch}; nothing was reset, every worktree and branch is kept`);
+      }
+      if (sub.failure !== null) return askReset(run, cfg, c, fin, sub.failure);
+      if (read.head === fin.tip) return askStatus(run, cfg, c, fin);
+      if (!read.descends) return askReset(run, cfg, c, fin, `HEAD is not a descendant of ${fin.tip}`);
+      return inLast(run, { step: "cleanup_fold", fin }, c, cfg, "cleanup-fold:-:0", () => gitCmd(`git reset -q --soft ${q(fin.tip)}`));
+    }
+    case "cleanup_fold":
+      return out.exitCode === 0 ? askStatus(run, cfg, c, fin) : fail(exitLine(what, out));
+    case "cleanup_status": {
+      const read = classifyRead(out);
+      if (read === "oversized") return askReset(run, cfg, c, fin, "oversized path list");
+      if (read === "error") return fail(exitLine(what, out));
+      const paths = parseStatus(out.stdout);
+      if (paths === null) return fail(unexpected("git status --porcelain -z output"));
+      if (paths.length === 0) return noChange(run, cfg, c, fin);
+      const stray = outsidePlan(c.opened.plan, paths);
+      return stray.length > 0 ? askReset(run, cfg, c, fin, `paths outside the scope: ${stray.join(", ")}`) : askCheck(run, cfg, c, fin, 0);
+    }
+    case "cleanup_check":
+    case "cleanup_suite": {
+      const verdict = classify(state, c, what, out, cfg);
+      if ("effect" in verdict) return verdict;
+      if (verdict.outcome === "pass") {
+        return sub.step === "cleanup_check" ? askCheck(run, cfg, c, fin, sub.index + 1) : askStaged(run, cfg, c, fin);
+      }
+      const name = sub.step === "cleanup_check" ? `check of slice ${c.opened.plan.slices[sub.index].id}` : "suiteCheck";
+      return askReset(run, cfg, c, fin, checkReason(name, verdict, out));
+    }
+    case "cleanup_staged": {
+      const read = classifyRead(out);
+      if (read === "oversized") return askReset(run, cfg, c, fin, "oversized staged path list");
+      if (read === "error") return fail(exitLine(what, out));
+      const paths = parseNames(out.stdout);
+      if (paths === null) return fail(unexpected("git diff --name-only -z output"));
+      if (paths.length === 0) return noChange(run, cfg, c, fin);
+      const stray = outsidePlan(c.opened.plan, paths);
+      if (stray.length > 0) return askReset(run, cfg, c, fin, `staged paths outside the scope: ${stray.join(", ")}`);
+      const message = `sdlc(${run.input.slug}): cleanup`;
+      return inLast(
+        run, { step: "cleanup_commit", fin }, c, cfg, "cleanup-commit:-:0",
+        () => checkCmd(`git -c commit.gpgsign=false commit -q -m ${q(message)}`, cfg.timeouts.checkMs),
+      );
+    }
+    case "cleanup_commit": {
+      const verdict = classify(state, c, what, out, cfg);
+      if ("effect" in verdict) return verdict;
+      if (verdict.outcome !== "pass") return askReset(run, cfg, c, fin, checkReason("the cleanup commit", verdict, out));
+      return inLast(run, { step: "cleanup_commit_id", fin }, c, cfg, "cleanup-commit-id:-:0", () => gitCmd("git rev-parse HEAD"));
+    }
+    case "cleanup_commit_id": {
+      if (out.exitCode !== 0) return fail(exitLine(what, out));
+      const id = out.stdout.trim();
+      if (!COMMIT_ID.test(id)) return fail(unexpected("a commit id"));
+      return toArtifacts(run, cfg, c, { ...fin, cleanup: "committed", tip: id });
+    }
+    case "cleanup_reset":
+      if (out.exitCode !== 0) return fail(exitLine(what, out));
+      return toArtifacts(withWarning(run, `cleanup discarded: ${sub.reason}`), cfg, c, { ...fin, cleanup: "discarded" });
+    case "artifacts_commit": {
+      const verdict = classify(state, c, what, out, cfg);
+      if ("effect" in verdict) return verdict;
+      if (verdict.outcome === "pass") return askCaller(run, cfg, c, fin);
+      return askArtifactsReset(run, cfg, c, fin, checkReason("the commit", verdict, out));
+    }
+    case "artifacts_reset":
+      if (out.exitCode !== 0) return fail(exitLine(what, out));
+      return askCaller(withWarning(run, `artifacts were not committed: ${sub.reason}`), cfg, c, fin);
+    case "caller": {
+      const launchHead = c.opened.launchHead;
+      return askAncestry(run, cfg, c, { ...fin, mismatch: callerChange(out, launchHead) }, 0);
+    }
+    case "ancestry": {
+      if (out.exitCode === 0) return askAncestry(run, cfg, c, fin, sub.index + 1);
+      const w = c.opened.worktrees[sub.index];
+      const line = out.exitCode === 1
+        ? `the branch ${w.branch} of slice ${w.id} is not an ancestor of ${c.last.branch} (slice ${c.last.id})`
+        : exitLine(what, out);
+      return failed(state, c, fin, line, skippedAfter("ancestry", c, cfg, run, fin, sub.index));
+    }
+    case "branch": {
+      const name = featureName(cfg, run);
+      if (out.exitCode !== 0) {
+        return failed(state, c, fin, exitLine(`the feature branch ${name} was not created: git branch`, out), skippedAfter("branch", c, cfg, run, fin));
+      }
+      const next = { ...fin, featureBranch: name };
+      return next.mismatch === null ? askRemove(run, cfg, c, next, 0) : proceed(at(run, { step: "usage", fin: next }), { kind: "usage" });
+    }
+    case "remove": {
+      const w = c.opened.worktrees[sub.index];
+      // Worktree and branch kept: no branch is deleted for a worktree that is still there.
+      if (out.exitCode !== 0) {
+        const next = { ...fin, problems: [...fin.problems, exitLine(`removing the worktree of slice ${w.id} failed: git`, out, REMOVAL_STDERR_BYTES)] };
+        return askRemove(run, cfg, c, next, sub.index + 1);
+      }
+      return askDeleteBranch(run, cfg, c, { ...fin, removed: [...fin.removed, w.id] }, sub.index);
+    }
+    case "delete_branch": {
+      // The worktree is gone (`removed`, so not listed as kept); only the branch is left, and the line names it.
+      const w = c.opened.worktrees[sub.index];
+      const next = out.exitCode === 0
+        ? fin
+        : { ...fin, problems: [...fin.problems, exitLine(`the worktree of slice ${w.id} was removed; deleting its branch ${w.branch} failed: git`, out, REMOVAL_STDERR_BYTES)] };
+      return askRemove(run, cfg, c, next, sub.index + 1);
+    }
+    default:
+      return sub satisfies never;
+  }
+}
+
+export const phaseFinalize: Phase<Sub> = { next: null, start, advance };

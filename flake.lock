@@ -1,0 +1,241 @@
+{
+  "nodes": {
+    "ai-sandbox": {
+      "inputs": {
+        "home-manager": [
+          "pi-setup",
+          "home-manager"
+        ],
+        "nixpkgs": [
+          "pi-setup",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1794775600,
+        "narHash": "sha256-udcaBr6lCi7TsPXOtfjPZE8zIO2ffJUwlCNujs468EI=",
+        "owner": "GRBurst",
+        "repo": "ai-sandbox",
+        "rev": "115b36176397358c126619fa26d22e94fe598ade",
+        "type": "github"
+      },
+      "original": {
+        "owner": "GRBurst",
+        "repo": "ai-sandbox",
+        "type": "github"
+      }
+    },
+    "home-manager": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797414674,
+        "narHash": "sha256-thQ5ByiHf5zinfMJowaRq2KdJ9BIi/bqYUQ6l2/ZwkY=",
+        "owner": "nix-community",
+        "repo": "home-manager",
+        "rev": "e101d9a9c6366e12006d2e540d8491b6396fe568",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-community",
+        "repo": "home-manager",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797333387,
+        "narHash": "sha256-9v7b6pvlx1WyNgmmyRbquy/NZUev21epOQBK3x6jFUM=",
+        "owner": "nixos",
+        "repo": "nixpkgs",
+        "rev": "0e38b80e89954d74990f056730ca713b6d95cdd6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nixos",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs-darwin-x64": {
+      "locked": {
+        "lastModified": 1788334797,
+        "narHash": "sha256-nskSa8kDimM7F0VFSP8IdoSNo4G0vKzOtxwvOFpoGDI=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "c19db427a1fdfc7591c0b0baeb4665dcef2c61da",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-26.05-darwin",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1788316716,
+        "narHash": "sha256-bc7rSpXIdn9QWGNqfWcPZWOhEVF8NoeAZkWq0XWnf/k=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "3ed67ec0a4d3c7ab4ae1f04f8ee8df07bfa506a2",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "pi-actor-subagents": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795787674,
+        "narHash": "sha256-P/pMz8WGiaOUP4MwzN6rF2YypiCnMlf4rdvlROq684E=",
+        "owner": "fdietze",
+        "repo": "pi-actor-subagents",
+        "rev": "6fa47dad8e66bca3e5cf0fcb94fde771e3536637",
+        "type": "github"
+      },
+      "original": {
+        "owner": "fdietze",
+        "repo": "pi-actor-subagents",
+        "rev": "6fa47dad8e66bca3e5cf0fcb94fde771e3536637",
+        "type": "github"
+      }
+    },
+    "pi-claude-auth": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794427042,
+        "narHash": "sha256-N1O+dTBsQNmL6x1ZNwguoXWyQX9G25LcyhGQ+pWXr4E=",
+        "owner": "fdietze",
+        "repo": "pi-claude-auth",
+        "rev": "941e6d54ab06fe204dd2a702e902965f9e649358",
+        "type": "github"
+      },
+      "original": {
+        "owner": "fdietze",
+        "repo": "pi-claude-auth",
+        "rev": "941e6d54ab06fe204dd2a702e902965f9e649358",
+        "type": "github"
+      }
+    },
+    "pi-question": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794680217,
+        "narHash": "sha256-7KWULCNQ3EkFJBHNdrc4zG/rEitkGJ2bHtY1LQiHqJU=",
+        "owner": "fdietze",
+        "repo": "pi-question",
+        "rev": "983cb2cd6566cf33a65b3d11f06529d886ae51e7",
+        "type": "github"
+      },
+      "original": {
+        "owner": "fdietze",
+        "repo": "pi-question",
+        "rev": "983cb2cd6566cf33a65b3d11f06529d886ae51e7",
+        "type": "github"
+      }
+    },
+    "pi-quota-wait": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796306279,
+        "narHash": "sha256-hu96KznJf/aBDuEJ9M7lwTzGffQG4OMtFPfY60tch/Y=",
+        "owner": "GRBurst",
+        "repo": "pi-quota-wait",
+        "rev": "04098417d881910bdb7b56491ac0a1d46e68ae87",
+        "type": "github"
+      },
+      "original": {
+        "owner": "GRBurst",
+        "ref": "v0.1.0",
+        "repo": "pi-quota-wait",
+        "type": "github"
+      }
+    },
+    "pi-session-name": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791898675,
+        "narHash": "sha256-P7QtA2l1dM77yxrBksO7G2CBe22O82UTTZLXhBVUKKc=",
+        "owner": "fdietze",
+        "repo": "pi-session-name",
+        "rev": "96078fde560d4edc146a7051e950466806e7101e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "fdietze",
+        "repo": "pi-session-name",
+        "rev": "96078fde560d4edc146a7051e950466806e7101e",
+        "type": "github"
+      }
+    },
+    "pi-setup": {
+      "inputs": {
+        "ai-sandbox": "ai-sandbox",
+        "home-manager": [
+          "home-manager"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "pi-actor-subagents": "pi-actor-subagents",
+        "pi-claude-auth": "pi-claude-auth",
+        "pi-question": "pi-question",
+        "pi-quota-wait": "pi-quota-wait",
+        "pi-session-name": "pi-session-name",
+        "pi-upstream": "pi-upstream"
+      },
+      "locked": {
+        "lastModified": 1796731296,
+        "narHash": "sha256-SfNOOGIzkXAq/XgBVoXUhzPu3MJx1MoAh+cTzr9JNW4=",
+        "owner": "GRBurst",
+        "repo": "pi-setup",
+        "rev": "18d095b90fea13f0ae090c06ff87d22c28ab7926",
+        "type": "github"
+      },
+      "original": {
+        "owner": "GRBurst",
+        "repo": "pi-setup",
+        "type": "github"
+      }
+    },
+    "pi-upstream": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_2",
+        "nixpkgs-darwin-x64": "nixpkgs-darwin-x64"
+      },
+      "locked": {
+        "lastModified": 1796299966,
+        "narHash": "sha256-2ED0qTKjbaIRfHq5Y8Rj72gGQHsTWwtDz3/cT5MwHc0=",
+        "owner": "earendil-works",
+        "repo": "pi",
+        "rev": "867444aa64f64a5dd69efe74a620530fa5fd37ea",
+        "type": "github"
+      },
+      "original": {
+        "owner": "earendil-works",
+        "repo": "pi",
+        "rev": "867444aa64f64a5dd69efe74a620530fa5fd37ea",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "home-manager": "home-manager",
+        "nixpkgs": "nixpkgs",
+        "pi-setup": "pi-setup"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

@@ -1,0 +1,13 @@
+{
+  "name": "pi-sdlc-check-deps",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The type check's toolchain (checks/typecheck.nix): TypeScript, @types/node at the 22.x pi 1.10.0 pins, pi's types at the version pi ships.",
+  "type": "module",
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
+    "@types/node": "22.19.19",
+    "typescript": "6.0.3"
+  }
+}

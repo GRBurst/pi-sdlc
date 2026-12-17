@@ -1,0 +1,658 @@
+# Render cases of `programs.piSdlc` (spec §12, §13, §14; plan M3.4), `{expected; actual}` like
+# the option cases: on, the registry entry `pi-sdlc` and exactly three files under
+# `programs.pi.agentDir` (config.json, the pew link, pew's settings); off, none of them and no
+# assertion; `pewPackageEntry` and `pewSupersededEntries` either way; the assertions when on.
+# Expected values are literal (the oracle), never computed from the module's data. The
+# rendered JSON is read with fromJSON after dropping its string context (store paths).
+# A value that throws reads as "<eval error>": a red case reports instead of aborting.
+{
+  lib,
+  hm,
+  slots,
+  defaultAliases,
+}: let
+  tiers = ["low" "standard" "critical"];
+  all = v: lib.genAttrs tiers (_: v);
+  tm = low: standard: critical: {inherit low standard critical;};
+  stepNames = ["recon" "design" "brief" "plan" "plan_review" "implement" "fix" "pre_review" "final_review" "audit" "cleanup"];
+
+  try = v: let
+    r = builtins.tryEval (builtins.deepSeq v v);
+  in
+    if r.success
+    then r.value
+    else "<eval error>";
+
+  # packages that are never built: only their paths are read
+  fixturePkg = derivation {
+    name = "pi-sdlc-fixture";
+    system = "x86_64-linux";
+    builder = "/bin/sh";
+  };
+  fixturePew = derivation {
+    name = "pew-fixture";
+    system = "x86_64-linux";
+    builder = "/bin/sh";
+  };
+  on = {
+    enable = true;
+    inherit slots;
+    package = fixturePkg;
+    pew.package = fixturePew;
+  };
+  # a home with these programs.piSdlc settings (and optionally pi's agent dir)
+  home = settings:
+    hm.eval {
+      programs.pi.enable = true;
+      programs.piSdlc = settings;
+    };
+  homeIn = agentDir: settings:
+    hm.eval {
+      programs.pi.enable = true;
+      programs.pi.agentDir = agentDir;
+      programs.piSdlc = settings;
+    };
+
+  configPath = ".pi/agent/pi-sdlc/config.json";
+  pewLinkPath = ".pi/agent/pi-sdlc/pi-extensible-workflows";
+  linkPath = ".pi/agent/extensions/pi-sdlc";
+  pewSettingsPath = ".pi/agent/pi-extensible-workflows/settings.json";
+  # total readers: a missing file, option or key reads as "<missing>" (tryEval catches no missing attribute)
+  missing = "<missing>";
+  jsonAt = path: c: let
+    f = c.home.file.${path} or null;
+  in
+    if f == null
+    then missing
+    else builtins.fromJSON (builtins.unsafeDiscardStringContext f.text);
+  get = path: d:
+    if builtins.isAttrs d
+    then lib.attrByPath path missing d
+    else d;
+  getAll = keys: d: lib.genAttrs keys (k: get [k] d);
+  countOf = d:
+    if builtins.isAttrs d
+    then builtins.length (builtins.attrNames d)
+    else d;
+  withPrefix = prefix: d:
+    if builtins.isAttrs d
+    then lib.filterAttrs (n: _: lib.hasPrefix prefix n) d
+    else d;
+  configOf = settings: try (jsonAt configPath (home settings));
+  pewSettingsOf = settings: try (jsonAt pewSettingsPath (home settings));
+  targets = c: lib.sort lib.lessThan (map (f: f.target) (builtins.attrValues c.home.file));
+  baseTargets = targets (hm.eval {programs.pi.enable = true;});
+  # the files a home has beyond a home without programs.piSdlc
+  added = c: builtins.filter (t: !(builtins.elem t baseTargets)) (targets c);
+  failed = c: lib.sort lib.lessThan (map (a: a.message) (builtins.filter (a: !a.assertion) c.assertions));
+  failedOf = settings: try (failed (home settings));
+  sorted = lib.sort lib.lessThan;
+
+  # no local slots: every cell and rung on a cloud slot, the local providers set
+  cloudOnly =
+    on
+    // {
+      slots = {
+        inherit (slots) cloudMid cloudTop;
+      };
+      localProviders = ["none"];
+      workflows.hybrid = {
+        models = {
+          recon = "cloudMid:high";
+          implement = "cloudMid:high";
+          preReview = "cloudMid:high";
+          cleanup = "cloudMid:low";
+          finalReview = tm "cloudMid:medium" "cloudMid:medium" "cloudTop:high";
+        };
+        ladder = ["cloudMid:medium" "cloudTop:high"];
+      };
+    };
+
+  gate = name: step: role: when: sample: {inherit name step role when sample;};
+  preGate = gate "pre_review" "pre_review" "preReview" "first_attempt" 1;
+  finalGate = gate "final_review" "final_review" "finalReview" "every_attempt" 1;
+  auditGate = gate "audit" "audit" "audit" "every_attempt" 0.125;
+  final2Gate = gate "final2" "final_review" "finalReview2" "every_attempt" 1;
+  final2Cells = tm "localDeep:xhigh" "cloudMid:medium" "cloudTop:high";
+  # AC13: a second final gate at critical on the extra role finalReview2
+  ac13 =
+    on
+    // {
+      workflows.hybrid = {
+        models.finalReview2 = final2Cells;
+        reviews.critical = [preGate finalGate final2Gate];
+      };
+    };
+
+  uniform = r: all "sdlc-hybrid-${r}";
+  perTier = r: {
+    low = "sdlc-hybrid-${r}-low";
+    standard = "sdlc-hybrid-${r}-standard";
+    critical = "sdlc-hybrid-${r}-critical";
+  };
+  defaultRoleAliases = {
+    recon = uniform "recon";
+    design = uniform "design";
+    brief = uniform "brief";
+    plan = perTier "plan";
+    planReview = perTier "planReview";
+    implement = uniform "implement";
+    implementCloud = uniform "implementCloud";
+    preReview = uniform "preReview";
+    finalReview = perTier "finalReview";
+    audit = uniform "audit";
+    cleanup = uniform "cleanup";
+  };
+  stepsOf = pkg:
+    lib.genAttrs stepNames (s: {
+      instructions = "${pkg}/steps/${s}.md";
+      skills = [];
+      contextFiles = ["project" "cwd"];
+    });
+  # config.json of the fixture slots with every other default (spec §14.1)
+  defaultDocument = {
+    version = 1;
+    aliases = defaultAliases;
+    localProviders = ["local"];
+    workflows.hybrid = {
+      models = defaultRoleAliases;
+      ladder = all ["sdlc-hybrid-fix1" "sdlc-hybrid-fix2" "sdlc-hybrid-fix3" "sdlc-hybrid-fix4"];
+      reviews = {
+        low = [preGate finalGate auditGate];
+        standard = [preGate finalGate];
+        critical = [preGate finalGate];
+      };
+      localRetryCap = 2;
+      planReviewRounds = 2;
+      askRaiseToCritical = true;
+      finalizeCleanup = true;
+    };
+    maxSlices = 8;
+    localHealthUrl = null;
+    gitDotDirs = [];
+    featureBranchPrefix = "sdlc/";
+    artifacts = {
+      commit = false;
+      dir = "docs/sdlc";
+      archiveDir = null;
+    };
+    slices = {
+      maxFiles = 8;
+      maxImplLines = 400;
+      mechanicalFactor = 2.5;
+      onExceed = "warn";
+    };
+    review = {
+      chunkLines = 150;
+      testPathMarkers = ["test/" "tests/" "__tests__/" ".test." ".spec." "_test."];
+      testKeep = ["assert" "expect(" "test(" "it(" "describe(" "def test" "func Test" "#[test]"];
+    };
+    budget.implementTurns = 40;
+    steps = stepsOf fixturePkg;
+    childExtensions = {
+      base = [];
+      research = [];
+    };
+    providerRequirements = {};
+    timeouts = {
+      agentMs = 1200000;
+      implementMs = 2700000;
+      checkMs = 900000;
+    };
+  };
+  entry = source: {
+    inherit source;
+    extensions = ["-dist/starter/index.js" "-dist/subagents/index.js" "-dist/trajectory/index.js"];
+    prompts = [];
+    skills = [];
+  };
+  # the assertions' wording (the oracle of the messages)
+  at = "programs.piSdlc.workflows.hybrid";
+  slotLine = slot: cells: "programs.piSdlc.slots.${slot}: is not set (cells under ${at}: ${cells})";
+  localProvidersLine = "programs.piSdlc.localProviders is empty: it defaults to the providers of slots.localFast and slots.localDeep, and config.json needs at least one; a setup without local slots must set it";
+  roleLine = tier: name: role: "${at}.reviews.${tier}: gate ${name} names role ${role}, which is not a key of ${at}.models";
+in {
+  "render: off: no file, no registry entry, no assertion, whatever else is set" = {
+    expected = {
+      added = [];
+      registry = false;
+      failed = [];
+    };
+    actual = try (let
+      c = home {
+        inherit slots;
+        workflows.hybrid.reviews.critical = [preGate finalGate final2Gate];
+        localProviders = [];
+        providerRequirements.cloud = "auth-ext";
+      };
+    in {
+      added = added c;
+      registry = c.programs.pi.extensions ? pi-sdlc;
+      failed = failed c;
+    });
+  };
+  "render: on: the registry entry pi-sdlc (main session only, the source's index.ts probed: no IFD)" = {
+    expected = {
+      path = "${fixturePkg}";
+      forChildren = false;
+      checkPathIsSource = true;
+      checkPathIsIndex = true;
+      described = true;
+    };
+    actual = try (let
+      e = (home on).programs.pi.extensions.pi-sdlc or null;
+    in
+      if e == null
+      then missing
+      else {
+        path = "${e.path}";
+        inherit (e) forChildren;
+        checkPathIsSource = builtins.isPath e.checkPath;
+        # read only when a source path: reading a package's output would build it (IFD)
+        checkPathIsIndex = builtins.isPath e.checkPath && builtins.readFile e.checkPath == builtins.readFile ../packages/pi-sdlc/index.ts;
+        described = e.description != "";
+      });
+  };
+  "render: on: exactly three files and the registry link, never <agentDir>/pi-sdlc as a whole, none recursive" = {
+    expected = {
+      added = [linkPath pewSettingsPath configPath pewLinkPath];
+      recursive = [false false false false];
+      piSdlcDir = false;
+    };
+    actual = try (let
+      c = home on;
+      ours = builtins.filter (f: builtins.elem f.target (added c)) (builtins.attrValues c.home.file);
+    in {
+      added = added c;
+      recursive = map (f: f.recursive) ours;
+      piSdlcDir = builtins.any (f: f.target == ".pi/agent/pi-sdlc" || f.target == ".pi/agent/pi-sdlc/") (builtins.attrValues c.home.file);
+    });
+  };
+  "render: on: the pew link is pew's package root" = {
+    expected = "${fixturePew}";
+    actual = try "${((home on).home.file.${pewLinkPath} or {source = missing;}).source}";
+  };
+  "render: on: config.json over the fixture slots is the literal document" = {
+    expected = defaultDocument;
+    actual = configOf on;
+  };
+  "render: on: pew's settings: concurrency 1, the 21 aliases, no retention" = {
+    expected = {
+      settings = {
+        concurrency = 1;
+        modelAliases = defaultAliases;
+      };
+      retention = false;
+    };
+    actual = try (let
+      s = pewSettingsOf on;
+    in {
+      settings = s;
+      retention = s ? retention;
+    });
+  };
+  "render: AC13: a second final gate at critical on finalReview2 adds its 3 aliases and renders the gate" = {
+    expected = {
+      count = 24;
+      models = perTier "finalReview2";
+      critical = [preGate finalGate final2Gate];
+      low = [preGate finalGate auditGate];
+      failed = [];
+      oneTable = true;
+    };
+    actual = try (let
+      d = configOf ac13;
+    in {
+      count = countOf (get ["aliases"] d);
+      models = get ["workflows" "hybrid" "models" "finalReview2"] d;
+      critical = get ["workflows" "hybrid" "reviews" "critical"] d;
+      low = get ["workflows" "hybrid" "reviews" "low"] d;
+      failed = failedOf ac13;
+      oneTable = get ["modelAliases"] (pewSettingsOf ac13) == get ["aliases"] d;
+    });
+  };
+  "render: a per-tier override of one role gives 3 aliases instead of 1" = {
+    expected = {
+      count = 23;
+      cleanup = perTier "cleanup";
+      aliases = {
+        "sdlc-hybrid-cleanup-low" = "local/fast:low";
+        "sdlc-hybrid-cleanup-standard" = "local/fast:low";
+        "sdlc-hybrid-cleanup-critical" = "local/fast:high";
+      };
+    };
+    actual = try (let
+      d = configOf (on // {workflows.hybrid.models.cleanup = tm "localFast:low" "localFast:low" "localFast:high";});
+    in {
+      count = countOf (get ["aliases"] d);
+      cleanup = get ["workflows" "hybrid" "models" "cleanup"] d;
+      aliases = withPrefix "sdlc-hybrid-cleanup" (get ["aliases"] d);
+    });
+  };
+  "render: install names become selectors <home>/<agentDir>/<extensionLinkDir>/<name>/**" = {
+    expected = {
+      default = {
+        childExtensions = {
+          base = ["/home/u/.pi/agent/extensions/auth-ext/**" "/home/u/.pi/agent/extensions/meter-ext/**"];
+          research = ["/home/u/.pi/agent/extensions/search-ext/**"];
+        };
+        providerRequirements.cloud = "/home/u/.pi/agent/extensions/auth-ext/**";
+      };
+      moved = {
+        childExtensions = {
+          base = ["/home/u/custom/agent/pi/x/auth-ext/**"];
+          research = [];
+        };
+        providerRequirements.cloud = "/home/u/custom/agent/pi/x/auth-ext/**";
+        # the home's own files (pi-setup's sit in the moved dir too, trailing slash kept)
+        files = ["custom/agent//extensions/pi-sdlc" "custom/agent/pi-extensible-workflows/settings.json" "custom/agent/pi-sdlc/config.json" "custom/agent/pi-sdlc/pi-extensible-workflows"];
+      };
+    };
+    actual = try {
+      default = let
+        d = configOf (on
+          // {
+            childExtensions = {
+              base = ["auth-ext" "meter-ext"];
+              research = ["search-ext"];
+            };
+            providerRequirements.cloud = "auth-ext";
+          });
+      in
+        getAll ["childExtensions" "providerRequirements"] d;
+      moved = let
+        c = homeIn "custom/agent/" (on
+          // {
+            extensionLinkDir = "pi/x";
+            childExtensions.base = ["auth-ext"];
+            providerRequirements.cloud = "auth-ext";
+          });
+        d = jsonAt "custom/agent/pi-sdlc/config.json" c;
+      in {
+        inherit (getAll ["childExtensions" "providerRequirements"] d) childExtensions providerRequirements;
+        files = builtins.filter (t: lib.hasInfix "pi-sdlc" t || lib.hasInfix "pi-extensible" t) (added c);
+      };
+    };
+  };
+  "render: every other key passes through as set" = {
+    expected = {
+      localHealthUrl = "http://localhost:8080/health";
+      gitDotDirs = ["/dots"];
+      featureBranchPrefix = "a/b/";
+      artifacts = {
+        commit = true;
+        dir = "x/y";
+        archiveDir = "/archive";
+      };
+      maxSlices = 3;
+      slices = {
+        maxFiles = 2;
+        maxImplLines = 9;
+        mechanicalFactor = 1;
+        onExceed = "reject";
+      };
+      review = {
+        chunkLines = 20;
+        testPathMarkers = ["t/"];
+        testKeep = ["check("];
+      };
+      budget.implementTurns = 7;
+      timeouts = {
+        agentMs = 3;
+        implementMs = 4;
+        checkMs = 1;
+      };
+      localProviders = ["local" "lan"];
+      steps = let
+        d = stepsOf fixturePkg;
+      in
+        d
+        // {
+          recon = d.recon // {instructions = "/x/recon.md";};
+          brief = d.brief // {skills = ["overview"];};
+          audit = d.audit // {contextFiles = ["global"];};
+        };
+      hybrid = {
+        ladder = {
+          low = ["sdlc-hybrid-fix1-low"];
+          standard = ["sdlc-hybrid-fix1-standard"];
+          critical = ["sdlc-hybrid-fix1-critical" "sdlc-hybrid-fix2-critical"];
+        };
+        localRetryCap = 8;
+        planReviewRounds = 5;
+        askRaiseToCritical = false;
+        finalizeCleanup = false;
+        reviews = {
+          low = [];
+          standard = [preGate finalGate];
+          critical = [preGate finalGate];
+        };
+      };
+      rungs = {
+        "sdlc-hybrid-fix1-low" = "local/deep:xhigh";
+        "sdlc-hybrid-fix1-standard" = "cloud/mid:medium";
+        "sdlc-hybrid-fix1-critical" = "cloud/top:high";
+        "sdlc-hybrid-fix2-critical" = "cloud/top:xhigh";
+      };
+    };
+    actual = try (let
+      d = configOf (on
+        // {
+          localHealthUrl = "http://localhost:8080/health";
+          gitDotDirs = ["/dots"];
+          featureBranchPrefix = "a/b/";
+          artifacts = {
+            commit = true;
+            dir = "x/y";
+            archiveDir = "/archive";
+          };
+          maxSlices = 3;
+          slices = {
+            maxFiles = 2;
+            maxImplLines = 9;
+            mechanicalFactor = 1;
+            onExceed = "reject";
+          };
+          review = {
+            chunkLines = 20;
+            testPathMarkers = ["t/"];
+            testKeep = ["check("];
+          };
+          budget.implementTurns = 7;
+          timeouts = {
+            agentMs = 3;
+            implementMs = 4;
+            checkMs = 1;
+          };
+          localProviders = ["local" "lan"];
+          steps = {
+            recon.instructions = "/x/recon.md";
+            brief.skills = ["overview"];
+            audit.contextFiles = ["global"];
+          };
+          workflows.hybrid = {
+            ladder = tm ["localDeep:xhigh"] ["cloudMid:medium"] ["cloudTop:high" "cloudTop:xhigh"];
+            localRetryCap = 8;
+            planReviewRounds = 5;
+            askRaiseToCritical = false;
+            finalizeCleanup = false;
+            reviews.low = [];
+          };
+        });
+      h = get ["workflows" "hybrid"] d;
+    in {
+      inherit (getAll ["localHealthUrl" "gitDotDirs" "featureBranchPrefix" "artifacts" "maxSlices" "slices" "review" "budget" "timeouts" "localProviders" "steps"] d) localHealthUrl gitDotDirs featureBranchPrefix artifacts maxSlices slices review budget timeouts localProviders steps;
+      hybrid = getAll ["ladder" "localRetryCap" "planReviewRounds" "askRaiseToCritical" "finalizeCleanup" "reviews"] h;
+      rungs = withPrefix "sdlc-hybrid-fix" (get ["aliases"] d);
+    });
+  };
+  "render: an instructions file given as a path renders as its store path" = {
+    expected = "${../packages/pi-sdlc/steps/recon.md}";
+    actual = get ["steps" "recon" "instructions"] (configOf (on // {steps.recon.instructions = ../packages/pi-sdlc/steps/recon.md;}));
+  };
+  "render: pewPackageEntry and pewSupersededEntries, whether on or off" = {
+    expected = {
+      off = {
+        entry = entry "/home/u/.pi/agent/pi-sdlc/pi-extensible-workflows";
+        superseded = [];
+      };
+      on = {
+        entry = entry "/home/u/.pi/agent/pi-sdlc/pi-extensible-workflows";
+        superseded = [];
+      };
+      moved = entry "/home/u/custom/agent/pi-sdlc/pi-extensible-workflows";
+      readOnly = [true true];
+    };
+    actual = try (let
+      pick = c: {
+        entry = c.programs.piSdlc.pewPackageEntry or missing;
+        superseded = c.programs.piSdlc.pewSupersededEntries or missing;
+      };
+      o = hm.options {};
+    in {
+      off = pick (home {});
+      on = pick (home on);
+      moved = (homeIn "custom/agent" {}).programs.piSdlc.pewPackageEntry or missing;
+      readOnly = map (n: o.programs.piSdlc.${n}.readOnly or false) ["pewPackageEntry" "pewSupersededEntries"];
+    });
+  };
+
+  # assertions when on (spec §12, §13 [5.20])
+  "render: assertions: none over the fixture slots" = {
+    expected = [];
+    actual = failedOf on;
+  };
+  "render: assertions: bare enable names every slot with its cells, and the empty localProviders" = {
+    expected = sorted [
+      (slotLine "cloudMid" "models.audit, models.brief, models.finalReview.standard, models.implementCloud, models.plan.low, models.plan.standard, models.plan.critical, models.planReview.low, models.planReview.standard, models.planReview.critical, ladder[2]")
+      (slotLine "cloudTop" "models.design, models.finalReview.critical, ladder[3], ladder[4]")
+      (slotLine "localDeep" "models.finalReview.low, ladder[1]")
+      (slotLine "localFast" "models.cleanup, models.implement, models.preReview, models.recon")
+      localProvidersLine
+    ];
+    actual = failedOf {
+      enable = true;
+      package = fixturePkg;
+      pew.package = fixturePew;
+    };
+  };
+  "render: assertions: one missing slot" = {
+    expected = [(slotLine "localDeep" "models.finalReview.low, ladder[1]")];
+    actual = failedOf (on // {slots = slots // {localDeep = null;};});
+  };
+  "render: assertions: a malformed slot, named once (with its cells if a cell names it)" = {
+    expected = {
+      used = ["programs.piSdlc.slots.cloudTop: bad must be provider/model (provider without '/', ':' or space, non-empty model without space) (cells under ${at}: models.design, models.finalReview.critical, ladder[3], ladder[4])"];
+      unused = ["programs.piSdlc.slots.cloudTop: p/m:high must not end in a thinking level"];
+    };
+    actual = {
+      used = failedOf (on // {slots = slots // {cloudTop = "bad";};});
+      unused = failedOf (on
+        // {
+          slots = slots // {cloudTop = "p/m:high";};
+          workflows.hybrid = {
+            models = {
+              design = "cloudMid:high";
+              finalReview = tm "localDeep:xhigh" "cloudMid:medium" "cloudMid:high";
+            };
+            ladder = ["localDeep:xhigh" "cloudMid:medium"];
+          };
+        });
+    };
+  };
+  "render: assertions: every other resolver error (role name, collision, ladder length)" = {
+    expected = {
+      roleName = ["${at}.models.bad-role: role name must match ^[a-z][A-Za-z0-9]*$"];
+      collision = ["programs.piSdlc: alias sdlc-hybrid-fix1 is produced twice: models.fix1, ladder rung 1"];
+      ladder = ["${at}.ladder: must have 1..8 entries, got 9"];
+    };
+    actual = {
+      roleName = failedOf (on // {workflows.hybrid.models.bad-role = "localFast:high";});
+      collision = failedOf (on // {workflows.hybrid.models.fix1 = "cloudTop:high";});
+      ladder = failedOf (on // {workflows.hybrid.ladder = lib.genList (_: "cloudTop:high") 9;});
+    };
+  };
+  "render: assertions: the provider requirement rule names no provider (spec §12)" = {
+    expected = {
+      missing = ["programs.piSdlc.providerRequirements.local = \"l-ext\": the aliases sdlc-hybrid-cleanup, sdlc-hybrid-finalReview-low, sdlc-hybrid-fix1, sdlc-hybrid-implement, sdlc-hybrid-preReview, sdlc-hybrid-recon route to provider local, so every child of it needs l-ext: add it to programs.piSdlc.childExtensions.base"];
+      present = [];
+      inResearchOnly = ["programs.piSdlc.providerRequirements.cloud = \"auth-ext\": the aliases sdlc-hybrid-audit, sdlc-hybrid-brief, sdlc-hybrid-design, sdlc-hybrid-finalReview-critical, sdlc-hybrid-finalReview-standard, sdlc-hybrid-fix2, sdlc-hybrid-fix3, sdlc-hybrid-fix4, sdlc-hybrid-implementCloud, sdlc-hybrid-plan-critical, sdlc-hybrid-plan-low, sdlc-hybrid-plan-standard, sdlc-hybrid-planReview-critical, sdlc-hybrid-planReview-low, sdlc-hybrid-planReview-standard route to provider cloud, so every child of it needs auth-ext: add it to programs.piSdlc.childExtensions.base"];
+      unrouted = [];
+    };
+    actual = {
+      missing = failedOf (on // {providerRequirements.local = "l-ext";});
+      present = failedOf (on
+        // {
+          providerRequirements.cloud = "auth-ext";
+          childExtensions.base = ["auth-ext"];
+        });
+      inResearchOnly = failedOf (on
+        // {
+          providerRequirements.cloud = "auth-ext";
+          childExtensions.research = ["auth-ext"];
+        });
+      unrouted = failedOf (on // {providerRequirements.other = "x-ext";});
+    };
+  };
+  "render: assertions: gates (role a key of models, 0..8 per tier, unique names, no other step's name)" = {
+    expected = {
+      unknownRole = [(roleLine "critical" "final2" "finalReview2")];
+      ac13 = [];
+      nine = ["${at}.reviews.low: 9 gates, at most 8"];
+      eight = [];
+      none = [];
+      duplicate = ["${at}.reviews.low: gate name pre_review occurs more than once (names are unique per tier: they key the evidence and the usage rows)"];
+      sameNameOtherTier = [];
+      otherStep = sorted [
+        "${at}.reviews.low: gate audit is named after step audit, not its own step final_review (their usage rows would merge)"
+        "${at}.reviews.low: gate plan is named after step plan, not its own step pre_review (their usage rows would merge)"
+      ];
+    };
+    actual = let
+      gates = n: map (i: gate "g${toString i}" "pre_review" "preReview" "first_attempt" 1) (lib.range 1 n);
+      lowGates = gs: failedOf (on // {workflows.hybrid.reviews.low = gs;});
+    in {
+      unknownRole = failedOf (on // {workflows.hybrid.reviews.critical = [preGate finalGate final2Gate];});
+      ac13 = failedOf ac13;
+      nine = lowGates (gates 9);
+      eight = lowGates (gates 8);
+      none = lowGates [];
+      duplicate = lowGates [preGate preGate];
+      sameNameOtherTier = lowGates [preGate];
+      otherStep = lowGates [(gate "audit" "final_review" "finalReview" "every_attempt" 1) (gate "plan" "pre_review" "preReview" "first_attempt" 1)];
+    };
+  };
+  "render: assertions: an empty localProviders explains what a cloud-only setup sets" = {
+    expected = [localProvidersLine];
+    actual = failedOf (on // {localProviders = [];});
+  };
+  "render: assertions: a home without local slots (every cell and rung on cloud slots, localProviders set) has none" = {
+    expected = [];
+    actual = failedOf cloudOnly;
+  };
+  "render: assertions: a provider with a second '/' in its refs is cut at the first (an aggregator's model path)" = {
+    expected = ["programs.piSdlc.providerRequirements.agg = \"agg-ext\": the aliases sdlc-hybrid-design, sdlc-hybrid-finalReview-critical, sdlc-hybrid-fix3, sdlc-hybrid-fix4 route to provider agg, so every child of it needs agg-ext: add it to programs.piSdlc.childExtensions.base"];
+    actual = failedOf (on
+      // {
+        slots = slots // {cloudTop = "agg/vendor/top";};
+        providerRequirements.agg = "agg-ext";
+      });
+  };
+  "render: assertions: enable without programs.pi.enable is one message, and the files still render" = {
+    expected = {
+      failed = ["programs.piSdlc.enable needs programs.pi.enable: pi-setup links the extension registry, and with it pi-sdlc, only when pi is on"];
+      withPi = [];
+    };
+    actual = {
+      failed = try (failed (hm.eval {programs.piSdlc = on;}));
+      withPi = failedOf on;
+    };
+  };
+  "render: assertions: a gate name that is another step's name and repeated gives each line once" = {
+    expected = sorted [
+      "${at}.reviews.low: gate name plan occurs more than once (names are unique per tier: they key the evidence and the usage rows)"
+      "${at}.reviews.low: gate plan is named after step plan, not its own step pre_review (their usage rows would merge)"
+    ];
+    actual = failedOf (on // {workflows.hybrid.reviews.low = [(gate "plan" "pre_review" "preReview" "first_attempt" 1) (gate "plan" "pre_review" "preReview" "first_attempt" 1)];});
+  };
+}

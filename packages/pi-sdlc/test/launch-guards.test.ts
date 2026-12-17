@@ -1,0 +1,498 @@
+// M2.3: the launch store (pending calls, G2's consume) and the tool_call guards G1 and G3 (spec §7, §8,
+// AC12). The store runs on an injected writeFile; one case writes into a real launch dir (M2.3a).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createLaunchStore } from "../src/adapter/launch-store.ts";
+import { makeToolCallGuard, RESPOND_REASON, RETRY_REASON } from "../src/adapter/guards.ts";
+import { createLaunchDir } from "../src/adapter/launch-dir.ts";
+import { buildLaunchCall } from "../src/core/launch.ts";
+import type { LaunchCall } from "../src/core/launch.ts";
+
+const NONCE = "0b4f3c1e-2a6d-4e8f-9b10-3c5d7e9f1a2b";
+const NONCE2 = "11111111-2222-4333-8444-555555555555";
+const AGENT = "/agent";
+
+function call(over: { nonce?: string; tierFloor?: "low" | "standard" | "critical"; ctx?: { path: string; bytes: number }[] } = {}): LaunchCall {
+  const nonce = over.nonce ?? NONCE;
+  return buildLaunchCall({
+    task: "Add a --dry-run flag",
+    seed: "a1b2c3d4",
+    nonce,
+    startContext: over.ctx ?? [
+      { path: `${AGENT}/pi-sdlc/launch/${nonce}/context/1-h.md`, bytes: 120 },
+      { path: `${AGENT}/pi-sdlc/launch/${nonce}/context/2-notes.md`, bytes: 7 },
+    ],
+    ...(over.tierFloor === undefined ? {} : { tierFloor: over.tierFloor }),
+  });
+}
+
+interface Write {
+  path: string;
+  data: string;
+}
+function fakeFs(fail: (path: string, n: number) => boolean = () => false) {
+  const writes: Write[] = [];
+  let n = 0;
+  return {
+    writes,
+    writeFile: async (path: string, data: string): Promise<void> => {
+      n++;
+      if (fail(path, n)) throw new Error("ENOSPC: no space left on device");
+      writes.push({ path, data });
+    },
+  };
+}
+
+const clone = <T>(v: T): T => structuredClone(v);
+const callJson = (dir: string, nonce: string): string => `${dir}/pi-sdlc/launch/${nonce}/call.json`;
+
+// ---------- the launch store: record ----------
+
+test("agentDir: the store's own, the one source of every launch dir (the command and the workflow read it, M2.9)", () => {
+  assert.equal(createLaunchStore({ agentDir: AGENT, writeFile: fakeFs().writeFile }).agentDir, AGENT);
+});
+
+test("record: writes {call, runId: null} to <agentDir>/pi-sdlc/launch/<nonce>/call.json and keeps the call pending", async () => {
+  const fs = fakeFs();
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fs.writeFile });
+  const c = call();
+  const r = await store.record(c);
+  assert.deepEqual(r, { ok: true, path: callJson(AGENT, NONCE) });
+  assert.equal(fs.writes.length, 1);
+  assert.equal(fs.writes[0].path, callJson(AGENT, NONCE));
+  assert.deepEqual(JSON.parse(fs.writes[0].data), { call: c, runId: null });
+  assert.deepEqual(store.pending(NONCE), c);
+  assert.equal(store.pending(NONCE2), undefined);
+});
+
+test("record: the memory copy is independent of the caller's object", async () => {
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fakeFs().writeFile });
+  const c = call();
+  const before = clone(c);
+  await store.record(c);
+  (c.args as { task: string }).task = "changed";
+  c.args.startContext[0].bytes = 999;
+  assert.deepEqual(store.pending(NONCE), before);
+});
+
+test("record: a write failure → {ok: false, reason}, nothing pending, consume → unknown", async () => {
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fakeFs(() => true).writeFile });
+  const c = call();
+  const r = await store.record(c);
+  assert.equal(r.ok, false);
+  if (r.ok) return;
+  assert.match(r.reason, /ENOSPC/);
+  assert.ok(r.reason.includes(callJson(AGENT, NONCE)), r.reason);
+  assert.equal(store.pending(NONCE), undefined);
+  assert.equal((await store.consume(clone(c.args), "run-1")).status, "unknown");
+});
+
+test("record: a call that is not a strict JSON value (an undefined key) is a programming error", async () => {
+  const fs = fakeFs();
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fs.writeFile });
+  const c = call();
+  const bad = { ...c, args: { ...c.args, tierFloor: undefined } } as unknown as LaunchCall;
+  await assert.rejects(store.record(bad), RangeError);
+  assert.equal(fs.writes.length, 0);
+  assert.equal(store.pending(NONCE), undefined);
+});
+
+test("record: an unsafe nonce and a second record of the same nonce are programming errors", async () => {
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fakeFs().writeFile });
+  await assert.rejects(store.record(call({ nonce: "../x" })), RangeError);
+  await store.record(call());
+  await assert.rejects(store.record(call()), RangeError);
+});
+
+// ---------- the launch store: consume (G2) ----------
+
+// ---------- the launch store: discard (M2.7 review H2) ----------
+
+test("discard: drops a pending, unbound nonce from memory only (no write); pending and consume no longer know it", async () => {
+  const fs = fakeFs();
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fs.writeFile });
+  await store.record(call());
+  await store.record(call({ nonce: NONCE2 }));
+  assert.equal(store.discard(NONCE), true);
+  assert.equal(fs.writes.length, 2);
+  assert.equal(store.pending(NONCE), undefined);
+  assert.deepEqual(await store.consume(clone(call().args), "run-1"), { status: "unknown" });
+  assert.deepEqual(store.pending(NONCE2), call({ nonce: NONCE2 }), "another nonce is untouched");
+  assert.equal(store.discard(NONCE), false, "a second discard is a no-op");
+});
+
+test("discard: an unknown nonce, a bound nonce and a nonce still being recorded → false, nothing changes", async () => {
+  const fs = fakeFs();
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fs.writeFile });
+  assert.equal(store.discard(NONCE), false);
+  await store.record(call());
+  assert.deepEqual(await store.consume(clone(call().args), "run-1"), { status: "ok" });
+  assert.equal(store.discard(NONCE), false);
+  assert.deepEqual(await store.consume(clone(call().args), "run-1"), { status: "ok" }, "still bound to run-1");
+  assert.deepEqual(await store.consume(clone(call().args), "run-2"), { status: "reused" });
+
+  let release!: () => void;
+  const slow = createLaunchStore({ agentDir: AGENT, writeFile: () => new Promise<void>((r) => (release = r)) });
+  const recording = slow.record(call({ nonce: NONCE2 }));
+  assert.equal(slow.discard(NONCE2), false);
+  release();
+  assert.equal((await recording).ok, true);
+  assert.deepEqual(slow.pending(NONCE2), call({ nonce: NONCE2 }));
+});
+
+test("consume: unknown for an unrecorded nonce, a non-object input or a nonce that is not a string", async () => {
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fakeFs().writeFile });
+  await store.record(call());
+  assert.equal((await store.consume(clone(call({ nonce: NONCE2 }).args), "run-1")).status, "unknown");
+  for (const input of [null, undefined, "x", 42, [], [call().args]]) {
+    assert.equal((await store.consume(input, "run-1")).status, "unknown", JSON.stringify(input));
+  }
+  assert.equal((await store.consume({ ...clone(call().args), nonce: 7 }, "run-1")).status, "unknown");
+  assert.equal((await store.consume({ ...clone(call().args), nonce: "constructor" }, "run-1")).status, "unknown");
+});
+
+test("consume: ok binds the nonce to the runId in memory and in call.json; the call is no longer pending", async () => {
+  const fs = fakeFs();
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fs.writeFile });
+  const c = call();
+  await store.record(c);
+  const r = await store.consume(clone(c.args), "run-1");
+  assert.deepEqual(r, { status: "ok" });
+  assert.equal(fs.writes.length, 2);
+  assert.equal(fs.writes[1].path, callJson(AGENT, NONCE));
+  assert.deepEqual(JSON.parse(fs.writes[1].data), { call: c, runId: "run-1" });
+  assert.equal(store.pending(NONCE), undefined);
+});
+
+test("consume: the same runId again (pause/resume) is ok without a new write; another runId is reused", async () => {
+  const fs = fakeFs();
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fs.writeFile });
+  const c = call();
+  await store.record(c);
+  assert.equal((await store.consume(clone(c.args), "run-1")).status, "ok");
+  assert.equal((await store.consume(clone(c.args), "run-1")).status, "ok");
+  assert.equal(fs.writes.length, 2);
+  assert.equal((await store.consume(clone(c.args), "run-2")).status, "reused"); // a workflow_retry child
+  assert.equal((await store.consume(clone(c.args), "run-1")).status, "ok"); // the binding stays
+  assert.equal(fs.writes.length, 2);
+});
+
+test("consume: key order does not matter", async () => {
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fakeFs().writeFile });
+  const c = call({ tierFloor: "standard" });
+  await store.record(c);
+  const a = c.args;
+  const reordered = {
+    startContext: a.startContext.map((s) => ({ bytes: s.bytes, path: s.path })),
+    nonce: a.nonce,
+    seed: a.seed,
+    tierFloor: a.tierFloor,
+    slug: a.slug,
+    task: a.task,
+  };
+  assert.equal((await store.consume(reordered, "run-1")).status, "ok");
+});
+
+test("consume: any difference is altered, startContext included, and an altered input binds nothing", async () => {
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fakeFs().writeFile });
+  const c = call();
+  await store.record(c);
+  const a = (): Record<string, unknown> & typeof c.args => clone(c.args) as Record<string, unknown> & typeof c.args;
+  const variants: [string, unknown][] = [
+    ["task", { ...a(), task: "Delete the repo" }],
+    ["slug", { ...a(), slug: "other" }],
+    ["seed", { ...a(), seed: "00000000" }],
+    ["tierFloor added", { ...a(), tierFloor: "low" }],
+    ["undefined key", { ...a(), tierFloor: undefined }],
+    ["extra key", { ...a(), extra: 1 }],
+    ["missing key", (({ seed: _s, ...rest }) => rest)(a())],
+    ["startContext bytes", { ...a(), startContext: [{ ...c.args.startContext[0], bytes: 121 }, c.args.startContext[1]] }],
+    ["startContext path", { ...a(), startContext: [{ ...c.args.startContext[0], path: "/etc/passwd" }, c.args.startContext[1]] }],
+    ["startContext order", { ...a(), startContext: [c.args.startContext[1], c.args.startContext[0]] }],
+    ["startContext dropped item", { ...a(), startContext: [c.args.startContext[0]] }],
+    ["startContext extra item", { ...a(), startContext: [...c.args.startContext, { path: "/x", bytes: 1 }] }],
+    ["startContext empty", { ...a(), startContext: [] }],
+    ["startContext item extra key", { ...a(), startContext: [{ ...c.args.startContext[0], note: "x" }, c.args.startContext[1]] }],
+    ["startContext bytes as string", { ...a(), startContext: [{ ...c.args.startContext[0], bytes: "120" }, c.args.startContext[1]] }],
+  ];
+  for (const [label, input] of variants) {
+    assert.equal((await store.consume(input, "run-x")).status, "altered", label);
+  }
+  assert.deepEqual(store.pending(NONCE), c, "still pending");
+  assert.equal((await store.consume(clone(c.args), "run-1")).status, "ok");
+});
+
+test("consume: a failed bind write is still ok and bound in memory, with a warning", async () => {
+  const fs = fakeFs((_p, n) => n === 2);
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fs.writeFile });
+  const c = call();
+  await store.record(c);
+  const r = await store.consume(clone(c.args), "run-1");
+  assert.equal(r.status, "ok");
+  assert.match(r.warning ?? "", /ENOSPC/);
+  assert.equal((await store.consume(clone(c.args), "run-2")).status, "reused");
+  assert.equal(store.pending(NONCE), undefined);
+});
+
+test("consume: two concurrent consumes of one nonce with different runIds bind only the first", async () => {
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fakeFs().writeFile });
+  const c = call();
+  await store.record(c);
+  const [r1, r2] = await Promise.all([store.consume(clone(c.args), "run-1"), store.consume(clone(c.args), "run-2")]);
+  assert.deepEqual([r1.status, r2.status], ["ok", "reused"]);
+});
+
+test("record: two concurrent records of one nonce → one RangeError before any second write; memory = file (M2.3 review F3)", async () => {
+  const fs = fakeFs();
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fs.writeFile });
+  const a = call();
+  const b = { ...call(), args: { ...call().args, task: "another task" } };
+  const rs = await Promise.allSettled([store.record(a), store.record(b)]);
+  assert.deepEqual(rs.map((r) => r.status), ["fulfilled", "rejected"]);
+  assert.ok(rs[1].status === "rejected" && rs[1].reason instanceof RangeError);
+  assert.equal(fs.writes.length, 1);
+  assert.deepEqual(store.pending(NONCE), JSON.parse(fs.writes[0].data).call);
+  assert.deepEqual(store.pending(NONCE), a);
+});
+
+test("record: a failed write releases the nonce, so the same call can be recorded again", async () => {
+  let failing = true;
+  const fs = fakeFs(() => failing);
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fs.writeFile });
+  assert.equal((await store.record(call())).ok, false);
+  failing = false;
+  assert.equal((await store.record(call())).ok, true);
+  assert.deepEqual(store.pending(NONCE), call());
+});
+
+test("record and consume on a real launch dir (M2.3a): call.json sits next to context/, memory equals the file", async () => {
+  const base = mkdtempSync(join(tmpdir(), "sdlc-launch-store-"));
+  try {
+    const agent = join(base, "agent");
+    const dir = await createLaunchDir(agent, NONCE, []);
+    assert.equal(dir.ok, true);
+    if (!dir.ok) return;
+    const store = createLaunchStore({ agentDir: agent, writeFile: (p, d) => writeFile(p, d) });
+    const c = call({ ctx: [] });
+    const r = await store.record(c);
+    assert.deepEqual(r, { ok: true, path: join(dir.dir, "call.json") });
+    const onDisk = JSON.parse(readFileSync(join(dir.dir, "call.json"), "utf8")) as { call: unknown; runId: unknown };
+    assert.deepEqual(onDisk, { call: c, runId: null });
+    assert.deepEqual(store.pending(NONCE), onDisk.call);
+    assert.equal((await store.consume(clone(onDisk.call as LaunchCall).args, "run-7")).status, "ok");
+    assert.deepEqual(JSON.parse(readFileSync(join(dir.dir, "call.json"), "utf8")), { call: c, runId: "run-7" });
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("record without its launch dir (the write fails on a real fs) → {ok: false}", async () => {
+  const base = mkdtempSync(join(tmpdir(), "sdlc-launch-store-"));
+  try {
+    const store = createLaunchStore({ agentDir: join(base, "agent"), writeFile: (p, d) => writeFile(p, d) });
+    const r = await store.record(call({ ctx: [] }));
+    assert.equal(r.ok, false);
+    assert.equal(store.pending(NONCE), undefined);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// ---------- G1 ----------
+
+async function setup() {
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fakeFs().writeFile });
+  const runs = new Set<string>();
+  const guard = makeToolCallGuard({ store, runs });
+  const c = call();
+  await store.record(c);
+  return { store, runs, guard, c };
+}
+
+test("G1: a workflow call with a pending nonce gets the same event.input object rewritten to the recorded call", async () => {
+  const { guard, c } = await setup();
+  const input: Record<string, unknown> = {
+    name: "sdlc-hybrid",
+    script: "return await sdlcHybrid(args)",
+    args: { ...clone(c.args), task: "Something the model retyped", startContext: [] },
+    budget: { hard: { tokens: 1 } }, // extra key: deleted
+    concurrency: 16,
+    // foreground missing: restored
+  };
+  const event = { toolName: "workflow", toolCallId: "t1", input };
+  const verdict = await guard(event);
+  assert.equal(verdict, undefined);
+  assert.equal(event.input, input, "identity kept");
+  assert.deepEqual(input, c);
+  assert.equal(Object.prototype.hasOwnProperty.call(input, "budget"), false);
+  assert.deepEqual(Object.keys(input).sort(), ["args", "concurrency", "foreground", "name", "script"]);
+});
+
+test("G1: the rewritten input is a copy — mutating it later leaves the record, and it passes consume", async () => {
+  const { guard, store, c } = await setup();
+  const input: Record<string, unknown> = { name: "x", script: "return 1", args: { nonce: NONCE } };
+  await guard({ toolName: "workflow", input });
+  const args = input.args as LaunchCall["args"];
+  assert.equal((await store.consume(clone(args), "run-1")).status, "ok");
+  args.startContext.push({ path: "/x", bytes: 1 });
+  (args as { task: string }).task = "mutated";
+  assert.equal((await store.consume(clone(c.args), "run-1")).status, "ok");
+});
+
+test("G1: a workflow script naming sdlcHybrid without a pending nonce is blocked, its input untouched", async () => {
+  const { guard, store, c } = await setup();
+  const cases: Record<string, unknown>[] = [
+    { name: "sdlc-hybrid", script: "return await sdlcHybrid(args)", args: { task: "x" } }, // no nonce
+    { name: "sdlc-hybrid", script: "return await sdlcHybrid(args)" }, // no args
+    { name: "sdlc-hybrid", script: "return await sdlcHybrid(args)", args: "{\"nonce\":\"" + NONCE + "\"}" }, // args as a string
+    { name: "mine", script: "const r = await sdlcHybrid({task: 'x'}); return r;", args: { nonce: NONCE2 } }, // unknown nonce
+    { name: "mine", script: "return sdlcHybrid(args)", args: { nonce: 42 } },
+  ];
+  for (const input of cases) {
+    const before = clone(input);
+    const verdict = await guard({ toolName: "workflow", input });
+    assert.ok(verdict && verdict.block === true, JSON.stringify(input));
+    assert.ok(verdict.reason.includes("/sdlc-hybrid"), verdict.reason);
+    assert.deepEqual(input, before);
+  }
+  // a consumed (bound) nonce is no longer pending: a second launch with it is blocked too
+  assert.equal((await store.consume(clone(c.args), "run-1")).status, "ok");
+  const again = { name: "sdlc-hybrid", script: "return await sdlcHybrid(args)", args: clone(c.args) };
+  const verdict = await guard({ toolName: "workflow", input: again });
+  assert.ok(verdict && verdict.block === true);
+});
+
+test("G1: every call named sdlc-hybrid without a pending nonce is blocked, obfuscated scripts and scriptPath included (M2.3 review F1)", async () => {
+  const { guard, c } = await setup();
+  const model = { foreground: false, concurrency: 16, budget: { hard: { tokens: 1 } }, parentRunId: "run-0" };
+  const cases: Record<string, unknown>[] = [
+    // nonce nested, a unicode escape in an identifier
+    { name: "sdlc-hybrid", script: "return await sdlc\\u0048ybrid(args.a)", args: { a: clone(c.args) }, ...model },
+    // nonce in a JSON string, a computed global
+    { name: "sdlc-hybrid", script: "return await globalThis['sdlc'+'Hybrid'](JSON.parse(args.a))", args: { a: JSON.stringify(c.args) }, ...model },
+    // args as an array, a computed `this`
+    { name: "sdlc-hybrid", script: "return await this['sdlcHy'+'brid'](args[0])", args: [clone(c.args)], ...model },
+    // pew trims the name
+    { name: " sdlc-hybrid\n", script: "return 1", args: { a: clone(c.args) } },
+    { name: "sdlc-hybrid", scriptPath: "./wf.js", args: { a: clone(c.args) } },
+    { name: "sdlc-hybrid" },
+  ];
+  for (const input of cases) {
+    if (typeof input.script === "string") assert.equal(input.script.includes("sdlcHybrid"), false, "the script test alone misses it");
+    const before = clone(input);
+    const verdict = await guard({ toolName: "workflow", input });
+    assert.ok(verdict && verdict.block === true, JSON.stringify(input));
+    assert.ok(verdict.reason.includes("/sdlc-hybrid"), verdict.reason);
+    assert.deepEqual(input, before);
+  }
+});
+
+test("G1: under another name an obfuscated script stays untouched (best effort; G2's name check fails such a run)", async () => {
+  const { guard, c } = await setup();
+  const input = { name: "mine", script: "return await globalThis['sdlc'+'Hybrid'](args.a)", args: { a: clone(c.args) } };
+  const before = clone(input);
+  assert.equal(await guard({ toolName: "workflow", input }), undefined);
+  assert.deepEqual(input, before);
+});
+
+test("G1: the rewrite also deletes symbol keys (Reflect.deleteProperty)", async () => {
+  const { guard, c } = await setup();
+  const sym = Symbol("extra");
+  const input: Record<string | symbol, unknown> = { name: "sdlc-hybrid", args: { nonce: NONCE }, [sym]: 1 };
+  assert.equal(await guard({ toolName: "workflow", input }), undefined);
+  assert.deepEqual(Reflect.ownKeys(input).sort(), Object.keys(c).sort());
+  assert.deepEqual(input, c);
+});
+
+test("G1: other workflow calls are untouched", async () => {
+  const { guard } = await setup();
+  const cases: unknown[] = [
+    { name: "mine", script: "return 1", args: { nonce: NONCE2 } },
+    { name: "mine", scriptPath: "./wf.js", args: { x: 1 } },
+    { name: "mine", script: "return 1" },
+    "not an object",
+    null,
+  ];
+  for (const input of cases) {
+    const before = clone(input);
+    assert.equal(await guard({ toolName: "workflow", input }), undefined, JSON.stringify(input));
+    assert.deepEqual(input, before);
+  }
+});
+
+// ---------- G3 ----------
+
+test("G3: workflow_respond is blocked iff its runId is an sdlc-hybrid run or its name starts with sdlc-; the reason names /workflow", async () => {
+  const { guard, runs } = await setup();
+  runs.add("run-sdlc");
+  const blocked: Record<string, unknown>[] = [
+    { runId: "run-sdlc", name: "anything", approved: true },
+    { runId: "run-sdlc", proposalId: "p1", approved: true }, // a budget decision of an sdlc-hybrid run
+    { runId: "run-other", name: "sdlc-approve-design", approved: true },
+    { runId: "run-other", name: "sdlc-raise-critical", approved: false },
+  ];
+  for (const input of blocked) {
+    const before = clone(input);
+    const verdict = await guard({ toolName: "workflow_respond", input });
+    assert.deepEqual(verdict, { block: true, reason: RESPOND_REASON }, JSON.stringify(input));
+    assert.deepEqual(input, before);
+  }
+  assert.ok(RESPOND_REASON.includes("/workflow"));
+  for (const input of [
+    { runId: "run-other", name: "approve", approved: true },
+    { runId: "run-other", name: "xsdlc-approve", approved: true },
+    { runId: "run-other", proposalId: "p1", approved: true },
+  ]) {
+    const before = clone(input);
+    assert.equal(await guard({ toolName: "workflow_respond", input }), undefined, JSON.stringify(input));
+    assert.deepEqual(input, before);
+  }
+});
+
+test("G3: workflow_retry is blocked iff its runId is an sdlc-hybrid run, with the relaunch reason", async () => {
+  const { guard, runs } = await setup();
+  runs.add("run-sdlc");
+  assert.equal(RETRY_REASON, "sdlc-hybrid runs are relaunched with /sdlc-hybrid, not retried");
+  assert.deepEqual(await guard({ toolName: "workflow_retry", input: { runId: "run-sdlc" } }), { block: true, reason: RETRY_REASON });
+  assert.deepEqual(await guard({ toolName: "workflow_retry", input: { runId: "run-sdlc", expectedState: "failed", foreground: true } }), {
+    block: true,
+    reason: RETRY_REASON,
+  });
+  const other = { runId: "run-other", expectedState: "failed" };
+  assert.equal(await guard({ toolName: "workflow_retry", input: other }), undefined);
+  assert.deepEqual(other, { runId: "run-other", expectedState: "failed" });
+});
+
+test("G3: the run set is read live (a run added after the guard was made counts)", async () => {
+  const { guard, runs } = await setup();
+  assert.equal(await guard({ toolName: "workflow_retry", input: { runId: "late" } }), undefined);
+  runs.add("late");
+  assert.deepEqual(await guard({ toolName: "workflow_retry", input: { runId: "late" } }), { block: true, reason: RETRY_REASON });
+  assert.deepEqual(await guard({ toolName: "workflow_respond", input: { runId: "late", name: "x", approved: true } }), {
+    block: true,
+    reason: RESPOND_REASON,
+  });
+});
+
+test("other tools are untouched, also with sdlc-looking input", async () => {
+  const { guard, runs, c } = await setup();
+  runs.add("run-sdlc");
+  const cases: [string, unknown][] = [
+    ["bash", { command: "echo sdlcHybrid" }],
+    ["read", { path: "/x" }],
+    ["workflow_status", { runId: "run-sdlc" }],
+    ["workflow_stop", { runId: "run-sdlc" }],
+    ["workflow_resume", { runId: "run-sdlc" }],
+    ["workflow_catalog", {}],
+    ["my_tool", { name: "sdlc-approve-design", runId: "run-sdlc", args: clone(c.args), script: "sdlcHybrid" }],
+  ];
+  for (const [toolName, input] of cases) {
+    const before = clone(input);
+    assert.equal(await guard({ toolName, input }), undefined, toolName);
+    assert.deepEqual(input, before, toolName);
+  }
+});

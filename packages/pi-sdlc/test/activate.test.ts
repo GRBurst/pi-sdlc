@@ -1,0 +1,354 @@
+// `activate(pi, deps)` (spec §13, plan M2.9): the extension's one wiring point. The wiring is asserted by identity
+// through the factory seams (each wraps the real factory): one launch store (command, workflow, guards), one `runs`
+// set (workflow, guards), one budget-marks store (setup hook, the run's interpreter), one `io` and one agent dir
+// (config-io's rule) for the config, the store's call.json, the command's and the run's launch dir. The production
+// I/O that activate makes itself (exec, fetch, removeLaunchDir, random) is checked against the real thing.
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { EXEC_MAX_BUFFER, HEADLINE, VERSION, activate } from "../src/adapter/activate.ts";
+import type { ActivateDeps, ActivateFactories, ExecFileFn } from "../src/adapter/activate.ts";
+import { COMMAND_NAME, makeCommand } from "../src/adapter/command.ts";
+import type { CommandDeps } from "../src/adapter/command.ts";
+import { agentDir } from "../src/adapter/config-io.ts";
+import { makeToolCallGuard, RETRY_REASON } from "../src/adapter/guards.ts";
+import type { GuardDeps } from "../src/adapter/guards.ts";
+import { makeSdlcStepHook } from "../src/adapter/hook.ts";
+import { makeInterpreter } from "../src/adapter/interpreter.ts";
+import type { InterpreterDeps } from "../src/adapter/interpreter.ts";
+import { contextFacts, createLaunchDir } from "../src/adapter/launch-dir.ts";
+import { createLaunchStore } from "../src/adapter/launch-store.ts";
+import { OVERVIEW_ENTRY, makeOverviewRenderer } from "../src/adapter/overview-view.ts";
+import { makeBudgetMarks, makeTurnBudgetHook } from "../src/adapter/turn-budget.ts";
+import type { TurnBudgetDeps } from "../src/adapter/turn-budget.ts";
+import { usageEffectValue } from "../src/adapter/usage.ts";
+import { makeSdlcHybrid } from "../src/adapter/workflow.ts";
+import type { SdlcHybridDeps } from "../src/adapter/workflow.ts";
+import { buildLaunchCall } from "../src/core/launch.ts";
+import type { Machine } from "../src/core/machine.ts";
+import { initialFacts, resultOf } from "../src/core/state.ts";
+import { defaultConfig } from "./support/config-fixture.ts";
+
+const SOURCE = "file:///x/index.ts";
+const HOME = "/h";
+const AGENT = "/h/agent-x"; // PI_CODING_AGENT_DIR "~/agent-x", config-io's rule
+const CALL = buildLaunchCall({ task: "fix the bug", seed: "deadbeef", nonce: "n-1", startContext: [] });
+const AGENT_RECORD = { label: "recon:-:1", state: "completed", model: { provider: "p", model: "m" }, accounting: { input: 3, output: 2, cacheRead: 0, cacheWrite: 0, cost: 0.5 } };
+
+/** Every factory wrapped: its arguments and result recorded, the real one called (`makeSdlcHybrid` with a one-step
+ * machine and an interpreter spy, so a run stops right after the interpreter is made). */
+function seams() {
+  const seen: Record<string, { args: unknown[]; result: unknown }[]> = {};
+  const wrap = <A extends unknown[], R>(name: string, f: (...a: A) => R) => (...args: A): R => {
+    const result = f(...args);
+    (seen[name] ??= []).push({ args, result });
+    return result;
+  };
+  const interpreters: InterpreterDeps[] = [];
+  const machine: Machine = {
+    start: (input) => ({ state: null as never, effect: null, result: resultOf(initialFacts(input), "failed", "stub") }),
+    advance: () => assert.fail("no effect was asked"),
+  };
+  const factories: ActivateFactories = {
+    createLaunchStore: wrap("createLaunchStore", createLaunchStore),
+    makeBudgetMarks: wrap("makeBudgetMarks", makeBudgetMarks),
+    makeCommand: wrap("makeCommand", makeCommand),
+    makeSdlcHybrid: wrap("makeSdlcHybrid", (d: SdlcHybridDeps) =>
+      makeSdlcHybrid({ ...d, machine, makeInterpreter: (ctx, i) => (interpreters.push(i), makeInterpreter(ctx, i)) })),
+    makeToolCallGuard: wrap("makeToolCallGuard", makeToolCallGuard),
+    makeSdlcStepHook: wrap("makeSdlcStepHook", makeSdlcStepHook),
+    makeTurnBudgetHook: wrap("makeTurnBudgetHook", makeTurnBudgetHook),
+    makeOverviewRenderer: wrap("makeOverviewRenderer", makeOverviewRenderer),
+  };
+  const one = <T>(name: string): { args: unknown[]; result: T } => {
+    assert.equal(seen[name]?.length, 1, `${name} made exactly once`);
+    return seen[name][0] as { args: unknown[]; result: T };
+  };
+  return { factories, seen, one, interpreters };
+}
+
+function fakeTui() {
+  class Node {
+    children: unknown[] = [];
+    constructor(...args: unknown[]) {
+      this.children.push({ args });
+    }
+    addChild(c: unknown) {
+      this.children.push(c);
+    }
+  }
+  return { Box: class Box extends Node {}, Text: class Text extends Node {}, Markdown: class Markdown extends Node {}, getMarkdownTheme: () => "md-theme" };
+}
+
+function world(system: ActivateDeps["system"] = {}) {
+  const log = { on: [] as { event: string; handler: unknown }[], commands: [] as unknown[][], renderers: [] as unknown[][], entries: [] as unknown[][], registered: [] as unknown[], running: 0, sleeps: [] as number[], reads: [] as string[], writes: [] as string[], made: [] as unknown[][] };
+  const pi = {
+    on: (event: string, handler: unknown) => void log.on.push({ event, handler }),
+    registerCommand: (...a: unknown[]) => void log.commands.push(a),
+    registerEntryRenderer: (...a: unknown[]) => void log.renderers.push(a),
+    appendEntry: (...a: unknown[]) => void log.entries.push(a),
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools: () => undefined,
+    sendUserMessage: () => undefined,
+  };
+  class Fake {
+    constructor(...args: unknown[]) {
+      log.made.push(args);
+    }
+    async loadStatus() {
+      if (log.running > 0) {
+        log.running--;
+        return { agents: [{ ...AGENT_RECORD, state: "running" }], delivery: { mode: "foreground", state: "attached" } };
+      }
+      return { agents: [AGENT_RECORD], delivery: { mode: "foreground", state: "attached" } };
+    }
+  }
+  const s = seams();
+  const tui = fakeTui();
+  const deps: ActivateDeps = {
+    register: (r) => void log.registered.push(r),
+    RunStore: Fake,
+    source: SOURCE,
+    tui,
+    factories: s.factories,
+    system: {
+      env: { PI_CODING_AGENT_DIR: "~/agent-x" },
+      home: HOME,
+      readFile: async (p) => {
+        log.reads.push(p);
+        if (p === `${AGENT}/pi-sdlc/config.json`) return JSON.stringify(defaultConfig());
+        if (p === "/o/overview.md") return "# Overview\n";
+        throw new Error(`ENOENT: ${p}`);
+      },
+      writeFile: async (p) => void log.writes.push(p),
+      sleep: async (ms) => void log.sleeps.push(ms),
+      ...system,
+    },
+  };
+  activate(pi as never, deps);
+  return { pi, deps, log, tui, ...s };
+}
+
+const runCtx = { run: { cwd: "/repo", sessionId: "sess", runId: "r1", workflow: { name: "sdlc-hybrid" }, args: CALL.args } };
+
+describe("activate: registration with pew and pi", () => {
+  test("registers once: semver version (package.json's), headline, source, sdlcHybrid, sdlcStep, sdlcTurns", () => {
+    const w = world();
+    assert.equal(w.log.registered.length, 1);
+    const r = w.log.registered[0] as Record<string, Record<string, unknown>>;
+    assert.deepEqual(Object.keys(r).sort(), ["agentPreparationHooks", "agentSetupHooks", "functions", "headline", "source", "version"]);
+    assert.match(VERSION, /^\d+\.\d+\.\d+$/);
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+    assert.equal(r.version, pkg.version);
+    assert.equal(r.version, VERSION);
+    assert.equal(r.headline, HEADLINE);
+    assert.ok(HEADLINE.trim().length > 0);
+    assert.equal(r.source, SOURCE);
+    assert.deepEqual(Object.keys(r.functions), ["sdlcHybrid"]);
+    assert.equal(r.functions.sdlcHybrid, w.one("makeSdlcHybrid").result);
+    assert.deepEqual(Object.keys(r.functions.sdlcHybrid as object).sort(), ["description", "input", "output", "run"]);
+    assert.deepEqual(Object.keys(r.agentPreparationHooks), ["sdlcStep"]);
+    assert.equal(r.agentPreparationHooks.sdlcStep, w.one("makeSdlcStepHook").result);
+    assert.deepEqual(Object.keys(r.agentSetupHooks), ["sdlcTurns"]);
+    assert.equal(r.agentSetupHooks.sdlcTurns, w.one("makeTurnBudgetHook").result);
+  });
+
+  test("pi: exactly one tool_call handler (the guards), the command sdlc-hybrid, the overview renderer at load", () => {
+    const w = world();
+    assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call"]);
+    assert.equal(w.log.on[0].handler, w.one("makeToolCallGuard").result);
+    assert.deepEqual(w.log.commands, [[COMMAND_NAME, w.one("makeCommand").result]]);
+    const renderer = w.one("makeOverviewRenderer");
+    assert.equal(renderer.args[0], w.tui);
+    assert.deepEqual(w.log.renderers, [[OVERVIEW_ENTRY, renderer.result]]);
+    const box = (renderer.result as (e: unknown, o: unknown, t: unknown) => { children: { constructor: { name: string } }[] })({ data: { path: "/o/overview.md", text: "# O" } }, { expanded: false }, {});
+    assert.deepEqual(box.children.slice(1).map((c) => c.constructor.name), ["Text", "Markdown"]);
+  });
+});
+
+describe("activate: one shared object each", () => {
+  test("one launch store: the command's, the workflow's and the guards' (G1 rewrites a call the store recorded)", async () => {
+    const w = world();
+    const store = w.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result;
+    assert.equal((w.one("makeCommand").args[0] as CommandDeps).launches, store);
+    assert.equal((w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps).launches, store);
+    assert.equal((w.one("makeToolCallGuard").args[0] as GuardDeps).store, store);
+    assert.equal((await store.record(CALL)).ok, true);
+    const event = { toolName: "workflow", input: { name: "x", args: { nonce: "n-1" } } };
+    assert.equal((w.log.on[0].handler as (e: unknown) => unknown)(event), undefined);
+    assert.deepEqual(event.input, CALL);
+  });
+
+  test("one runs set: the workflow fills it, the guards read it (G3 blocks the retry of a run)", async () => {
+    const w = world();
+    const runs = (w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps).runs;
+    assert.equal((w.one("makeToolCallGuard").args[0] as GuardDeps).runs, runs);
+    await w.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result.record(CALL);
+    await w.one<ReturnType<typeof makeSdlcHybrid>>("makeSdlcHybrid").result.run(structuredClone(CALL.args), runCtx as never);
+    assert.ok(runs.has("r1"));
+    assert.deepEqual((w.log.on[0].handler as (e: unknown) => unknown)({ toolName: "workflow_retry", input: { runId: "r1" } }), { block: true, reason: RETRY_REASON });
+  });
+
+  test("one budgetMarks: the setup hook's and the run's interpreter's", async () => {
+    const w = world();
+    const marks = w.one<ReturnType<typeof makeBudgetMarks>>("makeBudgetMarks").result;
+    assert.equal((w.one("makeTurnBudgetHook").args[0] as TurnBudgetDeps).budgetMarks, marks);
+    assert.equal((w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps).budgetMarks, marks);
+    await w.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result.record(CALL);
+    await w.one<ReturnType<typeof makeSdlcHybrid>>("makeSdlcHybrid").result.run(structuredClone(CALL.args), runCtx as never);
+    assert.equal(w.interpreters.length, 1);
+    assert.equal(w.interpreters[0].budgetMarks, marks);
+  });
+
+  test("one io and one agent dir (config-io's): the config, the hooks, the store's call.json, the run's launch dir", async () => {
+    const w = world();
+    const io = (w.one("makeCommand").args[0] as CommandDeps).io;
+    assert.equal((w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps).io, io);
+    assert.equal(w.one("makeSdlcStepHook").args[0], io);
+    assert.deepEqual(io.env, { PI_CODING_AGENT_DIR: "~/agent-x" });
+    assert.equal(io.home, HOME);
+    const store = w.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result;
+    assert.equal(store.agentDir, agentDir(io.env, io.home));
+    assert.equal(store.agentDir, AGENT);
+    const recorded = await store.record(CALL);
+    assert.deepEqual(recorded, { ok: true, path: `${AGENT}/pi-sdlc/launch/n-1/call.json` });
+    await w.one<ReturnType<typeof makeSdlcHybrid>>("makeSdlcHybrid").result.run(structuredClone(CALL.args), runCtx as never);
+    assert.equal(w.interpreters[0].dirs?.launch(), dirname(`${AGENT}/pi-sdlc/launch/n-1/call.json`));
+    assert.deepEqual(await (w.one("makeTurnBudgetHook").args[0] as TurnBudgetDeps).cfg(), { ok: true, value: defaultConfig() });
+    assert.deepEqual([...new Set(w.log.reads)], [`${AGENT}/pi-sdlc/config.json`]);
+  });
+
+  test("the sleep wiring: a running agent on the first read makes readUsage call the injected sleep, then the settled read is used", async () => {
+    const w = world();
+    w.log.running = 1;
+    await w.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result.record(CALL);
+    await w.one<ReturnType<typeof makeSdlcHybrid>>("makeSdlcHybrid").result.run(structuredClone(CALL.args), runCtx as never);
+    const r = await w.interpreters[0].readUsage();
+    assert.equal(w.log.sleeps.length, 1);
+    assert.deepEqual(r, usageEffectValue(defaultConfig(), { usage: [{ label: "recon:-:1", model: "p/m", accounting: AGENT_RECORD.accounting }] }));
+  });
+
+  test("the run's usage read: usageEffectValue over the injected RunStore; the overview through pi.appendEntry", async () => {
+    const w = world();
+    assert.equal((w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps).RunStore, w.deps.RunStore);
+    await w.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result.record(CALL);
+    await w.one<ReturnType<typeof makeSdlcHybrid>>("makeSdlcHybrid").result.run(structuredClone(CALL.args), runCtx as never);
+    const i = w.interpreters[0];
+    assert.deepEqual(await i.readUsage(), usageEffectValue(defaultConfig(), { usage: [{ label: "recon:-:1", model: "p/m", accounting: AGENT_RECORD.accounting }] }));
+    assert.deepEqual(w.log.made, [["/repo", "sess", "r1"]]);
+    await i.showOverview?.("/o/overview.md");
+    assert.deepEqual(w.log.entries, [[OVERVIEW_ENTRY, { path: "/o/overview.md", text: "# Overview\n" }]]);
+    assert.equal((w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps).overview?.pi, w.pi);
+  });
+});
+
+describe("activate: production I/O made from injectable defaults", () => {
+  const execOf = (w: ReturnType<typeof world>) => (w.one("makeCommand").args[0] as CommandDeps).exec;
+
+  test("exec: execFile without a shell, the timeout and a bounded buffer; a real exit code, stdout and stderr", async () => {
+    const w = world({ env: {}, home: homedir() }); // the real execFile
+    const exec = execOf(w);
+    const argv = await exec(process.execPath, ["-e", "process.stdout.write(JSON.stringify([process.cwd(), ...process.argv.slice(1)])); process.stderr.write('e'); process.exit(3)", "$HOME", "a;b"], tmpdir(), 10_000);
+    assert.deepEqual(argv, { code: 3, stdout: JSON.stringify([tmpdir(), "$HOME", "a;b"]), stderr: "e" });
+    assert.deepEqual(await exec(process.execPath, ["-e", ""], tmpdir(), 10_000), { code: 0, stdout: "", stderr: "" });
+  });
+
+  test("exec never throws: a kill by the timeout, a spawn error and a synchronous throw are code null", async () => {
+    const exec = execOf(world({ env: {}, home: homedir() }));
+    const killed = await exec(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], tmpdir(), 100);
+    assert.equal(killed.code, null);
+    const missing = await exec("/nonexistent/sdlc-no-such-binary", [], tmpdir(), 1000);
+    assert.equal(missing.code, null);
+    assert.match(missing.stderr, /ENOENT/);
+    const calls: unknown[][] = [];
+    const throwing: ExecFileFn = (...a) => {
+      calls.push(a);
+      throw new TypeError("bad spawn");
+    };
+    const r = await execOf(world({ execFile: throwing }))("git", ["status"], "/repo", 15_000);
+    assert.deepEqual(r, { code: null, stdout: "", stderr: "bad spawn" });
+    const [file, args, options] = calls[0] as [string, string[], Record<string, unknown>];
+    assert.deepEqual([file, args], ["git", ["status"]]);
+    assert.equal(options.cwd, "/repo");
+    assert.equal(options.timeout, 15_000);
+    assert.equal(options.maxBuffer, EXEC_MAX_BUFFER);
+    assert.ok(Number.isSafeInteger(EXEC_MAX_BUFFER) && EXEC_MAX_BUFFER > 0);
+    assert.notEqual(options.shell, true);
+    assert.equal(options.killSignal, "SIGKILL");
+    const env = options.env as Record<string, string | undefined>;
+    assert.equal(env.GIT_OPTIONAL_LOCKS, "0");
+    assert.equal(env.PATH, process.env.PATH);
+  });
+
+  test("exec: a child that ignores SIGTERM is still killed at the bound (code null, well before it would exit)", async () => {
+    const exec = execOf(world({ env: {}, home: homedir() }));
+    const t0 = Date.now();
+    const r = await exec("sh", ["-c", "trap '' TERM; exec sleep 5"], tmpdir(), 300);
+    assert.equal(r.code, null);
+    assert.ok(Date.now() - t0 < 3000);
+  });
+
+  test("fetch is the global fetch; realpath, contextFacts and createLaunchDir the real ones; random 4 bytes and a uuid", async () => {
+    const d = world({ env: {}, home: homedir() }).one("makeCommand").args[0] as CommandDeps;
+    assert.equal(d.fetch, globalThis.fetch);
+    assert.equal(await d.realpath(tmpdir()), realpathSync(tmpdir()));
+    assert.equal(d.contextFacts, contextFacts);
+    assert.equal(d.createLaunchDir, createLaunchDir);
+    assert.equal(d.random.bytes(4).length, 4);
+    assert.match(d.random.uuid(), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+
+  test("removeLaunchDir: rm, recursive and forced (a missing dir is no error)", async () => {
+    const d = world({ env: {}, home: homedir() }).one("makeCommand").args[0] as CommandDeps;
+    const base = await mkdtemp(join(tmpdir(), "sdlc-act-"));
+    try {
+      const dir = join(base, "launch", "n-1");
+      await mkdir(join(dir, "context"), { recursive: true });
+      await writeFile(join(dir, "context", "1-a.md"), "a");
+      await d.removeLaunchDir(dir);
+      assert.equal(existsSync(dir), false);
+      assert.equal(existsSync(join(base, "launch")), true);
+      await d.removeLaunchDir(dir);
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  test("without system overrides: process.env, the home dir, and the agent dir from them", () => {
+    const s = seams();
+    const pi = { on: () => undefined, registerCommand: () => undefined, registerEntryRenderer: () => undefined, appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };
+    activate(pi, { register: () => undefined, RunStore: class { async loadStatus() { return {}; } }, source: SOURCE, tui: fakeTui(), factories: s.factories });
+    const io = (s.one("makeCommand").args[0] as CommandDeps).io;
+    assert.equal(io.env, process.env);
+    assert.equal(io.home, homedir());
+    assert.equal(s.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result.agentDir, agentDir(process.env, homedir()));
+  });
+});
+
+describe("activate: the production default path (no factories override)", () => {
+  test("registers the real factories' shapes: sdlcStep is the step hook, sdlcTurns the turn-budget hook, one guard, the command, the renderer", () => {
+    const log = { registered: [] as Record<string, Record<string, any>>[], on: [] as { event: string; handler: (e: unknown) => unknown }[], commands: [] as unknown[][], renderers: [] as unknown[][] };
+    const pi = { on: (event: string, handler: (e: unknown) => unknown) => void log.on.push({ event, handler }), registerCommand: (...a: unknown[]) => void log.commands.push(a), registerEntryRenderer: (...a: unknown[]) => void log.renderers.push(a), appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };
+    activate(pi as never, { register: (r) => void log.registered.push(r as never), RunStore: class { async loadStatus() { return {}; } }, source: SOURCE, tui: fakeTui(), system: { env: {}, home: HOME } });
+    const r = log.registered[0];
+    assert.deepEqual(Object.keys(r.functions.sdlcHybrid).sort(), ["description", "input", "output", "run"]);
+    const step = r.agentPreparationHooks.sdlcStep;
+    assert.equal(typeof step.prepare, "function");
+    assert.ok("optionsSchema" in step);
+    const turns = r.agentSetupHooks.sdlcTurns;
+    assert.equal(typeof turns.setup, "function");
+    assert.equal("prepare" in turns, false);
+    assert.equal("optionsSchema" in turns, false);
+    assert.deepEqual(log.on.map((h) => h.event), ["tool_call"]);
+    assert.equal(log.on[0].handler({ toolName: "read", input: {} }), undefined);
+    assert.equal(log.commands[0][0], COMMAND_NAME);
+    assert.equal(typeof (log.commands[0][1] as { handler: unknown }).handler, "function");
+    assert.equal(log.renderers[0][0], OVERVIEW_ENTRY);
+    const box = (log.renderers[0][1] as (e: unknown, o: unknown, t: unknown) => { children: { constructor: { name: string } }[] })({ data: { path: "/o/overview.md", text: "# O" } }, { expanded: false }, {});
+    assert.deepEqual(box.children.slice(1).map((c) => c.constructor.name), ["Text", "Markdown"]);
+  });
+});

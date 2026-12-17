@@ -1,0 +1,42 @@
+// Review gate selection, failure and labels (spec §5.4, D21, §11). Pure: no node, pi or pew imports.
+import { sampled } from "./audit.ts";
+import { norm } from "./signature.ts";
+import type { FailureDetail } from "./signature.ts";
+import type { Finding, Review, ReviewGate } from "./types.ts";
+
+/** The gates of `reviews[t]` that run at attempt `a`, in list order:
+ * `(when = every_attempt ∨ a = 0) ∧ (sample = 1 ∨ sampled(seed, sliceId, name, sample))`. */
+export function activeGates(gates: readonly ReviewGate[], a: number, seed: string, sliceId: string): ReviewGate[] {
+  return gates.filter(
+    (g) => (g.when === "every_attempt" || a === 0) && (g.sample === 1 || sampled(seed, sliceId, g.name, g.sample)),
+  );
+}
+
+/** §5.2: a review blocks iff its verdict is `fail` or one of its findings is a blocker. */
+export function reviewBlocks(r: Review): boolean {
+  return r.verdict === "fail" || r.findings.some((f) => f.severity === "blocker");
+}
+
+/** The findings of the blocking reviews: their blockers; a failing review without a blocker
+ * contributes all its findings, so that its reasons reach the detail. */
+export function blockingFindings(reviews: readonly Review[]): Finding[] {
+  return reviews.filter(reviewBlocks).flatMap((r) => {
+    const blockers = r.findings.filter((f) => f.severity === "blocker");
+    return blockers.length > 0 ? blockers : r.findings;
+  });
+}
+
+const cmp = (x: string, y: string): number => (x < y ? -1 : x > y ? 1 : 0);
+
+/** The failure of a blocked gate: kind `<step>_blocked`, detail `<name>: <messages>`, one message
+ * per line, sorted by code unit of `norm(message)`, the raw text breaking ties: the signature hashes
+ * normalized text, so a line number must not reorder the messages. */
+export function gateFailure(g: ReviewGate, findings: readonly Finding[]): FailureDetail {
+  const messages = findings.map((f) => f.message).sort((x, y) => cmp(norm(x), norm(y)) || cmp(x, y));
+  return { kind: `${g.step}_blocked`, detail: `${g.name}: ${messages.join("\n")}` };
+}
+
+/** §11: the label of a gate's agent, `<name>:<slice>:<attempt>:<chunk>`. */
+export function gateLabel(g: ReviewGate, slice: string, a: number, k: number): string {
+  return `${g.name}:${slice}:${a}:${k}`;
+}

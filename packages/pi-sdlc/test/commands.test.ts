@@ -1,0 +1,210 @@
+// Bounded shell commands (spec §5.5): the quoting `q`, the wrappers of checks, reads and git plumbing,
+// and the classification of their results. Only the strings are pinned here; running them through `sh`
+// is M2.6's e2e. The check text is the spec's, copied verbatim with its placeholders `<s>` and
+// `<q(cmd)>`. Quoting is proved structurally by a POSIX-sh reading of one word (below), over seeded
+// random strings: deterministic, no Math.random.
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  CHECK_GRACE_MS,
+  GIT_TIMEOUT_MS,
+  READ_CAP,
+  READ_STDERR_BYTES,
+  READ_TIMEOUT_MS,
+  checkCmd,
+  checkSeconds,
+  classifyCheck,
+  classifyRead,
+  gitCmd,
+  q,
+  readCmd,
+} from "../src/core/commands.ts";
+import type { ShellOutput } from "../src/core/commands.ts";
+import { MAX_TIMER_MS } from "../src/core/config.ts";
+
+/**
+ * How POSIX sh reads `text` when it must be exactly one word built from single-quoted runs and `\'`:
+ * the word's value, or null. Inside single quotes every character is literal up to the next `'`;
+ * outside them only `\'` (a literal quote) is accepted: any other unquoted character (a blank, a
+ * metacharacter, `$`, a backtick, a backslash before anything else, even a letter) and an unterminated
+ * quote give null.
+ */
+function shWord(text: string): string | null {
+  let out = "";
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quoted) {
+      if (ch === "'") quoted = false;
+      else out += ch;
+    } else if (ch === "'") quoted = true;
+    else if (ch === "\\" && text[i + 1] === "'") {
+      out += "'";
+      i++;
+    } else return null;
+  }
+  return quoted ? null : out;
+}
+
+/** mulberry32: a small deterministic PRNG over a 32-bit seed. */
+function prng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const ALPHABET = [..."'\"$`\\\n\t ;|&<>(){}[]*?#~=%!^a-z0-9", "''", "'\\''", "$(", "${", "é", "€", "😀", "\r"];
+const randomString = (r: () => number): string => {
+  let s = "";
+  const n = Math.floor(r() * 24);
+  for (let i = 0; i < n; i++) s += ALPHABET[Math.floor(r() * ALPHABET.length)];
+  return s;
+};
+const MAX_CHECK_MS = MAX_TIMER_MS - CHECK_GRACE_MS;
+
+/** Spec §5.5's check text (after M1.10a review F1), verbatim. */
+const SPEC_CHECK_TEXT =
+  `f=$(mktemp) || exit 125; timeout -k 10 <s> /bin/sh -c <q(cmd)> >"$f" 2>&1 & p=$!; ` +
+  `trap 'kill -TERM -$p 2>/dev/null; rm -f "$f"; exit 143' TERM; wait $p; c=$?; tail -c 65536 "$f"; rm -f "$f"; exit $c`;
+// Function replacers: a quoted word can hold `$'` or `$&`, which a replacement string would expand.
+const checkText = (s: string, word: string): string =>
+  SPEC_CHECK_TEXT.replace("<s>", () => s).replace("<q(cmd)>", () => word);
+const readText = (word: string): string =>
+  `f=$(mktemp) || exit 126; e=$(mktemp) || { rm -f "$f"; exit 126; }; ` +
+  `trap 'rm -f "$f" "$e"; exit 143' TERM; /bin/sh -c ${word} >"$f" 2>"$e"; c=$?; [ $c -eq 125 ] && c=1; ` +
+  `if [ $c -eq 0 ]; then if n=$(wc -c <"$f"); then if [ $n -le 1048576 ]; then cat "$f" || c=126; ` +
+  `else c=125; fi; else c=126; fi; fi; tail -c 8192 "$e" >&2; rm -f "$f" "$e"; exit $c`;
+const out = (exitCode: number | null, stdout = "", stderr = ""): ShellOutput => ({ exitCode, stdout, stderr });
+
+describe("the oracle shWord", () => {
+  test("reads quoted runs and \\' and refuses everything else", () => {
+    assert.equal(shWord("''"), "");
+    assert.equal(shWord("'a b'\\''c'"), "a b'c");
+    assert.equal(shWord("'a' 'b'"), null);
+    assert.equal(shWord("'a'b"), null);
+    assert.equal(shWord("'a"), null);
+    assert.equal(shWord("\"a\""), null);
+    assert.equal(shWord("'a'\\$"), null);
+  });
+});
+
+describe("q", () => {
+  test("POSIX single quotes: ' becomes '\\''", () => {
+    assert.equal(q(""), "''");
+    assert.equal(q("npm test"), "'npm test'");
+    assert.equal(q("it's"), "'it'\\''s'");
+    assert.equal(q("'"), "''\\'''");
+  });
+  test("random strings: one word that reads back exactly, opened and closed by '", () => {
+    const r = prng(0x5eed10a);
+    for (let i = 0; i < 2000; i++) {
+      const s = randomString(r);
+      const w = q(s);
+      assert.equal(shWord(w), s, JSON.stringify(s));
+      assert.ok(w.startsWith("'") && w.endsWith("'"), JSON.stringify(w));
+    }
+  });
+  test("a NUL cannot be in a shell word: RangeError", () => {
+    assert.throws(() => q("a\u0000b"), RangeError);
+    assert.throws(() => checkCmd("\u0000", 1000), RangeError);
+    assert.throws(() => readCmd("git status\u0000"), RangeError);
+  });
+});
+
+describe("checkCmd", () => {
+  test("the spec text keeps its placeholders once each, and runs the check under /bin/sh", () => {
+    assert.equal(SPEC_CHECK_TEXT.split("<s>").length, 2);
+    assert.equal(SPEC_CHECK_TEXT.split("<q(cmd)>").length, 2);
+    assert.equal(checkText("1", "'$''$&'"), SPEC_CHECK_TEXT.replace("<s>", "1").split("<q(cmd)>").join("'$''$&'"));
+    assert.ok(checkCmd("x", 1000).cmd.includes(" /bin/sh -c 'x' "));
+  });
+  test("the §5.5 text, with timeoutMs = ms + 30000", () => {
+    assert.deepEqual(checkCmd("npm test", 1500), { cmd: checkText("1.5", "'npm test'"), timeoutMs: 31500 });
+    assert.deepEqual(checkCmd("it's", 600000), { cmd: checkText("600", "'it'\\''s'"), timeoutMs: 630000 });
+    assert.equal(CHECK_GRACE_MS, 30000);
+  });
+  test("<s> = ms/1000 in plain decimals, never an exponent", () => {
+    const cases: [number, string][] = [
+      [1, "0.001"], [10, "0.01"], [100, "0.1"], [1000, "1"], [1234, "1.234"], [60000, "60"],
+      [MAX_CHECK_MS, "2147453.647"],
+    ];
+    for (const [ms, s] of cases) {
+      assert.equal(checkSeconds(ms), s, String(ms));
+      assert.equal(checkCmd("x", ms).cmd, checkText(s, "'x'"));
+    }
+    assert.equal(checkCmd("x", MAX_CHECK_MS).timeoutMs, MAX_TIMER_MS);
+  });
+  test("a fractional ms is rounded up to a whole millisecond, in <s> and in timeoutMs", () => {
+    assert.deepEqual(checkCmd("x", 0.5), { cmd: checkText("0.001", "'x'"), timeoutMs: 30001 });
+    assert.deepEqual(checkCmd("x", 1500.2), { cmd: checkText("1.501", "'x'"), timeoutMs: 31501 });
+  });
+  test("ms outside (0, MAX_TIMER_MS - 30000] or not finite: RangeError", () => {
+    for (const ms of [0, -1, -0.5, NaN, Infinity, -Infinity, MAX_CHECK_MS + 1]) {
+      assert.throws(() => checkCmd("x", ms), RangeError, String(ms));
+    }
+  });
+  test("random commands and ms: fixed prefix and suffix around q(cmd)", () => {
+    const r = prng(0xc0ffee);
+    for (let i = 0; i < 500; i++) {
+      const cmd = randomString(r);
+      const ms = 1 + Math.floor(r() * MAX_CHECK_MS);
+      const s = String(ms / 1000);
+      assert.match(s, /^[0-9]+(\.[0-9]{1,3})?$/);
+      assert.deepEqual(checkCmd(cmd, ms), { cmd: checkText(s, q(cmd)), timeoutMs: ms + 30000 });
+    }
+  });
+});
+
+describe("readCmd and gitCmd", () => {
+  test("a read prints its output iff ≤ READ_CAP, else exits 125, and the last 8 KiB of stderr; 120 s", () => {
+    assert.equal(READ_CAP, 1024 * 1024);
+    assert.equal(READ_STDERR_BYTES, 8192);
+    assert.equal(READ_TIMEOUT_MS, 120000);
+    const cmd = "git status --porcelain --untracked-files=all";
+    assert.deepEqual(readCmd(cmd), { cmd: readText(q(cmd)), timeoutMs: 120000 });
+    const r = prng(0x4ead);
+    for (let i = 0; i < 200; i++) {
+      const c = randomString(r);
+      assert.deepEqual(readCmd(c), { cmd: readText(q(c)), timeoutMs: 120000 });
+    }
+  });
+  test("git plumbing is unwrapped, 120 s", () => {
+    assert.equal(GIT_TIMEOUT_MS, 120000);
+    assert.deepEqual(gitCmd("git rev-parse HEAD"), { cmd: "git rev-parse HEAD", timeoutMs: 120000 });
+  });
+});
+
+describe("classifyCheck and classifyRead", () => {
+  test("check: 0 pass; 124, 137 timeout; 125, 126, 127 error; any other code and null fail; output is not read", () => {
+    assert.deepEqual(classifyCheck(out(0, "FAIL", "error"), 1500), { outcome: "pass" });
+    assert.deepEqual(classifyCheck(out(124), 1500), { outcome: "timeout", detail: "timeout after 1.5 s" });
+    assert.deepEqual(classifyCheck(out(137), 600000), {
+      outcome: "timeout",
+      detail: "killed after at most 600 s (timeout or out of memory)",
+    });
+    for (const c of [125, 126, 127]) {
+      assert.deepEqual(classifyCheck(out(c, "ok"), 1000), { outcome: "error", detail: `check could not run (exit ${c})` });
+    }
+    for (const c of [1, 2, 123, 128, 136, 138, 143, 255, null]) {
+      assert.deepEqual(classifyCheck(out(c, "ok"), 1000), { outcome: "fail" }, String(c));
+    }
+  });
+  test("check: the details' <s> is checkCmd's (rounded up); ms out of range is a RangeError", () => {
+    assert.deepEqual(classifyCheck(out(124), 1500.2), { outcome: "timeout", detail: "timeout after 1.501 s" });
+    assert.deepEqual(classifyCheck(out(137), 1), {
+      outcome: "timeout",
+      detail: "killed after at most 0.001 s (timeout or out of memory)",
+    });
+    for (const ms of [0, NaN, MAX_CHECK_MS + 1]) assert.throws(() => classifyCheck(out(0), ms), RangeError, String(ms));
+  });
+  test("read: 0 ok, 125 oversized, any other code and null error", () => {
+    assert.equal(classifyRead(out(0, "", "warning")), "ok");
+    assert.equal(classifyRead(out(125)), "oversized");
+    for (const c of [1, 124, 126, 127, 128, 137, null]) assert.equal(classifyRead(out(c, "M a.ts\n")), "error", String(c));
+  });
+});
