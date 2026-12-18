@@ -31,7 +31,7 @@ import type { RunStoreClass } from "./usage.ts";
 import { makeSdlcHybrid } from "./workflow.ts";
 
 /** The registration's version: package.json's (`test/activate.test.ts` pins the two together). */
-export const VERSION = "0.1.0";
+export const VERSION = "0.1.1";
 export const HEADLINE = "pi-sdlc: the sdlc-hybrid workflow (design, owner approval, a reviewed TDD plan, test-first slices)";
 /** A git call's output bound, stdout and stderr each: more kills the process, and its fact fails closed (code null). */
 export const EXEC_MAX_BUFFER = 16 * 1024 * 1024;

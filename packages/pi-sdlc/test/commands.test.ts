@@ -18,6 +18,7 @@ import {
   gitCmd,
   q,
   readCmd,
+  userCheckCmd,
 } from "../src/core/commands.ts";
 import type { ShellOutput } from "../src/core/commands.ts";
 import { MAX_TIMER_MS } from "../src/core/config.ts";
@@ -74,6 +75,16 @@ const SPEC_CHECK_TEXT =
 // Function replacers: a quoted word can hold `$'` or `$&`, which a replacement string would expand.
 const checkText = (s: string, word: string): string =>
   SPEC_CHECK_TEXT.replace("<s>", () => s).replace("<q(cmd)>", () => word);
+/** Spec §5.5's marking of new files, verbatim: the untracked, non-ignored paths go into `$f` (NUL-separated, so that no
+ * name is cut or unquoted) and `git add -N` records them as intent-to-add. A marking that fails is exit 125. */
+const SPEC_MARK_TEXT =
+  `trap 'rm -f "$f"; exit 143' TERM; ` +
+  `git ls-files -z --others --exclude-standard >"$f" && ` +
+  `{ [ ! -s "$f" ] || git -c advice.addEmbeddedRepo=false --literal-pathspecs add -N --pathspec-from-file="$f" --pathspec-file-nul; } || ` +
+  `{ echo 'sdlc: marking new files (git add -N) failed' >&2; rm -f "$f"; exit 125; }; `;
+/** The check text of a user command: the same wrapper, the marking between the temp file and `timeout`. */
+const userCheckText = (s: string, word: string): string =>
+  checkText(s, word).replace("; timeout -k", () => `; ${SPEC_MARK_TEXT}timeout -k`);
 const readText = (word: string): string =>
   `f=$(mktemp) || exit 126; e=$(mktemp) || { rm -f "$f"; exit 126; }; ` +
   `trap 'rm -f "$f" "$e"; exit 143' TERM; /bin/sh -c ${word} >"$f" 2>"$e"; c=$?; [ $c -eq 125 ] && c=1; ` +
@@ -157,6 +168,37 @@ describe("checkCmd", () => {
       assert.match(s, /^[0-9]+(\.[0-9]{1,3})?$/);
       assert.deepEqual(checkCmd(cmd, ms), { cmd: checkText(s, q(cmd)), timeoutMs: ms + 30000 });
     }
+  });
+});
+
+describe("userCheckCmd", () => {
+  test("a check of the user's command: the §5.5 text with the marking of new files before `timeout`, timeoutMs as checkCmd's", () => {
+    assert.equal(userCheckText("1", "'x'").split("git add -N").length, 2, "the marking is in the text once");
+    assert.ok(userCheckText("1", "'x'").startsWith(`f=$(mktemp) || exit 125; trap 'rm -f "$f"; exit 143' TERM; git ls-files -z --others --exclude-standard >"$f" && `));
+    assert.deepEqual(userCheckCmd("npm test", 1500), { cmd: userCheckText("1.5", "'npm test'"), timeoutMs: 31500 });
+    assert.deepEqual(userCheckCmd("it's", 600000), { cmd: userCheckText("600", "'it'\\''s'"), timeoutMs: 630000 });
+  });
+  test("the marking is the user's checks' alone: checkCmd (the commits' wrapper) never touches the index", () => {
+    assert.equal(checkCmd("npm test", 1000).cmd.includes("git"), false);
+    assert.equal(checkCmd("git commit -q -m x", 1000).cmd.split("git ls-files").length, 1);
+    assert.notEqual(userCheckCmd("x", 1000).cmd, checkCmd("x", 1000).cmd);
+  });
+  test("same bounds as checkCmd: ms rounded up, outside (0, MAX_TIMER_MS - 30000] or not finite is a RangeError, a NUL is one", () => {
+    assert.deepEqual(userCheckCmd("x", 1500.2), { cmd: userCheckText("1.501", "'x'"), timeoutMs: 31501 });
+    for (const ms of [0, -1, NaN, Infinity, MAX_CHECK_MS + 1]) assert.throws(() => userCheckCmd("x", ms), RangeError, String(ms));
+    assert.equal(userCheckCmd("x", MAX_CHECK_MS).timeoutMs, MAX_TIMER_MS);
+    assert.throws(() => userCheckCmd("a\u0000b", 1000), RangeError);
+  });
+  test("random commands and ms: fixed prefix and suffix around q(cmd), as checkCmd's", () => {
+    const r = prng(0xc0ffee);
+    for (let i = 0; i < 500; i++) {
+      const cmd = randomString(r);
+      const ms = 1 + Math.floor(r() * MAX_CHECK_MS);
+      assert.deepEqual(userCheckCmd(cmd, ms), { cmd: userCheckText(String(ms / 1000), q(cmd)), timeoutMs: ms + 30000 });
+    }
+  });
+  test("a marking that fails is exit 125: the wrapper's own failure, `error` and never a `fail`", () => {
+    assert.deepEqual(classifyCheck(out(125), 1000), { outcome: "error", detail: "check could not run (exit 125)" });
   });
 });
 

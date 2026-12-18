@@ -147,6 +147,9 @@ not a key of `models` fails the build.
   provider lacks it in `childExtensions.base`; otherwise the child would run
   silently without it.
 - Check commands are time-bounded; one that cannot run is never read as a red.
+  Before every check the machine marks the checkout's new files intent-to-add
+  (`git add -N`), so a check that reads the git index (a Nix flake) sees what the
+  agents just created; a marking that fails is "could not run", not a red.
   After each implementer turn the machine verifies the slice checkout: a commit
   is folded back, a reset or branch switch fails the attempt.
 

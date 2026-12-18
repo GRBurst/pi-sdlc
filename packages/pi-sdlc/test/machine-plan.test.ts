@@ -5,7 +5,7 @@
 // phase alone; one integration test runs the real design phase into it.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { checkCmd, GIT_TIMEOUT_MS } from "../src/core/commands.ts";
+import { userCheckCmd, GIT_TIMEOUT_MS } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { findingValue, planValue, reviewValue, worktreeValue } from "../src/core/decode.ts";
 import { PHASES, createMachine } from "../src/core/machine.ts";
@@ -709,7 +709,7 @@ describe("the suite baseline (spec §9)", () => {
   test("with one: the bounded suiteCheck runs once in the first slice's scope, after every slice is opened", () => {
     const cfg = defaultConfig();
     const { effects, run } = handedOver(happy(), cfg);
-    const bounded = checkCmd("npm test", cfg.timeouts.checkMs);
+    const bounded = userCheckCmd("npm test", cfg.timeouts.checkMs);
     assert.deepEqual(effects.at(-1), { kind: "shell", label: "baseline:alpha:0", cmd: bounded.cmd, worktree: "slice-alpha", timeoutMs: bounded.timeoutMs });
     assert.equal(effects.filter((e) => e.kind === "shell" && e.cmd === bounded.cmd).length, 1);
     assert.equal(run.baseline, "green");
@@ -720,7 +720,7 @@ describe("the suite baseline (spec §9)", () => {
     const { effects } = handedOver({ ...happy(), plan: () => ok({ ...structuredClone(PLAN), suiteCheck: cmd }) });
     const e = effects.at(-1);
     assert.ok(e !== undefined && e.kind === "shell");
-    assert.equal(e.cmd, checkCmd(cmd, defaultConfig().timeouts.checkMs).cmd);
+    assert.equal(e.cmd, userCheckCmd(cmd, defaultConfig().timeouts.checkMs).cmd);
   });
 
   const red: [string, EffectResult, RegExp][] = [

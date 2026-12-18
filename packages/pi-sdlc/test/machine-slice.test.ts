@@ -7,7 +7,7 @@
 // chunking) serve only as wiring oracles for the text of one effect.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { checkCmd, gitCmd, readCmd } from "../src/core/commands.ts";
+import { checkCmd, gitCmd, readCmd, userCheckCmd } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { implValue } from "../src/core/decode.ts";
 import { PHASES, createMachine } from "../src/core/machine.ts";
@@ -423,7 +423,7 @@ describe("the red turn (spec §3 R4, R5)", () => {
   test("the red check is the slice's check, bounded, in the slice's scope", () => {
     const { effects } = finalized();
     assert.deepEqual(shellOf(effects, "red-check:alpha:0"), {
-      kind: "shell", label: "red-check:alpha:0", worktree: "slice-alpha", ...checkCmd("node --test test/alpha.test.ts", 900000),
+      kind: "shell", label: "red-check:alpha:0", worktree: "slice-alpha", ...userCheckCmd("node --test test/alpha.test.ts", 900000),
     });
   });
 
@@ -526,6 +526,10 @@ describe("parseStatus: the paths a git status --porcelain -z lists", () => {
     assert.deepEqual(parseStatus(porcelain(" M a.ts", "A  b.ts", "?? c/d.ts", "D  e.ts", "AM f.ts")), ["a.ts", "b.ts", "c/d.ts", "e.ts", "f.ts"]);
   });
 
+  test("an intent-to-add entry (v0.1.1: the checks' marking of new files) lists its path as an untracked one did: ` A`, and ` D` once its file is gone", () => {
+    assert.deepEqual(parseStatus(porcelain(" A src/new.ts", " A src/a b.ts", " D test/gone.ts", "?? c.ts")), ["src/new.ts", "src/a b.ts", "test/gone.ts", "c.ts"]);
+  });
+
   test("a path is never quoted: a blank, a quote or a non-ASCII letter stays as it is", () => {
     assert.deepEqual(parseStatus(porcelain('?? src/a b.ts', '?? src/"q".ts', "?? src/ä.ts")), ["src/a b.ts", 'src/"q".ts', "src/ä.ts"]);
   });
@@ -559,6 +563,18 @@ describe("the scope gate (spec §3 R3 (a), §5.5)", () => {
     const status = porcelain(" M src/alpha.ts", "A  test/alpha.test.ts");
     const plan: TddPlan = { slices: [ALPHA], suiteCheck: null };
     assert.equal(drive({ ...happy(), status: () => shell(0, status) }, { plan }).result.message, "finalize stub");
+  });
+
+  test("v0.1.1: an intent-to-add path (` A`, what a check's marking leaves of an untracked file) is judged as an untracked one: in scope passes, out of scope is out_of_scope", () => {
+    const plan: TddPlan = { slices: [ALPHA], suiteCheck: null };
+    const inside = drive({ ...happy(), status: () => shell(0, porcelain(" A src/alpha.ts", " A test/alpha.test.ts")) }, { plan });
+    assert.equal(inside.result.message, "finalize stub");
+    const outside = (status: string): string => drive({ ...happy(), status: () => shell(0, status) }).result.message;
+    const stray = "slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\na/first.ts\nz/last.ts";
+    assert.equal(outside(porcelain("?? src/alpha.ts", "?? z/last.ts", "?? a/first.ts")), stray);
+    assert.equal(outside(porcelain(" A src/alpha.ts", " A z/last.ts", " A a/first.ts")), stray, "the same message for ` A`");
+    assert.equal(outside(porcelain(" A src/alpha.ts", "?? z/last.ts", " A a/first.ts", " A z/last.ts")), stray, "mixed, once each");
+    assert.equal(outside(porcelain(" A src/alpha.ts", " D scratch.txt")), "slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\nscratch.txt", "a marked file that is gone again is still a changed path");
   });
 
   test("a path outside files ∪ tests is out_of_scope; the detail lists every such path once, sorted", () => {
@@ -836,9 +852,9 @@ describe("the slice's check and the suite check (spec §3 R3 (b), (c), §5.5)", 
   test("the check, then the suiteCheck: both bounded, in the slice's scope, after the scope gate", () => {
     const { effects } = finalized();
     assert.deepEqual(shellOf(effects, "check:alpha:0"), {
-      kind: "shell", label: "check:alpha:0", worktree: "slice-alpha", ...checkCmd("node --test test/alpha.test.ts", 900000),
+      kind: "shell", label: "check:alpha:0", worktree: "slice-alpha", ...userCheckCmd("node --test test/alpha.test.ts", 900000),
     });
-    assert.deepEqual(shellOf(effects, "suite:alpha:0"), { kind: "shell", label: "suite:alpha:0", worktree: "slice-alpha", ...checkCmd("npm test", 900000) });
+    assert.deepEqual(shellOf(effects, "suite:alpha:0"), { kind: "shell", label: "suite:alpha:0", worktree: "slice-alpha", ...userCheckCmd("npm test", 900000) });
   });
 
   test("a failing check is check_failed with the last 8 KiB of its output, and the suite check does not run", () => {
@@ -865,7 +881,19 @@ describe("the slice's check and the suite check (spec §3 R3 (b), (c), §5.5)", 
 
   test("a check that could not run is reported as the check's failure with its exit code", () => {
     const { result } = drive({ ...happy(), check: () => shell(127, "", "sh: 1: nope: not found") });
-    assert.equal(result.message, "slice alpha: attempt 0 failed with check_failed; the ladder ends here\ncheck could not run (exit 127)");
+    assert.equal(result.message, "slice alpha: attempt 0 failed with check_failed; the ladder ends here\ncheck could not run (exit 127): sh: 1: nope: not found");
+  });
+
+  test("F3: an `error` keeps the last stderr line, as one bounded line, at the red check and at the gates", () => {
+    const err = "git: noise\nsdlc: marking new files (git add -N) failed\nfatal: Unable to create index.lock\n";
+    const red = drive({ ...happy(), redCheck: () => shell(125, "", err) });
+    assert.equal(red.result.message,
+      "slice alpha: attempt 0 failed with not_red; the ladder ends here\ncheck could not run (exit 125): fatal: Unable to create index.lock");
+    const gate = drive({ ...happy(), check: () => shell(125, "", err) });
+    assert.match(gate.result.message, /check_failed; the ladder ends here\ncheck could not run \(exit 125\): fatal: Unable to create index\.lock$/);
+    const long = drive({ ...happy(), redCheck: () => shell(125, "", "x".repeat(5000) + "\n") });
+    assert.ok(long.result.message.length < 700, `bounded: ${long.result.message.length}`);
+    assert.match(long.result.message, /\(exit 125\): x+/);
   });
 
   test("a failing suiteCheck is regression, with the same timeout and error rules", () => {

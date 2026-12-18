@@ -15,10 +15,11 @@
 // the failed turn may have changed is verified (R3, R4). A review agent that fails is not an attempt's
 // failure (spec §15): the run fails.
 // Pure: no node, pi or pew imports.
-import { checkCmd, classifyCheck, classifyRead, gitCmd, q, readCmd } from "./commands.ts";
+import { checkCmd, classifyCheck, classifyRead, gitCmd, q, readCmd, userCheckCmd } from "./commands.ts";
 import type { CheckVerdict, ShellCommand, ShellOutput } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
 import { CLIP_BYTES, COMMIT_ID, clip, findingValue, implValue, isObj, reviewValue, shellValue } from "./decode.ts";
+import { oneLine } from "./text.ts";
 import { activeGates, blockingFindings, gateFailure, gateLabel, reviewBlocks } from "./gates.ts";
 import { nextRung, redRequired, rungs } from "./ladder.ts";
 import type { Attempt } from "./ladder.ts";
@@ -249,8 +250,9 @@ function ask(
   }
 }
 
-/** A command text that is run as a check: bounded by the config's check timeout. */
-const bounded = (cfg: SdlcConfig, cmd: string): (() => ShellCommand) => () => checkCmd(cmd, cfg.timeouts.checkMs);
+/** A command text of the plan that is run as a check: bounded by the config's check timeout, the checkout's new files marked
+ * intent-to-add first (v0.1.1, spec §5.5: a check that reads the index must see what the agents just created). */
+const bounded = (cfg: SdlcConfig, cmd: string): (() => ShellCommand) => () => userCheckCmd(cmd, cfg.timeouts.checkMs);
 
 /** A check's verdict, or the run's failure when the command cannot be classified with this config. */
 function classify(state: RunState<Sub>, what: string, out: ShellOutput, cfg: SdlcConfig): CheckVerdict | Finished {
@@ -265,6 +267,15 @@ function classify(state: RunState<Sub>, what: string, out: ShellOutput, cfg: Sdl
 /** The output of a check as the failure keeps it: stdout, then stderr. */
 const outputOf = (out: ShellOutput): string => [out.stdout, out.stderr].filter((s) => s.trim() !== "").join("\n");
 
+/** The detail of a timeout or of a check that could not run: the classification's own text, and for an `error` the
+ * last line of stderr (one line, at most ERROR_LINE_BYTES), where the marking or the shell says why. */
+const ERROR_LINE_BYTES = 300;
+function verdictDetail(v: { outcome: "timeout" | "error"; detail: string }, out: ShellOutput): string {
+  if (v.outcome !== "error") return v.detail;
+  const last = out.stderr.split("\n").map(oneLine).filter((l) => l !== "").at(-1);
+  return last === undefined ? v.detail : `${v.detail}: ${clip(last, ERROR_LINE_BYTES)}`;
+}
+
 /** The failure a check's verdict stands for, or null for a pass. A timeout or a check that could not
  * run carries the classification's own detail; a failing check the last 8 KiB of its output. */
 function checkFailure(kind: FailureKind, v: CheckVerdict, out: ShellOutput): AttemptFailure | null {
@@ -272,7 +283,7 @@ function checkFailure(kind: FailureKind, v: CheckVerdict, out: ShellOutput): Att
     case "pass": return null;
     case "fail": return { kind, detail: checkTail(outputOf(out)), findings: [] };
     case "timeout":
-    case "error": return { kind, detail: v.detail, findings: [] };
+    case "error": return { kind, detail: verdictDetail(v, out), findings: [] };
   }
 }
 
@@ -636,7 +647,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
         case "pass":
           return fail("not_red", checkTail(outputOf(out)));
         case "error":
-          return fail("not_red", verdict.detail);
+          return fail("not_red", verdictDetail(verdict, out));
         case "fail":
         case "timeout": {
           const established = { ...w, red: true };

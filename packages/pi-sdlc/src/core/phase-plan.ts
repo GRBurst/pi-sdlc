@@ -6,7 +6,7 @@
 // checkout or a red baseline (§15). Every step is one effect and one `advance`; the sub-state names the
 // effect that is being awaited. The phase never reads usage and never seals its end: the machine does
 // both for every phase. Pure: no node, pi or pew imports.
-import { checkCmd, classifyCheck, gitCmd } from "./commands.ts";
+import { classifyCheck, gitCmd, userCheckCmd } from "./commands.ts";
 import type { CheckVerdict } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
 import { CLIP_BYTES, COMMIT_ID, clip, findingValue, isObj, planValue, reviewValue, shellValue, worktreeValue } from "./decode.ts";
@@ -185,7 +185,7 @@ function afterOpening(run: RunFacts, cfg: SdlcConfig): PhaseAdvance {
   const state = at(run, { step: "baseline" });
   if (first === undefined) return lost(state, "worktree for the first slice");
   try {
-    const bounded = checkCmd(suite, cfg.timeouts.checkMs);
+    const bounded = userCheckCmd(suite, cfg.timeouts.checkMs);
     return proceed(state, { kind: "shell", label: `baseline:${first.id}:0`, worktree: first.name, ...bounded });
   } catch (e) {
     if (!(e instanceof RangeError)) throw e;

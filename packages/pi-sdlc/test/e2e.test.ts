@@ -5,17 +5,17 @@
 // Nothing under `src/` is changed by this file; a case that finds a production bug stays a `todo` with its name (none now).
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createLaunchDir } from "../src/adapter/launch-dir.ts";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
 import { makeSdlcHybrid } from "../src/adapter/workflow.ts";
 import type { SdlcHybridDeps } from "../src/adapter/workflow.ts";
-import { CHECK_OUTPUT_BYTES, READ_CAP, READ_STDERR_BYTES, READ_TIMEOUT_MS, checkCmd, classifyCheck, q, readCmd } from "../src/core/commands.ts";
+import { CHECK_OUTPUT_BYTES, READ_CAP, READ_STDERR_BYTES, READ_TIMEOUT_MS, checkCmd, classifyCheck, q, readCmd, userCheckCmd } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { buildLaunchCall } from "../src/core/launch.ts";
-import { STATUS_CMD } from "../src/core/phase-slices.ts";
+import { STATUS_CMD, parseStatus } from "../src/core/phase-slices.ts";
 import { contextListing } from "../src/core/prompts.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import type { Design, RunInput, SdlcResult, Slice, TddPlan } from "../src/core/types.ts";
@@ -73,6 +73,8 @@ interface Options {
   /** Lines of beta's code (the diff of that slice; default 3). */
   betaLines?: number;
   alpha?: Partial<Slice>;
+  /** Edits the plan the scripted planner answers with (its checks, the paths of its slices); `base` is the sandbox's directory. */
+  plan?: (plan: TddPlan, base: string) => void;
   cfg?: (cfg: SdlcConfig) => void;
   overview?: string;
   /** The content of one `--context` file, copied into the launch dir as `/sdlc-hybrid` would. */
@@ -145,6 +147,7 @@ async function scenario(o: Options = {}): Promise<Scenario> {
 
     const betaLines = o.betaLines ?? 3;
     const plan = planOf(betaLines, o.alpha);
+    o.plan?.(plan, box.base);
     const files = filesOf(betaLines);
     const counts = new Map<string, number>();
     const calls: AgentCall[] = [];
@@ -219,6 +222,18 @@ function assertStrict(r: SdlcResult): void {
 }
 
 const lines = (text: string): string[] => (text === "" ? [] : text.split("\n"));
+
+/** What `nix build .#x` sees of a git work tree: only the files `git ls-files` lists (tracked, or intent-to-add), with the
+ * work tree's content. `cmd` runs in a copy of exactly those files, so a path git does not list is not there for it; with
+ * `log` its exit code is appended to the file as `<label> <code>`. */
+function flakeLike(cmd: string, log?: { file: string; label: string }): string {
+  return (
+    `d=$(mktemp -d) || exit 4; git ls-files -z | tar --null -T - -cf - 2>/dev/null | tar -xf - -C "$d"; ` +
+    `(cd "$d" && ${cmd}); c=$?; rm -rf "$d"; ` +
+    (log === undefined ? "" : `echo ${log.label} $c >>${q(log.file)}; `) +
+    "exit $c"
+  );
+}
 const worktreePaths = (git: (...a: string[]) => string): string[] =>
   lines(git("worktree", "list", "--porcelain")).filter((l) => l.startsWith("worktree ")).map((l) => l.slice(9));
 const heads = (git: (...a: string[]) => string): string[] => lines(git("for-each-ref", "--format=%(refname)", "refs/heads")).sort();
@@ -427,6 +442,88 @@ describe("AC7: a hanging check", () => {
       assert.ok(fix !== undefined && fix.prompt.includes("timeout after 1 s"), fix?.prompt);
       assert.equal(s.git("show", `${FEATURE}:test/fixed`), "fixed");
       assert.deepEqual(worktreePaths(s.git), [s.repo]);
+      assertCallerUnchanged(s);
+    });
+  });
+});
+
+describe("AC7 [v0.1.1]: the checks see the files the agents just created (intent-to-add)", () => {
+  const logOf = (s: Scenario): string[] => lines(readFileSync(join(s.box.base, "checks.log"), "utf8").trimEnd());
+
+  test("flake-like checks (only what git lists): red fails for the right reason (the test's own failure, not an invisible file), green passes, the suite and the baseline see the new files; the run completes", async () => {
+    await e2e({
+      plan: (plan, base) => {
+        const log = (label: string) => ({ file: join(base, "checks.log"), label });
+        plan.slices[0].check = flakeLike("test -f test/alpha.sh || exit 3; sh test/alpha.sh", log("alpha"));
+        plan.slices[1].check = flakeLike("test -f test/beta.sh || exit 3; sh test/beta.sh", log("beta"));
+        plan.suiteCheck = flakeLike('for t in test/*.sh; do [ -e "$t" ] || continue; sh "$t" || exit 1; done', log("suite"));
+      },
+    }, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "completed", r.message);
+      // 3 = a file the check could not see; 2 = grep's own failure on the missing code (the red a test gives); 0 = green
+      assert.deepEqual(logOf(s), ["suite 0", "alpha 2", "alpha 0", "suite 0", "beta 2", "beta 0", "suite 0"]);
+      assert.deepEqual(r.slices.map((x) => [x.id, x.attempts]), [["alpha", 1], ["beta", 1]]);
+      assert.equal(s.git("show", `${FEATURE}:src/alpha.txt`), "alpha ok");
+      assert.equal(s.git("show", `${FEATURE}:test/beta.sh`), "test -f src/alpha.txt && grep -q 'beta ok' src/beta.txt");
+      assert.deepEqual(worktreePaths(s.git), [s.repo]);
+      assertCallerUnchanged(s);
+      assertStrict(r);
+    });
+  });
+
+  test("the cleanup's new file is visible to the checks after the cleanup and committed with it (the finalize checks are marked too)", async () => {
+    await e2e({
+      plan: (plan, base) => {
+        plan.slices[1].files.push("docs/notes.txt");
+        plan.suiteCheck = flakeLike(
+          'for t in test/*.sh; do [ -e "$t" ] || continue; sh "$t" || exit 1; done; [ ! -e "$OLDPWD/docs/notes.txt" ] || [ -f docs/notes.txt ]',
+          { file: join(base, "checks.log"), label: "suite" },
+        );
+      },
+      agent: (c) => {
+        if (c.step !== "cleanup") return undefined;
+        writeAt(c.cwd, ["docs/notes.txt", "notes\n"]);
+        return "Added a note.";
+      },
+    }, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "completed", r.message);
+      assert.equal(r.message, `Feature branch ${FEATURE}: 2 slices accepted, cleanup committed.`);
+      assert.equal(s.git("show", `${FEATURE}:docs/notes.txt`), "notes");
+      assert.deepEqual(lines(s.git("log", "--format=%s", "-1", FEATURE)), ["sdlc(add-a-context-flag): cleanup"]);
+      assert.equal(logOf(s).at(-1), "suite 0", "the suite after the cleanup saw the note");
+      assertCallerUnchanged(s);
+    });
+  });
+
+  test("scope gate: a stray file that the red check marked is read as ` A` by the real status read and ends the attempt as out_of_scope, named", async () => {
+    let work: Scenario | null = null;
+    const statuses: string[] = [];
+    await e2e({
+      cfg: (cfg) => {
+        cfg.workflows.hybrid.localRetryCap = 1;
+        for (const tier of ["low", "standard", "critical"] as const) cfg.workflows.hybrid.ladder[tier] = cfg.workflows.hybrid.ladder[tier].slice(1, 2);
+      },
+      agent: (c, n) => {
+        if (c.step !== "implement" || n !== 1) return undefined;
+        writeAt(c.cwd, ["test/alpha.sh", "grep -q 'alpha ok' src/alpha.txt\n"]);
+        writeAt(c.cwd, ["src/stray.txt", "not in the plan\n"]);
+        return { claimedPassed: false, summary: "wrote the test and a stray file" };
+      },
+      shell: (call) => {
+        if (call.command === readCmd(STATUS_CMD).cmd && work !== null && statuses.length === 0) statuses.push(work.box.sh(call.command, call.cwd).stdout);
+      },
+    }, async (s) => {
+      work = s;
+      const r = await s.run();
+      assert.equal(r.status, "human_stop", r.message);
+      assert.match(r.message, /attempt \d failed with out_of_scope/);
+      assert.ok(r.message.includes("src/stray.txt"), r.message);
+      assert.equal(r.message.includes("test/alpha.sh"), false, "the slice's own test is in scope");
+      // what the red check marked is ` A`, the green turn's own file (written after it) is still untracked: the gate reads both
+      assert.deepEqual(statuses[0].split("\u0000").filter((e) => e !== "").sort(), [" A src/stray.txt", " A test/alpha.sh", "?? src/alpha.txt"]);
+      assert.deepEqual(parseStatus(statuses[0])?.sort(), ["src/alpha.txt", "src/stray.txt", "test/alpha.sh"]);
       assertCallerUnchanged(s);
     });
   });
@@ -769,6 +866,227 @@ describe("the check wrapper on a real sh (§5.5)", () => {
       if (pid > 1 && alive(pid)) process.kill(pid, "SIGKILL");
       box.remove();
     }
+  });
+});
+
+describe("the user-check wrapper marks new files as intent-to-add (§5.5, v0.1.1)", () => {
+  const sandbox = (): { box: GitSandbox; tmp: string; git: (...a: string[]) => string } => {
+    const box = gitSandbox("sdlc-ita-");
+    const tmp = join(box.base, "tmp");
+    mkdirSync(tmp);
+    const git = box.git();
+    git("init", "-q", "-b", "main");
+    writeFileSync(join(box.dir, "README.md"), "# a toy project\n");
+    writeFileSync(join(box.dir, ".gitignore"), "*.log\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "init");
+    return { box, tmp, git };
+  };
+  const run = (box: GitSandbox, tmp: string, cmd: string, wrapper: typeof checkCmd = userCheckCmd, ms = 10000, cwd?: string) =>
+    box.exec(wrapper(cmd, ms).cmd, { env: { TMPDIR: tmp }, ...(cwd === undefined ? {} : { cwd }) });
+  const nul = (text: string): string[] => text.split("\u0000").filter((x) => x !== "");
+  const index = (box: GitSandbox): Buffer => readFileSync(join(box.dir, ".git", "index"));
+  // names a shell, a pathspec or a quoting layer could mangle
+  const NAMES = [
+    "plain.txt", "dir/sub/deep.txt", "with space.txt", "new\nline.txt", "glob*[1]?.txt", "q'uote\".txt", "-dash.txt", "ünï.txt",
+    "back\\slash.txt", ":(top)magic.txt", "$(touch pwned).txt", "tab\there.txt",
+  ];
+
+  test("the check sees every untracked file in the index (the Nix view), whatever its name; control: not under checkCmd", async () => {
+    const { box, tmp } = sandbox();
+    try {
+      for (const n of NAMES) writeAt(box.dir, [n, "x\n"]);
+      const before = nul((await run(box, tmp, "git ls-files -z", checkCmd)).stdout);
+      assert.deepEqual(before.sort(), [".gitignore", "README.md"], "control: the plain wrapper leaves the new files out of the index");
+      const seen = await run(box, tmp, "git ls-files -z");
+      assert.equal(seen.exitCode, 0, seen.stderr);
+      assert.deepEqual(nul(seen.stdout).sort(), [".gitignore", "README.md", ...NAMES].sort());
+      assert.equal(existsSync(join(box.dir, "pwned")), false, "no name ran as a command");
+      assert.deepEqual(readdirSync(tmp), []);
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("a flake-like check (only what git lists) fails on a new file under checkCmd and passes under userCheckCmd", async () => {
+    const { box, tmp } = sandbox();
+    try {
+      writeAt(box.dir, ["test/new.sh", "grep -q ok data.txt\n"]);
+      writeAt(box.dir, ["data.txt", "ok\n"]);
+      const cmd = flakeLike("test -f test/new.sh && sh test/new.sh");
+      assert.equal((await run(box, tmp, cmd, checkCmd)).exitCode, 1, "control: invisible without the marking");
+      assert.equal((await run(box, tmp, cmd)).exitCode, 0);
+      // the marking shows the work tree's content, not a stale one: a later change of a file is what the next check sees
+      writeAt(box.dir, ["data.txt", "changed\n"]);
+      assert.equal((await run(box, tmp, cmd)).exitCode, 1);
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("ignored files stay out, a tracked file's change is not staged, and a tree with nothing new leaves the index byte for byte as it was", async () => {
+    const { box, tmp, git } = sandbox();
+    try {
+      writeAt(box.dir, ["debug.log", "ignored\n"]);
+      writeAt(box.dir, ["README.md", "# changed\n"]);
+      const clean = index(box);
+      const r = await run(box, tmp, "git ls-files -z");
+      assert.deepEqual(nul(r.stdout).sort(), [".gitignore", "README.md"]);
+      assert.equal(r.stderr, "", "nothing to mark, nothing said (no empty git add)");
+      assert.ok(index(box).equals(clean), "the index was not written");
+      writeAt(box.dir, ["new.txt", "n\n"]);
+      const marked = await run(box, tmp, "git ls-files -z");
+      assert.deepEqual(nul(marked.stdout).sort(), [".gitignore", "README.md", "new.txt"]);
+      assert.equal(git("diff", "--cached", "--name-only"), "", "nothing is staged: the marking records the path only");
+      assert.deepEqual(lines(box.sh("git status --porcelain").stdout.trimEnd()).sort(), [" A new.txt", " M README.md"]);
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("the check's own result is as checkCmd's: its exit code, its output, 124 and `timeout after` from the bound; no temp file left", async () => {
+    const { box, tmp } = sandbox();
+    try {
+      writeAt(box.dir, ["new.txt", "n\n"]);
+      const failing = await run(box, tmp, "echo out; echo err >&2; exit 3", userCheckCmd, 5000);
+      assert.deepEqual([failing.exitCode, failing.stdout, failing.stderr], [3, "out\nerr\n", ""]);
+      assert.deepEqual(classifyCheck(failing, 5000), { outcome: "fail" });
+      assert.equal((await run(box, tmp, "exit 0")).exitCode, 0);
+      const hung = await run(box, tmp, "sleep 5", userCheckCmd, 300);
+      assert.deepEqual(classifyCheck(hung, 300), { outcome: "timeout", detail: "timeout after 0.3 s" });
+      assert.deepEqual(readdirSync(tmp), []);
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("F2: a cancel during the marking leaks no temp file", async () => {
+    const { box, tmp } = sandbox();
+    try {
+      writeAt(box.dir, ["new.txt", "n\n"]);
+      // a `git` that hangs stands in for a slow listing on a large tree
+      const bin = join(box.base, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "git"), "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+      const ac = new AbortController();
+      const done = box
+        .exec(userCheckCmd("true", 120000).cmd, { signal: ac.signal, env: { TMPDIR: tmp, PATH: `${bin}:${process.env.PATH ?? ""}` } })
+        .then(() => null, (e: unknown) => e);
+      for (let i = 0; i < 250 && readdirSync(tmp).length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(readdirSync(tmp).length, 1, "the temp file exists while the marking runs");
+      ac.abort();
+      assert.equal(((await done) as { code?: string }).code, "CANCELLED");
+      for (let i = 0; i < 250 && readdirSync(tmp).length > 0; i++) await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(readdirSync(tmp), [], "the temp file is removed");
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("a marking that cannot be done is exit 125 with a line on stderr and the check never runs: `error`, never a `fail` or a red", async () => {
+    const { box, tmp } = sandbox();
+    try {
+      writeAt(box.dir, ["new.txt", "n\n"]);
+      writeFileSync(join(box.dir, ".git", "index.lock"), ""); // another git process holds the index
+      const locked = await run(box, tmp, "touch ran");
+      assert.equal(locked.exitCode, 125);
+      assert.match(locked.stderr, /sdlc: marking new files \(git add -N\) failed/);
+      assert.equal(existsSync(join(box.dir, "ran")), false, "the check did not run");
+      assert.deepEqual(classifyCheck(locked, 10000), { outcome: "error", detail: "check could not run (exit 125)" });
+      // not a repository at all: the listing itself fails, the same way
+      const bare = join(box.base, "bare");
+      mkdirSync(bare);
+      const none = await run(box, tmp, "touch ran", userCheckCmd, 10000, bare);
+      assert.equal(none.exitCode, 125);
+      assert.equal(existsSync(join(bare, "ran")), false);
+      assert.deepEqual(readdirSync(tmp), [], "no temp file left on either path");
+    } finally {
+      box.remove();
+    }
+  });
+
+  describe("what the machine does with a marked file afterwards, on real git", () => {
+    const mark = async (box: GitSandbox, tmp: string): Promise<void> => {
+      assert.equal((await run(box, tmp, "true")).exitCode, 0);
+    };
+    const statusPaths = (box: GitSandbox): string[] => parseStatus(box.sh(STATUS_CMD).stdout) ?? ["<not porcelain>"];
+
+    test("the scope gate's read lists the marked path as the untracked one: same paths, status ` A` instead of ??", async () => {
+      const { box, tmp } = sandbox();
+      try {
+        for (const n of NAMES) writeAt(box.dir, [n, "x\n"]);
+        const untracked = box.sh(STATUS_CMD).stdout;
+        assert.ok(nul(untracked).every((e) => e.startsWith("?? ")));
+        await mark(box, tmp);
+        const marked = box.sh(STATUS_CMD).stdout;
+        assert.ok(nul(marked).every((e) => e.startsWith(" A ")), marked);
+        assert.deepEqual(parseStatus(marked)?.sort(), parseStatus(untracked)?.sort());
+        // the file deleted again: the path is still listed (` D`), as a changed path of the attempt
+        rmSync(join(box.dir, "plain.txt"));
+        assert.ok(statusPaths(box).includes("plain.txt"));
+        assert.ok(nul(box.sh(STATUS_CMD).stdout).includes(" D plain.txt"));
+      } finally {
+        box.remove();
+      }
+    });
+
+    test("the staged diff read (git add -A) takes the marked files in whole and drops one that is gone; the commit then holds them", async () => {
+      const { box, tmp, git } = sandbox();
+      try {
+        writeAt(box.dir, ["src/a.txt", "alpha\n"]);
+        writeAt(box.dir, ["src/gone.txt", "scratch\n"]);
+        await mark(box, tmp);
+        rmSync(join(box.dir, "src", "gone.txt"));
+        const diff = box.sh("git add -A && git diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv");
+        assert.equal(diff.status, 0, diff.stderr);
+        assert.match(diff.stdout, /^diff --git a\/src\/a\.txt b\/src\/a\.txt\nnew file mode 100644\n/m);
+        assert.match(diff.stdout, /^\+alpha$/m);
+        assert.equal(diff.stdout.includes("gone.txt"), false);
+        git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "slice");
+        assert.equal(git("show", "HEAD:src/a.txt"), "alpha");
+        assert.deepEqual(lines(git("ls-tree", "-r", "--name-only", "HEAD")), [".gitignore", "README.md", "src/a.txt"]);
+        assert.equal(git("status", "--porcelain"), "");
+      } finally {
+        box.remove();
+      }
+    });
+
+    test("an implementer's commit over marked files is folded back by the machine's soft reset: the files are staged, the paths the same", async () => {
+      const { box, tmp, git } = sandbox();
+      try {
+        const base = git("rev-parse", "HEAD");
+        writeAt(box.dir, ["test/a.sh", "t\n"]);
+        await mark(box, tmp);
+        writeAt(box.dir, ["src/a.txt", "alpha\n"]); // the green turn adds a file and commits all (against its instructions)
+        git("add", "-A");
+        git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "implementer");
+        assert.equal(box.sh(`git reset -q --soft '${base}'`).status, 0);
+        assert.deepEqual(statusPaths(box).sort(), ["src/a.txt", "test/a.sh"]);
+        assert.deepEqual(lines(git("diff", "--cached", "--name-only")).sort(), ["src/a.txt", "test/a.sh"]);
+      } finally {
+        box.remove();
+      }
+    });
+
+    test("the red-first reset and the cleanup's discard (git reset --hard <base> && git clean -fdq) drop the marked files with their entries", async () => {
+      const { box, tmp, git } = sandbox();
+      try {
+        const base = git("rev-parse", "HEAD");
+        writeAt(box.dir, ["test/a.sh", "t\n"]);
+        writeAt(box.dir, ["src/gone.txt", "g\n"]);
+        await mark(box, tmp);
+        rmSync(join(box.dir, "src", "gone.txt"));
+        writeAt(box.dir, ["README.md", "# edited\n"]);
+        const reset = box.sh(`git reset -q --hard '${base}' && git clean -fdq`);
+        assert.equal(reset.status, 0, reset.stderr);
+        assert.equal(git("status", "--porcelain", "--untracked-files=all"), "");
+        assert.deepEqual(lines(git("ls-files")), [".gitignore", "README.md"]);
+        assert.equal(existsSync(join(box.dir, "test", "a.sh")), false);
+        assert.equal(existsSync(join(box.dir, "src")), false);
+      } finally {
+        box.remove();
+      }
+    });
   });
 });
 

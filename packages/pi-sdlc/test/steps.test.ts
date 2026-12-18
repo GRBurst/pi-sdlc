@@ -120,6 +120,25 @@ describe("steps/*.md", () => {
     });
   }
 
+  for (const s of ["implement", "fix"] as const) {
+    test(`${s}.md (v0.1.1): the machine marks new files before its own checks; the agent may run exactly \`git add -N -- <path>\` for its own runs`, () => {
+      const line = lines(s).find((l) => /need not be staged/i.test(l));
+      assert.ok(line !== undefined, "a line says new files need not be staged");
+      assert.match(line, /machine/i);
+      assert.match(line, /its own check runs/i);
+      assert.match(line, /your own runs/i);
+      assert.ok(line.includes("`git add -N -- <path>`"), "the one allowed write is named");
+      assert.match(line, /new files/i);
+      assert.match(line, /Nix flake/i);
+      assert.doesNotMatch(line, /visible to (the )?checks/i);
+      assert.match(text(s), /do not commit/i);
+      assert.equal(text(s).split("git add -N").length, 2, "git add -N is named once");
+    });
+    test(`${s}.md (v0.1.1): a stray is a new path, not an untracked one`, () => {
+      assert.match(text(s), /a new path outside the scope fails the attempt/i);
+    });
+  }
+
   test("brief.md: plain language, title, tier with rationale, acceptance criteria, what changes for the owner", () => {
     const t = text("brief");
     assert.match(t, /plain language/i);

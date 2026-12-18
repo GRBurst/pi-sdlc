@@ -16,7 +16,7 @@
 // only when its branch is the one pew made for this slice and the worktree at the stored path is checked out on it
 // (tested in the removal's own command, so a wrong path in the state removes nothing, and no branch is deleted for it).
 // Pure: no node, pi or pew imports.
-import { READ_CAP, checkCmd, classifyCheck, classifyRead, gitCmd, q, readCmd } from "./commands.ts";
+import { READ_CAP, checkCmd, classifyCheck, classifyRead, gitCmd, q, readCmd, userCheckCmd } from "./commands.ts";
 import type { CheckVerdict, ShellCommand, ShellOutput } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
 import { COMMIT_ID, clip, isObj, shellValue, textValue, usageRead, writeValue } from "./decode.ts";
@@ -314,10 +314,10 @@ function askCheck(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, index: numbe
   const { slices, suiteCheck } = c.opened.plan;
   const s = slices[index];
   if (s !== undefined) {
-    return inLast(run, { step: "cleanup_check", fin, index }, c, cfg, `cleanup-check:${s.id}:0`, () => checkCmd(s.check, cfg.timeouts.checkMs));
+    return inLast(run, { step: "cleanup_check", fin, index }, c, cfg, `cleanup-check:${s.id}:0`, () => userCheckCmd(s.check, cfg.timeouts.checkMs));
   }
   if (suiteCheck !== null) {
-    return inLast(run, { step: "cleanup_suite", fin }, c, cfg, "cleanup-suite:-:0", () => checkCmd(suiteCheck, cfg.timeouts.checkMs));
+    return inLast(run, { step: "cleanup_suite", fin }, c, cfg, "cleanup-suite:-:0", () => userCheckCmd(suiteCheck, cfg.timeouts.checkMs));
   }
   return askStaged(run, cfg, c, fin);
 }

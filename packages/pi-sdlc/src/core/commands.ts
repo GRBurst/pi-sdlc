@@ -1,6 +1,7 @@
 // Bounded shell commands (spec §5.5). Pure: no node, pi or pew imports. Every shell effect the core
 // emits goes through one of three wrappers: a check (bounded by `timeout`, its output tailed through a
-// temp file), a read (its output printed only up to READ_CAP) or git plumbing (unwrapped). pew runs
+// temp file; the user's own commands also mark the checkout's new files intent-to-add, see `userCheckCmd`), a read
+// (its output printed only up to READ_CAP) or git plumbing (unwrapped). pew runs
 // the text with `spawn(cmd, {shell: true})` and resolves `{exitCode, stdout, stderr}` for any exit.
 import { CHECK_GRACE_MS, MAX_TIMER_MS } from "./config.ts";
 import type { Effect } from "./types.ts";
@@ -61,18 +62,41 @@ function seconds(n: number): string {
   return frac === "" ? String(Math.floor(n / 1000)) : `${Math.floor(n / 1000)}.${frac}`;
 }
 
-/** A check: bounded by `timeout -k 10 <s>` in the background, stdout and stderr into a temp file, its
- * last 64 KiB printed, its exit code kept (125 when no temp file). `timeout` puts the check in its own
- * process group, which pew's cancel kill would miss: a TERM to the wrapper is forwarded to that group,
- * the temp file removed, and the wrapper exits 143. */
-export function checkCmd(cmd: string, ms: number): ShellCommand {
+/** v0.1.1: the checkout's untracked, non-ignored files recorded as intent-to-add (`git add -N`: the path, no content), so
+ * that a check that reads the index sees them: a Nix flake in a git work tree evaluates only the files git lists, and
+ * the machine stages nothing before its checks (the staged diff read comes after them). The list goes through `$f`,
+ * NUL-separated (no name is cut, unquoted or read as a glob: `--literal-pathspecs`), and nothing is run for an empty
+ * list. A marking that fails (git cannot list or lock the index) is exit 125 before the check has started: the wrapper's
+ * own failure, `error` to `classifyCheck`; a TERM during it removes `$f` (143), never a `fail` of the user's check. */
+const MARK_NEW_FILES =
+  `trap 'rm -f "$f"; exit 143' TERM; ` +
+  `git ls-files -z --others --exclude-standard >"$f" && ` +
+  `{ [ ! -s "$f" ] || git -c advice.addEmbeddedRepo=false --literal-pathspecs add -N --pathspec-from-file="$f" --pathspec-file-nul; } || ` +
+  `{ echo 'sdlc: marking new files (git add -N) failed' >&2; rm -f "$f"; exit 125; }; `;
+
+/** `mark` (empty or MARK_NEW_FILES) is run between the temp file and `timeout`; the temp file is reused after it. */
+function boundedCheck(cmd: string, ms: number, mark: string): ShellCommand {
   const n = checkMillis(ms);
   return {
-    cmd: `f=$(mktemp) || exit 125; timeout -k ${CHECK_KILL_AFTER_S} ${seconds(n)} /bin/sh -c ${q(cmd)} >"$f" 2>&1 & ` +
+    cmd: `f=$(mktemp) || exit 125; ${mark}timeout -k ${CHECK_KILL_AFTER_S} ${seconds(n)} /bin/sh -c ${q(cmd)} >"$f" 2>&1 & ` +
       `p=$!; trap 'kill -TERM -$p 2>/dev/null; rm -f "$f"; exit 143' TERM; wait $p; c=$?; ` +
       `tail -c ${CHECK_OUTPUT_BYTES} "$f"; rm -f "$f"; exit $c`,
     timeoutMs: n + CHECK_GRACE_MS,
   };
+}
+
+/** A check: bounded by `timeout -k 10 <s>` in the background, stdout and stderr into a temp file, its
+ * last 64 KiB printed, its exit code kept (125 when no temp file). `timeout` puts the check in its own
+ * process group, which pew's cancel kill would miss: a TERM to the wrapper is forwarded to that group,
+ * the temp file removed, and the wrapper exits 143. For the machine's own git commands (the commits). */
+export function checkCmd(cmd: string, ms: number): ShellCommand {
+  return boundedCheck(cmd, ms, "");
+}
+
+/** A check of a command the user's plan names (red, slice and suite checks, the baseline, the cleanup's checks): `checkCmd`
+ * with the new files marked intent-to-add first (v0.1.1, spec §5.5). */
+export function userCheckCmd(cmd: string, ms: number): ShellCommand {
+  return boundedCheck(cmd, ms, MARK_NEW_FILES);
 }
 
 /** A read: stdout into a temp file, printed iff it holds ≤ READ_CAP bytes, else exit 125; stderr into
@@ -96,7 +120,7 @@ export function gitCmd(cmd: string): ShellCommand {
 
 /** A check's result, `ms` being the bound its checkCmd was built with (RangeError as there): 0 → pass;
  * 124 (`timeout` sent TERM) → timeout; 137 (KILL: after `-k`, or the OOM killer) → timeout that does
- * not assert the cause; 125, 126, 127 (mktemp, `timeout` or `sh` could not run the check) → error; any
+ * not assert the cause; 125, 126, 127 (mktemp, the marking of new files, `timeout` or `sh` could not run the check) → error; any
  * other code, or a signal → fail. */
 export function classifyCheck(r: ShellOutput, ms: number): CheckVerdict {
   const s = checkSeconds(ms);

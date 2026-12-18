@@ -8,7 +8,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { checkCmd, gitCmd, readCmd } from "../src/core/commands.ts";
+import { checkCmd, gitCmd, readCmd, userCheckCmd } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { PHASES, createMachine } from "../src/core/machine.ts";
 import { PEW_BRANCH_ROOT, phaseFinalize } from "../src/core/phase-finalize.ts";
@@ -610,9 +610,9 @@ describe("the checks after the cleanup (spec §9: every slice check and suiteChe
     const { effects } = drive();
     const checks = effects.filter((e) => e.kind === "shell" && (e.label.startsWith("cleanup-check") || e.label.startsWith("cleanup-suite")));
     assert.deepEqual(checks, [
-      { kind: "shell", label: "cleanup-check:alpha:0", worktree: "slice-beta", ...checkCmd("node --test test/alpha.test.ts", CHECK_MS) },
-      { kind: "shell", label: "cleanup-check:beta:0", worktree: "slice-beta", ...checkCmd("node --test test/beta.test.ts", CHECK_MS) },
-      { kind: "shell", label: "cleanup-suite:-:0", worktree: "slice-beta", ...checkCmd("npm test", CHECK_MS) },
+      { kind: "shell", label: "cleanup-check:alpha:0", worktree: "slice-beta", ...userCheckCmd("node --test test/alpha.test.ts", CHECK_MS) },
+      { kind: "shell", label: "cleanup-check:beta:0", worktree: "slice-beta", ...userCheckCmd("node --test test/beta.test.ts", CHECK_MS) },
+      { kind: "shell", label: "cleanup-suite:-:0", worktree: "slice-beta", ...userCheckCmd("npm test", CHECK_MS) },
     ]);
   });
 
