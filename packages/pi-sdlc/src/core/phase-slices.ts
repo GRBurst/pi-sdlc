@@ -2,10 +2,20 @@
 // slice starts with `git merge --ff-only` of the one before it (k > 1), then the attempt: the red turn and
 // its check (which must fail), the green turn in the same session, the checkout (the slice's branch; the
 // implementer's own commits are folded back into the index), and the gates in order: scope, the slice's
-// check, the suite check, the staged diff (its paths too) in chunks and every active review gate (one agent
-// per chunk, one evidence per gate), then the commit of the reviewed index and the commit's id. Every effect
-// runs in the slice's own scope (the partial branch of a `human_stop` apart); the phase never reads usage
+// check, the suite check, the staged diff (its paths too; with `review.tamper = "fail"` a tamper flag of it ends the attempt
+// as `test_tamper`, R3 (c′)) in chunks and every active review gate (one agent per chunk, carrying the diff's flags, one
+// evidence per gate), then the commit of the reviewed index and the commit's id. Every agent of a slice carries the prompt
+// extras and the guides of the slice's languages (`slice-review.ts`); a fix runs on its own handle `<sliceId>-f<a>`. Every effect
+// runs in the slice's own scope (the partial branch of a `human_stop` and a consult apart); the phase never reads usage
 // and never seals its end (the machine does both).
+//
+// Questions (spec R7, §5.6): a red, green or fix turn whose result asks a blocking question runs no red check and no
+// gate for it: the consult machine (`consult.ts`) runs outside every scope, then the answers go back to the asking handle
+// in the slice's scope, whose next result is handled as the turn's first, at most `guardian.maxRoundsPerTurn` rounds a
+// turn. An answered consult's `scopeDelta` extends the asking slice in `run.plan` (`extendSlice`, §5.6 Applying), which
+// every later reader of the slice reads; a handle keeps the guides of its create. Non-blocking questions (a turn's, a
+// review gate's) go to the queue; the guardian off drops them all. The consult's `stop` is this phase's ordinary
+// `human_stop`, with the partial branch of the accepted slices.
 //
 // Where an attempt fails, `failAttempt` is the one place that decides what follows (spec §5.2): the ladder
 // (`nextRung` over the rungs `R` and the history the state keeps) names the next rung, or the slice ends in
@@ -18,22 +28,25 @@
 import { checkCmd, classifyCheck, classifyRead, gitCmd, q, readCmd, userCheckCmd } from "./commands.ts";
 import type { CheckVerdict, ShellCommand, ShellOutput } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
+import { beginConsult, enterAsked, extendSlice, isConsultState, normalise, stepConsult } from "./consult.ts";
+import type { AskedQuestion, ConsultAnswer, ConsultState, ConsultStep } from "./consult.ts";
 import { CLIP_BYTES, COMMIT_ID, clip, findingValue, implValue, isObj, reviewValue, shellValue } from "./decode.ts";
 import { oneLine } from "./text.ts";
-import { activeGates, blockingFindings, gateFailure, gateLabel, reviewBlocks } from "./gates.ts";
 import { nextRung, redRequired, rungs } from "./ladder.ts";
 import type { Attempt } from "./ladder.ts";
 import { countImplLines, featureBranch, parseDiff } from "./plan.ts";
-import { fixPrompt, implementPrompt, reviewPrompt } from "./prompts.ts";
-import { chunkDiff } from "./review-chunks.ts";
-import { physical, roleAlias } from "./routing.ts";
+import { fixPrompt, implementPrompt } from "./prompts.ts";
+import { diffFlags, flagLines } from "./review-flags.ts";
+import { physical } from "./routing.ts";
 import { checkTail, sig as sigOf } from "./signature.ts";
 import type { FailureDetail } from "./signature.ts";
-import { failedEffect, finish, handOver, openedPlan, proceed, sliceWorktreeName, withEvidence } from "./state.ts";
+import { failedEffect, finish, handOver, openedPlan, proceed, sliceWorktreeName } from "./state.ts";
 import type { Continue, Finished, OpenedPlan, Phase, PhaseAdvance, RunFacts, RunState, SliceOutcome } from "./state.ts";
+import { askReview, afterReview, at, chunksOf, evidenceLabel, extrasOf, gatesOf, guidesOf, judgeEvidence, lost } from "./slice-review.ts";
+import type { EvidenceStep, ReviewStep } from "./slice-review.ts";
 import { stepRetries, stepSchema } from "./steps.ts";
 import { FAILURE_KINDS } from "./types.ts";
-import type { Effect, EffectResult, FailureKind, Finding, ImplReport, Review, ReviewGate, Slice } from "./types.ts";
+import type { Effect, EffectResult, FailureKind, Finding, ImplReport, LedgerSource, Question, Review, ScopePath, Slice } from "./types.ts";
 
 /** A failed attempt as the history keeps it: the ladder's record (the rung it ran on and the failure it
  * left) and `red`, whether red was established in it (R4). */
@@ -55,9 +68,11 @@ export interface Where {
 }
 
 /** What a failed attempt leaves (spec §5.2): its kind, the text that identifies it (the signature's
- * detail) and the findings of the reviews that blocked it (a fix prompt carries them). */
+ * detail) and the findings of the reviews that blocked it (a fix prompt carries them); after a round cap the
+ * text of each question still blocking, in id order (the fix prompt lists them, M6.21a review M2). */
 export interface AttemptFailure extends FailureDetail {
   readonly findings: readonly Finding[];
+  readonly blocking?: readonly string[];
 }
 
 /** Which effect the phase awaits. Every step but the first and the last belongs to one attempt, `w`. A
@@ -73,7 +88,10 @@ export interface AttemptFailure extends FailureDetail {
  * `settle_fold` (HEAD is ahead of the base: fold the commits into the index) and `fix_diff` (the staged
  * diff the fix prompt carries); `fix` is the fix turn. A fix after a failure that came after the
  * checkout was read goes to `fix_diff` at once. `partial` is the branch a `human_stop` leaves, with the
- * run's message. */
+ * run's message.
+ *
+ * A `consult` is the consult machine's state `cs` for the blocking questions of the `turn` of attempt `w`, in `round`
+ * (1-based) of that turn; `answer` is the send of its answers on the turn's handle, whose result is the turn's. */
 type Sub =
   | { step: "phase" }
   | { step: "merge"; w: Where }
@@ -86,22 +104,30 @@ type Sub =
   | { step: "fix_diff"; w: Where; fail: AttemptFailure }
   | { step: "fix"; w: Where }
   | { step: "partial"; w: Where; message: string }
+  | { step: "consult"; w: Where; turn: Turn; round: number; cs: ConsultState }
+  | { step: "answer"; w: Where; turn: Turn; round: number }
   | { step: "head"; w: Where; report: ImplReport }
   | { step: "uncommit"; w: Where; report: ImplReport }
   | { step: "status"; w: Where; report: ImplReport }
   | { step: "check"; w: Where; report: ImplReport }
   | { step: "suite"; w: Where; report: ImplReport }
   | { step: "diff"; w: Where; report: ImplReport }
-  | { step: "review"; w: Where; report: ImplReport; diff: string; implLines: number; gate: number; chunk: number; total: number; reviews: Review[] }
-  | { step: "evidence"; w: Where; report: ImplReport; diff: string; implLines: number; gate: number; reviews: Review[]; content: string }
+  | ReviewStep<Where>
+  | EvidenceStep<Where>
   | { step: "commit"; w: Where; implLines: number; audited: boolean }
   | { step: "commit_id"; w: Where; implLines: number; audited: boolean }
   | { step: "done" };
 
 type Working = Exclude<Sub, { step: "phase" } | { step: "done" }>;
 
+/** The turns that may ask a blocking question here (spec R7): the red and the green turn on the attempt's implement
+ * handle, the fix turn on its fix handle. */
+type Turn = "red" | "green" | "fix";
+
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
 const isStr = (v: unknown): v is string => typeof v === "string";
+const isTurn = (v: unknown): v is Turn => v === "red" || v === "green" || v === "fix";
+const isRound = (v: unknown): v is number => isCount(v) && v >= 1;
 
 const isKind = (x: unknown): x is FailureKind => FAILURE_KINDS.some((k) => k === x);
 
@@ -124,8 +150,15 @@ function isWhere(x: unknown): x is Where {
 
 function isFailure(x: unknown): x is AttemptFailure {
   const findings: unknown = isObj(x) ? x.findings : null;
-  return isObj(x) && isKind(x.kind) && isStr(x.detail) && Array.isArray(findings) && findings.every((f) => findingValue(f) !== null);
+  const blocking: unknown = isObj(x) ? x.blocking : undefined;
+  return (
+    isObj(x) && isKind(x.kind) && isStr(x.detail) && Array.isArray(findings) && findings.every((f) => findingValue(f) !== null) &&
+    (blocking === undefined || (Array.isArray(blocking) && blocking.every(isStr)))
+  );
 }
+
+/** A turn on its handle: a fix turn's consult or answer belongs to a fix attempt (a ≥ 1). */
+const isTurnOf = (x: Readonly<Record<string, unknown>>): boolean => isWhere(x.w) && isTurn(x.turn) && (x.turn !== "fix" || x.w.a >= 1);
 
 const isReport = (x: unknown): x is ImplReport => implValue(x) !== null;
 const isReviews = (x: unknown): x is Review[] => Array.isArray(x) && x.every((r) => reviewValue(r) !== null);
@@ -151,6 +184,11 @@ function isSub(x: unknown): x is Sub {
       return isWhere(x.w) && x.w.a >= 1 && isFailure(x.fail);
     case "partial":
       return isWhere(x.w) && isStr(x.message);
+    case "consult":
+      // the consult's own guard: a state the phase did not build fails the run (M6.21a review L4)
+      return isTurnOf(x) && isRound(x.round) && isConsultState(x.cs, "blocking");
+    case "answer":
+      return isTurnOf(x) && isRound(x.round);
     case "head":
     case "uncommit":
     case "status":
@@ -176,8 +214,6 @@ function isSub(x: unknown): x is Sub {
   }
 }
 
-const at = (run: RunFacts, sub: Sub): RunState<Sub> => ({ phase: "slices", run, sub });
-
 /** The slice an attempt works on, with the plan it belongs to and its scope. */
 interface Ctx {
   readonly opened: OpenedPlan;
@@ -196,16 +232,7 @@ function look(run: RunFacts, index: number): Looked {
   return { ok: true, opened, slice, name: sliceWorktreeName(slice.id), seed: run.input.seed };
 }
 
-const lost = (state: RunState<Sub>, fact: string): Finished => finish(state, "failed", `slices phase: the state has no ${fact}`);
-
 const exited = (code: number | null): string => (code === null ? "was ended by a signal" : `exited ${code}`);
-
-/** The gates that run at this attempt (spec §5.4), in list order. */
-const gatesOf = (cfg: SdlcConfig, c: Ctx, w: Where): ReviewGate[] =>
-  activeGates(cfg.workflows.hybrid.reviews[c.opened.tier], w.a, c.seed, c.slice.id);
-
-/** The chunks of the staged diff, as the review gates see them (the implementer's report is labelled in the summary). */
-const chunksOf = (cfg: SdlcConfig, c: Ctx, diff: string, report: ImplReport) => chunkDiff(diff, cfg.review, c.slice, report.summary);
 
 /** How a failure names the effect that was awaited (spec §15). */
 function whatOf(sub: Working, c: Ctx, cfg: SdlcConfig): string {
@@ -222,6 +249,8 @@ function whatOf(sub: Working, c: Ctx, cfg: SdlcConfig): string {
     case "fix_diff": return `staged diff of slice ${id} before attempt ${sub.w.a}`;
     case "fix": return `fix turn of ${on}`;
     case "partial": return `partial branch of slice ${id}`;
+    case "consult": return `guardian consult of the ${sub.turn} turn of ${on}`;
+    case "answer": return `answer to the ${sub.turn} turn of ${on}`;
     case "head": return `git HEAD of ${on}`;
     case "uncommit": return `folding the commits of ${on} into the tree`;
     case "status": return `git status of ${on}`;
@@ -303,8 +332,8 @@ const AGENT_FAULTS = new Map<string, { kind: FailureKind; lead: string }>([
 /** The steps whose failure comes before the checkout was read: the failed turn (red, green or fix) may have
  * committed, or left the branch, so that the next attempt verifies the tree first; so may the commit, whose
  * ref can move before a hook ends it (`timeout`). A failure after the read (the gates) leaves the folded index
- * as it is; `head`'s own violation is repaired by the fix. */
-const BEFORE_CHECKOUT: ReadonlySet<string> = new Set(["red", "red_check", "green", "fix", "commit"]);
+ * as it is; `head`'s own violation is repaired by the fix. An answered turn (`answer`) is the turn. */
+const BEFORE_CHECKOUT: ReadonlySet<string> = new Set(["red", "red_check", "green", "answer", "fix", "commit"]);
 
 /** The attempt `w` of slice `c` failed with `f` (spec §3 R3, §5.2): the ladder answers with the next rung or
  * the end. The failure goes into the history with whether red was established (R4); the next attempt is
@@ -321,7 +350,38 @@ function failAttempt(state: RunState<Sub>, cfg: SdlcConfig, c: Ctx, w: Where, f:
 }
 
 /** The branch a `human_stop` leaves for the accepted slices (spec §9). */
-const partialBranch = (cfg: SdlcConfig, run: RunFacts): string => `${featureBranch(cfg.featureBranchPrefix, run.input.slug)}-partial`;
+const partialName = (cfg: SdlcConfig, run: RunFacts): string => `${featureBranch(cfg.featureBranchPrefix, run.input.slug)}-partial`;
+
+/** The partial branch of a `human_stop` (spec §9), for this phase and the adjust phase (M6.22): `none` when no slice was accepted
+ * (the run stops without one), `lost` when the state has no worktree for the last accepted slice, else the command
+ * `git branch <prefix><slug>-partial <branch of the last accepted slice>` (run outside every scope; a builder, so that a text
+ * that cannot be quoted fails the run where the caller asks for it, RangeError). */
+export type PartialBranch =
+  | { readonly kind: "none" }
+  | { readonly kind: "lost"; readonly fact: string }
+  | { readonly kind: "branch"; readonly build: () => ShellCommand };
+export function partialBranch(cfg: SdlcConfig, run: RunFacts): PartialBranch {
+  const last = run.slices.at(-1);
+  if (last === undefined) return { kind: "none" };
+  const accepted = run.worktrees.find((x) => x.id === last.id);
+  if (accepted === undefined) return { kind: "lost", fact: `worktree of slice ${last.id}` };
+  const name = partialName(cfg, run);
+  return { kind: "branch", build: () => gitCmd(`git branch ${q(name)} ${q(accepted.branch)}`) };
+}
+
+/** The run's end once the partial branch's `git branch` answered `out` (spec §9): `human_stop` with `message` and the branch;
+ * when git refused it, `human_stop` all the same, no branch, and a warning. */
+export function afterPartial(state: RunState, cfg: SdlcConfig, out: ShellOutput, message: string): Finished {
+  const { run } = state;
+  const name = partialName(cfg, run);
+  if (out.exitCode === 0) {
+    const done = finish(state, "human_stop", message);
+    return { ...done, result: { ...done.result, partialBranch: name } };
+  }
+  const why = out.stderr.trim();
+  const warning = `partial branch ${name} was not created: git branch ${exited(out.exitCode)}${why === "" ? "" : `: ${clip(why)}`}`;
+  return finish({ ...state, run: { ...run, warnings: [...run.warnings, warning] } }, "human_stop", message);
+}
 
 /** The run's message when the ladder ends (spec §5.2): the failed attempt's kind, whether the rungs ran out or
  * the environment is stuck, and the failure's detail (a check's output: its last kilobyte; any other: its first). */
@@ -337,15 +397,10 @@ function endMessage(c: Ctx, w: Where, f: AttemptFailure, why: "exhausted" | "stu
  * `git branch <prefix><slug>-partial <branch of the last accepted slice>` first, outside every scope; the
  * worktrees are kept and listed by the result. `failed` is the number of the attempt that failed last. */
 function stopSlice(state: RunState<Sub>, cfg: SdlcConfig, c: Ctx, w: Where, failed: number, message: string): PhaseAdvance {
-  const { run } = state;
-  const last = run.slices.at(-1);
-  if (last === undefined) return finish(state, "human_stop", message);
-  const accepted = run.worktrees.find((x) => x.id === last.id);
-  if (accepted === undefined) return lost(state, `worktree of slice ${last.id}`);
-  const name = partialBranch(cfg, run);
-  return ask(
-    run, { step: "partial", w, message }, c, cfg, `partial:${c.slice.id}:${failed}`, () => gitCmd(`git branch ${q(name)} ${q(accepted.branch)}`), null,
-  );
+  const p = partialBranch(cfg, state.run);
+  if (p.kind === "none") return finish(state, "human_stop", message);
+  if (p.kind === "lost") return lost(state, p.fact);
+  return ask(state.run, { step: "partial", w, message }, c, cfg, `partial:${c.slice.id}:${failed}`, p.build, null);
 }
 
 /** What the failed attempt `a` left, in one clause: its kind and the first line of its detail. */
@@ -381,21 +436,46 @@ function askFixDiff(run: RunFacts, cfg: SdlcConfig, c: Ctx, to: Where, fail: Att
   return ask(run, { step: "fix_diff", w: to, fail }, c, cfg, `fix-diff:${c.slice.id}:${to.a}`, () => readCmd(DIFF_CMD));
 }
 
-/** The fix turn (spec §3 row 7): the failure's kind and detail, the findings of every blocking chunk and the
- * staged diff (`null`: too large to read) in the prompt, in a fresh session, on the rung the ladder named. */
-function fixAgent(run: RunFacts, c: Ctx, w: Where, f: AttemptFailure, diff: string | null): Effect {
+/** The fix turn (spec §3 row 7, R4): the failure's kind and detail, the findings of every blocking chunk and the
+ * staged diff (`null`: too large to read) in the prompt, on the handle `<sliceId>-f<a>`, created for this turn, on the rung the
+ * ladder named. After a `test_tamper` the prompt carries the flags of the diff it shows (the tree is the one the failed attempt
+ * left, so they are the flags that failed it); after a round cap the questions still blocking, by their text. */
+function fixAgent(run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, f: AttemptFailure, diff: string | null): Effect {
+  const flags = f.kind === "test_tamper" && diff !== null ? diffFlags(diff, cfg.review, c.slice) : null;
+  const failure = { kind: f.kind, detail: f.detail, blocking: f.blocking ?? [] };
+  return fixEffect(run, cfg, c, w, fixPrompt(run.input, c.slice, failure, f.findings, diff, c.opened.plan.suiteCheck, extrasOf(run, cfg, c, flags)));
+}
+
+/** A send on the fix handle `<sliceId>-f<a>` (`prompt`: the fix turn's prompt, or the answers to its questions). */
+function fixEffect(run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, prompt: string): Effect {
   return {
     kind: "agent",
     label: `fix:${c.slice.id}:${w.a}`,
     step: "fix",
     model: w.rungs[w.rung],
-    prompt: fixPrompt(run.input, c.slice, { kind: f.kind, detail: f.detail }, f.findings, diff, c.opened.plan.suiteCheck),
+    prompt,
     schema: stepSchema("fix"),
     worktree: c.name,
-    session: null,
+    session: `${c.slice.id}-f${w.a}`,
     retries: stepRetries("fix"),
+    guides: handleGuides(run, cfg, c, w, "fix"),
   };
 }
+
+/** The slice as attempt `w`'s handle was created with it (spec §5.6 Applying; rev 6.17 N3: every send on a handle carries
+ * its create's guides): the slice without the paths that the consults of this attempt's turns added. An attempt has one
+ * handle (the implement handle of a red-first attempt, the fix handle of a fix) and a blocking question's entry has the
+ * one source that asked it; an agent created later (a review, the next attempt) reads the extended slice. */
+function handleSlice(run: RunFacts, c: Ctx, w: Where): Slice {
+  const ours = (s: LedgerSource | undefined): boolean =>
+    s !== undefined && s.sliceId === c.slice.id && s.attempt === w.a && (s.step === "implement" || s.step === "fix");
+  const added = new Set(run.ledger.flatMap((e) => (ours(e.sources[0]) ? e.scopeDelta.map((p) => p.path) : [])));
+  if (added.size === 0) return c.slice;
+  const kept = (ps: readonly string[]): string[] => ps.filter((p) => !added.has(p));
+  return { ...c.slice, files: kept(c.slice.files), tests: kept(c.slice.tests) };
+}
+const handleGuides = (run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, step: "implement" | "fix"): string[] =>
+  guidesOf(cfg, { ...c, slice: handleSlice(run, c, w) }, step);
 
 /** A read or git command that exited with a code the phase does not handle: the run fails. */
 function exitFailed(state: RunState<Sub>, what: string, out: ShellOutput): Finished {
@@ -403,58 +483,110 @@ function exitFailed(state: RunState<Sub>, what: string, out: ShellOutput): Finis
   return finish(state, "failed", `${what} ${exited(out.exitCode)}${why === "" ? "" : `: ${clip(why)}`}`);
 }
 
-/** The agent of an implement turn: the red and the green turn of an attempt share one session. */
-function implementAgent(run: RunFacts, c: Ctx, w: Where, turn: "red" | "green"): Effect {
+/** The agent of an implement turn: the red and the green turn of an attempt share one session, and so do the answers to
+ * their questions (`prompt`: the turn's prompt, or the answers). */
+function implementAgent(run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, prompt: string): Effect {
   return {
     kind: "agent",
     label: `implement:${c.slice.id}:${w.a}`,
     step: "implement",
     model: w.rungs[w.rung],
-    prompt: implementPrompt(run.input, c.opened.design, c.slice, turn, c.opened.plan.suiteCheck),
+    prompt,
     schema: stepSchema("implement"),
     worktree: c.name,
     session: `${c.slice.id}-a${w.a}`,
     retries: stepRetries("implement"),
+    guides: handleGuides(run, cfg, c, w, "implement"),
   };
 }
+const turnAgent = (run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, turn: "red" | "green"): Effect =>
+  implementAgent(run, cfg, c, w, implementPrompt(run.input, c.opened.design, c.slice, turn, c.opened.plan.suiteCheck, undefined, extrasOf(run, cfg, c, null)));
 
-/** The alias of the model of `gate`'s role at the tier; a config without one is broken (a throw, as a missing fixed role). */
-function modelOf(cfg: SdlcConfig, c: Ctx, gate: ReviewGate): string {
-  const model = roleAlias(cfg, gate.role, c.opened.tier);
-  if (model === undefined) throw new RangeError(`config has no model for role ${gate.role}`);
-  return model;
+/** The most one answer line carries of its answer: 4 B × the ruling's 4000 characters (`schemas.ts`), so a valid answer is never cut. */
+export const ANSWER_LINE_BYTES = 16000;
+
+/** The send that answers a turn's blocking questions (spec §5.6 Blocking (3), rev 6.20): one line per question, in id order (the
+ * consult's), `<ref>: <answer>` under the worker's own handle for it, the answer on one line (`oneLine`) and clipped to
+ * `ANSWER_LINE_BYTES`; a ref that two of the questions share reads `<ref> (<qid>)` on each of their lines. The paths a ruling asked
+ * for and `slices.maxFiles` kept out (`declined`) are one line more, naming them: the worker proceeds without them (§5.6 Applying,
+ * rev 6.22). */
+export function answerPrompt(answers: readonly ConsultAnswer[], turn: "red" | "green" | "fix", declined: readonly ScopePath[] = []): string {
+  const shared = (ref: string): boolean => answers.filter((a) => a.ref === ref).length > 1;
+  const lines = answers.map((a) => `${shared(a.ref) ? `${a.ref} (${a.qid})` : a.ref}: ${clip(oneLine(a.answer), ANSWER_LINE_BYTES)}`);
+  const left = declined.length === 0 ? [] : [`Not added to the slice's scope (slices.maxFiles): ${declined.map((p) => p.path).join(", ")}. Do not edit them; proceed without them.`];
+  return ["Answers to your questions:", ...lines, ...left, `Continue the ${turn} turn and answer in the same format.`].join("\n");
 }
 
-/** The label of a gate's evidence (spec §14.3): one per gate run, `review:<gate>:<slice>:<attempt>`. */
-const evidenceLabel = (gate: string, c: Ctx, w: Where): string => `review:${gate}:${c.slice.id}:${w.a}`;
+/** The warning of a run whose workers asked with the guardian off (spec R7): one per run, naming the first question dropped. */
+const GUARDIAN_OFF = "guardian off: ";
+const offWarning = (q: Question, source: LedgerSource): string =>
+  `${GUARDIAN_OFF}the workers' questions are dropped (first: ${q.id} (${source.sliceId}, attempt ${source.attempt}))`;
 
-/** What a gate run stores (R6): who reviewed, how many chunks, and every chunk's review with its verdict. */
-function gateEvidence(cfg: SdlcConfig, c: Ctx, w: Where, gate: ReviewGate, reviews: readonly Review[]): string {
-  return JSON.stringify({
-    slice: c.slice.id, attempt: w.a, gate: gate.name, step: gate.step, model: modelOf(cfg, c, gate), chunks: reviews.length,
-    blocked: reviews.some(reviewBlocks),
-    reviews: reviews.map((r, i) => ({ chunk: i + 1, verdict: r.verdict, findings: r.findings })),
-  }, null, 2);
+/** The questions a worker's answer carries (spec R7, §5.6): with the guardian on, normalised (non-blocking ones queued at
+ * once, blocking ones returned to be asked); off, dropped, with one warning per run. */
+function hear(run: RunFacts, cfg: SdlcConfig, questions: readonly Question[], source: LedgerSource): { run: RunFacts; asked: readonly AskedQuestion[] } {
+  if (questions.length === 0) return { run, asked: [] };
+  if (cfg.workflows.hybrid.guardian.enable) return normalise(run, cfg, questions, source);
+  if (run.warnings.some((x) => x.startsWith(GUARDIAN_OFF))) return { run, asked: [] };
+  return { run: { ...run, warnings: [...run.warnings, clip(offWarning(questions[0] as Question, source))] }, asked: [] };
 }
 
-/** The agent of chunk `k` of `gate`: its step's instructions and schema, the model of its role at the tier. */
-function reviewAgent(cfg: SdlcConfig, c: Ctx, w: Where, gate: ReviewGate, chunked: ReturnType<typeof chunksOf>, k: number): Effect {
-  return {
-    kind: "agent",
-    label: gateLabel(gate, c.slice.id, w.a, k),
-    step: gate.step,
-    model: modelOf(cfg, c, gate),
-    prompt: reviewPrompt(gate, chunked, k),
-    schema: stepSchema(gate.step),
-    worktree: c.name,
-    session: null,
-    retries: stepRetries(gate.step),
-  };
+/** The result of the red, the green or the fix turn, or of an answer to it, which counts as the turn's (spec R7): its
+ * questions heard; a blocking one is consulted in the next round, or past `guardian.maxRoundsPerTurn` rounds ends the attempt
+ * (`not_red` at red, `agent_failed` at green and fix, with the questions' text for the fix prompt), its ids entered in the
+ * ledger; else the turn goes on: the red check, or the checkout read. */
+function afterTurn(state: RunState<Sub>, cfg: SdlcConfig, c: Ctx, w: Where, turn: Turn, round: number, report: Required<ImplReport>): PhaseAdvance {
+  const step = turn === "fix" ? "fix" : "implement";
+  const source: LedgerSource = { step, sliceId: c.slice.id, attempt: w.a, turn, gate: null, chunk: null };
+  const { run, asked } = hear(state.run, cfg, report.questions, source);
+  if (asked.length > 0) {
+    if (round >= cfg.workflows.hybrid.guardian.maxRoundsPerTurn) {
+      const detail = `the ${turn} turn failed: questions still blocking after ${round} rounds: ${asked.map((a) => a.qid).join(", ")}`;
+      const kind: FailureKind = turn === "red" ? "not_red" : "agent_failed";
+      // the questions stay in the failure of every turn; only a fix prompt reads them (a red cap's next attempt is red-first)
+      const blocking = asked.map((a) => a.question.question);
+      return failAttempt(at(enterAsked(run, asked, source), state.sub), cfg, c, w, { kind, detail, findings: [], blocking });
+    }
+    return consulting(at(run, state.sub), cfg, c, w, turn, round + 1, beginConsult(run, cfg, "blocking", asked, source));
+  }
+  if (turn === "red") return ask(run, { step: "red_check", w }, c, cfg, `red-check:${c.slice.id}:${w.a}`, bounded(cfg, c.slice.check));
+  return askHead(run, cfg, c, w, report);
+}
+
+/** The slice at `index` of `run.plan` as `delta` extends it (spec §5.6 Applying); the approved plan stays in its evidence. */
+function applyScope(run: RunFacts, index: number, delta: readonly ScopePath[]): RunFacts {
+  if (delta.length === 0 || run.plan === null) return run;
+  const slices = run.plan.slices.map((s, i) => (i === index ? extendSlice(s, delta) : s));
+  return { ...run, plan: { ...run.plan, slices } };
+}
+
+/** A step of the consult of the `turn`'s questions in `round` (spec §5.6): its next effect (outside every scope), the answers
+ * sent on the turn's handle (after the consult's `scopeDelta` extended the slice; a ruling past `slices.maxFiles` added
+ * nothing and warned already, in the consult), the phase's ordinary stop (`human_stop`, the partial branch), or the run's
+ * failure. */
+function consulting(state: RunState<Sub>, cfg: SdlcConfig, c: Ctx, w: Where, turn: Turn, round: number, s: ConsultStep): PhaseAdvance {
+  switch (s.kind) {
+    case "effect":
+      return proceed(at(s.run, { step: "consult", w, turn, round, cs: s.cs }), s.effect);
+    case "done": {
+      if (s.outcome.kind !== "answered") {
+        return finish(at(s.run, state.sub), "failed", `guardian consult of the ${turn} turn of slice ${c.slice.id} (attempt ${w.a}): unexpected outcome ${s.outcome.kind}`);
+      }
+      // the answer is a send on the turn's handle: it carries the handle's guides, whatever the delta added (`handleSlice`)
+      const run = applyScope(s.run, w.index, s.outcome.scopeDelta);
+      const prompt = answerPrompt(s.outcome.answers, turn, s.outcome.declined);
+      return proceed(at(run, { step: "answer", w, turn, round }), turn === "fix" ? fixEffect(run, cfg, c, w, prompt) : implementAgent(run, cfg, c, w, prompt));
+    }
+    case "stop":
+      return stopSlice(at(s.run, state.sub), cfg, c, w, w.a, s.message);
+    case "failed":
+      return finish(at(s.run, state.sub), "failed", s.message);
+  }
 }
 
 /** The attempt starts with the red turn (R4: attempt 0). */
-function beginAttempt(run: RunFacts, c: Ctx, w: Where): Continue {
-  return proceed(at(run, { step: "red", w }), implementAgent(run, c, w, "red"));
+function beginAttempt(run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where): Continue {
+  return proceed(at(run, { step: "red", w }), turnAgent(run, cfg, c, w, "red"));
 }
 
 /** Slice `index`: its first attempt, after the merge of the slice before it (spec §9, stacking). */
@@ -462,18 +594,22 @@ function startSlice(run: RunFacts, cfg: SdlcConfig, index: number): PhaseAdvance
   const c = look(run, index);
   if (!c.ok) return lost(at(run, { step: "phase" }), c.missing);
   const w: Where = { index, a: 0, rung: 0, red: false, rungs: rungs(cfg, c.opened.tier, c.slice.startAtCloud), history: [] };
-  if (index === 0) return beginAttempt(run, c, w);
+  if (index === 0) return beginAttempt(run, cfg, c, w);
   const previous = run.worktrees[index - 1];
   if (previous === undefined) return lost(at(run, { step: "phase" }), `worktree of slice #${index}`);
   return ask(run, { step: "merge", w }, c, cfg, `merge:${c.slice.id}:0`, () => gitCmd(`git merge --ff-only ${q(previous.branch)}`));
 }
 
-/** The slice after `index`, or the hand-over to finalize when it was the last. */
+/** The slice after `index`, or the hand-over to the adjust phase (which hands over to finalize when it has nothing to do) when it was the last. */
 function nextSlice(run: RunFacts, cfg: SdlcConfig, index: number): PhaseAdvance {
   const opened = openedPlan(run);
   if (opened === null) return lost(at(run, { step: "phase" }), "opened plan");
   return index < opened.plan.slices.length ? startSlice(run, cfg, index) : handOver(at(run, { step: "done" }));
 }
+
+/** The slices phase from slice `index` on, without its `phase` effect: the adjust phase runs the adjustment slice so, from
+ * |planned| (spec §5.6 (7)), with every gate and the ladder of a planned slice; its end hands over to the adjust phase again. */
+export const startAt = (run: RunFacts, cfg: SdlcConfig, index: number): PhaseAdvance => nextSlice(run, cfg, index);
 
 function start(run: RunFacts): PhaseAdvance {
   const state = at(run, { step: "phase" });
@@ -576,22 +712,10 @@ function afterCheck(run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, report: Im
 
 /** The scope gate's read (spec R3 (a)); finalize's cleanup gate reads the same (§9). */
 export const STATUS_CMD = "git status --porcelain -z --untracked-files=all";
-const DIFF_CMD = "git add -A && git diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
+const DIFF_CMD = "git add -A && git -c diff.suppressBlankEmpty=false -c diff.renames=true -c diff.orderFile=/dev/null diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
 
 function askDiff(run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, report: ImplReport): PhaseAdvance {
   return ask(run, { step: "diff", w, report }, c, cfg, `diff:${c.slice.id}:${w.a}`, () => readCmd(DIFF_CMD));
-}
-
-/** Chunk `chunk` of the gate at position `gate`; `reviews` are the answers for the chunks before it. */
-function askReview(
-  run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, rest: { report: ImplReport; diff: string; implLines: number },
-  gate: number, chunk: number, reviews: Review[], chunked: ReturnType<typeof chunksOf> = chunksOf(cfg, c, rest.diff, rest.report),
-): PhaseAdvance {
-  const total = chunked.chunks.length;
-  const state = at(run, { step: "review", w, ...rest, gate, chunk, total, reviews });
-  const g = gatesOf(cfg, c, w)[gate];
-  if (g === undefined || chunk > total) return lost(state, `gate #${gate + 1} with chunk ${chunk}`);
-  return proceed(state, reviewAgent(cfg, c, w, g, chunked, chunk));
 }
 
 function askCommit(run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, implLines: number): PhaseAdvance {
@@ -617,9 +741,12 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
   if (!c.ok) return lost(state, c.missing);
   const { w } = sub;
   const what = (): string => whatOf(sub, c, cfg);
+  // The consult takes every result of its effects, a failed one too (its own retry and failure rules, spec §5.6).
+  if (sub.step === "consult") return consulting(state, cfg, c, w, sub.turn, sub.round, stepConsult(run, sub.cs, r, cfg));
   if (!r.ok) {
     const agentFault = r.code === "AGENT_FAILED" || r.code === "AGENT_TIMEOUT" || r.code === "RESULT_INVALID";
-    const fault = agentFault ? AGENT_FAULTS.get(sub.step) : undefined;
+    // an answer send is its turn's: its failure is the turn's (R7)
+    const fault = agentFault ? AGENT_FAULTS.get(sub.step === "answer" ? sub.turn : sub.step) : undefined;
     if (fault !== undefined) {
       return failAttempt(state, cfg, c, w, { kind: fault.kind, detail: `${fault.lead}${r.code}: ${clip(r.message)}`, findings: [] });
     }
@@ -632,11 +759,14 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
     case "merge": {
       const out = shellValue(r.value);
       if (out === null) return unexpected("a shell result");
-      return out.exitCode === 0 ? beginAttempt(run, c, w) : exitFailed(state, what(), out);
+      return out.exitCode === 0 ? beginAttempt(run, cfg, c, w) : exitFailed(state, what(), out);
     }
-    case "red": {
-      if (implValue(r.value) === null) return unexpected("an ImplReport");
-      return ask(run, { step: "red_check", w }, c, cfg, `red-check:${c.slice.id}:${w.a}`, bounded(cfg, c.slice.check));
+    case "red":
+    case "green":
+    case "answer": {
+      const report = implValue(r.value);
+      if (report === null) return unexpected("an ImplReport");
+      return sub.step === "answer" ? afterTurn(state, cfg, c, w, sub.turn, sub.round, report) : afterTurn(state, cfg, c, w, sub.step, 0, report);
     }
     case "red_check": {
       const out = shellValue(r.value);
@@ -651,16 +781,11 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
         case "fail":
         case "timeout": {
           const established = { ...w, red: true };
-          return proceed(at(run, { step: "green", w: established }), implementAgent(run, c, established, "green"));
+          return proceed(at(run, { step: "green", w: established }), turnAgent(run, cfg, c, established, "green"));
         }
         default:
           return verdict satisfies never;
       }
-    }
-    case "green": {
-      const report = implValue(r.value);
-      if (report === null) return unexpected("an ImplReport");
-      return askHead(run, cfg, c, w, report);
     }
     case "head": {
       const out = shellValue(r.value);
@@ -702,32 +827,25 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
     case "reset": {
       const out = shellValue(r.value);
       if (out === null) return unexpected("a shell result");
-      return out.exitCode === 0 ? beginAttempt(run, c, w) : exitFailed(state, what(), out);
+      return out.exitCode === 0 ? beginAttempt(run, cfg, c, w) : exitFailed(state, what(), out);
     }
     case "fix_diff": {
       const out = shellValue(r.value);
       if (out === null) return unexpected("a shell result");
       const read = classifyRead(out);
       if (read === "error") return exitFailed(state, what(), out);
-      return proceed(at(run, { step: "fix", w }), fixAgent(run, c, w, sub.fail, read === "oversized" ? null : out.stdout));
+      return proceed(at(run, { step: "fix", w }), fixAgent(run, cfg, c, w, sub.fail, read === "oversized" ? null : out.stdout));
     }
     case "fix": {
       const report = implValue(r.value);
       if (report === null) return unexpected("an ImplReport");
-      return askHead(run, cfg, c, w, report);
+      return afterTurn(state, cfg, c, w, "fix", 0, report);
     }
     case "partial": {
       const out = shellValue(r.value);
       if (out === null) return unexpected("a shell result");
-      const name = partialBranch(cfg, run);
-      if (out.exitCode === 0) {
-        const done = finish(state, "human_stop", sub.message);
-        return { ...done, result: { ...done.result, partialBranch: name } };
-      }
-      // The ladder ended all the same: the run stays `human_stop`, and the missing branch is a warning.
-      const why = out.stderr.trim();
-      const warning = `partial branch ${name} was not created: git branch ${exited(out.exitCode)}${why === "" ? "" : `: ${clip(why)}`}`;
-      return finish(at({ ...run, warnings: [...run.warnings, warning] }, sub), "human_stop", sub.message);
+      // The ladder ended all the same when git refuses: the run stays `human_stop`, and the missing branch is a warning.
+      return afterPartial(state, cfg, out, sub.message);
     }
     case "status": {
       const out = shellValue(r.value);
@@ -765,36 +883,38 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       // What the commit takes is this index: its paths are checked as the status read's were (R3 (a)).
       const outside = outsideScope(c.slice, parseDiff(out.stdout).flatMap((f) => [f.oldPath, f.newPath]));
       if (outside.length > 0) return fail("out_of_scope", outside.join("\n"));
+      // R3 (c′): with `review.tamper = "fail"` the first tamper flag in diff order ends the attempt before any gate; else the
+      // gates carry the flags (the review part reads them from the same diff). The flags are counted here, once per attempt,
+      // and kept for the report (spec §11 Flags): an attempt whose diff has one, with whether it failed on them.
+      const flags = diffFlags(out.stdout, cfg.review, c.slice);
+      const tamper = cfg.review.tamper === "fail" ? flags.tamper[0] : undefined;
+      const flagged: RunFacts = flags.hygiene.length + flags.tamper.length === 0 ? run : {
+        ...run,
+        flags: [...run.flags, {
+          sliceId: c.slice.id, attempt: w.a, hygiene: flags.hygiene.length, tamper: flags.tamper.length, lines: flagLines(flags), failed: tamper !== undefined,
+        }],
+      };
+      if (tamper !== undefined) return failAttempt({ ...state, run: flagged }, cfg, c, w, { kind: "test_tamper", detail: `test tamper: ${tamper.file}:${tamper.line}: ${tamper.kind}`, findings: [] });
       const implLines = countImplLines(out.stdout, c.slice, cfg.review.testPathMarkers);
-      if (gatesOf(cfg, c, w).length === 0) return askCommit(run, cfg, c, w, implLines);
-      return askReview(run, cfg, c, w, { report: sub.report, diff: out.stdout, implLines }, 0, 1, [], chunked);
+      if (gatesOf(cfg, c, w).length === 0) return askCommit(flagged, cfg, c, w, implLines);
+      return askReview(flagged, cfg, c, w, { report: sub.report, diff: out.stdout, implLines }, 0, 1, [], chunked);
     }
     case "review": {
       const review = reviewValue(r.value);
       if (review === null) return unexpected("a Review");
-      const gates = gatesOf(cfg, c, w);
-      const gate = gates[sub.gate];
-      if (gate === undefined) return lost(state, `gate #${sub.gate + 1}`);
-      const reviews = [...sub.reviews, review];
-      if (sub.chunk < sub.total) {
-        return askReview(run, cfg, c, w, { report: sub.report, diff: sub.diff, implLines: sub.implLines }, sub.gate, sub.chunk + 1, reviews);
-      }
-      // Every chunk of the gate is reviewed, then the gate is stored and judged (R3 (d), R6).
-      const content = gateEvidence(cfg, c, w, gate, reviews);
-      const next: Sub = { step: "evidence", w, report: sub.report, diff: sub.diff, implLines: sub.implLines, gate: sub.gate, reviews, content };
-      return proceed(at(run, next), { kind: "evidence", label: evidenceLabel(gate.name, c, w), content });
+      // A reviewer's questions are queued (never blocking) and never change the gate's verdict (R7).
+      const gate = gatesOf(cfg, c, w)[sub.gate];
+      const source: LedgerSource | null = gate === undefined ? null
+        : { step: gate.step, sliceId: c.slice.id, attempt: w.a, turn: null, gate: gate.name, chunk: sub.chunk };
+      const heard = source === null ? run : hear(run, cfg, review.questions, source).run;
+      return afterReview(at(heard, sub), cfg, c, sub, review);
     }
     case "evidence": {
-      const gates = gatesOf(cfg, c, w);
-      const gate = gates[sub.gate];
-      if (gate === undefined) return lost(state, `gate #${sub.gate + 1}`);
-      const kept = withEvidence(run, evidenceLabel(gate.name, c, w), sub.content);
-      if (sub.reviews.some(reviewBlocks)) {
-        const findings = blockingFindings(sub.reviews);
-        return failAttempt(at(kept, sub), cfg, c, w, { ...gateFailure(gate, findings), findings });
-      }
+      const j = judgeEvidence(state, cfg, c, sub);
+      if ("effect" in j) return j;
+      if (j.failure !== null) return failAttempt(at(j.kept, sub), cfg, c, w, j.failure);
       const rest = { report: sub.report, diff: sub.diff, implLines: sub.implLines };
-      return sub.gate + 1 < gates.length ? askReview(kept, cfg, c, w, rest, sub.gate + 1, 1, []) : askCommit(kept, cfg, c, w, sub.implLines);
+      return j.more ? askReview(j.kept, cfg, c, w, rest, sub.gate + 1, 1, []) : askCommit(j.kept, cfg, c, w, sub.implLines);
     }
     case "commit": {
       const out = shellValue(r.value);
@@ -820,4 +940,4 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
   }
 }
 
-export const phaseSlices: Phase<Sub> = { next: "finalize", start, advance };
+export const phaseSlices: Phase<Sub> = { next: "adjust", start, advance };

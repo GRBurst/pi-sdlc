@@ -52,9 +52,11 @@ describe("steps/*.md", () => {
     });
   }
 
-  test("the 11 steps are the files of steps/", () => {
+  test("the 12 steps are the files of steps/", () => {
     const files = readdirSync(new URL("../steps/", import.meta.url)).filter((f) => !f.startsWith(".")).sort();
     assert.deepEqual(files, STEPS.map((s) => `${s}.md`).sort());
+    assert.equal(files.length, 12);
+    assert.ok(files.includes("guardian.md"), "v0.2.0: steps/guardian.md");
   });
 
   test("plan.md: size guidance, toplevel-relative paths, the files/tests split", () => {
@@ -162,8 +164,147 @@ describe("steps/*.md", () => {
     });
   }
 
+  // M6.32 to M6.33b: one key line per duty (spec §6, X1, X2, X6): a line that says all of its words, whatever the wording around them.
+  const duty1 = (s: Step, ...res: RegExp[]): void => {
+    test(`${s}.md: a line says ${res.map((r) => r.source).join(" + ")}`, () => {
+      assert.ok(lines(s).some((l) => res.every((r) => r.test(l))), `no line of ${s}.md matches all of ${res.join(" ")}`);
+    });
+  };
+
+  describe("guardian.md (M6.32)", () => {
+    duty1("guardian", /read-only/i, /do not edit files/i);
+    duty1("guardian", /exactly one ruling per asked id/i, /no new questions/i);
+    duty1("guardian", /verify before you rule/i, /open the cited file/i);
+    duty1("guardian", /`shiftTier`/, /1 when/, /2 when/, /3 when/, /higher one/i);
+    duty1("guardian", /never rule tier 1/i, /workaround/i, /bends an approved requirement/i);
+    duty1("guardian", /`changesAcceptance`/, /`contradictsOverview`/, /`raisesRisk`/, /`changesDesign`/, /`needsScope`/, /`addPaths`/);
+    duty1("guardian", /\[verified: code\]/, /\[educated guess\]/, /\[needs owner\]/);
+    duty1("guardian", /`reversibility`/, /`impactedIds`/, /`options`/, /`wouldChange`/);
+    duty1("guardian", /`escalate`/, /`escalateReason`/);
+    duty1("guardian", /`answer`/, /self-contained/i, /no reference to this conversation/i);
+    duty1("guardian", /length limit/i, /`baseline` and `decision` at most 300/i, /fails the whole answer/i, /`wouldChange` at most 500/i);
+    duty1("guardian", /claim you did not check stays unchecked/i);
+    duty1("guardian", /`escalateReason` is the empty string/i, /when a person must decide/i);
+    duty1("guardian", /already does what is asked/i, /no longer applies/i, /needs no slice now/i, /before the change is finished/i, /covers every item disposed/i);
+    duty1("guardian", /queued item/i, /later slice or the owner/i);
+    duty1("guardian", /queue consults/i, /`as_built`/, /`moot`/, /`backlog`/, /`adjustment`/, /last batch/i);
+  });
+
+  describe("design.md (M6.32)", () => {
+    duty1("design", /`AC-<n>`/, /`INV-<n>`/, /`NEG-<n>`/, /`CT-<n>`/, /at least one is an `AC`/);
+    duty1("design", /decide every ambiguity/i, /write the decision down/i);
+    duty1("design", /assumptions/i, /the owner may not share is listed/i);
+    duty1("design", /decision you cannot leave open is a requirement/i);
+    duty1("design", /`low` for/, /`standard` for/, /`critical` for/, /`tierRationale`/);
+    duty1("design", /never one invented to look careful/i);
+    duty1("design", /at most 64 requirements/i, /24 risk signals/i);
+    duty1("design", /tagged as a guess/i);
+    duty1("design", /alternatives/i, /the reason in one sentence/i);
+    for (const k of ["high_fan_in", "public_or_wire_contract", "auth_security_trust", "schema_serialization_migration", "concurrency_unsafe_ffi", "thin_or_missing_tests"]) {
+      test(`design.md: the risk signal ${k} is defined on one line`, () => {
+        const l = lines("design").find((x) => x.includes("`" + k + "`: "));
+        assert.ok(l !== undefined && l.split("`" + k + "`: ")[1]!.split(".")[0]!.length > 15, `${k} has a definition`);
+      });
+    }
+  });
+
+  describe("plan.md (M6.32)", () => {
+    duty1("plan", /`covers`/, /only ids the design gives/i, /covered by at least one slice/i);
+    duty1("plan", /each at most once/i);
+    duty1("plan", /real test tooling/i, /`suiteCheck`/);
+    duty1("plan", /oracles/i, /strongest first/i, /types/i, /properties/i, /examples/i);
+    duty1("plan", /contract types/i, /slice 1/);
+    duty1("plan", /black-box/i, /public interface/i);
+    test("plan.md: never names the optional cloud-start flag (M6)", () => assert.ok(!text("plan").includes("startAtCloud")));
+  });
+
+  describe("brief.md (M6.32)", () => {
+    duty1("brief", /leave none out and invent none/i);
+    duty1("brief", /every requirement/i, /written out in full/i, /as a word of its own/i, /no range/i);
+    duty1("brief", /no section/i, /assumptions/i, /risk signals/i, /appends both/i);
+    test("brief.md: asks for neither the assumptions nor the risk-signal sections (M6.8 review L3: the core appends them)", () => {
+      const t = text("brief");
+      assert.doesNotMatch(t, /what i assumed/i);
+      for (const l of lines("brief")) {
+        if (/assumption|risk signal/i.test(l)) assert.match(l, /\bno section\b|appends both/i, `a line that mentions them must forbid them: ${l}`);
+      }
+    });
+  });
+
+  describe("implement.md, fix.md (M6.33)", () => {
+    duty1("implement", /what the repository itself says/i, /first/i);
+    duty1("implement", /a choice you made that the design did not make/i, /`questions`/);
+    duty1("implement", /which requirement you could not show/i);
+    duty1("implement", /`blocking: true` only when/i);
+    duty1("fix", /after the fix each one must still be shown by a test/i, /a fix that drops one is not a fix/i);
+    duty1("implement", /secondary net/i, /only about what it and the repository leave open/i);
+    duty1("implement", /`gap`/, /even when you have a sensible default/i, /`blocking: false`/);
+    duty1("implement", /`scope`/, /always blocks/i);
+    duty1("implement", /non-blocking question gets no reply/i);
+    duty1("fix", /non-blocking question gets no reply/i, /same session/i);
+    duty1("fix", /restore the test as it was/i, /justifies the loss/i);
+    duty1("implement", /`conflict`/, /`clarify`/, /`gap`/, /`scope`/, /`proposedDefault`/);
+    duty1("implement", /at most five/i, /`proposedDefault`/, /never ask about style, naming/i);
+    duty1("implement", /same session/i, /follow it/i);
+    duty1("implement", /decision in force/i, /binding/i);
+    duty1("implement", /requirements the slice covers/i, /each one/i);
+    duty1("fix", /secondary net/i, /cannot be fixed safely/i, /at most five/i, /`proposedDefault`/, /`scope`/, /never about style or naming/i, /same session/i);
+    duty1("fix", /decision in force/i, /binding/i);
+    duty1("fix", /requirements the slice covers/i, /tamper flag/i, /`removed_assertion`/, /`skip_added`/, /`test_deleted`/, /put the assertion back/i);
+  });
+
+  for (const s of CHUNKED) {
+    describe(`${s}.md (M6.33)`, () => {
+      duty1(s, /`questions`/, /at most three/i, /`blocking: false`/, /`proposedDefault`/, /never a finding/i);
+      duty1(s, /a question never fails the review/i);
+      duty1(s, /tamper flag/i, /`removed_assertion`/, /`skip_added`/, /`test_deleted`/, /`blocker`/, /justifies the loss/i, /blocks nothing by itself/i);
+      duty1(s, /open the file and judge it/i);
+      duty1(s, /hygiene flag/i, /only when the added line really is a defect/i);
+      duty1(s, /at most 1000/i, /at most 2000/i);
+      duty1(s, /decision in force/i, /binding/i);
+      duty1(s, /requirements the prompt lists as covered/i);
+    });
+  }
+
+  for (const s of ["final_review", "audit"] as const) {
+    describe(`${s}.md: no invitation to invent a finding (M6.33)`, () => {
+      duty1(s, /each requirement that no test shows/i, /every one is shown/i);
+    });
+    describe(`${s}.md: cumulative checklists by the Risk tier (M6.33)`, () => {
+      duty1(s, /`Risk tier`/, /each tier includes the ones below it/i);
+      duty1(s, /^- Checklist `low`:/, /regressions/);
+      duty1(s, /^- Checklist `standard` \(all of `low`, and\):/, /edge cases/, /contract drift/);
+      duty1(s, /^- Checklist `critical` \(all of `standard`, and\):/, /trust boundaries/, /authorization/, /cancellation/, /migration reversibility/, /unsafe or foreign code/);
+      test(`${s}.md: the three checklists come in the order low, standard, critical`, () => {
+        const at = (tier: string): number => lines(s).findIndex((l) => l.startsWith(`- Checklist \`${tier}\``));
+        assert.ok(at("low") >= 0 && at("low") < at("standard") && at("standard") < at("critical"));
+      });
+    });
+  }
+
+  describe("recon.md, plan_review.md, cleanup.md (M6.33b, X1)", () => {
+    duty1("recon", /coupled non-code artifacts/i, /manifests/, /flags/, /migrations/, /schemas/, /configuration/, /CI/, /documentation/);
+    duty1("recon", /typecheck, lint, format and test/i, /configuration or CI/i);
+    duty1("recon", /impacted tests/i, /one gold exemplar/i);
+    duty1("recon", /never invent one/i);
+    duty1("plan_review", /an id no slice covers/i);
+    duty1("recon", /six kinds/i, /`high_fan_in`/, /`thin_or_missing_tests`/, /`path:line`/);
+    duty1("recon", /pruned/i, /the reason you pruned it/i);
+    duty1("recon", /did not inspect/i, /pruned/i, /the reason/i);
+    duty1("plan_review", /traceability/i, /every requirement id/i, /`covers`/);
+    duty1("plan_review", /would already pass/i, /is a blocker/i);
+    duty1("plan_review", /plan rules the prompt states/i);
+    duty1("plan_review", /test oracles, strongest first/i, /types/i, /properties/i, /examples/i);
+    duty1("plan_review", /contract types/i, /slice 1/);
+    duty1("cleanup", /unused code only when the compiler or the linter says/i, /act on its report/i);
+    test("cleanup.md: names no command the prompt does not list", () => assert.doesNotMatch(text("cleanup"), /command the prompt lists/i));
+    duty1("cleanup", /never edit `AGENTS.md`/i, /summary/i);
+    duty1("cleanup", /report each edit/i, /summary/i, /which tool or search showed it unused/i);
+    duty1("cleanup", /never remove code on a hunch/i, /search for its uses/i);
+  });
+
   test("package.nix installs steps/", () => {
     const nix = readFileSync(new URL("../package.nix", import.meta.url), "utf8");
-    assert.ok(nix.includes("cp -r index.ts steps package.json"));
+    assert.ok(nix.includes("cp -r index.ts steps lang package.json"));
   });
 });

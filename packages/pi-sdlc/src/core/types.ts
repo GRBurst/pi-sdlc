@@ -10,23 +10,23 @@ export function tierRank(t: Tier): number {
 
 export type TierMap<T> = { low: T; standard: T; critical: T };
 
-/** The fixed roles; models may add extra roles that gates name (D21). */
+/** The fixed roles (guardian: v0.2.0, D22); models may add extra roles that gates name (D21). */
 export const ROLES = [
   "recon", "design", "brief", "plan", "planReview", "implement",
-  "implementCloud", "preReview", "finalReview", "audit", "cleanup",
+  "implementCloud", "preReview", "finalReview", "audit", "cleanup", "guardian",
 ] as const;
 export type Role = (typeof ROLES)[number];
 
 export const STEPS = [
   "recon", "design", "brief", "plan", "plan_review", "implement",
-  "fix", "pre_review", "final_review", "audit", "cleanup",
+  "fix", "pre_review", "final_review", "audit", "cleanup", "guardian",
 ] as const;
 export type Step = (typeof STEPS)[number];
 
 export const FAILURE_KINDS = [
   "not_red", "out_of_scope", "empty_diff", "check_failed", "regression",
   "tool_claim", "pre_review_blocked", "final_review_blocked",
-  "audit_blocked", "commit_failed", "agent_failed",
+  "audit_blocked", "commit_failed", "agent_failed", "test_tamper",
 ] as const;
 export type FailureKind = (typeof FAILURE_KINDS)[number];
 
@@ -45,7 +45,7 @@ export interface ReviewGate {
   sample: number; // [0, 1]
 }
 
-export const SCHEMA_NAMES = ["design", "brief", "plan", "review", "impl"] as const;
+export const SCHEMA_NAMES = ["design", "brief", "plan", "review", "impl", "ruling", "queueRuling"] as const;
 export type SchemaName = (typeof SCHEMA_NAMES)[number];
 
 export const STATUSES = ["completed", "rejected", "plan_rejected", "human_stop", "failed"] as const;
@@ -77,11 +77,54 @@ export interface RunInput {
   startContext: StartContextItem[]; // D20 snapshot; [] without context
 }
 
+/** The kinds of a requirement (spec §14.3, X2): acceptance criterion, invariant, forbidden behaviour, contract. */
+export const REQUIREMENT_KINDS = ["ac", "inv", "neg", "contract"] as const;
+export type RequirementKind = (typeof REQUIREMENT_KINDS)[number];
+
+/** The id prefix of each kind: an id's prefix is its kind's (`AC-1` is an `ac`). */
+export const REQUIREMENT_PREFIX: Readonly<Record<RequirementKind, string>> = Object.freeze({
+  ac: "AC", inv: "INV", neg: "NEG", contract: "CT",
+});
+
+/** A requirement id: a kind's prefix, a dash, 1 to 999 without a leading zero. */
+export const REQUIREMENT_ID = new RegExp(`^(${Object.values(REQUIREMENT_PREFIX).join("|")})-[1-9][0-9]{0,2}$`);
+/** The most requirement ids one slice may cover (spec §14.3). */
+export const MAX_COVERS = 32;
+
+/** One traced requirement of the design (X2): testable, referenced by slices' `covers`. */
+export interface Requirement {
+  id: string; // REQUIREMENT_ID, its prefix the kind's
+  kind: RequirementKind;
+  text: string; // 1..1000 chars
+}
+
+/** The six factual kinds of a risk signal, in spec order (§5.1, §14.3, X3). */
+export const RISK_SIGNAL_KINDS = [
+  "high_fan_in", "public_or_wire_contract", "auth_security_trust",
+  "schema_serialization_migration", "concurrency_unsafe_ffi", "thin_or_missing_tests",
+] as const;
+export type RiskSignalKind = (typeof RISK_SIGNAL_KINDS)[number];
+
+export interface RiskSignal {
+  signal: RiskSignalKind;
+  path: string; // 1..300 chars: a path, or path:line
+  why: string; // 1..500 chars
+}
+
+/** A rejected alternative of the design. */
+export interface Alternative {
+  option: string; // 1..500 chars
+  whyRejected: string; // 1..500 chars
+}
+
 export interface Design {
   title: string;
   summary: string;
   design: string;
-  acceptance: string[];
+  requirements: Requirement[]; // 1..64, ids unique, ≥ 1 of kind "ac" (replaces v0.1.0's `acceptance`)
+  assumptions: string[]; // 0..20, each 1..500 chars
+  alternatives: Alternative[]; // 0..5
+  riskSignals: RiskSignal[]; // 0..24
   tier: Tier;
   tierRationale: string;
 }
@@ -97,6 +140,7 @@ export interface Slice {
   tests: string[]; // test files, ≥ 1, disjoint from files
   check: string;
   estImplLines: number;
+  covers: string[]; // 1..32 requirement ids of the design (validatePlan: known, every id covered)
   mechanical?: boolean;
   startAtCloud?: boolean;
 }
@@ -115,11 +159,167 @@ export interface Finding {
 export interface Review {
   verdict: Verdict;
   findings: Finding[];
+  questions?: Question[]; // v0.2.0: 0..3, blocking false (schema enum); ignored for plan_review (R7)
+}
+
+/** A review flag of the staged diff (spec §5.4, §14.3): a hygiene marker on an added line (`marker` set) or a
+ * sign of tampering with an existing test file (`marker` null). `file` and `text` are one line, ≤ 160 B. */
+export interface Flag {
+  file: string;
+  line: number;
+  kind: "hygiene" | "removed_assertion" | "skip_added" | "test_deleted";
+  marker: string | null;
+  text: string; // one line, ≤ 160 B
 }
 
 export interface ImplReport {
   claimedPassed: boolean;
   summary: string;
+  questions?: Question[]; // v0.2.0: 0..5 (R7)
+}
+
+// --- v0.2.0: questions and the concept guardian's rulings (spec §5.6, §14.3; GD §3, §4.1, §6; X6) ---
+
+/** What a worker's question is about (§5.6): two readings, a silent design, a contradiction, a path or goal outside the slice. */
+export const QUESTION_KINDS = ["clarify", "gap", "conflict", "scope"] as const;
+export type QuestionKind = (typeof QUESTION_KINDS)[number];
+
+/** A worker's handle for its question, as a slice id: 1..24 of `[a-z0-9-]`, no leading dash. */
+export const QUESTION_ID = /^[a-z0-9][a-z0-9-]{0,23}$/;
+
+export interface Question {
+  id: string; // QUESTION_ID, the worker's handle (the machine numbers questions q<n> run-wide)
+  blocking: boolean;
+  kind: QuestionKind;
+  question: string; // 1..1000 chars
+  evidence: string; // 0..2000 chars
+  proposedDefault: string; // 1..1000 chars: what the worker does, or would do
+}
+
+/** The shift tiers of a ruling (§5.6): S1 within design and slice, S2 design or bounded scope, S3 the owner's. */
+export const SHIFT_TIERS = [1, 2, 3] as const;
+export type ShiftTier = (typeof SHIFT_TIERS)[number];
+
+/** The flags of a ruling, in spec order; they set the floor of the shift tier (§5.6). */
+export const RULING_FLAGS = ["changesAcceptance", "contradictsOverview", "raisesRisk", "changesDesign", "needsScope"] as const;
+export type RulingFlag = (typeof RULING_FLAGS)[number];
+
+/** The role of a path in a slice's scope: a counted file or a test (§14.3 Slice). */
+export const PATH_ROLES = ["file", "test"] as const;
+export type PathRole = (typeof PATH_ROLES)[number];
+
+/** A path added to (or, in the ledger, the delta of) a slice's scope. */
+export interface ScopePath {
+  path: string; // toplevel-relative, normalised as slice paths (plan.ts)
+  role: PathRole;
+}
+
+export const REVERSIBILITIES = ["easy", "moderate", "hard"] as const;
+export type Reversibility = (typeof REVERSIBILITIES)[number];
+
+export interface RulingOption {
+  title: string; // ≤ 200 chars
+  consequence: string; // ≤ 500 chars
+}
+
+/** The guardian's answer to one asked id (§5.6 Rulings, X6). The rules across fields (ids asked exactly,
+ * `addPaths` only with `needsScope`, `impactedIds` known, not exactly one option, ...) are the decode's (guardian.ts). */
+export interface Ruling {
+  id: string; // the q<n> it answers
+  shiftTier: ShiftTier;
+  flags: Record<RulingFlag, boolean>;
+  addPaths: ScopePath[]; // 0..8; only with needsScope
+  baseline: string; // ≤ 300 chars
+  decision: string; // ≤ 300 chars
+  answer: string; // 1..4000 chars (1..1000 in a queue ruling)
+  assessment: string; // 1..4000 chars, always (1..1000 in a queue ruling)
+  escalate: boolean;
+  escalateReason: string; // "" iff !escalate
+  reversibility: Reversibility;
+  impactedIds: string[]; // ⊆ the design's requirement ids
+  options: RulingOption[]; // 0, 2 or 3 (schema maxItems 3; the decode rejects 1)
+  wouldChange: string; // ≤ 500 chars: what would change this decision
+}
+
+/** The answer of a blocking consult (schema `ruling`); queue and assess-only consults answer `queueRuling` (§5.6 (8)). */
+export interface Consult {
+  rulings: Ruling[];
+}
+
+/** What the queue consult does with a queued question (§5.6 Queue resolution). */
+export const DISPOSITION_KINDS = ["adjustment", "backlog", "moot", "as_built"] as const;
+export type DispositionKind = (typeof DISPOSITION_KINDS)[number];
+
+export interface Disposition {
+  id: string; // a queued q<n> of the batch
+  disposition: DispositionKind;
+  why: string; // ≤ 500 chars
+}
+
+export interface Adjustment {
+  goal: string;
+  rationale: string;
+  ids: string[]; // exactly the ids disposed `adjustment` in any batch
+}
+
+/** One batch of the queue or assess-only consult (schema `queueRuling`, ≤ QUEUE_BATCH_MAX ids, M11): its rulings' `answer` and
+ * `assessment` ≤ 1000 chars; only the last batch may set `adjustment`. */
+export interface QueueRuling {
+  rulings: Ruling[];
+  dispositions: Disposition[];
+  adjustment: Adjustment | null;
+}
+
+// --- v0.2.0: the decision ledger (spec §5.6 Ledger, §14.3; GD §7; rev 6.1 L1) ---
+
+/** Where a question was asked: step, slice, attempt and, per step, turn, gate and review chunk. */
+export interface LedgerSource {
+  step: "implement" | "fix" | GateStep;
+  sliceId: string;
+  attempt: number;
+  turn: "red" | "green" | "fix" | null;
+  gate: string | null;
+  chunk: number | null;
+}
+
+export const LEDGER_ROUTES = ["guardian", "owner", "queue"] as const;
+export type LedgerRoute = (typeof LEDGER_ROUTES)[number];
+
+export const LEDGER_DECISIONS = ["answered", "approved", "rejected", "adjustment", "backlog", "moot", "as_built", "unassessed"] as const;
+export type LedgerDecision = (typeof LEDGER_DECISIONS)[number];
+
+/** One question of the run, never removed: `sources` lists every asker of a merged duplicate, the first asker first. */
+export interface LedgerEntry {
+  qid: string; // the machine's q<n>
+  ref: string; // the worker's handle
+  sources: LedgerSource[]; // 1..n
+  question: Question;
+  ruling: Ruling | null; // null only for `unassessed`
+  shift: ShiftTier | null;
+  route: LedgerRoute;
+  decision: LedgerDecision;
+  decidedBy: "guardian" | "owner" | "machine";
+  scopeDelta: ScopePath[];
+  consult: number | null;
+  generation: number | null;
+}
+
+/** A rotation or a guardian failure, in arrival order, with the consult it happened in. */
+export type LedgerEvent =
+  | { event: "rotation"; consult: number; generation: number; reason: "sends" | "tokens" | "failure" }
+  | { event: "guardian_failed"; consult: number; code: string; message: string };
+
+/** `SdlcResult.shifts` (counts only; null iff the guardian is off, which the caller decides). */
+export interface ShiftCounts {
+  questions: number;
+  blocking: number;
+  consults: number;
+  s1: number;
+  s2: number;
+  s3: number;
+  owner: number;
+  adjustment: string | null;
+  backlog: number;
 }
 
 export const EFFECT_KINDS = [
@@ -140,6 +340,7 @@ export type Effect =
     worktree: string | null;
     session: string | null;
     retries: 0 | 1;
+    guides: string[]; // language names for the hook (spec §6): `guidesFor(step, languages)`, the slice's languages for the slices' agents
   }
   | { kind: "shell"; label: string; cmd: string; worktree: string | null; timeoutMs: number }
   | {
@@ -170,7 +371,11 @@ export function effectKind(e: Effect): EffectKind {
   }
 }
 
-export type EffectResult = { ok: true; value: unknown } | { ok: false; code: string; message: string };
+/** An effect's answer (spec §14.3). v0.2.0: the `ok` answer of a guardian agent also carries `contextTokens`, the context of
+ * the send's last request that was not aborted (input + cacheRead + cacheWrite; the adapter's, M6.28; on a replayed send the
+ * persisted value, rev 6.2), or null when unseen; absent for every other effect. The consult reads it into
+ * `RunFacts.guardian.lastContextTokens` (a value that is no finite count ≥ 0 is null), from which rotation decides. */
+export type EffectResult = { ok: true; value: unknown; contextTokens?: number | null } | { ok: false; code: string; message: string };
 
 /** The token and cost sums of a set of agents (spec §11); `agents` counts the records summed. */
 export interface UsageTotals {
@@ -228,4 +433,11 @@ export interface SdlcResult {
   overview: string | null; // absolute path of overview.md
   launchDir: string | null;
   message: string;
+  /** v0.2.0 (spec §5.6, §11): the absolute path of `ledger.md` as its last write answered; null iff the run kept no question, or
+   * its final write failed. */
+  ledger: string | null;
+  /** The absolute path of the proposal the owner rejected. */
+  proposal: string | null;
+  /** Counts only; null iff the guardian is off. */
+  shifts: ShiftCounts | null;
 }

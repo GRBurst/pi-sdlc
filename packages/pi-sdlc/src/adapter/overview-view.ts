@@ -1,7 +1,8 @@
-// The overview display (M2.2a, U15 candidate (a); docs/runtime-facts.md "Overview display"): right before the C1
+// The overview and proposal display (M2.2a, M6.30, U15 candidate (a); docs/runtime-facts.md "Overview display"): right before the C1
 // dialog the overview is appended as an `sdlc-overview` entry, which the renderer shows as markdown. The entry is no model request; a
 // checkpoint's `context` (the overview's lines, capped) is the core's, see runtime-facts. `activate` (M2.9) registers the renderer with pi.
 // Adapter: pi and pi-tui come in through injection; no import of either.
+import { basename } from "node:path";
 
 export const OVERVIEW_ENTRY = "sdlc-overview";
 
@@ -45,12 +46,12 @@ interface ThemeLike {
   bg?(color: string, text: string): string;
 }
 
-/** The entry renderer: Box ⊃ Text(title) + Markdown(text, 0, 0, markdown theme). */
+/** The entry renderer: Box ⊃ Text(the file's name: overview.md, q3.md, adjust.md; spec §8) + Markdown(text, 0, 0, markdown theme). */
 export function makeOverviewRenderer(tui: TuiConstructors) {
   return (entry: { data?: { path?: string; text?: string } }, _options: { expanded: boolean }, theme: ThemeLike): unknown => {
     const bg = theme.bg === undefined ? undefined : (s: string) => theme.bg!("customMessageBg", s);
     const box = new tui.Box(1, 1, bg);
-    box.addChild(new tui.Text(`Overview: ${entry.data?.path ?? ""}`, 0, 0));
+    box.addChild(new tui.Text(basename(entry.data?.path ?? ""), 0, 0));
     box.addChild(new tui.Markdown(entry.data?.text ?? "", 0, 0, tui.getMarkdownTheme()));
     return box;
   };

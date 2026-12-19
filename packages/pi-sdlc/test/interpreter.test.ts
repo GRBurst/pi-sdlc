@@ -24,6 +24,7 @@ const agentEffect = (over: Partial<AgentEffect> = {}): AgentEffect => ({
   worktree: null,
   session: null,
   retries: 0,
+  guides: [],
   ...over,
 });
 
@@ -74,6 +75,7 @@ test("agent without a session: one ctx.agent call with every option, the schema'
         model: "sdlc-hybrid-plan-standard",
         sdlcStep: "plan",
         sdlcTurnToken: "r1:plan:-:0",
+        sdlcGuides: [],
         outputSchema: SCHEMAS.plan,
         timeoutMs: TIMEOUTS.agentMs,
         retries: 1,
@@ -127,6 +129,7 @@ test("session: one create per name with the metadata, then handle.send with only
     model: "sdlc-hybrid-implement-low",
     sdlcStep: "implement",
     sdlcTurnToken: "r1:s1-a0",
+    sdlcGuides: [],
     retries: 0,
   };
   const send = { outputSchema: SCHEMAS.impl, timeoutMs: TIMEOUTS.implementMs };
@@ -155,12 +158,35 @@ test("session: a name reused with another label, model or step is refused before
   const { ctx, interpret } = setup();
   const first = agentEffect({ session: "s", label: "implement:s1:0", step: "implement", worktree: "slice-a" });
   assert.equal((await interpret(first)).ok, true);
-  for (const other of [{ label: "implement:s1:9" }, { model: "another" }, { step: "fix" as Step }, { retries: 1 as const }, { worktree: "slice-b" }]) {
+  for (const other of [{ label: "implement:s1:9" }, { model: "another" }, { step: "fix" as Step }, { retries: 1 as const }, { worktree: "slice-b" }, { guides: ["nix"] }]) {
     const r = await interpret({ ...first, ...other });
     assert.equal(r.ok, false);
     assert.equal(r.ok === false && r.code, "INVALID_METADATA");
+    assert.match(r.ok === false ? r.message : "", /guides/, "the message names every part of the create config (M6.28 review N3)");
   }
   assert.equal(ctx.calls.filter((c) => c.op === "send").length, 1);
+});
+
+test("guides → the agent option sdlcGuides (spec §6, M6.28): in ctx.agent's options and in agent.create's, never in send's", async () => {
+  const { ctx, interpret } = setup();
+  await interpret(agentEffect({ guides: ["nix", "rust"] }));
+  await interpret(agentEffect({ step: "implement", label: "implement:s1:0", session: "s1-a0", schema: null, guides: ["rust"] }));
+  const [plain, create, send] = ctx.calls;
+  assert.ok(plain?.op === "agent" && create?.op === "create" && send?.op === "send");
+  assert.deepEqual(plain.options.sdlcGuides, ["nix", "rust"]);
+  assert.deepEqual(create.options.sdlcGuides, ["rust"]);
+  assert.deepEqual(send.options, { timeoutMs: TIMEOUTS.implementMs }, "send takes only outputSchema and timeoutMs");
+  assert.deepEqual(send.merged.sdlcGuides, ["rust"], "pew merges the create config into every send");
+});
+
+test("a worktree-null handle (the guardian's) is created and sent outside every scope, also between two scope entries", async () => {
+  const { ctx, interpret } = setup({ respond: (c) => (c.op === "withWorktree" ? null : { rulings: [] }) });
+  const guardian = agentEffect({ step: "guardian", label: "guardian:-:1", session: "guardian-g1", schema: "ruling", model: "sdlc-hybrid-guardian" });
+  await ctx.withWorktree("slice-a", async () => null);
+  await interpret(guardian); // its contextTokens are context-tokens.test.ts's matter
+  await ctx.withWorktree("slice-b", async () => null);
+  await interpret({ ...guardian, prompt: "again" });
+  assert.deepEqual(ctx.trace, ["withWorktree slice-a @-", "create @-", "send @-", "withWorktree slice-b @-", "send @-"]);
 });
 
 // --- shell, phase, usage, evidence ---------------------------------------------------------------
@@ -338,7 +364,7 @@ test("fake ctx: a handle is sent to only from the scope that created it; names a
   assert.throws(() => ctx.agent.create({ name: "h" }), { code: "INVALID_METADATA" });
   ctx.enterScope("b");
   ctx.agent.create({ name: "h", label: "l" }); // same name, other scope: allowed
-  await assert.rejects(h.send("p"), { code: "INVALID_METADATA", message: "Agent handle sends must run in the scope that created the handle" });
+  await assert.rejects(h.send("p"), { code: "INVALID_METADATA", message: "Agent handle sends must run in the scope that created the handle: h" });
   ctx.enterScope("a");
   await assert.rejects(h.send("p"), { code: "AGENT_FAILED" }, "from its own scope the send reaches the bridge");
   assert.doesNotThrow(() => ctx.phase("p"));

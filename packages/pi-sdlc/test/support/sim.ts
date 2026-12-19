@@ -6,8 +6,9 @@
 import type { SdlcConfig } from "../../src/core/config.ts";
 import { PHASES, createMachine } from "../../src/core/machine.ts";
 import type { Machine } from "../../src/core/machine.ts";
-import type { Advance } from "../../src/core/state.ts";
-import type { Design, Effect, EffectResult, Finding, Review, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../../src/core/types.ts";
+import type { Advance, RunFacts } from "../../src/core/state.ts";
+import { DISPOSITION_KINDS, QUESTION_KINDS, RISK_SIGNAL_KINDS } from "../../src/core/types.ts";
+import type { Design, Effect, EffectResult, Finding, Question, Review, RiskSignal, Ruling, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../../src/core/types.ts";
 import { USAGE } from "./usage-fixture.ts";
 
 export const HEAD = "0123456789abcdef0123456789abcdef01234567";
@@ -15,26 +16,29 @@ export const LAUNCH_DIR = "/agent/pi-sdlc/launch/n-1/";
 export const ARCHIVE_DIR = "/archive/context-flag-r1/";
 /** The sentinel of AC4's listing property: a path no prompt may repeat except the four that list the context. */
 export const SENTINEL = { path: "/agent/pi-sdlc/launch/n-1/context/1-SENTINEL-9f3a.md", bytes: 4096 };
-export const OVERVIEW_TEXT = "# A --context flag\n\nStart a run from notes: ünïcode ✓ \"quoted\" \\ back\n";
+export const OVERVIEW_TEXT = "# A --context flag\n\nAC-1 and AC-2: start a run from notes: ünïcode ✓ \"quoted\" \\ back\n";
 
 export const ok = (value: unknown): EffectResult => ({ ok: true, value });
 export const err = (code: string, message: string): EffectResult => ({ ok: false, code, message });
 export const shell = (exitCode: number | null, stdout = "", stderr = ""): EffectResult => ok({ exitCode, stdout, stderr });
 
 export const slice = (id: string, over: Partial<Slice> = {}): Slice => ({
-  id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, ...over,
+  id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, covers: ["AC-1", "AC-2"], ...over,
 });
 
 export const branchOf = (id: string): string => `pi-extensible-workflows/r1/slice-${id}`;
 const shaOf = (id: string): string => id.charCodeAt(0).toString(16).repeat(20);
 const CLEAN = "c1ea".repeat(10);
 
-export function designOf(tier: Tier): Design {
+export function designOf(tier: Tier, riskSignals: RiskSignal[] = []): Design {
   return {
     title: "A --context flag",
     summary: "Copy each file into the launch dir and name it in the call (see /agent/pi-sdlc/launch/n-1/context/1-SENTINEL-9f3a.md).",
     design: "Parse the flags, stat the files, copy them, list them in args.startContext; the files are at /agent/pi-sdlc/launch/n-1/context/1-SENTINEL-9f3a.md.",
-    acceptance: ["--context a.md b.md copies both", "a missing file is an error"],
+    requirements: [{ id: "AC-1", kind: "ac", text: "--context a.md b.md copies both" }, { id: "AC-2", kind: "ac", text: "a missing file is an error" }],
+    assumptions: [],
+    alternatives: [],
+    riskSignals,
     tier,
     tierRationale: "The task names no tier.",
   };
@@ -82,18 +86,55 @@ export const fileDiff = (path: string, lines: number): string =>
     `@@ -0,0 +1,${lines} @@`, ...Array.from({ length: lines }, (_, i) => `+const line${i} = ${i};`),
   ].join("\n") + "\n";
 
-/** What the happy world answers; `plan` is what the plan agent returns, `tier` what the design agent proposes. */
+/** The machine's ids a consult prompt asks for (`… for each asked id (q1, q2), …`, `core/guardian.ts`), in its order. */
+export function askedIds(prompt: string): string[] {
+  const m = /each asked id \(([^)]*)\)/.exec(prompt);
+  return m === null ? [] : m[1].split(", ");
+}
+
+/** A queue or assess-only batch prompt (`queuePrompt`, `core/guardian.ts`): the ids it sends, whether it may set `adjustment` (the
+ * last batch, an adjustment allowed), and the ids earlier batches disposed `adjustment` (which that `adjustment` must cover). */
+export function queueBatch(prompt: string): { ids: string[]; settable: boolean; earlier: string[] } {
+  const ids = /one ruling for each of (q[0-9]+(?:, q[0-9]+)*), exactly once each/.exec(prompt)?.[1].split(", ") ?? [];
+  const settable = prompt.includes("This is the last batch: set `adjustment`");
+  const earlier = /so yours must cover them: (q[0-9]+(?:, q[0-9]+)*)\./.exec(prompt)?.[1].split(", ") ?? [];
+  return { ids, settable, earlier };
+}
+
+const NO_FLAGS = { changesAcceptance: false, contradictsOverview: false, raisesRisk: false, changesDesign: false, needsScope: false };
+/** An S1 ruling the guardian answers itself (spec §5.6), on the machine's id `qid`. */
+export const s1Ruling = (qid: string, over: Partial<Ruling> = {}): Ruling => ({
+  id: qid, shiftTier: 1, flags: { ...NO_FLAGS }, addPaths: [], baseline: "the design's reading", decision: "the worker's default",
+  answer: `Keep your default for ${qid}.`, assessment: "[verified: code] within the design", escalate: false, escalateReason: "",
+  reversibility: "easy", impactedIds: [], options: [], wouldChange: "", ...over,
+});
+
+/** A queue or assess-only batch answered (M6.26, M6.22 review L2): an S1 ruling (or `over`'s) and the disposition `disposition(id)`
+ * for each id the prompt sends; `adjustment` set iff the batch may set it and some id of this or an earlier batch is disposed
+ * `adjustment`, then with exactly those ids. */
+export function queueRulingAnswer(
+  prompt: string, disposition: (id: string) => (typeof DISPOSITION_KINDS)[number] = () => "backlog", over: (id: string) => Partial<Ruling> = () => ({}), tokens: number | null = 1000,
+): EffectResult {
+  const b = queueBatch(prompt);
+  const dispositions = b.ids.map((id) => ({ id, disposition: disposition(id), why: `why ${id}` }));
+  const adjusting = [...b.earlier, ...dispositions.filter((d) => d.disposition === "adjustment").map((d) => d.id)];
+  const adjustment = b.settable && adjusting.length > 0 ? { goal: "Do what the workers asked in passing", rationale: "queued questions", ids: adjusting } : null;
+  return { ok: true, value: { rulings: b.ids.map((id) => s1Ruling(id, over(id))), dispositions, adjustment }, contextTokens: tokens };
+}
+
+/** What the happy world answers; `plan` is what the plan agent returns, `tier` what the design agent proposes. A guardian
+ * answers every asked id with an S1 ruling, and every id of a queue or assess-only batch with an S1 ruling disposed `backlog`
+ * (M6.26); the owner says Yes to every shift proposal. */
 export function happyWorld(info: { plan: TddPlan; design: Design }, turns: Map<string, number>) {
   return (e: Effect): EffectResult => {
     switch (e.kind) {
       case "phase":
       case "evidence": return ok(null);
       case "usage": return ok({ usage: USAGE, usageError: null });
-      case "checkpoint": return ok({ approved: e.name === "sdlc-approve-design", viewWarning: null });
+      case "checkpoint": return ok({ approved: e.name === "sdlc-approve-design" || e.name.startsWith("sdlc-shift-"), viewWarning: null });
       case "openWorktree": return ok({ path: `/runs/r1/${e.worktree}`, branch: `pi-extensible-workflows/r1/${e.worktree}` });
       case "writeFiles": {
-        if (e.target === "launch") return ok({ dir: LAUNCH_DIR, files: [`${LAUNCH_DIR}overview.md`] });
-        const dir = e.target === "archive" ? ARCHIVE_DIR : `/runs/r1/${e.worktree ?? "?"}/`;
+        const dir = e.target === "launch" ? LAUNCH_DIR : e.target === "archive" ? ARCHIVE_DIR : `/runs/r1/${e.worktree ?? "?"}/`;
         return ok({ dir, files: Object.keys(e.files).map((k) => `${dir}${k}`) });
       }
       case "agent":
@@ -112,6 +153,9 @@ export function happyWorld(info: { plan: TddPlan; design: Design }, turns: Map<s
             turns.set(e.label, n);
             return ok({ claimedPassed: false, summary: n === 1 ? "wrote the tests" : "implemented" });
           }
+          case "guardian":
+            if (e.schema === "queueRuling") return queueRulingAnswer(e.prompt);
+            return { ok: true, value: { rulings: askedIds(e.prompt).map((id) => s1Ruling(id)) }, contextTokens: 1000 };
           default: return ok("Removed two debug lines.");
         }
       case "shell": {
@@ -158,6 +202,8 @@ export interface Trace {
   steps: Step[];
   effects: Effect[];
   result: SdlcResult;
+  /** The facts the run ended with (its last state's). */
+  run: RunFacts;
 }
 
 const MAX_EFFECTS = 600;
@@ -193,7 +239,7 @@ export function runMachine(
     const state = copyState ? JSON.parse(JSON.stringify(adv.state)) : adv.state;
     adv = m.advance(state, result, info.cfg);
   }
-  return { info, steps, effects: steps.map((s) => s.effect), result: adv.result };
+  return { info, steps, effects: steps.map((s) => s.effect), result: adv.result, run: adv.state.run };
 }
 
 /** A scripted run: the script's entries first, then the policy, then the happy world. */
@@ -237,6 +283,24 @@ export class Rng {
   pick<T>(xs: readonly T[]): T {
     return xs[Math.floor(this.next() * xs.length)];
   }
+}
+
+/** 0 to 4 random risk signals of random kinds (a kind may repeat), the half of the draws none: the design agent's
+ * `riskSignals` of a generated run (spec §5.1; M6.7 review F4). */
+export function randomRiskSignals(rng: Rng): RiskSignal[] {
+  if (rng.chance(0.5)) return [];
+  return Array.from({ length: rng.int(1, 4) }, (_, i) => ({
+    signal: rng.pick(RISK_SIGNAL_KINDS), path: `src/signal${i}.ts:${rng.int(1, 99)}`, why: "a generated reason",
+  }));
+}
+
+/** 0 to 4 random `riskFloor` rules over 1 to 3 distinct kinds each, any tier (the config's rule (e): 1 to 6 distinct kinds). */
+export function randomRiskRules(rng: Rng): { when: (typeof RISK_SIGNAL_KINDS)[number][]; tier: Tier }[] {
+  return Array.from({ length: rng.int(0, 4) }, () => {
+    const when = new Set<(typeof RISK_SIGNAL_KINDS)[number]>();
+    for (let n = rng.int(1, 3); n > 0; n--) when.add(rng.pick(RISK_SIGNAL_KINDS));
+    return { when: [...when], tier: rng.pick(["low", "standard", "critical"] as const) };
+  });
 }
 
 const MESSAGES = ["a path with a blank is not quoted", "one assertion too few", "the error is swallowed", "a missing await"];
@@ -283,5 +347,227 @@ export function chaosPolicy(rng: Rng, rate = 1): Policy {
       }
       default: return undefined;
     }
+  };
+}
+
+// --- the language listing (spec §6, M6.19) ---
+
+/** The kinds of answer `randomLanguageListing` gives, for a coverage count. */
+export const LISTING_KINDS = ["empty", "unknown", "languages", "over_cap", "git_failed", "signal", "effect_failed"] as const;
+export type ListingKind = (typeof LISTING_KINDS)[number];
+
+const LISTED: Record<string, string[]> = {
+  rust: ["Cargo.toml", "src/lib.rs"],
+  nix: ["flake.nix", "nix/pkgs.nix"],
+  typescript: ["tsconfig.json", "web/a.ts"],
+};
+const NOISE = ["README.md", "docs/design.md", "Makefile", "weird name\n.txt"];
+
+/** The answer to `languages:-:0` (`git ls-files -z` under the 1 MiB read wrapper) of a generated run: mostly a listing of
+ * tracked files of none to three languages (a manifest alone, a source file alone or both), now and then a failure of each
+ * kind the machine tolerates (over the cap, git's exit, a signal, the effect). The kind is returned for a coverage count. */
+export function randomLanguageListing(rng: Rng): { kind: ListingKind; result: EffectResult } {
+  const nul = (paths: string[]): string => paths.map((p) => `${p}\0`).join("");
+  if (rng.chance(0.2)) {
+    const kind = rng.pick(["over_cap", "git_failed", "signal", "effect_failed"] as const);
+    switch (kind) {
+      case "over_cap": return { kind, result: shell(125, "", "") };
+      case "git_failed": return { kind, result: shell(rng.pick([1, 2, 128]), rng.chance(0.5) ? nul(["Cargo.toml"]) : "", rng.chance(0.7) ? "fatal: not a git repository\n" : "") };
+      case "signal": return { kind, result: shell(null, "", "") };
+      case "effect_failed": return { kind, result: err("SHELL_FAILED", "spawn error") };
+    }
+  }
+  if (rng.chance(0.15)) return { kind: "empty", result: shell(0, "", "") };
+  const noise = NOISE.filter(() => rng.chance(0.5));
+  const langs = Object.keys(LISTED).filter(() => rng.chance(0.5));
+  if (langs.length === 0) return { kind: "unknown", result: shell(0, nul(noise.length > 0 ? noise : ["README.md"]), "") };
+  const paths = langs.flatMap((l) => LISTED[l].filter(() => rng.chance(0.7)));
+  if (paths.length === 0) paths.push(LISTED[langs[0]][0]);
+  return { kind: "languages", result: shell(0, nul([...noise, ...paths]), "") };
+}
+
+// --- worker questions and the guardian (spec §3 R7, §5.6; M6.21a) ---
+
+/** What `questionPolicy` gave, counted per run for the coverage of the generated runs. */
+export interface AskLog {
+  /** Implement results with a blocking question, with a non-blocking one only, and review answers with a question. */
+  blocking: number;
+  nonBlocking: number;
+  review: number;
+  /** The guardian's answers by kind. */
+  guardian: Record<GuardianAnswer, number>;
+  /** The slices whose worker edits `extra` from now on: a scope ruling (`s2_scope`, `s3_scope`) answered one of their
+   * questions (M6.21b). The world edits it whether or not the ruling extended the slice: the scope gate decides. */
+  touched: string[];
+  /** The path its scope rulings add and their askers' workers edit: of the slices' own language (`EXTRA_PATH`) or of another (`EXTRA_PATH_NIX`: other guides). */
+  extra: string;
+  /** The guardian's answers to queue and assess-only batches by kind (M6.26). */
+  queue: Record<QueueAnswer, number>;
+  /** The adjustment slice's planner and open (M6.26): a valid one-slice plan, an invalid plan, an open refused
+   * (`WORKTREE_FAILED`), a HEAD read that moved. */
+  adjust: Record<AdjustAnswer, number>;
+}
+export const QUEUE_ANSWERS = ["ruled", "owner", "invalid", "agent_failed", "agent_timeout", "fatal"] as const;
+export type QueueAnswer = (typeof QUEUE_ANSWERS)[number];
+export const ADJUST_ANSWERS = ["planned", "invalid_plan", "worktree_failed", "moved_head"] as const;
+export type AdjustAnswer = (typeof ADJUST_ANSWERS)[number];
+/** The adjustment slice the generated runs' planner answers (`plan:-:adj`, spec §5.6 (4)): one slice, its own paths. */
+export const ADJ_SLICE_ID = "adj";
+const MOVED_HEAD = "fedcba9876543210fedcba9876543210fedcba98";
+/** How a generated run's guardian and world answer the phase adjust (M6.26): the share of queue and assess-only batches that
+ * fail (an agent failure, a timeout, an answer that does not decode; a fatal code now and then), the share of adjustment
+ * slices that cannot be opened (half refused, half a moved HEAD), the share of invalid adjustment plans. */
+export interface AdjustRates {
+  queueFailure: number;
+  unopenable: number;
+  invalidPlan: number;
+}
+export const ADJUST_RATES: AdjustRates = { queueFailure: 0.15, unopenable: 0.2, invalidPlan: 0.1 };
+export const GUARDIAN_ANSWERS = ["s1", "s2", "s2_scope", "s3", "s3_scope", "escalate", "invalid", "agent_failed", "agent_timeout", "fatal"] as const;
+export type GuardianAnswer = (typeof GUARDIAN_ANSWERS)[number];
+const zeros = <K extends string>(ks: readonly K[]): Record<K, number> => Object.fromEntries(ks.map((k) => [k, 0])) as Record<K, number>;
+export const emptyAskLog = (extra: string = EXTRA_PATH): AskLog => ({
+  blocking: 0, nonBlocking: 0, review: 0, guardian: zeros(GUARDIAN_ANSWERS), touched: [], extra, queue: zeros(QUEUE_ANSWERS), adjust: zeros(ADJUST_ANSWERS),
+});
+/** The path a scope ruling of the generated runs adds (spec §5.6 Applying), and that its asker's worker then edits: a source file of
+ * the plan's own language, or (`EXTRA_PATH_NIX`, drawn per run, M6.21b review M2) one of another, which brings its guides to the gates. */
+export const EXTRA_PATH = "src/extra.ts";
+export const EXTRA_PATH_NIX = "nix/extra.nix";
+export const EXTRA_PATHS: readonly string[] = [EXTRA_PATH, EXTRA_PATH_NIX];
+/** The asking slice of a consult prompt: its worktree `/runs/r1/slice-<id>` (`consultPrompt`, `core/guardian.ts`). */
+export function askingSlice(prompt: string): string | null {
+  return /^The asking slice's worktree [^\n]*: \S*\/slice-([^\s/]+)$/m.exec(prompt)?.[1] ?? null;
+}
+
+const QUESTION_HANDLES = ["unit", "naming", "error-path", "scope-x", "order"];
+const QUESTION_TEXTS = ["Seconds or milliseconds?", "Which name does the flag get?", "Throw or return null on a missing file?", "May I touch src/extra.ts?"];
+/** A random question; `nth` ≠ null makes its text one of its own (no twin to merge with: a chatty run's many entries). */
+function randomQuestion(rng: Rng, blocking: boolean, nth: number | null = null): Question {
+  return {
+    id: rng.pick(QUESTION_HANDLES), blocking, kind: rng.pick(QUESTION_KINDS), question: `${rng.pick(QUESTION_TEXTS)}${nth === null ? "" : ` (${nth})`}`,
+    evidence: rng.chance(0.5) ? "src/alpha.ts:3" : "", proposedDefault: "keep the design's reading",
+  };
+}
+const ANSWER_WEIGHTS: readonly [GuardianAnswer, number][] = [
+  ["s1", 55], ["s2", 8], ["s2_scope", 8], ["s3", 8], ["s3_scope", 6], ["escalate", 4], ["invalid", 6], ["agent_failed", 7], ["agent_timeout", 4], ["fatal", 2],
+];
+function pickAnswer(rng: Rng): GuardianAnswer {
+  let x = rng.next() * ANSWER_WEIGHTS.reduce((s, [, w]) => s + w, 0);
+  for (const [k, w] of ANSWER_WEIGHTS) if ((x -= w) < 0) return k;
+  return "s1";
+}
+
+/** A random policy for the questions of a generated run, from its own stream: an implement turn now and then asks (one or two
+ * questions, blocking or not; an answer send asks again more often, so that the round cap is reached), a review gate now and
+ * then passes with a non-blocking question, and the guardian answers a consult with rulings of every route, an answer that
+ * does not decode, an agent failure or a fatal code, with a context size that sometimes calls for a rotation. Undefined:
+ * the happy world answers. The fix turn asks as the implement turns do (M6.21b); a scope ruling adds `log.extra` (S2 by its
+ * flags, or S3 by the guardian's tier: the owner's), and its asker's slice is noted in `log.touched`. The phase adjust's effects
+ * are `adjustPolicy`'s, from `opts.adjust`'s stream (M6.26); a `chatty` run's workers and reviewers ask more, and more
+ * non-blocking questions, so that the queue consult sends several batches. */
+export function questionPolicy(rng: Rng, log: AskLog, opts: { adjust?: Rng; rates?: AdjustRates; chatty?: boolean } = {}): Policy {
+  const answerAdjust = adjustPolicy(opts.adjust ?? rng, log, opts.rates ?? ADJUST_RATES);
+  const chatty = opts.chatty === true;
+  let asked = 0; // a chatty run's questions so far: most get a text of their own
+  return (e, key, nth) => {
+    const adjusted = answerAdjust(e, key, nth);
+    if (adjusted !== undefined) return adjusted;
+    if (e.kind !== "agent") return undefined;
+    if (e.step === "implement" || e.step === "fix") {
+      const answered = e.prompt.startsWith("Answers to your questions:");
+      if (!rng.chance(answered ? 0.35 : chatty ? 0.6 : 0.12)) return undefined;
+      const questions = Array.from({ length: rng.int(1, chatty ? 4 : 2) }, () => randomQuestion(rng, rng.chance(chatty ? 0.1 : 0.6), chatty && rng.chance(0.7) ? ++asked : null));
+      if (questions.some((q) => q.blocking)) log.blocking++;
+      else log.nonBlocking++;
+      return ok({ claimedPassed: false, summary: "asking before going on", questions });
+    }
+    if (e.step === "pre_review" || e.step === "final_review" || e.step === "audit") {
+      if (!rng.chance(chatty ? 0.3 : 0.1)) return undefined;
+      log.review++;
+      return ok({ verdict: "pass", findings: [], questions: [randomQuestion(rng, rng.chance(0.3))] });
+    }
+    if (e.step !== "guardian" || e.schema === "queueRuling") return undefined;
+    const kind = pickAnswer(rng);
+    log.guardian[kind]++;
+    const tokens = rng.pick([null, 1000, 120000]);
+    const all = (over: Partial<Ruling>): EffectResult => ({ ok: true, value: { rulings: askedIds(e.prompt).map((id) => s1Ruling(id, over)) }, contextTokens: tokens });
+    const touch = (): void => {
+      const id = askingSlice(e.prompt);
+      if (id !== null && !log.touched.includes(id)) log.touched.push(id);
+    };
+    switch (kind) {
+      case "s1": return all({});
+      case "s2": return all({ shiftTier: 2, flags: { ...NO_FLAGS, changesDesign: true } });
+      case "s2_scope":
+        touch();
+        return all({ shiftTier: 2, flags: { ...NO_FLAGS, needsScope: true }, addPaths: [{ path: log.extra, role: "file" }] });
+      case "s3_scope":
+        touch();
+        return all({ shiftTier: 3, flags: { ...NO_FLAGS, needsScope: true }, addPaths: [{ path: log.extra, role: "file" }] });
+      case "s3": return all({ shiftTier: 3, flags: { ...NO_FLAGS, changesAcceptance: true } });
+      case "escalate": return all({ escalate: true, escalateReason: "the owner named this file" });
+      case "invalid": return { ok: true, value: { rulings: [] }, contextTokens: tokens };
+      case "agent_failed": return err("AGENT_FAILED", "turn_budget:15");
+      case "agent_timeout": return err("AGENT_TIMEOUT", "the guardian timed out");
+      case "fatal": return err("RESUME_STATE", "no context-tokens record");
+    }
+  };
+}
+
+const DISPOSITION_WEIGHTS: readonly [(typeof DISPOSITION_KINDS)[number], number][] = [["adjustment", 35], ["backlog", 35], ["moot", 15], ["as_built", 15]];
+function pickDisposition(rng: Rng): (typeof DISPOSITION_KINDS)[number] {
+  let x = rng.next() * 100;
+  for (const [k, w] of DISPOSITION_WEIGHTS) if ((x -= w) < 0) return k;
+  return "backlog";
+}
+
+/** The phase adjust of a generated run (spec §5.6 Queue resolution (2)–(8); M6.26, M6.22 review L2), from its own stream: the
+ * guardian answers a queue or assess-only batch (schema `queueRuling`) with a ruling and a disposition of every kind for each id
+ * it sends, and the adjustment its prompt allows; a ruling now and then routes to the owner (S3, an escalation: the checkpoint
+ * `sdlc-adjust`); a share `rates.queueFailure` of the batches fails (retried once, a second failure leaves the batch and every
+ * later one unassessed). The planner `plan:-:adj` answers the one slice `ADJ_SLICE_ID` (or, a share `rates.invalidPlan`, two:
+ * invalid); a share `rates.unopenable` of its opens is refused (`WORKTREE_FAILED`) or opens at a moved HEAD. Undefined: not
+ * an effect of the phase adjust. */
+export function adjustPolicy(rng: Rng, log: AskLog, rates: AdjustRates): Policy {
+  let moved = false; // the adjustment slice's open was answered: the HEAD read that follows it reads a moved HEAD
+  return (e) => {
+    if (e.kind === "agent" && e.step === "guardian" && e.schema === "queueRuling") {
+      const tokens = rng.pick([null, 1000, 120000]);
+      if (rng.chance(rates.queueFailure)) {
+        const kind = rng.pick(["invalid", "agent_failed", "agent_failed", "agent_timeout", "agent_timeout", "invalid", "fatal"] as const);
+        log.queue[kind]++;
+        switch (kind) {
+          case "invalid": return { ok: true, value: { rulings: [], dispositions: [], adjustment: null }, contextTokens: tokens };
+          case "agent_failed": return err("AGENT_FAILED", "turn_budget:15");
+          case "agent_timeout": return err("AGENT_TIMEOUT", "the guardian timed out");
+          case "fatal": return err("RESUME_STATE", "no context-tokens record");
+        }
+      }
+      const owner = new Set(queueBatch(e.prompt).ids.filter(() => rng.chance(0.06)));
+      log.queue[owner.size > 0 ? "owner" : "ruled"]++;
+      const over = (id: string): Partial<Ruling> =>
+        !owner.has(id) ? (rng.chance(0.2) ? { shiftTier: 2, flags: { ...NO_FLAGS, changesDesign: true } } : {})
+        : rng.chance(0.5) ? { shiftTier: 3, flags: { ...NO_FLAGS, changesAcceptance: true } } : { escalate: true, escalateReason: "the owner named this file" };
+      return queueRulingAnswer(e.prompt, () => pickDisposition(rng), over, tokens);
+    }
+    if (e.kind === "agent" && e.label === "plan:-:adj") {
+      const invalid = rng.chance(rates.invalidPlan);
+      log.adjust[invalid ? "invalid_plan" : "planned"]++;
+      const adj = slice(ADJ_SLICE_ID, { covers: ["AC-1"] });
+      return ok({ slices: invalid ? [adj, slice("adj-two")] : [adj], suiteCheck: "npm test" });
+    }
+    if (e.kind === "openWorktree" && e.worktree === `slice-${ADJ_SLICE_ID}` && rng.chance(rates.unopenable)) {
+      if (rng.chance(0.5)) {
+        log.adjust.worktree_failed++;
+        return err("WORKTREE_FAILED", "the caller's checkout has uncommitted changes");
+      }
+      log.adjust.moved_head++;
+      moved = true;
+    }
+    if (e.kind === "shell" && e.label === `slice-head:${ADJ_SLICE_ID}:0` && moved) {
+      moved = false;
+      return shell(0, `${MOVED_HEAD}\n`);
+    }
+    return undefined;
   };
 }

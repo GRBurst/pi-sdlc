@@ -27,6 +27,7 @@ const TOOLS: Record<Step, string[]> = {
   final_review: [...READ, "web_search", "web_fetch"],
   audit: [...READ, "web_search", "web_fetch"],
   cleanup: ALL,
+  guardian: READ, // v0.2.0: read-only, base extensions
 };
 const RESEARCH: Step[] = ["design", "plan", "plan_review", "pre_review", "final_review", "audit"];
 
@@ -90,10 +91,13 @@ test("loadConfig: missing file, bad JSON and parse errors are results, not throw
     assert.equal(bad.ok, false);
     assert.match(bad.ok ? "" : bad.error, /JSON/);
 
-    writeFileSync(join(e.dir, "config.json"), JSON.stringify({ version: 2 }));
+    writeFileSync(join(e.dir, "config.json"), JSON.stringify({ version: 1 }));
     const invalid = await loadConfig(d);
     assert.equal(invalid.ok, false);
-    assert.match(invalid.ok ? "" : invalid.error, /version/);
+    assert.equal(
+      invalid.ok ? "" : invalid.error,
+      `${join(e.dir, "config.json")} is invalid: version: config version 1 is from pi-sdlc 0.1.x: re-render it with the pi-sdlc 0.2 module (version 2)`,
+    );
 
     const cfg = writeConfig(e);
     const good = await loadConfig(d);
@@ -103,13 +107,17 @@ test("loadConfig: missing file, bad JSON and parse errors are results, not throw
   }
 });
 
-test("hook schema is exactly the open schema: sdlcStep (enum of the 11 steps) and sdlcTurnToken", () => {
+test("hook schema is exactly the open schema: sdlcStep (enum of the 12 steps), sdlcTurnToken and sdlcGuides", () => {
   const e = setup();
   try {
     const h = makeSdlcStepHook(deps(e));
     assert.deepEqual(h.optionsSchema, {
       type: "object",
-      properties: { sdlcStep: { enum: [...STEPS] }, sdlcTurnToken: { type: "string" } },
+      properties: {
+        sdlcStep: { enum: [...STEPS] },
+        sdlcTurnToken: { type: "string" },
+        sdlcGuides: { type: "array", items: { type: "string" } },
+      },
     });
   } finally {
     e.cleanup();
@@ -199,6 +207,23 @@ test("the config and the instruction file are re-read on every call", async () =
   }
 });
 
+test("the guide files are re-read on every call", async () => {
+  const e = setup();
+  try {
+    writeGuides(e);
+    const h = makeSdlcStepHook(deps(e));
+    const a = fresh();
+    await h.prepare(a, ctxOf({ sdlcStep: "fix", sdlcGuides: ["rust"] }));
+    writeFileSync(join(e.dir, "rust.md"), "NEW rust\n");
+    const b = fresh();
+    await h.prepare(b, ctxOf({ sdlcStep: "fix", sdlcGuides: ["rust"] }));
+    assert.equal(a.systemPromptAppend, "instructions of fix\n\n\nLanguage guide: rust\nRUST guide\n");
+    assert.equal(b.systemPromptAppend, "instructions of fix\n\n\nLanguage guide: rust\nNEW rust\n");
+  } finally {
+    e.cleanup();
+  }
+});
+
 test("a bad config, an unknown step or an unreadable instruction file rejects, naming the cause", async () => {
   const e = setup();
   try {
@@ -209,6 +234,104 @@ test("a bad config, an unknown step or an unreadable instruction file rejects, n
     await assert.rejects(h.prepare(fresh(), ctxOf({ sdlcStep: 3 })), /sdlcStep/);
     rmSync(join(e.dir, "audit.md"));
     await assert.rejects(h.prepare(fresh(), ctxOf({ sdlcStep: "audit" })), { message: /^sdlcStep: .*audit\.md/ });
+  } finally {
+    e.cleanup();
+  }
+});
+
+function writeGuides(e: Env) {
+  const rust = join(e.dir, "rust.md");
+  const nix = join(e.dir, "nix.md");
+  writeFileSync(rust, "RUST guide\n");
+  writeFileSync(nix, "NIX guide");
+  writeConfig(e, (c) => {
+    c.languages.guides[0].guide = rust;
+    c.languages.guides[1].guide = nix;
+  });
+}
+
+test("sdlcGuides schema: array of strings passes, other shapes fail", () => {
+  const e = setup();
+  try {
+    const schema = makeSdlcStepHook(deps(e)).optionsSchema;
+    assert.deepEqual(schemaErrors(schema, { sdlcStep: "fix", sdlcGuides: ["rust", "nix"] }), []);
+    assert.deepEqual(schemaErrors(schema, { sdlcGuides: [] }), []);
+    assert.notDeepEqual(schemaErrors(schema, { sdlcGuides: "rust" }), []);
+    assert.notDeepEqual(schemaErrors(schema, { sdlcGuides: [1] }), []);
+  } finally {
+    e.cleanup();
+  }
+});
+
+test("sdlcGuides: after the instructions, in the given order, `Language guide: <name>` line then the file bytes", async () => {
+  const e = setup();
+  try {
+    writeGuides(e);
+    const h = makeSdlcStepHook(deps(e));
+    const c = fresh();
+    await h.prepare(c, ctxOf({ sdlcStep: "fix", sdlcGuides: ["nix", "rust"] }));
+    assert.equal(
+      c.systemPromptAppend,
+      "instructions of fix\n\n\nLanguage guide: nix\nNIX guide\n\nLanguage guide: rust\nRUST guide\n",
+    );
+    const base = { ...fresh(), systemPromptAppend: "base" };
+    await h.prepare(base, ctxOf({ sdlcStep: "recon", sdlcGuides: ["rust"] }));
+    assert.equal(base.systemPromptAppend, "base\n\ninstructions of recon\n\n\nLanguage guide: rust\nRUST guide\n");
+  } finally {
+    e.cleanup();
+  }
+});
+
+test("sdlcGuides absent or []: byte-identical to the no-guides output; guardian prepared from the registry", async () => {
+  const e = setup();
+  try {
+    writeGuides(e);
+    const h = makeSdlcStepHook(deps(e));
+    for (const s of STEPS) {
+      const a = fresh();
+      await h.prepare(a, ctxOf({ sdlcStep: s }));
+      const b = fresh();
+      await h.prepare(b, ctxOf({ sdlcStep: s, sdlcGuides: [] }));
+      assert.equal(a.systemPromptAppend, `instructions of ${s}\n`);
+      assert.deepEqual(b, a);
+    }
+    const g = fresh();
+    await h.prepare(g, ctxOf({ sdlcStep: "guardian", sdlcGuides: ["rust"] }));
+    assert.equal(g.systemPromptAppend, "instructions of guardian\n\n\nLanguage guide: rust\nRUST guide\n");
+    assert.deepEqual(g.tools, TOOLS.guardian);
+    assert.deepEqual(g.extensions, ["!*", "/e/base/**"]);
+    const n = fresh();
+    await h.prepare(n, ctxOf({ sdlcGuides: ["rust"] }));
+    assert.deepEqual(n, fresh());
+  } finally {
+    e.cleanup();
+  }
+});
+
+test("sdlcGuides: unknown name, unreadable file or bad shape rejects with `sdlcGuides: …`", async () => {
+  const e = setup();
+  try {
+    writeGuides(e);
+    const h = makeSdlcStepHook(deps(e));
+    await assert.rejects(h.prepare(fresh(), ctxOf({ sdlcStep: "fix", sdlcGuides: ["rust", "cobol"] })), {
+      message: /^sdlcGuides: .*cobol/,
+    });
+    rmSync(join(e.dir, "nix.md"));
+    await assert.rejects(h.prepare(fresh(), ctxOf({ sdlcStep: "fix", sdlcGuides: ["nix"] })), {
+      message: /^sdlcGuides: .*nix\.md/,
+    });
+    await assert.rejects(h.prepare(fresh(), ctxOf({ sdlcStep: "fix", sdlcGuides: "rust" })), { message: /^sdlcGuides: / });
+    await assert.rejects(h.prepare(fresh(), ctxOf({ sdlcStep: "fix", sdlcGuides: [1] })), { message: /^sdlcGuides: expected an array/ });
+    const long = await h.prepare(fresh(), ctxOf({ sdlcStep: "fix", sdlcGuides: ["x".repeat(5000), 1] })).then(
+      () => "",
+      (err: Error) => err.message,
+    );
+    assert.ok(long.startsWith("sdlcGuides: ") && long.length < 400, `message length ${long.length}`);
+    for (const guides of [["rust", "cobol"], ["nix"], "rust", [1]]) {
+      const c = fresh();
+      await assert.rejects(h.prepare(c, ctxOf({ sdlcStep: "fix", sdlcGuides: guides })), { message: /^sdlcGuides: / });
+      assert.deepEqual(c, fresh());
+    }
   } finally {
     e.cleanup();
   }

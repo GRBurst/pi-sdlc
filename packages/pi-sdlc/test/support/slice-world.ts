@@ -1,0 +1,233 @@
+// A whole run of the registered function `sdlcHybrid` in a scripted world (M6.29): the real core machine, the real run loop and
+// the real interpreter over a fake pew context; only what pew and the repository would answer is scripted, by effect. The
+// interpreter is wrapped at the loop's seam to see which effect is in flight, so that the fake ctx's own answer to a send, a
+// shell or a checkpoint is the simulated world's (`happyWorld` of sim.ts, then the test's `policy`); `writeFiles` is real, into
+// a scratch directory (the launch dir, the ledger, the proposals). Every effect is logged with the scope the fake ctx was in.
+// Two kinds of context: the plain fake ctx, and `pewProcess` (fake-pew.ts: a journal that outlives a KILL, the setup hook), so
+// that a crash and a cold resume run the same world in a second process. `deps.launches.consume` always answers ok, so G2's
+// cold-resume refusals (the launch store) are not exercised here; M6.28b's tests cover them. `run` closes the ctx it used when the
+// function returns, as pew does. Test support only.
+import { join } from "node:path";
+import { makeContextTokenEntries } from "../../src/adapter/context-tokens.ts";
+import type { ContextTokenEntries } from "../../src/adapter/context-tokens.ts";
+import { makeInterpreter } from "../../src/adapter/interpreter.ts";
+import { makeBudgetMarks, makeTurnBudgetHook } from "../../src/adapter/turn-budget.ts";
+import { makeSdlcHybrid } from "../../src/adapter/workflow.ts";
+import type { SdlcHybridDeps, WorkflowContext, WorktreeRef } from "../../src/adapter/workflow.ts";
+import type { SdlcConfig } from "../../src/core/config.ts";
+import type { Machine } from "../../src/core/machine.ts";
+import type { Effect, EffectResult, RunInput, SdlcResult, TddPlan } from "../../src/core/types.ts";
+import { defaultConfig } from "./config-fixture.ts";
+import { makeFakeCtx, workflowError } from "./fake-ctx.ts";
+import type { FakeCall, FakeCtx } from "./fake-ctx.ts";
+import { Killed, pewProcess, sendEvents } from "./fake-pew.ts";
+import type { ChildAnswer, ChildSend, PewDisk, PewProcessLog } from "./fake-pew.ts";
+import { baseInput, designOf, happyWorld, keyOf, slice } from "./sim.ts";
+import type { Policy } from "./sim.ts";
+
+export const ALPHA = "slice-alpha";
+export const BETA = "slice-beta";
+const HEX: Record<string, string> = { [ALPHA]: "a1a1a1a1a1a1a1a1", [BETA]: "b2b2b2b2b2b2b2b2" };
+
+/** pew's `{path, branch}` for each slice scope of run `runId`, below `tmp` (U6: `<worktreeRoot>/<16 hex>`, `pi-extensible-workflows/<runId>/<16 hex>`). */
+export const refsOf = (tmp: string, runId = "r1"): Record<string, WorktreeRef> =>
+  Object.fromEntries(Object.entries(HEX).map(([name, hex]) => [name, { path: join(tmp, "wt", hex), branch: `pi-extensible-workflows/${runId}/${hex}` }]));
+
+/** One interpreted effect: the scope the fake ctx was in while it ran (null: outside every scope) and its result. */
+export interface Interpreted {
+  readonly effect: Effect;
+  readonly scope: string | null;
+  readonly result: EffectResult;
+}
+
+export interface WorldOptions {
+  /** A scratch directory: the launch dir, the worktrees and the config live below it. */
+  readonly tmp: string;
+  readonly runId?: string;
+  /** Consulted before the happy world, by effect (as `sim.runScripted`'s policy). */
+  readonly policy?: Policy;
+  readonly cfg?: SdlcConfig;
+  readonly plan?: TddPlan;
+  /** What `withWorktree` answers for a scope's `entry`-th entry (1-based); undefined: the fixed ref of the scope. */
+  readonly ref?: (name: string, entry: number) => WorktreeRef | undefined;
+  /** pi is KILLed right after the `n`-th interpreted effect (1-based): the loop's call rejects with `Killed`. */
+  readonly killAfter?: (effect: Effect, n: number) => boolean;
+  /** A scripted machine instead of the real one (the loop alone, over this world's answers). */
+  readonly machine?: Machine;
+  /** A pew process on a disk that outlives it (the journal): the context is `pewProcess`'s. Absent: the plain fake ctx. */
+  readonly pew?: { readonly disk: PewDisk; readonly name: string };
+}
+
+export interface World {
+  readonly input: RunInput;
+  readonly refs: Record<string, WorktreeRef>;
+  /** `<agentDir>/pi-sdlc/launch/<nonce>`: where the ledger, the proposals and the contextTokens record land. */
+  readonly launchDir: string;
+  readonly ctx: FakeCtx;
+  readonly interpreted: Interpreted[];
+  /** The setup hook's guardian contexts: one store per process, as `activate` makes it. */
+  readonly entries: ContextTokenEntries;
+  readonly deps: SdlcHybridDeps;
+  readonly fn: ReturnType<typeof makeSdlcHybrid>;
+  /** Present for a pew process. */
+  readonly log: PewProcessLog | undefined;
+  /** Another fake ctx on the same world (the plain kind), as pew makes one per invocation of the function. */
+  newCtx(): FakeCtx;
+  /** One invocation of the function on `ctx` (default: this world's); the world's counters start again. */
+  run(ctx?: WorkflowContext): Promise<SdlcResult>;
+  /** `<kind> <label|target|name> @<scope>` per interpreted effect, `-` outside every scope; `writeFiles` names its files. */
+  effects(): string[];
+}
+
+const ATTACHED = { agents: [], delivery: { mode: "foreground", state: "attached" } };
+
+export function makeWorld(o: WorldOptions): World {
+  const runId = o.runId ?? "r1";
+  const input = baseInput();
+  const cfg = o.cfg ?? defaultConfig();
+  const plan = o.plan ?? { slices: [slice("alpha"), slice("beta")], suiteCheck: "npm test" };
+  const refs = refsOf(o.tmp, runId);
+  const happy = happyWorld({ plan, design: designOf("standard") }, new Map());
+  /** The happy world always names `…/r1/slice-<id>` in its git output (whatever the run id); pew's branches are the 16-hex ones. */
+  const translate = (r: EffectResult): EffectResult => {
+    if (!r.ok || typeof r.value !== "object" || r.value === null || !("stdout" in r.value)) return r;
+    const v = r.value as { stdout: string };
+    const stdout = v.stdout.replace(/pi-extensible-workflows\/r1\/(slice-[a-z0-9-]+)/g, (all, n: string) => refs[n]?.branch ?? all);
+    return { ...r, value: { ...v, stdout } };
+  };
+
+  let current: Effect | undefined;
+  let currentNth = 0;
+  const counts = new Map<string, number>();
+  /** Counted once per interpreted effect, not per answer: a send that pew replays from its journal is never asked, yet it is the
+   * same effect in the same order, so a resumed process's policy sees the `nth` of the uninterrupted run. */
+  const enter = (e: Effect): void => {
+    current = e;
+    const key = keyOf(e);
+    currentNth = counts.get(key) ?? 0;
+    counts.set(key, currentNth + 1);
+  };
+  const decide = (): EffectResult => {
+    if (current === undefined) throw new Error("programming error: a pew call outside every effect");
+    return o.policy?.(current, keyOf(current), currentNth) ?? translate(happy(current));
+  };
+  const valueOf = (r: EffectResult): unknown => {
+    if (!r.ok) throw workflowError(r.code, r.message);
+    return r.value;
+  };
+  const tokensOf = (r: EffectResult): number | null => (r.ok && typeof (r as { contextTokens?: unknown }).contextTokens === "number" ? (r as { contextTokens: number }).contextTokens : null);
+
+  const entered = new Map<string, number>();
+  const entries = makeContextTokenEntries();
+  const budgetMarks = makeBudgetMarks();
+  const refFor = (name: string): WorktreeRef | undefined => {
+    const entry = (entered.get(name) ?? 0) + 1;
+    entered.set(name, entry);
+    return o.ref === undefined ? refs[name] : (o.ref(name, entry) ?? refs[name]);
+  };
+  const other = (call: FakeCall): unknown => {
+    switch (call.op) {
+      case "withWorktree": return refFor(call.name);
+      case "shell": return valueOf(decide());
+      case "checkpoint": return (valueOf(decide()) as { approved: boolean }).approved;
+      case "evidence": return { ref: "ref:sha256:0" };
+      default: return null;
+    }
+  };
+
+  let ctx!: FakeCtx;
+  const args = structuredClone(input);
+  let log: PewProcessLog | undefined;
+  const makePlain = (): FakeCtx =>
+    makeFakeCtx({
+      run: { runId, args: structuredClone(args) },
+      worktreeRoot: join(o.tmp, "wt"),
+      respond: (call) => {
+        if (call.op !== "send" && call.op !== "agent") return other(call);
+        const r = decide();
+        const value = valueOf(r);
+        if (call.op === "send" && call.merged.sdlcStep === "guardian") {
+          // what the setup hook would have recorded of a live guardian send
+          const token = String(call.merged.sdlcTurnToken);
+          entries.open(token);
+          const tokens = tokensOf(r);
+          if (tokens !== null) entries.update(token, tokens);
+        }
+        return value;
+      },
+    });
+  if (o.pew === undefined) ctx = makePlain();
+  else {
+    const hook = makeTurnBudgetHook({ contextTokens: entries, budgetMarks, cfg: async () => ({ ok: true, value: cfg }) });
+    const child = (s: ChildSend): ChildAnswer => {
+      const r = decide();
+      if (!r.ok) return { events: [], fail: { code: r.code, message: r.message } };
+      const tokens = s.options.sdlcStep === "guardian" ? tokensOf(r) : null;
+      return { events: tokens === null ? [] : sendEvents(Math.round(tokens * 0.8), tokens), value: r.value };
+    };
+    const made = pewProcess({ disk: o.pew.disk, hook, child, name: o.pew.name, runId, args: structuredClone(args), other });
+    ctx = made.ctx;
+    log = made.log;
+  }
+
+  const interpreted: Interpreted[] = [];
+  const configPath = join(o.tmp, ".pi/agent/pi-sdlc/config.json");
+  const deps: SdlcHybridDeps = {
+    io: { env: {}, home: o.tmp, readFile: async (p) => (p === configPath ? JSON.stringify(cfg) : Promise.reject(new Error(`ENOENT: ${p}`))) },
+    launches: { agentDir: join(o.tmp, ".pi/agent"), consume: async () => ({ status: "ok" }) },
+    runs: new Set(),
+    budgetMarks,
+    contextTokens: entries,
+    RunStore: class {
+      async loadStatus() {
+        return structuredClone(ATTACHED);
+      }
+    },
+    sleep: async () => {},
+    ...(o.machine === undefined ? {} : { machine: o.machine }),
+    makeInterpreter: (c, d) => {
+      const real = makeInterpreter(c, d);
+      return async (e) => {
+        enter(e);
+        const scope = (c as FakeCtx).scope;
+        const result = await real(e);
+        interpreted.push({ effect: e, scope, result });
+        if (o.killAfter?.(e, interpreted.length) === true) throw new Killed(`pi was killed after the effect ${keyOf(e)}`);
+        return result;
+      };
+    },
+  };
+  const fn = makeSdlcHybrid(deps);
+  const label = (e: Effect): string => {
+    switch (e.kind) {
+      case "writeFiles": return `writeFiles ${e.target} ${Object.keys(e.files).join(",")}`;
+      case "openWorktree": return `openWorktree ${e.worktree}`;
+      case "usage": return "usage";
+      case "phase": return `phase ${e.name}`;
+      case "checkpoint": return `checkpoint ${e.name}`;
+      default: return `${e.kind} ${e.label}`;
+    }
+  };
+  return {
+    input, refs, launchDir: join(o.tmp, ".pi/agent/pi-sdlc/launch", input.nonce), ctx, interpreted, entries, deps, fn, log,
+    newCtx: makePlain,
+    async run(c) {
+      counts.clear(); // an invocation starts the world's counters again (the policy's `nth`, `ref`'s entries), as a resumed function does
+      entered.clear();
+      const used = c ?? ctx;
+      try {
+        return await fn.run(structuredClone(input), used);
+      } finally {
+        (used as Partial<FakeCtx>).close?.(); // pew closes every handle when the invocation returns (host-runtime.ts:428)
+      }
+    },
+    effects: () => interpreted.map((x) => `${label(x.effect)} @${x.scope ?? "-"}`),
+  };
+}
+
+/** A policy: the `nth`-th time (0-based, an answer send counts) the effect `key` is asked (an implement label), the worker ends its turn with one blocking
+ * question; every other effect is the happy world's, a guardian's S1 ruling included. */
+export const asking = (at: Readonly<Record<string, readonly number[]>>): Policy => (e, key, nth) =>
+  e.kind === "agent" && e.step === "implement" && !e.prompt.startsWith("Answers to your questions:") && at[key]?.includes(nth) === true
+    ? { ok: true, value: { claimedPassed: false, summary: "asking before going on", questions: [{ id: "unit", blocking: true, kind: "gap", question: `Seconds or milliseconds (${key} #${String(nth)})?`, evidence: "", proposedDefault: "seconds" }] } }
+    : undefined;

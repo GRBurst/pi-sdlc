@@ -3,15 +3,18 @@
 // real machine and a trace mutated to break the property (the RED evidence of test/machine-properties.test.ts).
 // The oracles are written from the spec's words, not from the phase modules; the only production functions used are the
 // ones the spec names as definitions (`activeGates` for every gate's activity and list order, `contextListing` for the
-// listing, `validateCheckpoint`'s mirror).
+// listing, `validateCheckpoint`'s mirror, `QUEUE_BATCH_MAX` for the batch size). The consult properties of every run (M6.26,
+// `CONSULT_PROPERTIES`) replay a question-free run with the guardian flipped (`sim.replay`).
 import { activeGates } from "../../src/core/gates.ts";
-import { roleAlias } from "../../src/core/routing.ts";
+import { QUEUE_BATCH_MAX } from "../../src/core/guardian.ts";
+import { roleAlias, signalFloor } from "../../src/core/routing.ts";
 import { contextListing } from "../../src/core/prompts.ts";
 import { GATE_STEPS } from "../../src/core/types.ts";
-import type { Effect, ReviewGate } from "../../src/core/types.ts";
+import type { Effect, EffectResult, ReviewGate } from "../../src/core/types.ts";
 import { PewValidationError, pewInput, validateCheckpoint } from "./pew-validation.ts";
 import type { Trace } from "./sim.ts";
-import { SENTINEL } from "./sim.ts";
+import { SENTINEL, replay } from "./sim.ts";
+import { isDeepStrictEqual } from "node:util";
 
 export type Check = (t: Trace) => string[];
 
@@ -59,11 +62,12 @@ const isC1 = (e: Effect): boolean => e.kind === "checkpoint" && e.name === C1;
 
 // --- order invariants ---
 
-/** The run starts with the launch HEAD read; the phases announce themselves in run order. */
+/** The run starts with the launch HEAD read; the phases announce themselves in run order: design, plan, slices, the optional
+ * adjust (spec §16 AC4, rev 6.1), finalize. */
 export const orderOfPhases: Check = ({ effects }) => {
   const out: string[] = [];
   if (effects.length === 0 || effects[0].kind !== "shell" || effects[0].label !== "launch-head") out.push("the first effect is not the launch HEAD read");
-  const order = ["design", "plan", "slices", "finalize"];
+  const order = ["design", "plan", "slices", "adjust", "finalize"];
   let last = -1;
   effects.forEach((e, i) => {
     if (e.kind !== "phase") return;
@@ -95,13 +99,17 @@ export const openAfterPlanApproval: Check = ({ effects }) => {
   return out;
 };
 
-/** Every `openWorktree` is before the first slice work. */
+/** Every `openWorktree` is before the first slice work, except the adjustment slice's (spec §16 AC4, rev 6.1): an open after
+ * the first slice work must follow `phase adjust`, and then the evidence `plan:adjust`, in that order. */
 export const openBeforeSliceWork: Check = ({ effects }) => {
   const first = indexWhere(effects, isSliceWork);
   if (first === -1) return [];
   const out: string[] = [];
   effects.forEach((e, i) => {
-    if (e.kind === "openWorktree" && i > first) out.push(`${at(i, e)}: after slice work began at ${at(first, effects[first])}`);
+    if (e.kind !== "openWorktree" || i < first) return;
+    const adjust = indexWhere(effects.slice(0, i), (x) => x.kind === "phase" && x.name === "adjust");
+    const plan = adjust === -1 ? -1 : effects.findIndex((x, j) => j > adjust && j < i && x.kind === "evidence" && x.label === "plan:adjust");
+    if (plan === -1) out.push(`${at(i, e)}: after slice work began at ${at(first, effects[first])}, and not after phase adjust and evidence plan:adjust`);
   });
   return out;
 };
@@ -124,14 +132,33 @@ export const sliceAfterOpen: Check = ({ effects }) => {
   return out;
 };
 
-/** Between slice k's first implementer effect and its commit, no effect names a `worktree` other than `slice-k`. A slice
- * that never commits (the run stops inside it) ends with its `partial:<k>:<a>` branch effect, outside every scope, directly
- * before the `usage` (spec §9): the window stays open to the end of the run. Only a commit closes it. */
+const PROPOSAL_FILE = /^proposals\/q[0-9]+\.md$/;
+/** A consult's guardian agent (`step: "guardian"`, outside every scope). */
+const isGuardian = (e: Effect): boolean => e.kind === "agent" && e.step === "guardian" && e.worktree === null;
+/** The final ledger write: exactly `ledger.json` and `ledger.md`. */
+function isLedgerWrite(e: Effect | undefined): boolean {
+  return e !== undefined && e.kind === "writeFiles" && e.target === "launch" && e.worktree === null && Object.keys(e.files).sort().join() === "ledger.json,ledger.md";
+}
+/** A launch `writeFiles` (outside every scope) of one `proposals/q<n>.md` alone, or exactly the ledger pair. */
+const isConsultWrite = (e: Effect): boolean => {
+  if (e.kind !== "writeFiles" || e.target !== "launch" || e.worktree !== null) return false;
+  const keys = Object.keys(e.files);
+  return (keys.length === 1 && PROPOSAL_FILE.test(keys[0])) || isLedgerWrite(e);
+};
+
+/** Between slice k's first implementer effect and its commit, no effect names a `worktree` other than `slice-k`, except a
+ * consult's interleave (spec §16 AC4, rev 6.1): guardian agents and launch writes of `proposals/q<n>.md`, `ledger.json`,
+ * `ledger.md`; checkpoints and evidence name no worktree. Any other foreign effect, a non-guardian `worktree: null` agent or
+ * shell included, is a violation. A slice that never commits (the run stops inside it) ends with its `partial:<k>:<a>` branch
+ * effect, outside every scope, directly before the `usage` or before the final ledger write and then the `usage` (spec
+ * §9): the window stays open to the end of the run. Only a commit closes it. */
 export const sliceContiguity: Check = ({ effects }) => {
   const out: string[] = [];
   effects.forEach((e, i) => {
-    if (e.kind === "shell" && labelOf(e).startsWith("partial:") && effects[i + 1]?.kind !== "usage") {
-      out.push(`${at(i, e)}: the partial branch is not directly before the usage`);
+    if (e.kind === "shell" && labelOf(e).startsWith("partial:")) {
+      const direct = effects[i + 1]?.kind === "usage";
+      const viaLedger = isLedgerWrite(effects[i + 1]) && effects[i + 2]?.kind === "usage";
+      if (!direct && !viaLedger) out.push(`${at(i, e)}: the partial branch is not directly before the usage (or the final ledger write, then the usage)`);
     }
   });
   const done = new Set<string>();
@@ -145,7 +172,7 @@ export const sliceContiguity: Check = ({ effects }) => {
     if (e.kind === "shell" && kind === "partial") continue; // outside every scope; its place is checked above
     const closes = e.kind === "shell" && kind === "commit-id" && id === open.id;
     const w = named(e);
-    if (!closes && w !== undefined && w !== `slice-${open.id}`) {
+    if (!closes && w !== undefined && w !== `slice-${open.id}` && !isGuardian(e) && !isConsultWrite(e)) {
       out.push(`${at(i, e)}: inside slice ${open.id}'s work (from #${open.from}), names ${w ?? "null"}`);
     }
     if (closes) {
@@ -181,11 +208,36 @@ export const usageEndsTheRun: Check = ({ effects }) => {
   return out;
 };
 
-/** Every `checkpoint` is before the first `openWorktree`. */
+/** Every `checkpoint` is before the first `openWorktree`, except `sdlc-shift-q<n>` and `sdlc-adjust` (spec §16 AC4, rev 6.1);
+ * `sdlc-adjust` only after `phase adjust`. */
 export const checkpointsBeforeOpen: Check = ({ effects }) => {
   const first = indexWhere(effects, (e) => e.kind === "openWorktree");
-  if (first === -1) return [];
-  return effects.flatMap((e, i) => (e.kind === "checkpoint" && i > first ? [`${at(i, e)}: after the first openWorktree (#${first})`] : []));
+  return effects.flatMap((e, i) => {
+    if (e.kind !== "checkpoint") return [];
+    const adjusted = effects.slice(0, i).some((x) => x.kind === "phase" && x.name === "adjust");
+    if (e.name === "sdlc-adjust" && !adjusted) return [`${at(i, e)}: sdlc-adjust before phase adjust`];
+    if (first === -1 || i < first) return [];
+    if (/^sdlc-shift-q[0-9]+$/.test(e.name)) return [];
+    if (e.name === "sdlc-adjust") return [];
+    return [`${at(i, e)}: after the first openWorktree (#${first})`];
+  });
+};
+
+/** The language listing `languages:-:0` stands directly after the launch HEAD read, before the recon agent, and nowhere else
+ * (spec §6, §14.3; M6.19). A run whose launch HEAD read failed ends there: nothing follows but the usage. */
+export const languagesAfterLaunchHead: Check = ({ effects }) => {
+  const out: string[] = [];
+  const next = effects[1];
+  if (effects[0]?.kind === "shell" && effects[0].label === "launch-head" && next !== undefined && next.kind !== "usage") {
+    if (next.kind !== "shell" || next.label !== "languages:-:0" || next.worktree !== null) out.push(`${at(1, next)}: not the language listing directly after the launch HEAD read`);
+  }
+  effects.forEach((e, i) => {
+    if (i !== 1 && e.kind === "shell" && e.label.startsWith("languages:")) out.push(`${at(i, e)}: the language listing is not directly after the launch HEAD read`);
+  });
+  const recon = indexWhere(effects, (e) => e.kind === "agent" && e.step === "recon");
+  const lang = indexWhere(effects, (e) => e.kind === "shell" && e.label === "languages:-:0");
+  if (recon !== -1 && (lang === -1 || lang > recon)) out.push(`${at(recon, effects[recon])}: the recon agent runs before the language listing`);
+  return out;
 };
 
 /** Every C1 is preceded by the `brief` agent and the `launch` `writeFiles`, in that order. */
@@ -199,6 +251,70 @@ export const c1AfterBriefAndLaunch: Check = ({ effects }) => {
     if (brief === -1) out.push(`${at(i, e)}: no brief agent before it`);
     if (launch === -1) out.push(`${at(i, e)}: no launch writeFiles before it`);
     if (brief !== -1 && launch !== -1 && launch < brief) out.push(`${at(i, e)}: the launch write (#${launch}) precedes the brief (#${brief})`);
+  });
+  return out;
+};
+
+// --- the overview gate (spec §8, X11) ---
+
+const TOKEN_CHAR = "[A-Za-z0-9-]";
+/** The spec's whole token, by look-arounds (the sim's ids are `AC-n`: nothing in them needs escaping). */
+const naming = (text: string, id: string): boolean => new RegExp(`(?<!${TOKEN_CHAR})${id}(?!${TOKEN_CHAR})`).test(text);
+const gateOf = (e: Effect | undefined, attempt: number): { missing: string[]; required: string[] } | null => {
+  if (e === undefined || e.kind !== "evidence" || e.label !== `overview-gate:${attempt}`) return null;
+  const v: unknown = JSON.parse(e.content);
+  const o = typeof v === "object" && v !== null ? (v as Record<string, unknown>) : {};
+  return Array.isArray(o.missing) && Array.isArray(o.required) && o.attempt === attempt ? { missing: o.missing.map(String), required: o.required.map(String) } : null;
+};
+
+/** Spec §8 (X11), over the effects: a brief agent that was answered is followed by the check, evidence `overview-gate:<n>` (n its attempt) that
+ * lists the requirement ids of the design; a miss at n = 0 is followed by `brief:-:1` that names the missing ids, and `brief:-:1` comes after nothing
+ * else; a miss at n = 1 ends the run `failed` with `overview: requirement ids missing: <ids>` and no launch write; a check without a miss is followed
+ * by the launch write, whose overview.md names every id as a whole token and ends with the core's two sections. */
+export const overviewGate: Check = ({ info, effects, result }) => {
+  const out: string[] = [];
+  const ids = info.design.requirements.map((r) => r.id);
+  const floor = signalFloor(info.cfg, info.design.riskSignals);
+  effects.forEach((e, i) => {
+    if (e.kind !== "agent" || e.step !== "brief") return;
+    const attempt = e.label === "brief:-:1" ? 1 : 0;
+    const before = gateOf(effects[i - 1], 0);
+    if (attempt === 1) {
+      if (before === null || before.missing.length === 0) out.push(`${at(i, e)}: a second brief that does not follow a miss of check 0`);
+      else if (!before.missing.every((id) => naming(e.prompt, id))) out.push(`${at(i, e)}: its prompt does not name the missing ${before.missing.join(", ")}`);
+    }
+    const next = effects[i + 1];
+    if (next === undefined || next.kind === "usage") return; // the brief agent failed: the run ends
+    const gate = gateOf(next, attempt);
+    if (gate === null) return void out.push(`${at(i, e)}: not followed by evidence overview-gate:${attempt} (${at(i + 1, next)})`);
+    if (gate.required.join() !== ids.join()) out.push(`${at(i + 1, next)}: requires ${gate.required.join()}, the design has ${ids.join()}`);
+    if (gate.missing.some((id) => !ids.includes(id))) out.push(`${at(i + 1, next)}: misses an id the design does not have`);
+    const after = effects[i + 2];
+    const evidenceFailed = result.message.startsWith("evidence overview-gate");
+    if (gate.missing.length > 0 && attempt === 1) {
+      if (evidenceFailed) return;
+      if (effects.some((x) => x.kind === "writeFiles" && x.target === "launch")) out.push(`${at(i + 1, next)}: a second miss, and the overview was written`);
+      const want = `overview: requirement ids missing: ${gate.missing.join(", ")}`;
+      if (result.status !== "failed" || result.message !== want) out.push(`a second miss ends as ${result.status}: ${result.message}, not failed: ${want}`);
+      return;
+    }
+    if (after === undefined || after.kind === "usage") return; // the evidence failed
+    if (gate.missing.length > 0) {
+      if (after.kind !== "agent" || after.label !== "brief:-:1") out.push(`${at(i + 2, after)}: after a miss of check 0, no brief:-:1`);
+      return;
+    }
+    if (after.kind !== "writeFiles" || after.target !== "launch") return void out.push(`${at(i + 2, after)}: a check without a miss is not followed by the launch write`);
+    const text = after.files["overview.md"];
+    if (typeof text !== "string") return void out.push(`${at(i + 2, after)}: no overview.md`);
+    for (const id of ids) if (!naming(text, id)) out.push(`${at(i + 2, after)}: overview.md does not name ${id}`);
+    const head = text.indexOf("\n\n## Design assumptions\n\nNone stated.\n\n## Risk signals\n\n");
+    if (head === -1) return void out.push(`${at(i + 2, after)}: overview.md lacks the core's sections`);
+    const tail = text.slice(head).split("\n");
+    if (tail.at(-1) !== "") out.push(`${at(i + 2, after)}: overview.md does not end with a newline`);
+    const last = tail.at(-2);
+    const wantLast = floor === "low" ? "No risk signal raised the tier." : `Tier floor from risk signals: ${floor}`;
+    if (last !== wantLast) out.push(`${at(i + 2, after)}: the sections end with ${JSON.stringify(last)}, not ${JSON.stringify(wantLast)}`);
+    if (tail.filter((l) => l.startsWith("- ")).length !== info.design.riskSignals.length) out.push(`${at(i + 2, after)}: not one bullet per risk signal`);
   });
   return out;
 };
@@ -330,8 +446,294 @@ export const SYNC_PROPERTIES: Record<string, Check> = {
   "no effect naming a slice after the usage": noSliceEffectAfterUsage,
   "one usage, only the archive write after it, the run ends outside every scope": usageEndsTheRun,
   "every checkpoint before the first openWorktree": checkpointsBeforeOpen,
+  "the language listing directly after the launch HEAD read, before recon": languagesAfterLaunchHead,
   "every C1 after the brief agent and the launch write": c1AfterBriefAndLaunch,
+  "the overview gate: checks, one retry, whole tokens, the core's sections": overviewGate,
   "the context listing only in recon, design, brief and plan": listingOnlyInFourPrompts,
   "every checkpoint passes the validateCheckpoint mirror": checkpointsValid,
   "gate agents: active gates, list order, gate names": gateAgents,
+};
+
+// --- the consult properties of every run (spec §16 AC15 "∀ runs", §5.6 Consult count and limit, Queue resolution; plan M6.26) ---
+
+type Agent = Extract<Effect, { kind: "agent" }>;
+const isGuardianSend = (e: Effect): e is Agent => e.kind === "agent" && e.step === "guardian";
+const isQueueSend = (e: Effect): e is Agent => isGuardianSend(e) && e.schema === "queueRuling";
+/** A launch write of the consult's (a proposal, the ledger pair), whatever its worktree: what a consult writes. */
+const isConsultFile = (k: string): boolean => k.startsWith("proposals/") || k === "ledger.json" || k === "ledger.md";
+/** The ids a queue or assess-only batch sends (`queuePrompt`: `… one ruling for each of q1, q2, exactly once each …`). */
+export const batchIds = (prompt: string): string[] => /one ruling for each of (q[0-9]+(?:, q[0-9]+)*), exactly once each/.exec(prompt)?.[1].split(", ") ?? [];
+const qNum = (qid: string): number => Number(qid.slice(1));
+const isOwnerCheckpoint = (name: string): boolean => /^sdlc-shift-q[0-9]+$/.test(name) || name === "sdlc-adjust";
+
+/** No guardian effect inside a scope (AC15): every guardian send, and every launch write of a consult's files (a proposal, the
+ * ledger), names no worktree (`worktree: null`, outside every scope, spec §9). */
+export const noGuardianEffectInScope: Check = ({ effects }) =>
+  effects.flatMap((e, i) => {
+    if (isGuardianSend(e) && e.worktree !== null) return [`${at(i, e)}: a guardian send inside ${e.worktree}`];
+    if (e.kind === "writeFiles" && Object.keys(e.files).some(isConsultFile) && e.worktree !== null) return [`${at(i, e)}: a consult's write inside ${e.worktree}`];
+    return [];
+  });
+
+/** The `ledger.md` path a ledger write answered (its launch dir's file), else null (a failed or odd answer). */
+function writtenLedger(r: EffectResult): string | null {
+  if (!r.ok || typeof r.value !== "object" || r.value === null || !("files" in r.value) || !Array.isArray(r.value.files)) return null;
+  const md = r.value.files.filter((f: unknown) => typeof f === "string" && f.endsWith("/ledger.md"));
+  return md.length === 1 ? md[0] : null;
+}
+const entryIds = (json: string | undefined): string[] | null => {
+  try {
+    const v: unknown = JSON.parse(json ?? "");
+    const entries = typeof v === "object" && v !== null && "entries" in v && Array.isArray(v.entries) ? v.entries : null;
+    return entries === null ? null : entries.map((x: unknown) => (typeof x === "object" && x !== null && "qid" in x ? String(x.qid) : "?"));
+  } catch {
+    return null;
+  }
+};
+
+/** One ledger entry per normalised question when the run ends, queued ones included (AC15, M7): the entries' ids are exactly
+ * `q1..q<questions>`, each once; the run's last ledger write holds exactly them, in ledger order; `SdlcResult.ledger` is the
+ * `ledger.md` that write answered (null iff it failed), and null with no ledger write at all iff the run kept no question. */
+export const oneEntryPerQuestion: Check = ({ run, result, effects, steps }) => {
+  const out: string[] = [];
+  const qids = run.ledger.map((e) => e.qid);
+  const want = Array.from({ length: run.questions }, (_, i) => `q${i + 1}`);
+  if ([...qids].sort((a, b) => qNum(a) - qNum(b)).join() !== want.join()) out.push(`ledger entries ${qids.join(",") || "none"} for ${run.questions} questions issued`);
+  const writes = effects.flatMap((e, i) => (isLedgerWrite(e) ? [i] : []));
+  const i = writes.at(-1);
+  if (qids.length === 0) {
+    if (writes.length > 0) out.push(`${writes.length} ledger writes in a run that kept no question`);
+    if (result.ledger !== null) out.push(`SdlcResult.ledger ${result.ledger} in a run that kept no question`);
+    return out;
+  }
+  const last = i === undefined ? undefined : effects[i];
+  if (i === undefined || last?.kind !== "writeFiles") return [...out, "the run kept a question and never wrote the ledger"];
+  const held = entryIds(last.files["ledger.json"]);
+  if (held?.join() !== qids.join()) out.push(`the last ledger write holds ${held?.join(",") ?? "no entries"}, the run ends with ${qids.join(",")}`);
+  else {
+    // the last write holds the run's final ledger, entry by entry, and its events (spec §5.6 Ledger, M7)
+    const want = JSON.parse(JSON.stringify({ entries: run.ledger, events: run.ledgerEvents })) as unknown;
+    let got: unknown = null;
+    try { got = JSON.parse(last.files["ledger.json"] ?? ""); } catch { got = null; }
+    if (!isDeepStrictEqual(got, want)) out.push("the last ledger write's entries or events are not the run's final ledger");
+  }
+  const answer = steps.findLast((s) => isLedgerWrite(s.effect))?.result;
+  const path = answer === undefined ? null : writtenLedger(answer);
+  if (result.ledger !== path) out.push(`SdlcResult.ledger is ${String(result.ledger)}, the last ledger write answered ${String(path)}`);
+  return out;
+};
+
+/** The effects a consult interleaves between its guardian send and its end (spec §16 AC4 rev 6.1): its launch writes, the owner's
+ * checkpoints, its evidence. */
+const inConsult = (e: Effect): boolean =>
+  (e.kind === "writeFiles" && e.target === "launch") || (e.kind === "checkpoint" && isOwnerCheckpoint(e.name)) || (e.kind === "evidence" && e.label.startsWith("guardian:"));
+
+/** A ledger write after every guardian result (AC15, M7): between a guardian send and the first effect that is no part of its
+ * consult (the next send included), the ledger pair is written. `consultViolations` (machine-properties.test.ts) states the same rule
+ * for the scripted tests; this is the plan's own key, kept with its planted mutants. */
+export const ledgerAfterGuardian: Check = ({ effects }) =>
+  effects.flatMap((e, i) => {
+    if (!isGuardianSend(e)) return [];
+    for (let j = i + 1; j < effects.length && inConsult(effects[j]); j++) if (isLedgerWrite(effects[j])) return [];
+    return [`${at(i, e)}: no ledger write after its result`];
+  });
+
+/** Every `sdlc-shift-q<n>` and `sdlc-adjust` checkpoint outside every scope (AC15): it names no worktree, and the file it shows
+ * (`view`) is in no slice's worktree. */
+export const ownerCheckpointsOutside: Check = (t) => [...ownerCheckpointsNoScope(t), ...ownerCheckpointsInConsult(t)];
+/** An owner checkpoint stands in a consult's interleave (outside every scope): directly after the launch write of its own
+ * proposal alone (`proposals/q<n>.md` for `sdlc-shift-q<n>`, `proposals/adjust.md` or `proposals/adjust-assess.md` for `sdlc-adjust`),
+ * and between it and the guardian send before it (a blocking one's, schema ruling; a queue or assess-only batch's, schema
+ * queueRuling) only the consult's own effects. */
+export const ownerCheckpointsInConsult: Check = ({ effects }) =>
+  effects.flatMap((e, i) => {
+    if (e.kind !== "checkpoint" || !isOwnerCheckpoint(e.name)) return [];
+    const shift = /^sdlc-shift-(q[0-9]+)$/.exec(e.name);
+    const names = shift !== null ? [`proposals/${shift[1]}.md`] : ["proposals/adjust.md", "proposals/adjust-assess.md"];
+    const prev = effects[i - 1];
+    const keys = prev?.kind === "writeFiles" && prev.target === "launch" && prev.worktree === null ? Object.keys(prev.files) : [];
+    if (keys.length !== 1 || !names.includes(keys[0])) return [`${at(i, e)}: not directly after the launch write of its proposal`];
+    let j = i - 1;
+    while (j >= 0 && !isGuardianSend(effects[j]) && inConsult(effects[j])) j--;
+    const send = effects[j];
+    const schema = shift !== null ? "ruling" : "queueRuling";
+    return send !== undefined && isGuardianSend(send) && send.schema === schema ? [] : [`${at(i, e)}: not inside a consult (${send === undefined ? "nothing" : describe(send)} before it)`];
+  });
+const ownerCheckpointsNoScope: Check = ({ effects, steps }) => {
+  const trees = steps.flatMap((s) =>
+    s.effect.kind === "openWorktree" && s.result.ok && typeof s.result.value === "object" && s.result.value !== null && "path" in s.result.value
+      ? [String(s.result.value.path).replace(/\/+$/, "")] : []);
+  return effects.flatMap((e, i) => {
+    if (e.kind !== "checkpoint" || !isOwnerCheckpoint(e.name)) return [];
+    const w: unknown = (e as { worktree?: unknown }).worktree;
+    if (w !== undefined && w !== null) return [`${at(i, e)}: names the worktree ${String(w)}`];
+    const inside = trees.find((p) => e.view !== null && (e.view === p || e.view.startsWith(`${p}/`)));
+    return inside === undefined ? [] : [`${at(i, e)}: shows ${e.view} inside the worktree ${inside}`];
+  });
+};
+
+/** A send that retries the one before it (a guardian failure, spec §5.6 Guardian failure): only that send's ledger write stands
+ * between them. */
+const isRetry = (effects: readonly Effect[], prev: number, i: number): boolean => prev !== -1 && i === prev + 2 && isLedgerWrite(effects[prev + 1]);
+
+/** The consult count (spec §5.6 Consult count and limit, M4, M11): every guardian send counted (`run.guardian.consults`); a
+ * blocking consult's first send never makes the count exceed `maxConsults`, its rotation retry by 1 at most; the queue and
+ * assess-only batches (schema `queueRuling`) are counted and never refused (`phase adjust` is followed by the first batch at
+ * once) and each sends 1..QUEUE_BATCH_MAX ids. */
+export const consultCount: Check = (t) => {
+  const { effects, steps, run, info } = t;
+  const out: string[] = [];
+  const max = info.cfg.workflows.hybrid.guardian.maxConsults;
+  let count = 0;
+  let prev = -1;
+  let prevRetry = false;
+  effects.forEach((e, i) => {
+    if (!isGuardianSend(e)) return;
+    count++;
+    const retry = isRetry(effects, prev, i);
+    if (retry && prevRetry) out.push(`${at(i, e)}: a second retry of one consult (a second failure ends it)`);
+    const before = effects[prev];
+    if (retry && before !== undefined && isGuardianSend(before) && before.label === e.label) out.push(`${at(i, e)}: the retry keeps the failed send's handle generation (a retry rotates)`);
+    prevRetry = retry;
+    prev = i;
+    if (isQueueSend(e)) {
+      const n = batchIds(e.prompt).length;
+      if (n < 1 || n > QUEUE_BATCH_MAX) out.push(`${at(i, e)}: a batch of ${n} ids (1..${QUEUE_BATCH_MAX})`);
+      return;
+    }
+    if (!retry && count > max) out.push(`${at(i, e)}: a blocking consult's first send is consult ${count}, maxConsults ${max}`);
+    if (retry && count > max + 1) out.push(`${at(i, e)}: a rotation retry is consult ${count}, maxConsults ${max} (+1)`);
+  });
+  if (run.guardian.consults !== count) out.push(`${count} guardian sends, ${run.guardian.consults} counted`);
+  // the limit refuses a consult only when its first send would pass maxConsults
+  if (/^guardian consult limit [0-9]+ reached /.test(t.result.message) && count + 1 <= max) out.push(`a consult refused at ${count} guardian sends, maxConsults ${max}`);
+  const adjust = effects.findIndex((e) => e.kind === "phase" && e.name === "adjust");
+  if (adjust !== -1 && steps[adjust]?.result.ok === true && effects[adjust + 1] !== undefined && !isQueueSend(effects[adjust + 1])) out.push(`${at(adjust + 1, effects[adjust + 1])}: phase adjust is not followed by the queue consult's first batch`);
+  return out;
+};
+
+const FAILED_TWICE = /^guardian (queue|assess-only) consult: batch ([0-9]+) of ([0-9]+) failed twice \(.*\); (q[0-9]+(?:, q[0-9]+)*) stay unassessed/s;
+
+/** Queue conservation (spec §5.6 Queue resolution (2), (8), M11; M6.22 review L1). Per consult (the queue consult after `phase
+ * adjust`; the assess-only consult after the adjustment slice's open): Q = the ids of its non-blocking entries in ledger order (the
+ * planned slices' for the queue consult, the adjustment slice's for the assess-only one), B = its batches' id lists, a retry
+ * collapsed into its batch. Batch k is Q's k-th run of QUEUE_BATCH_MAX ids (so B is a prefix of Q); a warning `batch k of n failed
+ * twice` names Q from batch k's start as unassessed (their decisions `unassessed`), n batches, k the last sent; without it a
+ * run that reached finalize sent every batch (B = Q), and a run with queued questions that reached finalize had its `phase adjust`. */
+export const queueConservation: Check = ({ effects, run, info, steps }) => {
+  const out: string[] = [];
+  const finalized = effects.some((e) => e.kind === "phase" && e.name === "finalize");
+  const adjust = effects.findIndex((e) => e.kind === "phase" && e.name === "adjust");
+  const queued = run.ledger.filter((e) => !e.question.blocking);
+  if (adjust === -1) {
+    if (finalized && info.cfg.workflows.hybrid.guardian.enable && queued.length > 0) out.push(`queued ${queued.map((e) => e.qid).join(", ")} and no phase adjust before finalize`);
+    return out;
+  }
+  const open = effects.findIndex((e, i) => i > adjust && e.kind === "openWorktree");
+  const opened = open === -1 ? null : effects[open];
+  const adjId = opened?.kind === "openWorktree" ? opened.worktree.replace(/^slice-/, "") : null;
+  const consults = [
+    { kind: "queue", from: adjust, to: open === -1 ? effects.length : open, q: queued.filter((e) => e.sources[0].sliceId !== adjId) },
+    { kind: "assess-only", from: open === -1 ? effects.length : open, to: effects.length, q: queued.filter((e) => e.sources[0].sliceId === adjId) },
+  ];
+  for (const c of consults) {
+    const Q = c.q.map((e) => e.qid);
+    const B: string[][] = [];
+    let prev = -1;
+    effects.forEach((e, i) => {
+      if (!isGuardianSend(e)) return;
+      const retry = isRetry(effects, prev, i);
+      prev = i;
+      if (i <= c.from || i >= c.to || !isQueueSend(e)) return;
+      const ids = batchIds(e.prompt);
+      if (retry && B.at(-1)?.join() === ids.join()) return;
+      B.push(ids);
+    });
+    const label = c.kind === "queue" ? "queue" : "assess";
+    const ruled = new Set(B.flatMap((ids, k) => (effects.some((e, i) => i > c.from && i < c.to && e.kind === "evidence" && e.label === `guardian:${label}:${k + 1}`) ? ids : [])));
+    for (const qid of Q) {
+      const e = run.ledger.find((x) => x.qid === qid);
+      if (e === undefined) continue;
+      if (ruled.has(qid) && (e.ruling === null || e.route === "queue")) out.push(`${c.kind}: ${qid} was ruled by its batch, its entry is ${e.route} ${e.decision}`);
+      if (!ruled.has(qid) && finalized && (e.ruling !== null || e.route !== "queue" || e.decision !== "unassessed")) out.push(`${c.kind}: ${qid} no batch ruled is ${e.route} ${e.decision}`);
+    }
+    B.forEach((ids, k) => {
+      const want = Q.slice(k * QUEUE_BATCH_MAX, (k + 1) * QUEUE_BATCH_MAX);
+      if (ids.join() !== want.join()) out.push(`${c.kind} batch ${k + 1} sends ${ids.join(", ")}, not ${want.join(", ") || "nothing"} (Q ${Q.join(", ")})`);
+    });
+    const warned = run.warnings.flatMap((w) => {
+      const m = FAILED_TWICE.exec(w);
+      return m !== null && m[1] === c.kind ? [m] : [];
+    });
+    if (warned.length > 1) out.push(`${warned.length} failed-twice warnings of the ${c.kind} consult`);
+    const n = Math.ceil(Q.length / QUEUE_BATCH_MAX);
+    const m = warned[0];
+    if (m !== undefined) {
+      const k = Number(m[2]);
+      const left = Q.slice((k - 1) * QUEUE_BATCH_MAX);
+      if (Number(m[3]) !== n || B.length !== k) out.push(`${c.kind}: batch ${k} of ${m[3]} failed twice, with ${B.length} batches sent of ${n}`);
+      if (m[4] !== left.join(", ")) out.push(`${c.kind}: the warning leaves ${m[4]} unassessed, not ${left.join(", ")}`);
+      for (const qid of left) {
+        const e = run.ledger.find((x) => x.qid === qid);
+        if (e?.decision !== "unassessed") out.push(`${c.kind}: ${qid} left unassessed by the warning is ${e?.decision ?? "not in the ledger"}`);
+      }
+      // the failing batch was sent twice (its retry), not once
+      const kIds = Q.slice((k - 1) * QUEUE_BATCH_MAX, k * QUEUE_BATCH_MAX).join();
+      const sent = effects.filter((e, i) => i > c.from && i < c.to && isGuardianSend(e) && isQueueSend(e) && batchIds(e.prompt).join() === kIds).length;
+      if (sent !== 2) out.push(`${c.kind}: batch ${k} failed twice after ${sent} sends`);
+      // a consult that failed twice leaves no adjustment (spec §5.6: adjustment → backlog)
+      for (const qid of Q) if (run.ledger.find((x) => x.qid === qid)?.decision === "adjustment") out.push(`${c.kind}: ${qid} stays adjustment after batch ${k} failed twice`);
+    } else if (finalized && B.flat().join() !== Q.join()) out.push(`${c.kind}: the batches sent ${B.flat().join(", ") || "nothing"}, the queue held ${Q.join(", ")}`);
+  }
+  // an entry ends `adjustment` only if an adjustment slice ran; the owner's No and a slice not run send them to the backlog
+  const ownerNo = steps.some((s, i) => (open === -1 || i < open) && s.effect.kind === "checkpoint" && s.effect.name === "sdlc-adjust" && s.result.ok && (s.result.value as { approved?: unknown }).approved === false);
+  const adjRan = adjId !== null && !run.warnings.some((w) => w.includes("adjustment slice not opened"));
+  if (ownerNo || (finalized && !adjRan)) for (const e of run.ledger) if (e.decision === "adjustment") out.push(`${e.qid} ends adjustment and no adjustment slice ran`);
+  return out;
+};
+
+const fieldsOf = (e: Effect): unknown => {
+  switch (e.kind) {
+    case "agent": return [e.kind, e.label, e.step, e.model, e.schema, e.worktree, e.session, e.guides];
+    case "shell": return [e.kind, e.label, e.cmd, e.worktree];
+    case "checkpoint": return [e.kind, e.name];
+    case "evidence": return [e.kind, e.label];
+    case "writeFiles": return [e.kind, e.target, e.worktree, Object.keys(e.files).sort()];
+    case "phase": return [e.kind, e.name];
+    case "openWorktree": return [e.kind, e.worktree];
+    case "usage": return [e.kind];
+  }
+};
+/** A result of an agent that carries a question (a worker's report, a review's). */
+const asks = (r: EffectResult): boolean =>
+  r.ok && typeof r.value === "object" && r.value !== null && "questions" in r.value && Array.isArray(r.value.questions) && r.value.questions.length > 0;
+
+/** A run without questions is the same with the guardian on and off (AC15, rev 6.1 M10): the run replayed on the same results
+ * with `guardian.enable` flipped gives the effects equal on kind, label, step, model, schema name, worktree, session, guides,
+ * shell command, checkpoint name, `writeFiles` target and file names (and the phase's name, the opened worktree); agent
+ * prompts, evidence content and the checkpoints' texts are not compared. A run in which any agent asked is not compared. */
+export const guardianOnOffEqual: Check = (t) => {
+  if (t.steps.some((s) => s.effect.kind === "agent" && asks(s.result))) return [];
+  const cfg = structuredClone(t.info.cfg);
+  cfg.workflows.hybrid.guardian.enable = !cfg.workflows.hybrid.guardian.enable;
+  const other = replay({ ...t, info: { ...t.info, cfg } });
+  const out: string[] = [];
+  const n = Math.max(t.effects.length, other.effects.length);
+  for (let i = 0; i < n && out.length === 0; i++) {
+    const [a, b] = [t.effects[i], other.effects[i]];
+    if (a === undefined || b === undefined || JSON.stringify(fieldsOf(a)) !== JSON.stringify(fieldsOf(b))) {
+      out.push(`#${i}: ${a === undefined ? "none" : describe(a)} with the guardian ${cfg.workflows.hybrid.guardian.enable ? "off" : "on"}, ${b === undefined ? "none" : describe(b)} with it ${cfg.workflows.hybrid.guardian.enable ? "on" : "off"} (${JSON.stringify(a === undefined ? null : fieldsOf(a))} ≠ ${JSON.stringify(b === undefined ? null : fieldsOf(b))})`);
+    }
+  }
+  return out;
+};
+
+export const CONSULT_PROPERTIES: Record<string, Check> = {
+  "no guardian effect inside a scope": noGuardianEffectInScope,
+  "one ledger entry per question at the run's end, SdlcResult.ledger iff one was kept": oneEntryPerQuestion,
+  "a ledger write after every guardian result": ledgerAfterGuardian,
+  "every sdlc-shift-* and sdlc-adjust checkpoint outside every scope": ownerCheckpointsOutside,
+  "the consult count: maxConsults, the retry's +1, queue batches counted, never refused, ≤ QUEUE_BATCH_MAX ids": consultCount,
+  "queue conservation: batches of the queued ids in ledger order, a batch failing twice leaves the rest unassessed": queueConservation,
+  "question-free runs: guardian on ≡ off on the AC15 fields": guardianOnOffEqual,
 };

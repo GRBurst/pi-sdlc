@@ -1,6 +1,15 @@
-// A minimal JSON-schema validator for the closed schemas of `SCHEMAS` (draft-07 subset: type, enum, required,
-// properties, additionalProperties: false, items, minimum, minLength, maxLength). Returns the errors; [] = valid.
+// A minimal JSON-schema validator for the closed schemas of `SCHEMAS` (draft-07 subset: the keywords of
+// `SUPPORTED_KEYWORDS`). Returns the errors; [] = valid. `types-schemas.test.ts` pins that `SCHEMAS` uses no
+// other keyword, so the fake ctx checks its answers against every rule of the schemas.
+// Lengths are UTF-16 code units: stricter than pew (typebox counts graphemes), so a test must never rely on it
+// for a boundary pew would accept; the decoders check no upper length bound for that reason.
 type Schema = Record<string, unknown>;
+
+/** The keywords this mirror implements (`additionalProperties` only as `false`). */
+export const SUPPORTED_KEYWORDS: readonly string[] = [
+  "type", "enum", "required", "properties", "additionalProperties", "items", "minimum", "minLength", "maxLength",
+  "pattern", "minItems", "maxItems",
+];
 
 const typeOk = (t: string, v: unknown): boolean => {
   switch (t) {
@@ -25,6 +34,11 @@ export function schemaErrors(schema: unknown, value: unknown, at = "$"): string[
   if (typeof value === "string") {
     if (typeof s.minLength === "number" && value.length < s.minLength) errs.push(`${at}: too short`);
     if (typeof s.maxLength === "number" && value.length > s.maxLength) errs.push(`${at}: too long`);
+    if (typeof s.pattern === "string" && !new RegExp(s.pattern, "u").test(value)) errs.push(`${at}: does not match ${s.pattern}`);
+  }
+  if (Array.isArray(value)) {
+    if (typeof s.minItems === "number" && value.length < s.minItems) errs.push(`${at}: fewer than ${s.minItems} items`);
+    if (typeof s.maxItems === "number" && value.length > s.maxItems) errs.push(`${at}: more than ${s.maxItems} items`);
   }
   if (Array.isArray(value) && s.items !== undefined) value.forEach((x, i) => errs.push(...schemaErrors(s.items, x, `${at}[${i}]`)));
   if (typeof value === "object" && value !== null && !Array.isArray(value)) {

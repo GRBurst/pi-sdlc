@@ -23,8 +23,13 @@
   jsonType = (pkgs.formats.json {}).type;
 
   tiers = ["low" "standard" "critical"];
-  stepNames = ["recon" "design" "brief" "plan" "plan_review" "implement" "fix" "pre_review" "final_review" "audit" "cleanup"];
+  stepNames = ["recon" "design" "brief" "plan" "plan_review" "implement" "fix" "pre_review" "final_review" "audit" "cleanup" "guardian"];
   tierMap = low: standard: critical: {inherit low standard critical;};
+  # v0.2.0 (spec §5.1, §5.6, §6): the six risk-signal kinds, the guardian's owner thresholds, the
+  # steps a default language guide applies to
+  riskKinds = ["high_fan_in" "public_or_wire_contract" "auth_security_trust" "schema_serialization_migration" "concurrency_unsafe_ffi" "thin_or_missing_tests"];
+  humanAtValues = tiers ++ ["never"];
+  langSteps = ["design" "plan" "plan_review" "implement" "fix" "pre_review" "final_review" "audit" "cleanup"];
   # parseConfig's timer bounds: setTimeout's maximum, less the grace pew adds to a check (spec §5.5)
   maxTimerMs = 2147483647;
   checkGraceMs = 30000;
@@ -92,6 +97,59 @@
       };
     };
   };
+  # v0.2.0: a risk-floor rule (X3) and a language guide (X7), as parseConfig's riskRule and languageGuide
+  riskRuleType = types.submodule {
+    options = {
+      when = mkOption {
+        type = types.listOf (types.enum riskKinds);
+        description = "The signal kinds that together raise the run's tier: 1..6, each once.";
+      };
+      tier = mkOption {
+        type = types.enum tiers;
+        description = "The tier the run is raised to at least.";
+      };
+    };
+  };
+  rule = when: tier: {inherit when tier;};
+  guideType = types.submodule {
+    options = {
+      name = mkOption {
+        type = types.strMatching "[a-z][a-z0-9-]*";
+        description = "The language's name, unique among the guides.";
+      };
+      guide = mkOption {
+        type = types.path;
+        description = "The guide's file (an absolute path), given to the steps it applies to.";
+      };
+      manifests = mkOption {
+        type = types.listOf (types.strMatching "[^/]+");
+        default = [];
+        description = "File names (no /) matched exactly against a path's last segment; a guide needs a manifest or an extension.";
+      };
+      extensions = mkOption {
+        type = types.listOf (types.strMatching "\\.[^./]+");
+        default = [];
+        description = ''Extensions with one leading dot (".rs"), matched against a path's extension.'';
+      };
+      steps = mkOption {
+        type = types.listOf (types.enum stepNames);
+        default = langSteps;
+        description = "The steps whose agents get the guide (recon, brief and guardian never do).";
+      };
+    };
+  };
+  langGuide = name: manifests: extensions: {
+    inherit name manifests extensions;
+    guide = "${cfg.package}/lang/${name}.md";
+    steps = langSteps;
+  };
+  # the guardian's integer bounds (parseConfig's guardian, spec §14.1)
+  guardianInt = min: max: default: description:
+    mkOption {
+      type = types.ints.between min max;
+      inherit default description;
+    };
+
   gate = name: step: role: when: sample: {inherit name step role when sample;};
   preGate = gate "pre_review" "pre_review" "preReview" "first_attempt" 1;
   finalGate = gate "final_review" "final_review" "finalReview" "every_attempt" 1;
@@ -155,13 +213,13 @@
   table = cfg.aliasTable;
   # <agentDir>/pi-sdlc/config.json: the config names aliases, its `aliases` give the physical refs
   configDocument = {
-    version = 1;
+    version = 2;
     inherit (table) aliases;
-    inherit (cfg) localProviders maxSlices localHealthUrl gitDotDirs featureBranchPrefix artifacts slices review budget timeouts;
+    inherit (cfg) localProviders maxSlices localHealthUrl gitDotDirs featureBranchPrefix artifacts slices review budget languages timeouts;
     workflows.hybrid = {
       models = table.roleAliases;
       ladder = table.ladderAliases;
-      inherit (hybrid) reviews localRetryCap planReviewRounds askRaiseToCritical finalizeCleanup;
+      inherit (hybrid) reviews localRetryCap planReviewRounds askRaiseToCritical finalizeCleanup startAtCloud riskFloor guardian;
     };
     # a path value is copied into the store by toJSON, as by interpolation
     inherit (cfg) steps;
@@ -197,6 +255,8 @@
       lib.optional (routed != [] && !(builtins.elem name cfg.childExtensions.base))
       "programs.piSdlc.providerRequirements.${provider} = \"${name}\": the aliases ${lib.concatStringsSep ", " routed} route to provider ${provider}, so every child of it needs ${name}: add it to programs.piSdlc.childExtensions.base")
     cfg.providerRequirements);
+  # the entries of xs that occur more than once, each once
+  repeatedIn = xs: lib.unique (builtins.filter (x: builtins.length (builtins.filter (y: y == x) xs) > 1) xs);
   # parseConfig's reviews: 0..8 gates per tier, names unique per tier and equal to no other step,
   # every role a key of models
   maxGates = 8;
@@ -205,8 +265,7 @@
       gates = hybrid.reviews.${t};
       at = "${hybridPath}.reviews.${t}";
       count = builtins.length gates;
-      names = map (g: g.name) gates;
-      repeated = lib.unique (builtins.filter (x: builtins.length (builtins.filter (y: y == x) names) > 1) names);
+      repeated = repeatedIn (map (g: g.name) gates);
     in
       lib.optional (count > maxGates) "${at}: ${toString count} gates, at most ${toString maxGates}"
       ++ map (x: "${at}: gate name ${x} occurs more than once (names are unique per tier: they key the evidence and the usage rows)") repeated
@@ -217,6 +276,36 @@
         "${at}: gate ${g.name} names role ${g.role}, which is not a key of ${hybridPath}.models")
       gates)
     tiers;
+  # v0.2.0, spec §14.2 (e): 0..16 risk-floor rules, each `when` 1..6 kinds, each once (the type
+  # holds the kinds); the error paths are parseConfig's
+  maxRules = 16;
+  riskFloorProblems = let
+    count = builtins.length hybrid.riskFloor;
+  in
+    lib.optional (count > maxRules) "${hybridPath}.riskFloor: ${toString count} rules, at most ${toString maxRules}"
+    ++ lib.concatLists (lib.imap0 (i: r: let
+        at = "${hybridPath}.riskFloor.${toString i}.when";
+      in
+        lib.optional (r.when == []) "${at} is empty: a rule needs 1..6 signal kinds"
+        ++ map (k: "${at}: kind ${k} occurs more than once") (repeatedIn r.when))
+      hybrid.riskFloor);
+  # v0.2.0, spec §14.1: 0..64 markers of each kind
+  maxMarkers = 64;
+  markerProblems =
+    lib.concatMap (n: let
+      count = builtins.length cfg.review.${n};
+    in
+      lib.optional (count > maxMarkers) "programs.piSdlc.review.${n}: ${toString count} markers, at most ${toString maxMarkers}")
+    ["hygieneMarkers" "skipMarkers"];
+  # v0.2.0, spec §14.2 (d): guide names unique, each guide with a manifest or an extension (the
+  # type holds the steps)
+  guidesPath = "programs.piSdlc.languages.guides";
+  guideProblems =
+    map (n: "${guidesPath}: guide name ${n} occurs more than once (names are unique)") (repeatedIn (map (g: g.name) cfg.languages.guides))
+    ++ lib.concatLists (lib.imap0 (i: g:
+        lib.optional (g.manifests == [] && g.extensions == [])
+        "${guidesPath}.${toString i}: guide ${g.name} has no manifest and no extension, so it applies to no path")
+      cfg.languages.guides);
   localProviderProblems =
     lib.optional (cfg.localProviders == [])
     "programs.piSdlc.localProviders is empty: it defaults to the providers of slots.localFast and slots.localDeep, and config.json needs at least one; a setup without local slots must set it";
@@ -225,7 +314,7 @@
     lib.optional (!config.programs.pi.enable)
     "programs.piSdlc.enable needs programs.pi.enable: pi-setup links the extension registry, and with it pi-sdlc, only when pi is on";
   # one line per problem, however many rules name it
-  problems = lib.unique (piProblems ++ map resolverProblem table.errors ++ unnamedSlotProblems ++ providerProblems ++ gateProblems ++ localProviderProblems);
+  problems = lib.unique (piProblems ++ map resolverProblem table.errors ++ unnamedSlotProblems ++ providerProblems ++ gateProblems ++ riskFloorProblems ++ markerProblems ++ guideProblems ++ localProviderProblems);
 in {
   options.programs.piSdlc = {
     enable = lib.mkEnableOption "pi-sdlc, the test-driven development workflow /sdlc-hybrid";
@@ -306,6 +395,7 @@ in {
             finalReview = role (tierMap "localDeep:xhigh" "cloudMid:medium" "cloudTop:high") "the default final_review gate";
             audit = role "cloudMid:medium" "the default audit gate (tier low only)";
             cleanup = role "localFast:low" "step cleanup (finalize)";
+            guardian = role "cloudTop:high" "step guardian (the consults on questions and shifts)";
           };
         };
         default = {};
@@ -342,6 +432,58 @@ in {
         default = true;
         description = "Run the cleanup step at finalize.";
       };
+      startAtCloud = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Let the plan start a slice at the cloud rung (implementCloud) at tier critical; off, a plan that flags a slice is rejected.";
+      };
+      riskFloor = mkOption {
+        type = types.listOf riskRuleType;
+        default = [
+          (rule ["auth_security_trust"] "critical")
+          (rule ["schema_serialization_migration"] "critical")
+          (rule ["concurrency_unsafe_ffi"] "critical")
+          (rule ["high_fan_in" "thin_or_missing_tests"] "critical")
+          (rule ["public_or_wire_contract"] "standard")
+        ];
+        description = "Floors on a run's tier, 0..16 rules: the design's risk signals of every kind in `when` raise the run to `tier` at least. A list given replaces the default rules; to extend them write `options.programs.piSdlc.workflows.hybrid.riskFloor.default ++ [ … ]`.";
+      };
+      guardian = {
+        enable = mkOption {
+          type = types.bool;
+          default = true;
+          description = "The concept guardian, consulted on the slices' questions and shifts.";
+        };
+        humanAt = {
+          shift1 = mkOption {
+            type = types.enum humanAtValues;
+            default = "never";
+            description = "The lowest tier at which a level-1 shift goes to the owner, or never.";
+          };
+          shift2 = mkOption {
+            type = types.enum humanAtValues;
+            default = "critical";
+            description = "The lowest tier at which a level-2 shift goes to the owner, or never (a level-3 shift always does).";
+          };
+        };
+        rotateAfterSends = guardianInt 1 50 8 "Sends to one guardian before a fresh one takes over; 1 = a fresh guardian per consult.";
+        rotateAtTokens = mkOption {
+          type = types.nullOr (intAtLeast 10000);
+          default = 100000;
+          description = "The context size at which a fresh guardian takes over; null = no size limit.";
+        };
+        seedLedgerBytes = guardianInt 1024 65536 16384 "The most ledger bytes a fresh guardian is seeded with.";
+        inForceBytes = guardianInt 0 32768 8192 "The most bytes of the decisions in force that a slice's prompts carry; 0 = none.";
+        maxRoundsPerTurn = guardianInt 1 5 2 "The most guardian rounds per agent turn; then a question still blocking ends the attempt.";
+        maxConsults = guardianInt 1 100 20 "The most guardian sends per run.";
+        maxAddedPaths = guardianInt 0 8 2 "The most paths a ruling may add to a slice's scope; 0 = any scope need goes to the owner.";
+        queueMax = guardianInt 0 50 20 "The most queued questions; later ones are counted, not queued.";
+        adjustment = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Let the queue consult open an adjustment slice (while the plan has fewer than maxSlices slices).";
+        };
+      };
     };
 
     maxSlices = mkOption {
@@ -369,7 +511,7 @@ in {
       commit = mkOption {
         type = types.bool;
         default = false;
-        description = "Commit the run's overview, design and plan into the feature branch.";
+        description = "Commit the run's overview, design and plan into the feature branch; ledger.md joins the commit as a fourth file if and only if the run kept questions (subject sdlc(<slug>): overview, design, plan and ledger).";
       };
       dir = mkOption {
         type = relative;
@@ -420,11 +562,54 @@ in {
         default = ["assert" "expect(" "test(" "it(" "describe(" "def test" "func Test" "#[test]"];
         description = "The markers of the test lines a review chunk keeps.";
       };
+      hygieneMarkers = mkOption {
+        # nonEmptyStr also rejects a whitespace-only marker (" ", "\t"), which parseConfig takes (any text but ""): stricter on purpose,
+        # a build-time rejection of a marker that would flag nearly every line (pinned by module-options "review markers")
+        type = types.listOf types.nonEmptyStr;
+        default = ["@ts-ignore" "@ts-expect-error" "eslint-disable" "#[allow(" ".unwrap()" "dbg!(" "console.log(" "TODO" "FIXME" "XXX" "noqa" "nolint" "builtins.trace"];
+        description = "0..64 markers (case-sensitive substrings) of an added line that the review flags as hygiene. A list given replaces the defaults; to extend them write `options.programs.piSdlc.review.hygieneMarkers.default ++ [ … ]`.";
+      };
+      skipMarkers = mkOption {
+        # nonEmptyStr also rejects a whitespace-only marker (" ", "\t"), which parseConfig takes (any text but ""): stricter on purpose,
+        # a build-time rejection of a marker that would flag nearly every line (pinned by module-options "review markers")
+        type = types.listOf types.nonEmptyStr;
+        default = [".skip(" ".only(" "xit(" "xdescribe(" "#[ignore]" "@Disabled" "mark.skip" "t.Skip(" "skip: true"];
+        description = "0..64 markers of an added line in an existing test file that the review flags as tamper (a skipped test). A list given replaces the defaults; to extend them write `options.programs.piSdlc.review.skipMarkers.default ++ [ … ]`.";
+      };
+      tamper = mkOption {
+        type = types.enum ["flag" "fail"];
+        default = "flag";
+        description = "What a tamper flag (a removed assertion, a skip, a deleted test) does: flag it to the reviews, or fail the attempt.";
+      };
     };
-    budget.implementTurns = mkOption {
-      type = types.ints.positive;
-      default = 40;
-      description = "The turn budget of an implement or fix attempt.";
+    budget = {
+      implementTurns = mkOption {
+        type = types.ints.positive;
+        default = 40;
+        description = "The turn budget of an implement or fix attempt.";
+      };
+      guardianTurns = mkOption {
+        type = types.ints.between 1 100;
+        default = 15;
+        description = "The turn budget of one guardian send.";
+      };
+    };
+    languages = {
+      max = mkOption {
+        type = types.ints.between 0 8;
+        default = 3;
+        description = "The most language guides a step's agent gets; 0 = none.";
+      };
+      guides = mkOption {
+        type = types.listOf guideType;
+        default = [
+          (langGuide "rust" ["Cargo.toml"] [".rs"])
+          (langGuide "nix" ["flake.nix" "default.nix" "shell.nix"] [".nix"])
+          (langGuide "typescript" ["tsconfig.json"] [".ts" ".tsx" ".mts" ".cts"])
+        ];
+        defaultText = "rust, nix and typescript, each with guide = \"<package>/lang/<name>.md\"";
+        description = "The language guides, detected by manifest or extension in the run's paths. A list given replaces the default guides; to extend them write `options.programs.piSdlc.languages.guides.default ++ [ … ]`.";
+      };
     };
     steps = lib.genAttrs stepNames stepOption;
     childExtensions = {

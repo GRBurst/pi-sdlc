@@ -2,13 +2,15 @@
 // AC12). The store runs on an injected writeFile; one case writes into a real launch dir (M2.3a).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { chmodSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { lstat as lstatP, open as openP, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
 import { makeToolCallGuard, RESPOND_REASON, RETRY_REASON } from "../src/adapter/guards.ts";
 import { createLaunchDir } from "../src/adapter/launch-dir.ts";
+import { writeCallFile } from "../src/adapter/launch-record.ts";
+import type { RecordFs } from "../src/adapter/launch-record.ts";
 import { buildLaunchCall } from "../src/core/launch.ts";
 import type { LaunchCall } from "../src/core/launch.ts";
 
@@ -120,7 +122,7 @@ test("discard: drops a pending, unbound nonce from memory only (no write); pendi
   assert.equal(store.discard(NONCE), true);
   assert.equal(fs.writes.length, 2);
   assert.equal(store.pending(NONCE), undefined);
-  assert.deepEqual(await store.consume(clone(call().args), "run-1"), { status: "unknown" });
+  assert.equal((await store.consume(clone(call().args), "run-1")).status, "unknown");
   assert.deepEqual(store.pending(NONCE2), call({ nonce: NONCE2 }), "another nonce is untouched");
   assert.equal(store.discard(NONCE), false, "a second discard is a no-op");
 });
@@ -226,16 +228,41 @@ test("consume: any difference is altered, startContext included, and an altered 
   assert.equal((await store.consume(clone(c.args), "run-1")).status, "ok");
 });
 
-test("consume: a failed bind write is still ok and bound in memory, with a warning", async () => {
+test("consume: a failed bind write fails the launch closed (unpersisted, its reason); the nonce stays bound in memory, dead", async () => {
   const fs = fakeFs((_p, n) => n === 2);
   const store = createLaunchStore({ agentDir: AGENT, writeFile: fs.writeFile });
   const c = call();
   await store.record(c);
   const r = await store.consume(clone(c.args), "run-1");
-  assert.equal(r.status, "ok");
-  assert.match(r.warning ?? "", /ENOSPC/);
+  assert.equal(r.status, "unpersisted");
+  assert.match(r.reason ?? "", /ENOSPC/);
+  assert.ok((r.reason ?? "").includes(`launch/${NONCE}/call.json`) && !(r.reason ?? "").includes(AGENT), r.reason); // relative, no absolute path (M6.28b N4)
+  assert.equal("warning" in r, false, "no warning: a binding that is not on disk is no ok");
+  assert.equal((await store.consume(clone(c.args), "run-1")).status, "unpersisted", "the same run again: still refused, no second write");
+  assert.equal(fs.writes.length, 1);
   assert.equal((await store.consume(clone(c.args), "run-2")).status, "reused");
   assert.equal(store.pending(NONCE), undefined);
+  assert.equal(store.discard(NONCE), false);
+});
+
+test("consume: a second consume of the same run while the bind write runs waits for it: one write, both ok (or both refused)", async () => {
+  for (const fails of [false, true]) {
+    let release!: () => void;
+    let writes = 0;
+    const store = createLaunchStore({
+      agentDir: AGENT,
+      writeFile: (_p, _d) => (++writes === 1 ? Promise.resolve() : new Promise<void>((ok, no) => (release = () => (fails ? no(new Error("EIO")) : ok())))),
+    });
+    const c = call();
+    await store.record(c);
+    const first = store.consume(clone(c.args), "run-1");
+    const second = store.consume(clone(c.args), "run-1");
+    await new Promise((r) => setImmediate(r));
+    release();
+    const want = fails ? "unpersisted" : "ok";
+    assert.deepEqual([(await first).status, (await second).status], [want, want]);
+    assert.equal(writes, 2, "record + one bind write");
+  }
 });
 
 test("consume: two concurrent consumes of one nonce with different runIds bind only the first", async () => {
@@ -301,6 +328,134 @@ test("record without its launch dir (the write fails on a real fs) → {ok: fals
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+// ---------- the launch store: a cold resume (M6.28b, spec §7 G2) ----------
+
+/** A launch on a real file system: its dir, a first store (the process that launched) with the production writer. */
+async function launched(base: string) {
+  const agent = join(base, "agent");
+  const made = await createLaunchDir(agent, NONCE, []);
+  assert.equal(made.ok, true);
+  const c = call({ ctx: [] });
+  const first = createLaunchStore({ agentDir: agent, writeFile: writeCallFile });
+  assert.equal((await first.record(c)).ok, true);
+  const file = join(agent, "pi-sdlc", "launch", NONCE, "call.json");
+  return { agent, c, first, file };
+}
+const withBase = (fn: (base: string) => Promise<void>) => async () => {
+  const base = mkdtempSync(join(tmpdir(), "sdlc-launch-cold-"));
+  try {
+    await fn(base);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+};
+/** A store's G2 file-system calls, counted (the real ones). */
+function countingFs() {
+  const calls: string[] = [];
+  const fs: RecordFs = {
+    lstat: (p) => (calls.push(`lstat ${p}`), lstatP(p)),
+    open: (p, f) => (calls.push(`open ${p}`), openP(p, f)),
+  };
+  return { fs, calls };
+}
+
+test("cold resume: the first consume writes the binding into call.json, mode 0600", withBase(async (base) => {
+  const { c, first, file } = await launched(base);
+  assert.deepEqual(await first.consume(clone(c.args), "run-1"), { status: "ok" });
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { call: c, runId: "run-1" });
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+}));
+
+test("cold resume: a fresh store on the same agentDir passes the bound run (call.json), caches it as bound, reads the disk once", withBase(async (base) => {
+  const { agent, c, first } = await launched(base);
+  assert.equal((await first.consume(clone(c.args), "run-1")).status, "ok");
+  const spy = countingFs();
+  const fresh = createLaunchStore({ agentDir: agent, writeFile: async () => assert.fail("a cold pass writes nothing"), fs: spy.fs });
+  assert.deepEqual(await fresh.consume(clone(c.args), "run-1"), { status: "ok" });
+  const reads = spy.calls.length;
+  assert.ok(reads > 0);
+  assert.equal(fresh.pending(NONCE), undefined, "bound, never pending: G1 never rewrites a call to it");
+  assert.equal(fresh.discard(NONCE), false);
+  await assert.rejects(fresh.record(c), RangeError, "the nonce is known now");
+  assert.deepEqual(await fresh.consume(clone(c.args), "run-1"), { status: "ok" }, "pause/resume again");
+  assert.equal((await fresh.consume(clone(c.args), "run-2")).status, "reused", "a workflow_retry child");
+  assert.equal((await fresh.consume({ ...clone(c.args), task: "x" }, "run-1")).status, "altered");
+  assert.equal(spy.calls.length, reads, "memory from now on");
+}));
+
+test("cold resume: a fresh store refuses another runId (reused) and changed args (altered), and caches neither", withBase(async (base) => {
+  const { agent, c, first } = await launched(base);
+  assert.equal((await first.consume(clone(c.args), "run-1")).status, "ok");
+  const fresh = createLaunchStore({ agentDir: agent, writeFile: async () => assert.fail("no write") });
+  assert.equal((await fresh.consume(clone(c.args), "run-2")).status, "reused");
+  for (const input of [{ ...clone(c.args), task: "Delete the repo" }, { ...clone(c.args), extra: 1 }, { ...clone(c.args), startContext: [{ path: "/x", bytes: 1 }] }]) {
+    assert.equal((await fresh.consume(input, "run-1")).status, "altered");
+  }
+  assert.equal(fresh.discard(NONCE), false);
+  assert.equal((await fresh.consume(clone(c.args), "run-1")).status, "ok", "the refusals cached nothing");
+}));
+
+test("cold resume: an unbound record (the launch's process ended before G2) stays unknown: no nonce replay", withBase(async (base) => {
+  const { agent, c, file } = await launched(base);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { call: c, runId: null });
+  const fresh = createLaunchStore({ agentDir: agent, writeFile: async () => assert.fail("never bound") });
+  for (const runId of ["run-1", "run-2"]) {
+    const r = await fresh.consume(clone(c.args), runId);
+    assert.equal(r.status, "unknown");
+    assert.match(r.reason ?? "", /not bound/);
+  }
+  assert.equal(fresh.pending(NONCE), undefined, "not pending either: G1 has nothing to rewrite");
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { call: c, runId: null }, "the record is untouched");
+}));
+
+test("cold resume: a record that cannot be trusted is unknown with its reason (a 0644 call.json, a symlinked launch dir)", withBase(async (base) => {
+  const { agent, c, first, file } = await launched(base);
+  assert.equal((await first.consume(clone(c.args), "run-1")).status, "ok");
+  chmodSync(file, 0o644);
+  const r = await createLaunchStore({ agentDir: agent, writeFile: async () => {} }).consume(clone(c.args), "run-1");
+  assert.equal(r.status, "unknown");
+  assert.match(r.reason ?? "", /mode/);
+  chmodSync(file, 0o600);
+  const dir = join(agent, "pi-sdlc", "launch", NONCE);
+  renameSync(dir, join(base, "moved"));
+  symlinkSync(join(base, "moved"), dir);
+  const s = await createLaunchStore({ agentDir: agent, writeFile: async () => {} }).consume(clone(c.args), "run-1");
+  assert.equal(s.status, "unknown");
+  assert.match(s.reason ?? "", /symbolic link/);
+}));
+
+test("cold resume: a foreign owner (injected uid) is unknown", withBase(async (base) => {
+  const { agent, c, first } = await launched(base);
+  assert.equal((await first.consume(clone(c.args), "run-1")).status, "ok");
+  const r = await createLaunchStore({ agentDir: agent, writeFile: async () => {}, uid: (process.getuid?.() ?? 0) + 1 }).consume(clone(c.args), "run-1");
+  assert.equal(r.status, "unknown");
+  assert.match(r.reason ?? "", /owned by/);
+}));
+
+test("cold resume: a nonce that is no path segment is unknown before any file-system call", async () => {
+  const spy = countingFs();
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: async () => {}, fs: spy.fs });
+  for (const nonce of ["../launch/x", "a/b", "..", "", "x".repeat(65)]) {
+    assert.equal((await store.consume({ ...clone(call().args), nonce }, "run-1")).status, "unknown", nonce);
+  }
+  assert.deepEqual(spy.calls, []);
+});
+
+test("cold resume: a record that a store of the same process is writing is judged from memory (record wins the race)", withBase(async (base) => {
+  const agent = join(base, "agent");
+  assert.equal((await createLaunchDir(agent, NONCE, [])).ok, true);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const slowFs: RecordFs = { lstat: async (p) => (await gate, lstatP(p)), open: (p, f) => openP(p, f) };
+  const store = createLaunchStore({ agentDir: agent, writeFile: writeCallFile, fs: slowFs });
+  const c = call({ ctx: [] });
+  const judged = store.consume(clone(c.args), "run-1"); // a miss: the disk read waits
+  assert.equal((await store.record(c)).ok, true); // the call is recorded meanwhile (unbound on disk)
+  release();
+  assert.equal((await judged).status, "ok", "the in-memory pending call is bound, not the stale disk read");
+  assert.deepEqual(JSON.parse(readFileSync(join(agent, "pi-sdlc", "launch", NONCE, "call.json"), "utf8")), { call: c, runId: "run-1" });
+}));
 
 // ---------- G1 ----------
 

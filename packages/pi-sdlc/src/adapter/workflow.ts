@@ -5,6 +5,11 @@
 // does. It answers `openWorktree` itself with the callback's `{path, branch}` and binds the interpreter's directories,
 // the usage read and the overview's delivery probe to this run. A scope is entered only after an `openWorktree` of this
 // run was answered for it (pew would create any other name), and only at the path that answer recorded.
+// A consult of the slices phase (spec §5.6, M6.29) needs nothing of its own here: the guardian's agent effects and the launch writes
+// (the ledger, the proposals) name `worktree: null` and a checkpoint is outside-only, so each ends the slice's entry; the answer names
+// the slice again and the re-entry finds the worktree at the path it was opened (pew reuses it, U6). The agent handles are the
+// interpreter's, one map per invocation of this function: pew refuses a send on a handle after its invocation returned
+// (`host-runtime.ts:384,428`) and a resumed invocation makes every handle again by name.
 // Adapter: no pew or typebox import; `WorkflowContext` is the structural part of pew's function context it touches
 // (pi-extensible-workflows 6.4.0, `src/types.ts:243-246`).
 import { join } from "node:path";
@@ -18,6 +23,7 @@ import type { Advance } from "../core/state.ts";
 import type { Effect, EffectResult, RunInput, SdlcResult } from "../core/types.ts";
 import { loadConfig } from "./config-io.ts";
 import type { IoDeps } from "./config-io.ts";
+import type { ContextTokenEntries } from "./context-tokens.ts";
 import { failure, makeInterpreter } from "./interpreter.ts";
 import type { BudgetMarks, PewContext } from "./interpreter.ts";
 import { launchDirPath } from "./launch-dir.ts";
@@ -51,6 +57,9 @@ export interface SdlcHybridDeps {
   /** G3's runIds of this session's runs (spec §8): every run that passes the name check joins it. */
   runs: Set<string>;
   budgetMarks: BudgetMarks;
+  /** The setup hook's guardian contexts (M6.28), handed to the run's interpreter: the hook's own store (required: a run without
+   * it could never see a guardian send live, and would fail every one at run time). */
+  contextTokens: ContextTokenEntries;
   /** pew's RunStore class: the usage read and the overview's delivery probe (runtime-facts "RunStore"). */
   RunStore: RunStoreClass;
   sleep(ms: number): Promise<void>;
@@ -67,7 +76,8 @@ const NO_USAGE = "no usage: the run ended before any agent";
 const G2_WHY: Record<Exclude<ConsumeResult["status"], "ok">, string> = {
   altered: "they differ from the recorded launch",
   reused: "the launch is bound to another run (a retry or a second launch)",
-  unknown: "no pending launch has this nonce (a pi restart ends every pending launch)",
+  unknown: "no pending launch has this nonce and no call.json binds it to this run",
+  unpersisted: "the binding of the launch to this run could not be written to call.json, so a resume could not find it",
 };
 /** pew names a worktree's branch with `safePart(runId)` (`paths.ts:10`: every other character becomes `_`): the raw runId is pew's
  * only when it is one safe path segment, which the loop's namespace check relies on (M2.5 review L6). */
@@ -95,8 +105,8 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
   const interpreterOf = deps.makeInterpreter ?? makeInterpreter;
 
   async function run(input: unknown, ctx: WorkflowContext): Promise<SdlcResult> {
-    const refuse = (why: string, warnings: string[] = []): SdlcResult => ({
-      ...resultOf(initialFacts(input as RunInput), "failed", why), warnings, usageError: NO_USAGE,
+    const refuse = (why: string): SdlcResult => ({
+      ...resultOf(initialFacts(input as RunInput, false), "failed", why), warnings: [], usageError: NO_USAGE,
     });
     const { cwd, sessionId, runId, workflow } = ctx.run;
     if (workflow.name !== LAUNCH_NAME) return refuse(g2(`this run is the workflow ${JSON.stringify(workflow.name)}, not ${LAUNCH_NAME}`));
@@ -104,10 +114,11 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
     if (!safeRunId(runId)) return refuse(`the run id ${JSON.stringify(runId)} is not a single path segment of [A-Za-z0-9._-]+: pew's worktree branches would not carry it as it is`);
     if (!sameCall(input, ctx.run.args)) return refuse(g2("the function's input is not the run's args"));
     const verdict = await deps.launches.consume(input, runId);
-    if (verdict.status !== "ok") return refuse(g2(G2_WHY[verdict.status]));
-    const warnings = verdict.warning === undefined ? [] : [verdict.warning];
+    if (verdict.status !== "ok") {
+      return refuse(g2(verdict.reason === undefined ? G2_WHY[verdict.status] : `${G2_WHY[verdict.status]}: ${verdict.reason}`));
+    }
     const loaded = await loadConfig(deps.io);
-    if (!loaded.ok) return refuse(`config: ${loaded.error}`, warnings);
+    if (!loaded.ok) return refuse(`config: ${loaded.error}`);
     const cfg = loaded.value;
     const args = input as RunInput;
 
@@ -116,6 +127,7 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
     const interpret = interpreterOf(ctx, {
       timeouts: cfg.timeouts,
       budgetMarks: deps.budgetMarks,
+      contextTokens: deps.contextTokens,
       readUsage: async () => usageEffectValue(cfg, await readUsage({ RunStore: deps.RunStore, cwd, sessionId, runId, sleep: deps.sleep })),
       ...(deps.overview === undefined ? {} : { showOverview: makeShowOverview({ ...deps.overview, delivery }) }),
       dirs: {
@@ -179,7 +191,7 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
       }
       if (!entered) step = machine.advance(step.state, worktreeFailed(`withWorktree(${scope}) returned without entering its callback`), cfg);
     }
-    return warnings.length === 0 ? step.result : { ...step.result, warnings: [...warnings, ...step.result.warnings] };
+    return step.result;
   }
 
   return { description: DESCRIPTION, input: SCHEMAS.runInput, output: SCHEMAS.sdlcResult, run };

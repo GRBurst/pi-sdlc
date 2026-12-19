@@ -30,6 +30,8 @@ export const STEP_REGISTRY: Readonly<Record<Step, Readonly<StepEntry>>> = deepFr
   final_review: { toolClass: "read", extClass: "research", retries: 1, schema: "review" },
   audit: { toolClass: "read", extClass: "research", retries: 1, schema: "review" },
   cleanup: { toolClass: "all", extClass: "base", retries: 0, schema: null },
+  // v0.2.0 (D22): the queue consult overrides the schema with `queueRuling` in its effect
+  guardian: { toolClass: "read", extClass: "base", retries: 0, schema: "ruling" },
 });
 
 /** Frozen all the way down: a caller's mutation throws instead of changing later derivations. */

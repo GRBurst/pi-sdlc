@@ -285,6 +285,13 @@ describe("isTrigger", () => {
       assert.equal(isTrigger(f(k, "x"), f("regression", "x")), false, `${k} after another kind`);
     }
   });
+  test("test_tamper has a signature of its own kind and is no trigger at a = 0 (§5.2)", () => {
+    assert.ok(sig("test_tamper", "test tamper: test/a.ts:3: removed_assertion").startsWith("test_tamper:"));
+    assert.notEqual(sig("test_tamper", "x"), sig("check_failed", "x"));
+    assert.equal(isTrigger(f("test_tamper", "x")), false);
+    assert.equal(isTrigger(f("test_tamper", "x"), f("regression", "x")), false);
+    assert.equal(isTrigger(f("test_tamper", "x"), f("test_tamper", "x")), true);
+  });
   test("the same detail under another kind is not a repeat", () => {
     assert.equal(isTrigger(f("check_failed", "x"), f("not_red", "x")), false);
   });

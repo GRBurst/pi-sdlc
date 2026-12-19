@@ -3,7 +3,7 @@
 // the agent options (`validateAgentOptions`, `src/validation.ts:372`; not `INVALID_SCHEMA` nor the
 // model-thinking form), the handle rules of `agent.create` (`src/host-runtime.ts:371-389`: a duplicate
 // name per scope, a send only from the creating scope, `send` options only `outputSchema` and
-// `timeoutMs`, the create config merged into every send), the shell options and `checkpoint`
+// `timeoutMs`, the create config merged into every send; a send after the invocation returned, `close()`, `:384,428`), the shell options and `checkpoint`
 // (M1.10b's `validateCheckpoint` mirror). Every call is recorded, with the options cloned as pew does;
 // a scripted `respond` answers or throws. M2.5: `run` (pew's run facts) and `withWorktree` (U6's `{path, branch}`,
 // the scope of the callback). Deliberate deviation from pew: a checkpoint or a nested `withWorktree` inside a scope
@@ -64,6 +64,11 @@ export interface FakeCtx {
   readonly scope: string | null;
   /** Every call as `<op>[ <name>] @<scope, - outside>`, in order. */
   readonly trace: string[];
+  /** Every handle create and send that reached pew, as `<create|send> <handle> @<scope, - outside>`, in order. */
+  readonly handleTrace: string[];
+  /** The function invocation ends (pew: `closed = true` when the function returns, `host-runtime.ts:428`): every send on a handle
+   * this ctx made is refused from now on. A new invocation has a new ctx, and its handles are made again by name. */
+  close(): void;
 }
 
 /** What pew throws for a failed operation: a `WorkflowError` with a code from its `ERROR_CODES`. */
@@ -126,6 +131,8 @@ export function makeFakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
   const calls: FakeCall[] = [];
   const trace: string[] = [];
   const handles = new Set<string>();
+  const handleTrace: string[] = [];
+  let closed = false;
   const refs = new Map<string, WorktreeRef>();
   const run: FakeRun = { cwd: "/repo", sessionId: "s1", runId: "r1", workflow: { name: "sdlc-hybrid" }, args: null, ...opts.run };
   let scope: string | null = null;
@@ -149,15 +156,18 @@ export function makeFakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
     if (handles.has(key)) return fail("INVALID_METADATA", `Duplicate agent handle name: ${name}`);
     handles.add(key);
     record({ op: "create", options: structuredClone(created) });
+    handleTrace.push(`create ${name} @${scope ?? "-"}`);
     return {
       name,
       async send(prompt, options) {
-        if (scope !== owner) fail("INVALID_METADATA", "Agent handle sends must run in the scope that created the handle");
+        if (closed) fail("INVALID_METADATA", `Agent handle outlived the function invocation that created it: ${name}`); // pew checks it first (:384)
+        if (scope !== owner) fail("INVALID_METADATA", `Agent handle sends must run in the scope that created the handle: ${name}`); // :389
         const sendOptions = options === undefined ? {} : options;
         if (!isObject(sendOptions) || Object.keys(sendOptions).some((k) => k !== "outputSchema" && k !== "timeoutMs")) {
           fail("INVALID_METADATA", "send options must contain only outputSchema and timeoutMs");
         }
         const merged = structuredClone(checkAgentOptions({ ...config, ...sendOptions }));
+        handleTrace.push(`send ${name} @${scope ?? "-"}`); // only a send that passed the checks reached pew
         return answer({ op: "send", handle: name, prompt, options: structuredClone(sendOptions), merged });
       },
     };
@@ -213,6 +223,10 @@ export function makeFakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
       return scope;
     },
     trace,
+    handleTrace,
+    close() {
+      closed = true;
+    },
   };
   if (opts.evidence !== false) {
     ctx.evidence = async (content) => {

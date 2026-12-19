@@ -38,7 +38,7 @@ stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
     mkdir -p $out
-    cp -r index.ts steps package.json $out/
+    cp -r index.ts steps lang package.json $out/
     if [ -d src ]; then cp -r src $out/; fi
     mkdir -p $out/node_modules
     ln -sfn ${pew} $out/node_modules/pi-extensible-workflows

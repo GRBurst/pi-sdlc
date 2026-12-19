@@ -6,18 +6,24 @@
 // Each property is shown to catch a planted mutation of a trace (the RED evidence; the mutants are at the end).
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 import { sampled } from "../src/core/audit.ts";
+import { implValue, reviewValue } from "../src/core/decode.ts";
+import { oneLine } from "../src/core/text.ts";
+import { guidesFor, lsFiles, pathLanguages, repoLanguages } from "../src/core/languages.ts";
 import { createMachine } from "../src/core/machine.ts";
 import type { Machine } from "../src/core/machine.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { PHASES } from "../src/core/machine.ts";
+import { QUEUE_BATCH_MAX } from "../src/core/guardian.ts";
 import { contextListing } from "../src/core/prompts.ts";
+import { raiseOffered, signalFloor } from "../src/core/routing.ts";
 import { GATE_STEPS, TIERS } from "../src/core/types.ts";
-import type { Effect, EffectResult, ReviewGate, Slice, Status, TddPlan, Tier } from "../src/core/types.ts";
-import { SYNC_PROPERTIES, describe as tag } from "./support/ac4-properties.ts";
+import type { Effect, EffectResult, LedgerEntry, LedgerSource, Question, ReviewGate, ScopePath, Slice, Status, TddPlan, Tier } from "../src/core/types.ts";
+import { CONSULT_PROPERTIES, SYNC_PROPERTIES, describe as tag } from "./support/ac4-properties.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import * as sim from "./support/sim.ts";
-import type { RunInfo, Script, Trace } from "./support/sim.ts";
+import type { ListingKind, RunInfo, Script, Trace } from "./support/sim.ts";
 import { Rng, SENTINEL, chaosPolicy, err, fileDiff, ok, shell, slice } from "./support/sim.ts";
 
 const PLAN: TddPlan = { slices: [slice("alpha"), slice("beta")], suiteCheck: "npm test" };
@@ -28,7 +34,7 @@ const blocker = (message: string, file = "src/alpha.ts"): EffectResult =>
 /** Every property of AC4 over one run, and its replay on the same results (plain, and on a state copied through JSON). */
 function violations(t: Trace): string[] {
   const out: string[] = [];
-  for (const [name, check] of Object.entries(SYNC_PROPERTIES)) for (const v of check(t)) out.push(`${name}: ${v}`);
+  for (const [name, check] of Object.entries({ ...SYNC_PROPERTIES, ...CONSULT_PROPERTIES })) for (const v of check(t)) out.push(`${name}: ${v}`);
   out.push(...nondeterminism(t));
   return out;
 }
@@ -62,11 +68,14 @@ interface Scenario {
   plan?: TddPlan;
   script?: Script;
   policy?: sim.Policy;
+  /** Further assertions on the run (its dispositions, say), after the status, the keys and the properties. */
+  then?: (t: Trace) => void;
 }
 type RunInfoInput = RunInfo["input"];
 
 function infoOf(s: Scenario): RunInfo {
   const cfg = defaultConfig();
+  cfg.workflows.hybrid.startAtCloud = true; // THREE has a cloud-first slice (M6.6)
   cfg.artifacts.archiveDir = "/archive";
   cfg.artifacts.commit = true;
   s.cfg?.(cfg);
@@ -86,6 +95,36 @@ const twoFinals = (c: SdlcConfig, tiers: readonly Tier[] = ["critical"]): void =
   }
 };
 
+/** An implement result that asks one question (spec R7). */
+const asksQ = (blocking: boolean): EffectResult =>
+  ok({ claimedPassed: false, summary: "asking", questions: [{ id: "unit", blocking, kind: "gap", question: "Seconds or milliseconds?", evidence: "", proposedDefault: "seconds" }] });
+const IMPLEMENTED = ok({ claimedPassed: false, summary: "implemented" });
+const guardianSays = (over: Parameters<typeof sim.s1Ruling>[1] = {}): EffectResult => ({ ok: true, value: { rulings: [sim.s1Ruling("q1", over)] }, contextTokens: 1000 });
+/** The guardian's answer to a queue batch (M6.22): an S1 ruling for each id the prompt sends, disposed `backlog` (`moot` for those in `moot`).
+ * (The simulated world disposes every id `backlog` since M6.26; this answer adds `moot`.) */
+const queueAnswer = (moot: readonly string[] = []): sim.Policy => (e) => {
+  if (e.kind !== "agent" || e.schema !== "queueRuling") return undefined;
+  const ids = /one ruling for each of (q[0-9]+(?:, q[0-9]+)*), exactly once each/.exec(e.prompt)?.[1].split(", ") ?? [];
+  assert.ok(ids.length > 0, e.prompt);
+  return {
+    ok: true,
+    value: {
+      rulings: ids.map((id) => sim.s1Ruling(id)),
+      dispositions: ids.map((id) => ({ id, disposition: moot.includes(id) ? "moot" : "backlog", why: `why ${id}` })),
+      adjustment: null,
+    },
+    contextTokens: 1000,
+  };
+};
+const S3_FLAGS = { changesAcceptance: true, contradictsOverview: false, raisesRisk: false, changesDesign: false, needsScope: false };
+/** A scope question (always blocking, spec §5.6) and the guardian's scope ruling on it, adding `sim.EXTRA_PATH` (M6.21b). */
+const EXTRA_Q = ok({ claimedPassed: false, summary: "asking", questions: [{ id: "extra", blocking: true, kind: "scope", question: "May I add src/extra.ts?", evidence: "", proposedDefault: "no" }] });
+const scopeSays = (shiftTier: 1 | 2 | 3): EffectResult =>
+  guardianSays({ shiftTier, flags: { ...S3_FLAGS, changesAcceptance: false, needsScope: true }, addPaths: [{ path: sim.EXTRA_PATH, role: "file" }] });
+/** The status and the staged diff of a slice whose worker also edited `sim.EXTRA_PATH`. */
+const withExtra = (id: string): EffectResult => shell(0, [`src/${id}.ts`, sim.EXTRA_PATH, `test/${id}.test.ts`].map((p) => `?? ${p}\u0000`).join(""));
+const extraDiff = (id: string): EffectResult => shell(0, fileDiff(`src/${id}.ts`, 3) + fileDiff(sim.EXTRA_PATH, 3) + fileDiff(`test/${id}.test.ts`, 3));
+
 const SCENARIOS: Scenario[] = [
   // design, brief, C1, C2
   { name: "low tier, one slice, no suite", status: "completed", tier: "low", plan: { slices: [slice("alpha")], suiteCheck: null }, has: ["write archive"] },
@@ -93,6 +132,13 @@ const SCENARIOS: Scenario[] = [
   { name: "critical tier, two final reviews", status: "completed", tier: "critical", cfg: twoFinals, has: ["final2:alpha:0:1", "final2:beta:0:1"] },
   { name: "no context", status: "completed", input: { startContext: [] } },
   { name: "a critical floor over a standard design", status: "completed", input: { tierFloor: "critical" } },
+  { name: "the first brief names no requirement: one more brief passes", status: "completed", script: { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }) }, has: ["brief:-:1", "evidence overview-gate:1"] },
+  {
+    name: "both briefs name no requirement",
+    status: "failed",
+    script: { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }), "brief:-:1": ok({ overview: "# T\n\nstill words\n" }) },
+    has: ["evidence overview-gate:1"], hasNot: ["write launch", "checkpoint sdlc-approve-design"],
+  },
   { name: "the brief fails", status: "failed", script: { "brief:-:0": err("AGENT_FAILED", "no brief") }, hasNot: ["checkpoint sdlc-approve-design"] },
   { name: "C1 rejected", status: "rejected", script: { "checkpoint sdlc-approve-design": ok({ approved: false, viewWarning: null }) }, hasNot: ["phase plan"] },
   { name: "C2 raises to critical", status: "completed", cfg: twoFinals, script: { "checkpoint sdlc-raise-critical": ok({ approved: true, viewWarning: null }) }, has: ["final2:alpha:0:1"] },
@@ -152,6 +198,61 @@ const SCENARIOS: Scenario[] = [
     has: ["always:alpha:0:1"], hasNot: ["never:alpha:0:1"],
   },
   { name: "no gates at all", status: "completed", cfg: (c) => { c.workflows.hybrid.reviews.standard = []; }, hasNot: ["pre_review:alpha:0:1"] },
+  // questions and the guardian (spec R7, §5.6; M6.21a)
+  {
+    name: "the red turn asks, the guardian answers, the turn goes on", status: "completed",
+    script: { "implement:alpha:0": (n) => (n === 0 ? asksQ(true) : IMPLEMENTED) }, has: ["guardian:-:1", "evidence guardian:1", "red-check:alpha:0"],
+  },
+  {
+    name: "beta's green turn asks past the consult limit: human_stop with the partial branch", status: "human_stop",
+    cfg: (c) => { c.workflows.hybrid.guardian.maxConsults = 1; },
+    script: { "implement:alpha:0": (n) => (n === 0 ? asksQ(true) : IMPLEMENTED), "implement:beta:0": (n) => (n === 1 ? asksQ(true) : IMPLEMENTED) },
+    has: ["guardian:-:1", "partial:beta:0"],
+  },
+  {
+    name: "the guardian fails twice in alpha: human_stop, no partial branch", status: "human_stop",
+    script: { "implement:alpha:0": asksQ(true), "guardian:-:1": err("AGENT_FAILED", "crashed"), "guardian:-:2": err("AGENT_TIMEOUT", "slow") },
+    has: ["guardian:-:2"], hasNot: ["red-check:alpha:0"],
+  },
+  {
+    name: "the round cap at the green turn: agent_failed, the fix passes", status: "completed",
+    cfg: (c) => { c.workflows.hybrid.guardian.maxRoundsPerTurn = 1; },
+    script: { "implement:alpha:0": (n) => (n === 0 ? IMPLEMENTED : asksQ(true)) }, has: ["guardian:-:1", "verify:alpha:1", "fix:alpha:1"],
+  },
+  {
+    name: "an S3 ruling asks the owner, Yes continues", status: "completed",
+    script: { "implement:alpha:0": (n) => (n === 0 ? asksQ(true) : IMPLEMENTED), "guardian:-:1": guardianSays({ shiftTier: 3, flags: S3_FLAGS }) },
+    has: ["checkpoint sdlc-shift-q1", "evidence guardian:1"],
+  },
+  {
+    // M6.22: consulted only after the slices, by the queue consult of the phase adjust, which the guardian answers here
+    name: "non-blocking questions of a turn and a review are queued, consulted after the slices (phase adjust)", status: "completed",
+    script: { "implement:alpha:0": (n) => (n === 0 ? asksQ(false) : IMPLEMENTED), "pre_review:alpha:0:1": ok({ verdict: "pass", findings: [], questions: [{ id: "r", blocking: false, kind: "gap", question: "Why?", evidence: "", proposedDefault: "as is" }] }) },
+    policy: queueAnswer(["q2"]),
+    has: ["phase adjust", "guardian:-:1", "evidence guardian:queue:1"],
+    then: (t) => {
+      assert.deepEqual(t.run.ledger.map((e) => [e.qid, e.route, e.decision, e.decidedBy, e.consult]), [["q1", "guardian", "backlog", "guardian", 1], ["q2", "guardian", "moot", "guardian", 1]]);
+      assert.deepEqual(t.run.queue, []);
+      assert.deepEqual(t.result.warnings, []);
+      assert.deepEqual(t.run.ledgerEvents, []);
+    },
+  },
+  // the fix turn, the owner route's scope, the scope delta (M6.21b)
+  {
+    name: "the fix turn asks, the guardian answers on the fix handle", status: "completed",
+    script: { "check:alpha:0": shell(1, "FAIL: assertion\n"), "fix:alpha:1": (n) => (n === 0 ? asksQ(true) : IMPLEMENTED) }, has: ["fix:alpha:1", "guardian:-:1", "head:alpha:1"],
+  },
+  {
+    name: "an S2 scope ruling extends alpha, whose scope gate takes the added path", status: "completed",
+    script: { "implement:alpha:0": (n) => (n === 0 ? EXTRA_Q : IMPLEMENTED), "guardian:-:1": scopeSays(2), "status:alpha:0": withExtra("alpha"), "diff:alpha:0": extraDiff("alpha") },
+    has: ["check:alpha:0", "commit-id:alpha:0"], hasNot: ["fix:alpha:1"],
+  },
+  {
+    name: "an S3 scope ruling beyond slices.maxFiles: the owner's Yes adds nothing, the edit fails out_of_scope, the fix passes", status: "completed",
+    cfg: (c) => { c.slices.maxFiles = 1; },
+    script: { "implement:alpha:0": (n) => (n === 0 ? EXTRA_Q : IMPLEMENTED), "guardian:-:1": scopeSays(2), "status:alpha:0": withExtra("alpha"), "diff:alpha:0": extraDiff("alpha") },
+    has: ["checkpoint sdlc-shift-q1", "fix:alpha:1"], hasNot: ["check:alpha:0"],
+  },
   // finalize
   { name: "the cleanup's check is red: discarded", status: "completed", script: { "cleanup-check:alpha:0": shell(1, "FAIL\n") }, has: ["cleanup-reset:-:0"] },
   { name: "the cleanup commit fails: discarded, with a warning", status: "completed", script: { "cleanup-commit:-:0": shell(1, "", "fatal\n") }, has: ["cleanup-reset:-:0"] },
@@ -173,6 +274,8 @@ describe("scripted runs of the real machine (M1.11 to M1.14)", () => {
       for (const k of s.hasPrefix ?? []) assert.ok([...keys].some((x) => x.startsWith(k)), report(t, `the run never asked for ${k}…`));
       for (const k of s.hasNot ?? []) assert.ok(!keys.has(k), report(t, `the run asked for ${k}`));
       assert.deepEqual(violations(t), [], report(t, "AC4 properties"));
+      assert.deepEqual(consultViolations(t), [], report(t, "consult properties"));
+      s.then?.(t);
     });
   }
 
@@ -180,7 +283,7 @@ describe("scripted runs of the real machine (M1.11 to M1.14)", () => {
     const traces = SCENARIOS.map((s) => sim.runScripted(infoOf(s), s.script, s.policy));
     assert.deepEqual(new Set(traces.map((t) => t.result.status)), new Set(["completed", "rejected", "plan_rejected", "human_stop", "failed"]));
     const phases = new Set(traces.flatMap((t) => t.effects.flatMap((e) => (e.kind === "phase" ? [e.name] : []))));
-    assert.deepEqual(phases, new Set(["design", "plan", "slices", "finalize"]));
+    assert.deepEqual(phases, new Set(["design", "plan", "slices", "adjust", "finalize"]));
     // the sentinel listing is in the four prompts that may carry it, so that its absence elsewhere is not vacuous
     const listing = contextListing([SENTINEL]);
     const withListing = new Set(traces.flatMap((t) => t.effects.flatMap((e) => (e.kind === "agent" && e.prompt.includes(listing) ? [e.step] : []))));
@@ -215,7 +318,12 @@ function genGates(rng: Rng): ReviewGate[] {
   return names.slice(0, rng.int(0, 3)).map((name) => ({ name, step: rng.pick(GATE_STEPS), role: rng.pick(GATE_ROLES), when: rng.pick(WHENS), sample: rng.pick(SAMPLES) }));
 }
 
-function genRun(rng: Rng, n: number): { info: RunInfo; policy: sim.Policy } {
+/** What a generated run's language listing was answered with (null: the chaos policy failed the effect, or it never ran). */
+interface Listed {
+  kind: ListingKind | null;
+}
+
+function genRun(rng: Rng, n: number): { info: RunInfo; policy: sim.Policy; listed: Listed; asked: sim.AskLog } {
   const cfg = defaultConfig();
   for (const tier of TIERS) {
     cfg.workflows.hybrid.reviews[tier] = genGates(rng);
@@ -224,11 +332,15 @@ function genRun(rng: Rng, n: number): { info: RunInfo; policy: sim.Policy } {
   cfg.workflows.hybrid.localRetryCap = rng.int(1, 3);
   cfg.workflows.hybrid.planReviewRounds = rng.int(1, 3);
   cfg.workflows.hybrid.askRaiseToCritical = rng.chance(0.5);
+  cfg.workflows.hybrid.startAtCloud = true; // the generated plans carry startAtCloud slices (M6.6)
   cfg.workflows.hybrid.finalizeCleanup = rng.chance(0.7);
   cfg.artifacts.commit = rng.chance(0.5);
   cfg.artifacts.archiveDir = rng.chance(0.6) ? "/archive" : null;
   cfg.review.chunkLines = 20;
   const tier = rng.pick(TIERS);
+  // the risk signals and rules come from a stream of their own: the draws of the rest of a run stay what they were
+  const risk = new Rng(SEED ^ Math.imul(n + 1, 0x85ebca6b));
+  if (risk.chance(0.5)) cfg.workflows.hybrid.riskFloor = sim.randomRiskRules(risk);
   const slices: Slice[] = IDS.slice(0, rng.int(1, 3)).map((id) =>
     slice(id, {
       estImplLines: rng.int(5, 100),
@@ -244,17 +356,62 @@ function genRun(rng: Rng, n: number): { info: RunInfo; policy: sim.Policy } {
     startContext: rng.chance(0.7) ? [SENTINEL] : [],
   });
   const rate = [0, 0.4, 1, 2][n % 4];
-  const design = { ...sim.designOf(tier), title: nastyText(rng).slice(0, rng.int(1, 600)).trim() || "T" };
+  const design = { ...sim.designOf(tier, sim.randomRiskSignals(risk)), title: nastyText(rng).slice(0, rng.int(1, 600)).trim() || "T" };
   const chaos = chaosPolicy(rng, rate);
+  // the questions and the guardian (spec R7, §5.6; M6.21a) come from a stream of their own, its config too
+  const qs = new Rng(SEED ^ Math.imul(n + 1, 0x27d4eb2f));
+  const g = cfg.workflows.hybrid.guardian;
+  g.enable = !qs.chance(0.1);
+  g.maxRoundsPerTurn = qs.int(1, 2);
+  g.maxConsults = qs.pick([1, 2, 3, 20]);
+  g.rotateAfterSends = qs.pick([1, 2, 8]);
+  g.queueMax = qs.pick([0, 1, 20]);
+  // the path a scope ruling adds (M6.21b review M2), from a stream of its own: now and then of another language than the slices', so that its guides differ
+  const extraRng = new Rng(SEED ^ Math.imul(n + 1, 0x85ebca6b));
+  const asked = sim.emptyAskLog(extraRng.chance(0.5) ? sim.EXTRA_PATH_NIX : sim.EXTRA_PATH);
+  // the phase adjust (M6.26): the guardian's queue and assess-only answers, the adjustment slice's planner and open, from a
+  // stream of their own; now and then no adjustment is allowed (`guardian.adjustment` off, or the plan at maxSlices)
+  const adj = new Rng(SEED ^ Math.imul(n + 1, 0x7feb352d));
+  g.adjustment = !adj.chance(0.15);
+  if (adj.chance(0.1)) cfg.maxSlices = slices.length;
+  // a chatty run (two in five) queues many questions: several batches; its rates of failing batches and unopenable slices vary
+  const chatty = g.enable && adj.chance(0.4);
+  if (chatty) {
+    g.queueMax = 20;
+    g.maxConsults = 20;
+  }
+  const rates: sim.AdjustRates = { queueFailure: adj.pick([0.05, 0.3, 0.6]), unopenable: adj.pick([0.2, 0.5]), invalidPlan: sim.ADJUST_RATES.invalidPlan };
+  const asking = sim.questionPolicy(qs, asked, { adjust: adj, rates, chatty });
+  // the file bound a scope ruling meets (spec §5.6 Applying; M6.21b), from a stream of its own: now and then the plan's largest
+  // slice is at slices.maxFiles, so that adding a path passes it
+  const bound = new Rng(SEED ^ Math.imul(n + 1, 0x165667b1));
+  if (bound.chance(0.5)) cfg.slices.maxFiles = Math.max(...slices.map((s) => s.files.length));
+  // the language listing (spec §6, M6.19) comes from a stream of its own, and the chaos policy is asked as before: the draws of the rest of a run stay what they were
+  const lang = new Rng(SEED ^ Math.imul(n + 1, 0xc2b2ae35));
+  const listed: Listed = { kind: null };
   const policy: sim.Policy = (e, k, nth) => {
-    if (e.kind === "agent" && e.step === "brief" && !rng.chance(0.05)) return ok({ overview: nastyText(rng) });
+    if (e.kind === "shell" && e.label === "languages:-:0") {
+      const failed = chaos(e, k, nth);
+      if (failed !== undefined) return failed;
+      const answer = sim.randomLanguageListing(lang);
+      listed.kind = answer.kind;
+      return answer.result;
+    }
+    // the overview gate (spec §8, X11): about one brief in six leaves both ids out (a retry follows; a second miss fails the run)
+    if (e.kind === "agent" && e.step === "brief" && !rng.chance(0.05)) return ok({ overview: rng.chance(1 / 6) ? nastyText(rng) : `${nastyText(rng)}\nAC-1, AC-2.\n` });
     if (e.kind === "shell" && /^(fix-)?diff:/.test(e.label)) {
       const id = e.label.split(":")[1];
-      return shell(0, fileDiff(`src/${id}.ts`, rng.int(3, 60)) + fileDiff(`test/${id}.test.ts`, rng.int(3, 60)));
+      // a worker whose scope question was ruled on edits the added path (M6.21b): its slice's scope gate decides
+      const extra = asked.touched.includes(id) ? fileDiff(asked.extra, 3) : "";
+      return shell(0, fileDiff(`src/${id}.ts`, rng.int(3, 60)) + extra + fileDiff(`test/${id}.test.ts`, rng.int(3, 60)));
     }
-    return chaos(e, k, nth);
+    if (e.kind === "shell" && e.label.startsWith("status:") && asked.touched.includes(e.label.split(":")[1])) {
+      const id = e.label.split(":")[1];
+      return chaos(e, k, nth) ?? shell(0, [`src/${id}.ts`, asked.extra, `test/${id}.test.ts`].map((p) => `?? ${p}\u0000`).join(""));
+    }
+    return chaos(e, k, nth) ?? asking(e, k, nth);
   };
-  return { info: { input, cfg, design, plan }, policy };
+  return { info: { input, cfg, design, plan }, policy, listed, asked };
 }
 
 const RUNS = 1000;
@@ -262,10 +419,438 @@ const SEED = 0x5d1c14a;
 /** Run n's own generator: a run's content does not depend on the runs before it. */
 const runRng = (n: number): Rng => new Rng(SEED ^ Math.imul(n + 1, 0x9e3779b1));
 
+const RANK: Record<Tier, number> = { low: 0, standard: 1, critical: 2 };
+const rank = (t: Tier | undefined): number => (t === undefined ? 0 : RANK[t]);
+/** The tier the design phase must decide on: the largest of the proposal, the owner's floor and the signal floor (spec §5.1). */
+const expectedTier = (t: Trace): Tier => TIERS[Math.max(rank(t.info.design.tier), rank(t.info.input.tierFloor), rank(signalFloor(t.info.cfg, t.info.design.riskSignals)))];
+
+/** The languages the listing's answer gives (spec §6): the tracked files' languages when git exited 0, else none. Written
+ * apart from the machine's own reading of the answer (the cap's exit 125 is a non-zero exit too). */
+function listedLanguages(t: Trace): string[] {
+  const answer = t.steps.find((s) => s.effect.kind === "shell" && s.effect.label === "languages:-:0")?.result;
+  if (answer === undefined || !answer.ok) return [];
+  const v: unknown = answer.value;
+  if (typeof v !== "object" || v === null || !("exitCode" in v) || v.exitCode !== 0 || !("stdout" in v) || typeof v.stdout !== "string") return [];
+  return repoLanguages(lsFiles(v.stdout), t.info.cfg);
+}
+
+/** The steps of a slice's own agents (spec §6, M6.20): the label's second part is the slice's id (`<step or gate>:<id>:<attempt>…`). */
+const SLICE_STEPS: readonly string[] = ["implement", "fix", "pre_review", "final_review", "audit"];
+
+/** The guides of every agent effect (spec §6, M6.19, M6.20, M6.21b): design, plan and plan review: the run's languages' for their
+ * step; cleanup: those of the files and tests of the plan the run ends with (the slices as `scopeModel` extends them); a slice's
+ * agent: a send on a session that was created before carries its create's guides (rev 6.17 N3: the adapter refuses others), any
+ * other (a handle's first send, a gate) those of the slice's files and tests as the run holds them at that effect (`scopeModel`);
+ * every other step none. */
+function guideViolations(t: Trace): string[] {
+  const out: string[] = [];
+  const { cfg, plan } = t.info;
+  const langs = listedLanguages(t);
+  const scoped = (id: string, upto: number): string[] => {
+    const s = scopeModel(t, id, upto)?.slice ?? plan.slices.find((x) => x.id === id);
+    return s === undefined ? [] : [...s.files, ...s.tests];
+  };
+  const cleanup = pathLanguages(plan.slices.flatMap((s) => scoped(s.id, Infinity)), cfg);
+  const created = new Map<string, string[]>();
+  t.effects.forEach((e, i) => {
+    if (e.kind !== "agent") return;
+    const known = e.session === null ? undefined : created.get(e.session);
+    const want = e.step === "design" || e.step === "plan" || e.step === "plan_review" ? guidesFor(e.step, langs, cfg)
+      : e.step === "cleanup" ? guidesFor("cleanup", cleanup, cfg)
+      : SLICE_STEPS.includes(e.step) ? known ?? guidesFor(e.step, pathLanguages(scoped(e.label.split(":")[1], i), cfg), cfg) : [];
+    if (JSON.stringify(e.guides) !== JSON.stringify(want)) out.push(`${e.label} (#${i}) carries ${JSON.stringify(e.guides)}, not ${JSON.stringify(want)}`);
+    if (e.session !== null && known === undefined && SLICE_STEPS.includes(e.step)) created.set(e.session, e.guides);
+  });
+  return out;
+}
+
+/** Every send on one session carries the metadata of its create (the adapter's rule, `handleFor`: label, model, step, retries,
+ * guides and worktree are the create config, and another on a later send is `INVALID_METADATA`, which fails the run; spec §6,
+ * rev 6.17 N3; M6.21b review M2). */
+function sessionViolations(t: Trace): string[] {
+  const out: string[] = [];
+  const first = new Map<string, string>();
+  t.effects.forEach((e, i) => {
+    if (e.kind !== "agent" || e.session === null) return;
+    const meta = JSON.stringify([e.label, e.step, e.model, e.retries, e.guides, e.worktree]);
+    const created = first.get(e.session);
+    if (created === undefined) first.set(e.session, meta);
+    else if (created !== meta) out.push(`#${i} ${e.label} on ${e.session} carries ${meta}, its create's ${created}`);
+  });
+  return out;
+}
+
+/** The tier of the design phase (AC18, spec §5.1, §8) in a trace: the design was kept as evidence, so the run has decided its tier.
+ * C1 asks about it (the end of its prompt), the brief prompt names it, C2 is asked after an approved C1 iff `raiseOffered`,
+ * and the result carries it, or critical once C2 was approved. */
+function tierViolations(t: Trace): string[] {
+  if (!t.effects.some((e) => e.kind === "evidence" && e.label === "design")) return [];
+  const out: string[] = [];
+  const want = expectedTier(t);
+  const brief = t.effects.find((e) => e.kind === "agent" && e.step === "brief");
+  if (brief?.kind === "agent" && !brief.prompt.split("\n\n").some((x) => x.startsWith(`Effective tier: ${want}.`))) out.push(`the brief prompt does not name the tier ${want}`);
+  const c1 = t.steps.findIndex((s) => s.effect.kind === "checkpoint" && s.effect.name === "sdlc-approve-design");
+  let raised = false;
+  if (c1 !== -1) {
+    const e = t.steps[c1].effect;
+    const seen = e.kind === "checkpoint" ? / at tier (low|standard|critical)\? Overview: \S+$/.exec(e.prompt)?.[1] : undefined;
+    if (seen !== want) out.push(`C1 asks about tier ${seen}, not ${want}`);
+    const r = t.steps[c1].result;
+    const approved = r.ok && typeof r.value === "object" && r.value !== null && "approved" in r.value && r.value.approved === true;
+    const next = t.steps[c1 + 1]?.effect;
+    const asked = next?.kind === "checkpoint" && next.name === "sdlc-raise-critical";
+    if (approved && asked !== raiseOffered(t.info.cfg, want)) out.push(`C2 ${asked ? "asked" : "not asked"} at tier ${want} (askRaiseToCritical ${t.info.cfg.workflows.hybrid.askRaiseToCritical})`);
+    if (!approved && asked) out.push("C2 asked after a C1 that was not approved");
+    if (asked) {
+      const r2 = t.steps[c1 + 1].result;
+      raised = r2.ok && typeof r2.value === "object" && r2.value !== null && "approved" in r2.value && r2.value.approved === true;
+    }
+  }
+  const tier = raised ? "critical" : want;
+  if (t.result.tier !== tier) out.push(`the result's tier is ${t.result.tier}, not ${tier}`);
+  return out;
+}
+
+// ---- the consult in the slices phase (spec R7, §5.6, AC15; M6.21a) ----
+
+type AgentEffect = Extract<Effect, { kind: "agent" }>;
+const ANSWER_HEAD = "Answers to your questions:";
+const isGuardianAgent = (e: Effect): e is AgentEffect => e.kind === "agent" && e.step === "guardian";
+/** A worker's turn: the red or the green turn (step implement), or the fix turn (M6.21b), and the answers sent to them. */
+const isWorkerAgent = (e: Effect): e is AgentEffect => e.kind === "agent" && (e.step === "implement" || e.step === "fix");
+const isAnswerSend = (e: Effect): e is AgentEffect => isWorkerAgent(e) && e.prompt.startsWith(ANSWER_HEAD);
+const isLedgerPair = (e: Effect | undefined): boolean =>
+  e?.kind === "writeFiles" && e.target === "launch" && e.worktree === null && Object.keys(e.files).sort().join() === "ledger.json,ledger.md";
+/** An effect of a consult between its guardian send and its end: another send, a launch write, a shift checkpoint, its evidence. */
+const inConsult = (e: Effect): boolean =>
+  isGuardianAgent(e) || (e.kind === "writeFiles" && e.target === "launch") || (e.kind === "checkpoint" && e.name.startsWith("sdlc-shift-")) ||
+  (e.kind === "evidence" && e.label.startsWith("guardian:"));
+/** The result of an implement turn asks a blocking question. */
+const asksBlocking = (r: EffectResult): boolean => {
+  if (!r.ok || typeof r.value !== "object" || r.value === null || !("questions" in r.value) || !Array.isArray(r.value.questions)) return false;
+  return r.value.questions.some((q: unknown) => typeof q === "object" && q !== null && "blocking" in q && q.blocking === true);
+};
+/** The worker results (of `step`: implement, fix, or either) with a blocking question that no consult followed: the round cap
+ * (the guardian on). */
+function roundCaps(t: Trace, step: "implement" | "fix" | null = null): number {
+  if (!t.info.cfg.workflows.hybrid.guardian.enable) return 0;
+  return t.steps.filter((s, i) => {
+    const next = t.steps[i + 1]?.effect;
+    return isWorkerAgent(s.effect) && (step === null || s.effect.step === step) && asksBlocking(s.result) && next !== undefined && !isGuardianAgent(next) && !isLedgerPair(next);
+  }).length;
+}
+const qNumber = (qid: string): number => Number(qid.slice(1));
+
+/** One question a worker asked in a run, with the source the machine must record for it. */
+interface Asked {
+  q: Question;
+  source: LedgerSource;
+  /** The question is asked of the guardian (an implement turn's, blocking or of kind scope), else queued. */
+  blocking: boolean;
+}
+/** Every question of every result the machine heard (spec R7, §5.6): a red, green, fix or answer result of a worker turn (the
+ * answer's result is its turn's), and every chunk of every review gate. Written apart from the machine: the turn from the
+ * trace (red until the attempt's red check ran; a fix agent's is the fix turn; an answer names its turn), the gate and the
+ * chunk from the label. */
+function askedIn(t: Trace): Asked[] {
+  const out: Asked[] = [];
+  const checked = new Set<string>(); // `<slice>:<attempt>` whose red check ran
+  for (const s of t.steps) {
+    const e = s.effect;
+    if (e.kind === "shell" && e.label.startsWith("red-check:")) checked.add(e.label.slice("red-check:".length));
+    if (e.kind !== "agent" || !s.result.ok) continue;
+    const [gate, sliceId, a, chunk] = e.label.split(":");
+    if (e.step === "fix") {
+      const report = implValue(s.result.value);
+      if (report === null) continue;
+      const source: LedgerSource = { step: "fix", sliceId, attempt: Number(a), turn: "fix", gate: null, chunk: null };
+      for (const q of report.questions) out.push({ q, source, blocking: q.blocking || q.kind === "scope" });
+    } else if (e.step === "implement") {
+      const report = implValue(s.result.value);
+      if (report === null) continue;
+      const named = /\nContinue the (red|green) turn and answer in the same format\.$/.exec(e.prompt)?.[1];
+      const turn = isAnswerSend(e) ? (named === "red" || named === "green" ? named : null) : checked.has(`${sliceId}:${a}`) ? "green" : "red";
+      const source: LedgerSource = { step: "implement", sliceId, attempt: Number(a), turn, gate: null, chunk: null };
+      for (const q of report.questions) out.push({ q, source, blocking: q.blocking || q.kind === "scope" });
+    } else if ((GATE_STEPS as readonly string[]).includes(e.step)) {
+      const review = reviewValue(s.result.value);
+      if (review === null) continue;
+      const source: LedgerSource = { step: e.step as LedgerSource["step"], sliceId, attempt: Number(a), turn: null, gate, chunk: Number(chunk) };
+      for (const q of review.questions) out.push({ q, source, blocking: false });
+    }
+  }
+  return out;
+}
+
+/** The names the queue-full warnings give (`<ref> (<slice>, attempt <a>)`), one per question dropped. */
+const droppedNames = (warnings: readonly string[]): string[] =>
+  warnings.flatMap((w) => (w.startsWith("guardian queue full ") ? [...w.slice(w.indexOf(" not queued: ")).matchAll(/([^\s,]+ \([^,()]+, attempt [0-9]+\))/g)].map((m) => m[1]) : []));
+const twin = (sliceId: string, text: string): string => `${sliceId}\n${oneLine(text)}`;
+
+/** Question conservation (spec R7, §5.6; M6.21a review M1), the guardian on: every question asked ends in the ledger exactly
+ * once, with its source, or is named in a queue-full warning. A blocking one is its own entry (`blocking: true`, the question
+ * as asked, its one source); a non-blocking one is in exactly one queued entry with its text in its slice whose sources hold
+ * its source (merged into a twin), or dropped by name. Nothing is invented: every blocking entry is one asked question, every
+ * source of a queued entry is a source that asked its text, no source is listed twice, every dropped name is one asked
+ * question, and every queued, unassessed entry is in `run.queue` once until the queue consult of the phase adjust takes every
+ * queued id out (M6.22), and then in it no more. */
+function questionViolations(t: Trace): string[] {
+  const g = t.info.cfg.workflows.hybrid.guardian;
+  if (!g.enable) return [];
+  const out: string[] = [];
+  const { ledger, queue, warnings } = t.run;
+  // a queued entry leaves the queue at the queue consult (phase adjust), or, asked inside the adjustment slice (opened after
+  // phase adjust), at the assess-only consult: the first queue-schema send after that slice's open (M6.23)
+  const adjustAt = t.effects.findIndex((e) => e.kind === "phase" && e.name === "adjust");
+  const consultedFor = (sliceId: string): boolean => {
+    const open = t.effects.findIndex((e) => e.kind === "openWorktree" && e.worktree === `slice-${sliceId}`);
+    // the queue consult's first send takes the queue (a `phase adjust` that failed sent none; M6.26)
+    if (adjustAt === -1 || open < adjustAt) return t.effects.some((e, i) => i > adjustAt && adjustAt !== -1 && isGuardianAgent(e) && e.schema === "queueRuling");
+    return t.effects.some((e, i) => i > open && isGuardianAgent(e) && e.schema === "queueRuling");
+  };
+  const asked = askedIn(t);
+  const used = new Set<string>();
+  const names = droppedNames(warnings);
+  const where = (x: Asked): string => `${x.q.id} (${x.source.sliceId}, attempt ${x.source.attempt}, ${x.source.turn ?? `${x.source.gate}#${x.source.chunk}`})`;
+  for (const x of asked) {
+    if (x.blocking) {
+      const e = ledger.find((y) => !used.has(y.qid) && y.question.blocking && isDeepStrictEqual(y.question, { ...x.q, blocking: true }) && isDeepStrictEqual(y.sources, [x.source]));
+      if (e === undefined) out.push(`blocking ${where(x)} has no ledger entry of its own`);
+      else used.add(e.qid);
+      continue;
+    }
+    const holding = ledger.filter((y) => !y.question.blocking && twin(y.sources[0].sliceId, y.question.question) === twin(x.source.sliceId, x.q.question) && y.sources.some((s) => isDeepStrictEqual(s, x.source)));
+    if (holding.length > 1) out.push(`non-blocking ${where(x)} is in ${holding.map((y) => y.qid).join(", ")}`);
+    if (holding.length > 0) continue;
+    const k = names.indexOf(`${x.q.id} (${x.source.sliceId}, attempt ${x.source.attempt})`);
+    if (k === -1) out.push(`non-blocking ${where(x)} is neither queued nor dropped by name`);
+    else names.splice(k, 1);
+  }
+  for (const e of ledger) {
+    if (e.question.blocking) {
+      if (!used.has(e.qid)) out.push(`${e.qid} is a blocking entry no worker asked`);
+      continue;
+    }
+    e.sources.forEach((s, i) => {
+      if (e.sources.findIndex((o) => isDeepStrictEqual(o, s)) !== i) out.push(`${e.qid} lists a source twice`);
+      if (!asked.some((x) => !x.blocking && isDeepStrictEqual(x.source, s) && twin(x.source.sliceId, x.q.question) === twin(e.sources[0].sliceId, e.question.question))) {
+        out.push(`${e.qid} has a source no worker asked it from`);
+      }
+    });
+    const consulted = consultedFor(e.sources[0].sliceId);
+    if (e.route === "queue" && e.decision === "unassessed" && queue.filter((q) => q === e.qid).length !== (consulted ? 0 : 1)) {
+      out.push(consulted ? `queued ${e.qid} is still in the queue after the queue consult` : `queued ${e.qid} is not in the queue once`);
+    }
+  }
+  if (names.length > 0) out.push(`dropped by name, never asked: ${names.join(", ")}`);
+  return out;
+}
+
+/** The rounds of a turn (spec R7): at most `guardian.maxRoundsPerTurn` answer sends per turn of an attempt. */
+function roundViolations(t: Trace): string[] {
+  const max = t.info.cfg.workflows.hybrid.guardian.maxRoundsPerTurn;
+  const per = new Map<string, number>();
+  for (const e of t.effects) {
+    if (!isAnswerSend(e)) continue;
+    const k = `${e.label} ${/Continue the (\S+) turn/.exec(e.prompt)?.[1] ?? "?"}`;
+    per.set(k, (per.get(k) ?? 0) + 1);
+  }
+  return [...per].filter(([, n]) => n > max).map(([k, n]) => `${n} answer sends at ${k} with maxRoundsPerTurn ${max}`);
+}
+
+/** The consult properties of one run (spec R7, §5.6, AC15), read from the trace and the facts it ended with. */
+function consultViolations(t: Trace): string[] {
+  const out: string[] = [];
+  const g = t.info.cfg.workflows.hybrid.guardian;
+  const { effects, steps, run, result } = t;
+  const sends = effects.filter(isGuardianAgent);
+  if (!g.enable && (sends.length > 0 || effects.some(isAnswerSend) || run.ledger.length > 0 || run.queue.length > 0 || run.questions !== 0)) {
+    out.push("the guardian is off, yet a question was kept, consulted or answered");
+  }
+  // the guardian off: one warning per run at most; on: none
+  const offWarnings = result.warnings.filter((w) => w.startsWith("guardian off: ")).length;
+  if (offWarnings > (g.enable ? 0 : 1)) out.push(`${offWarnings} guardian-off warnings with the guardian ${g.enable ? "on" : "off"}`);
+  // a code no retry can mend fails the run (spec §5.6 Guardian failure)
+  if (/^guardian: (RESUME_STATE|UNKNOWN_MODEL|INVALID_METADATA): /.test(result.message) && result.status !== "failed") out.push(`a fatal guardian code ended ${result.status}`);
+  for (const e of sends) {
+    const gen = /^guardian:-:([1-9][0-9]*)$/.exec(e.label)?.[1];
+    if (e.worktree !== null) out.push(`${e.label} runs in ${e.worktree}`);
+    if (gen === undefined) out.push(`${e.label} is no guardian label`);
+    else if (e.session !== (g.rotateAfterSends === 1 ? null : `guardian-g${gen}`)) out.push(`${e.label} on the handle ${e.session}`);
+  }
+  // every send counted; a blocking consult's first send never above the limit, its retry at most one above (M4); the queue
+  // and the assess-only consult's sends (schema queueRuling, after phase adjust) are counted and never limited (spec §5.6 (b),
+  // M6.22): at most two per batch each. A blocking consult's sends are the slices' (the adjustment slice's after phase adjust
+  // too, M6.23): the schema tells them apart, never the position.
+  if (run.guardian.consults !== sends.length) out.push(`${sends.length} guardian sends, ${run.guardian.consults} counted`);
+  const blocking = sends.filter((e) => e.schema !== "queueRuling");
+  if (blocking.length > g.maxConsults + 1) out.push(`${blocking.length} guardian sends with maxConsults ${g.maxConsults}`);
+  const adjustAt = effects.findIndex((e) => e.kind === "phase" && e.name === "adjust");
+  const adjustmentOpen = adjustAt === -1 ? -1 : effects.findIndex((e, i) => i > adjustAt && e.kind === "openWorktree");
+  const queued = effects.flatMap((e, i) => (isGuardianAgent(e) && e.schema === "queueRuling" ? [i] : []));
+  if (queued.some((i) => adjustAt === -1 || i < adjustAt)) out.push("a queue-schema guardian send before phase adjust");
+  for (const [name, n] of [["queue", queued.filter((i) => adjustmentOpen === -1 || i < adjustmentOpen).length], ["assess-only", queued.filter((i) => adjustmentOpen !== -1 && i > adjustmentOpen).length]] as const) {
+    if (n > 2 * Math.ceil(g.queueMax / QUEUE_BATCH_MAX)) out.push(`${n} ${name} consult sends with queueMax ${g.queueMax}`);
+  }
+  // the assess-only consult follows the adjustment slice's last commit: a queue-schema send inside its attempts (or in a slice that
+  // never committed) is no consult's (M6.23 review L4)
+  const opened = adjustmentOpen === -1 ? null : effects[adjustmentOpen];
+  const slicePrefix = opened?.kind === "openWorktree" ? `commit-id:${opened.worktree.replace(/^slice-/, "")}:` : null;
+  const commitAt = slicePrefix === null ? -1 : effects.findLastIndex((e) => e.kind === "shell" && e.label.startsWith(slicePrefix));
+  const assessFrom = commitAt === -1 ? Infinity : commitAt;
+  if (adjustmentOpen !== -1 && queued.some((i) => i > adjustmentOpen && i < assessFrom)) {
+    out.push("a queue-schema guardian send inside the adjustment slice's attempts (not after its commit)");
+  }
+  const limit = /^guardian consult limit ([0-9]+) reached \(([0-9]+) guardian consults this run\)/.exec(result.message);
+  if (limit !== null && (Number(limit[1]) !== g.maxConsults || Number(limit[2]) !== sends.length)) out.push(`the limit message names ${limit[1]} and ${limit[2]}`);
+  // every issued id has exactly one entry; the queue holds queued entries only, in ledger order
+  const ids = run.ledger.map((e) => e.qid).sort((a, b) => qNumber(a) - qNumber(b));
+  if (JSON.stringify(ids) !== JSON.stringify(Array.from({ length: run.questions }, (_, i) => `q${i + 1}`))) out.push(`ledger ids ${ids.join(",")} for ${run.questions} issued`);
+  for (const qid of run.queue) {
+    const e = run.ledger.find((x) => x.qid === qid);
+    if (e === undefined || e.route !== "queue" || e.decision !== "unassessed") out.push(`queued ${qid} is no queued ledger entry`);
+  }
+  effects.forEach((e, i) => {
+    // a guardian result is written before the consult ends
+    if (isGuardianAgent(e)) {
+      let j = i + 1;
+      let written = false;
+      for (; j < effects.length && inConsult(effects[j]) && !isGuardianAgent(effects[j]); j++) written ||= isLedgerPair(effects[j]);
+      if (!written) out.push(`#${i} ${e.label}: no ledger write before #${j}`);
+    }
+    // an answer: directly after the consult's evidence, on the asking turn's handle (red, green: `<id>-a<a>`; fix: `<id>-f<a>`),
+    // naming its turn
+    if (isAnswerSend(e)) {
+      const prev = effects[i - 1];
+      const [, id, a] = e.label.split(":");
+      const fix = e.step === "fix";
+      if (prev?.kind !== "evidence" || !/^guardian:[0-9]+$/.test(prev.label)) out.push(`#${i} the answer does not follow a consult's evidence`);
+      if (e.session !== `${id}-${fix ? "f" : "a"}${a}` || e.worktree !== `slice-${id}`) out.push(`#${i} the answer on ${e.session} in ${e.worktree}`);
+      if (!(fix ? /\nContinue the fix turn and answer in the same format\.$/ : /\nContinue the (red|green) turn and answer in the same format\.$/).test(e.prompt)) {
+        out.push(`#${i} the answer names no turn of its ${e.step} handle`);
+      }
+    }
+  });
+  // a turn that asks a blocking question runs no red check and no gate for that result
+  if (g.enable) {
+    steps.forEach((s, i) => {
+      const next = steps[i + 1]?.effect;
+      if (isWorkerAgent(s.effect) && asksBlocking(s.result) && next?.kind === "shell" && /^(red-check|head):/.test(next.label)) {
+        out.push(`#${i + 1} ${next.label} after a blocking question`);
+      }
+    });
+  }
+  // the consult's stop is the ordinary human_stop: the partial branch iff a slice was accepted (and git made it)
+  if (/^guardian( consult limit |: [A-Z_]+: ).*still blocking$/.test(result.message)) {
+    if (result.status !== "human_stop") out.push(`a consult stop ended ${result.status}`);
+    const partial = effects.some((e) => e.kind === "shell" && e.label.startsWith("partial:"));
+    if (partial !== run.slices.length > 0) out.push(`a consult stop with ${run.slices.length} accepted slices ${partial ? "made" : "made no"} partial branch`);
+  }
+  out.push(...questionViolations(t), ...roundViolations(t), ...scopeViolations(t));
+  return out;
+}
+
+/** The paths of a `git status --porcelain -z` listing of untracked and changed files (no renames in these runs). */
+const statusPaths = (stdout: string): string[] => stdout.split("\u0000").filter((x) => x !== "").map((x) => x.slice(3));
+
+/** The scope of slice `id` that the run holds before effect `upto` (spec §5.6 Applying, H3), written apart from the machine:
+ * the slice of the approved plan (its `plan` evidence), extended in ledger order by the rulings of every consult whose answer
+ * was sent before `upto` (the answer follows the consult's evidence `guardian:<n>`, whose entries carry `consult: n`): a
+ * ruling's added paths that the slice does not hold yet, all of them iff the slice's files stay within slices.maxFiles
+ * (× mechanicalFactor for a mechanical slice; test paths do not count), else none. Also the delta each such entry should
+ * carry. Null when the run approved no plan. */
+function scopeModel(t: Trace, id: string, upto: number): { slice: Slice; deltas: Map<string, ScopePath[]> } | null {
+  const evidence = t.effects.find((e) => e.kind === "evidence" && e.label === "plan");
+  if (evidence?.kind !== "evidence") return null;
+  // the evidence is `# Plan`, the plan's JSON, then `## Check commands` (phase-plan.ts)
+  const json = evidence.content.slice("# Plan\n\n".length, evidence.content.indexOf("\n\n## Check commands"));
+  // the adjustment slice (M6.23): the planner's slice, in the evidence `plan:adjust` (`{adjustment, plan, …}`)
+  const adjusted = t.effects.find((e) => e.kind === "evidence" && e.label === "plan:adjust");
+  const adjustment = adjusted?.kind === "evidence" ? (JSON.parse(adjusted.content) as { plan: TddPlan }).plan.slices : [];
+  const approved = [...(JSON.parse(json) as TddPlan).slices, ...adjustment].find((s) => s.id === id);
+  if (approved === undefined) return null;
+  const answered = new Set<number>();
+  t.effects.forEach((e, i) => {
+    const n = e.kind === "evidence" ? /^guardian:([0-9]+)$/.exec(e.label)?.[1] : undefined;
+    if (n !== undefined && i + 1 < upto && isAnswerSend(t.effects[i + 1])) answered.add(Number(n));
+  });
+  const { maxFiles, mechanicalFactor } = t.info.cfg.slices;
+  const limit = approved.mechanical === true ? maxFiles * mechanicalFactor : maxFiles;
+  const slice: Slice = { ...approved, files: [...approved.files], tests: [...approved.tests] };
+  const deltas = new Map<string, ScopePath[]>();
+  for (const e of t.run.ledger) {
+    if (e.consult === null || !answered.has(e.consult) || e.sources[0].sliceId !== id || e.ruling === null) continue;
+    const adds = e.ruling.addPaths.filter((p) => !slice.files.includes(p.path) && !slice.tests.includes(p.path));
+    const fits = adds.length > 0 && slice.files.length + adds.filter((p) => p.role === "file").length <= limit;
+    deltas.set(e.qid, fits ? adds : []);
+    if (!fits) continue;
+    for (const p of adds) (p.role === "file" ? slice.files : slice.tests).push(p.path);
+  }
+  return { slice, deltas };
+}
+
+/** Scope (spec §5.6 Applying, H3; M6.21b): the plan the run ends with holds every slice as `scopeModel` extends it, each
+ * answered entry's `scopeDelta` is the delta applied, and a status read whose listing names a path outside the slice's
+ * scope at that point fails the attempt (its next effect is no `check:`), one within it goes on to the check. */
+function scopeViolations(t: Trace): string[] {
+  const out: string[] = [];
+  const plan = t.run.plan;
+  for (const s of plan?.slices ?? []) {
+    const m = scopeModel(t, s.id, Infinity);
+    if (m === null) continue;
+    if (JSON.stringify(s) !== JSON.stringify(m.slice)) out.push(`the plan's slice ${s.id} is ${JSON.stringify([s.files, s.tests])}, not ${JSON.stringify([m.slice.files, m.slice.tests])}`);
+    for (const [qid, delta] of m.deltas) {
+      const e = t.run.ledger.find((x) => x.qid === qid);
+      if (!isDeepStrictEqual(e?.scopeDelta, delta)) out.push(`${qid}'s scopeDelta ${JSON.stringify(e?.scopeDelta)} is not the applied ${JSON.stringify(delta)}`);
+    }
+  }
+  t.steps.forEach((s, i) => {
+    const e = s.effect;
+    if (e.kind !== "shell" || !e.label.startsWith("status:") || !s.result.ok) return;
+    const out0 = s.result.value as { exitCode: number | null; stdout: string };
+    if (out0.exitCode !== 0 || out0.stdout === "") return;
+    const [, id, a] = e.label.split(":");
+    const m = scopeModel(t, id, i);
+    if (m === null) return;
+    const outside = statusPaths(out0.stdout).filter((p) => !m.slice.files.includes(p) && !m.slice.tests.includes(p));
+    const next = t.effects[i + 1];
+    const checked = next?.kind === "shell" && next.label === `check:${id}:${a}`;
+    if (outside.length > 0 && checked) out.push(`#${i} ${e.label} lists ${outside.join(", ")} outside the scope, yet the check follows`);
+    if (outside.length === 0 && !checked) out.push(`#${i} ${e.label} lists only paths of the scope, yet no check follows`);
+  });
+  return out;
+}
+
+/** Coverage minimums of the M6.21b paths over the generated runs: about half of what the seeded runs reach (measured
+ * 2026-12-19: ruled 18, answered 16, capped 2, queued 8; guardian 7, owner 15, beyond 6, taken 16, refused 4). */
+const FIX_MIN = { ruled: 9, answered: 8, capped: 1, queued: 4 };
+const SCOPE_MIN = { guardian: 3, owner: 7, beyond: 3, taken: 8, refused: 2 };
+/** Coverage minimums of the guides over the generated runs (M6.21b review M2; measured 2026-12-19 over the 470 runs with a .nix extra path: 13 handles extended, 8 by the owner). */
+const SESSION_MIN = { extended: 6, owner: 4 };
+/** Coverage minimums of the phase adjust and the consult count over the generated runs (M6.26): about half of what the seeded
+ * runs reach (measured 2026-12-20: adjust 152, ruled 130, batches 25, retried 37, failedTwice 13, laterFailed 1, fatal 10, yes 24,
+ * no 30, notAllowed 26, planned 36, invalid 7, opened 19, committed 14, refused 4, moved 4, assessed 6, blockingAdj 7,
+ * retryPast 3, queuePast 12, onOff 512, offOn 66). A later batch failing twice is rare here; `T machine-properties`' scripted
+ * `sevenQueued` runs hold it. */
+const ADJUST_MIN = {
+  adjust: 76, ruled: 65, batches: 12, retried: 18, failedTwice: 6, laterFailed: 1, fatal: 5, yes: 12, no: 15, notAllowed: 13, planned: 18, invalid: 3, opened: 9,
+  committed: 7, refused: 2, moved: 2, assessed: 3, blockingAdj: 3, retryPast: 1, queuePast: 6, onOff: 250, offOn: 33,
+};
+/** A status read of the run lists `sim.EXTRA_PATH` and the scope gate took it (the check follows) or refused it. */
+const extraAtStatus = (t: Trace, taken: boolean): boolean =>
+  t.steps.some((s, i) => {
+    const e = s.effect;
+    if (e.kind !== "shell" || !e.label.startsWith("status:") || !s.result.ok) return false;
+    const listed = JSON.stringify(s.result.value);
+    if (!sim.EXTRA_PATHS.some((p) => listed.includes(p))) return false;
+    const next = t.effects[i + 1];
+    return (next?.kind === "shell" && next.label === `check:${e.label.slice("status:".length)}`) === taken;
+  });
+
 describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists, plans, tiers, configs and answers)`, () => {
   const runs = Array.from({ length: RUNS }, (_, n) => {
-    const { info, policy } = genRun(runRng(n), n);
-    return { n, trace: sim.runScripted(info, {}, policy) };
+    const { info, policy, listed, asked } = genRun(runRng(n), n);
+    return { n, trace: sim.runScripted(info, {}, policy), listed, asked };
   });
 
   test("every property holds on every run, and every run replays", () => {
@@ -311,6 +896,172 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
     for (const k of [0, 1, 2, 3]) assert.ok(runs.some((r) => TIERS.some((t) => r.trace.info.cfg.workflows.hybrid.reviews[t].length === k)), `a list of ${k} gates`);
   });
 
+  test("the run's tier is max(proposed, owner floor, signal floor) and C2 is offered iff it is below critical and askRaiseToCritical (AC18, spec §5.1, §8)", () => {
+    for (const { n, trace } of runs) assert.deepEqual(tierViolations(trace), [], report(trace, `run #${n}`));
+    const reached = runs.filter((r) => r.trace.effects.some((e) => e.kind === "evidence" && e.label === "design"));
+    const raisedBySignals = reached.filter((r) => expectedTier(r.trace) !== TIERS[Math.max(rank(r.trace.info.design.tier), rank(r.trace.info.input.tierFloor))]);
+    assert.ok(raisedBySignals.length >= 30, `${raisedBySignals.length} runs the risk signals raised`);
+    assert.ok(reached.some((r) => r.trace.info.design.riskSignals.length > 0 && expectedTier(r.trace) === r.trace.info.design.tier), "signals that raise nothing");
+    const offered = (r: { trace: Trace }): boolean => r.trace.effects.some((e) => e.kind === "checkpoint" && e.name === "sdlc-raise-critical");
+    assert.ok(raisedBySignals.some((r) => !offered(r) && expectedTier(r.trace) === "critical"), "a signal-raised critical run is not asked C2");
+    assert.ok(raisedBySignals.some((r) => offered(r) && expectedTier(r.trace) !== "critical"), "a signal-raised run below critical is asked C2");
+  });
+
+  test("the tier property catches rules removed after the run, an owner floor the run did not have, and a flipped C2 policy", () => {
+    const asked = (t: Trace, name: string): boolean => t.effects.some((e) => e.kind === "checkpoint" && e.name === name);
+    const c1Approved = (t: Trace): boolean => t.steps.some((s) => s.effect.kind === "checkpoint" && s.effect.name === "sdlc-approve-design" && s.result.ok && JSON.stringify(s.result.value).includes('"approved":true'));
+    const signalRaised = (t: Trace): boolean => rank(signalFloor(t.info.cfg, t.info.design.riskSignals)) > Math.max(rank(t.info.design.tier), rank(t.info.input.tierFloor));
+    const pick = (pred: (t: Trace) => boolean, what: string): Trace => {
+      const found = runs.find((r) => asked(r.trace, "sdlc-approve-design") && pred(r.trace));
+      assert.ok(found !== undefined, `no run: ${what}`);
+      assert.deepEqual(tierViolations(found.trace), [], `the base run of "${what}" violates the property`);
+      return found.trace;
+    };
+    const raised = pick((t) => signalRaised(t) && c1Approved(t) && expectedTier(t) !== "critical", "a risk signal raised the tier to below critical and C1 was approved");
+    assert.ok(tierViolations(withCfg(raised, (c) => { c.workflows.hybrid.riskFloor = []; })).length > 0, "rules removed after the run");
+    assert.ok(tierViolations(withCfg(raised, (c) => { c.workflows.hybrid.askRaiseToCritical = !c.workflows.hybrid.askRaiseToCritical; })).length > 0, "C2 policy flipped");
+    const below = pick((t) => expectedTier(t) !== "critical", "a tier below critical");
+    const owner = { ...below, info: { ...below.info, input: { ...below.info.input, tierFloor: "critical" as const } } };
+    assert.ok(tierViolations(owner).length > 0, "an owner floor the run did not have");
+  });
+
+  test("every agent effect carries the guides its step and the listing's languages give (spec §6, M6.19), and the generator covers them", () => {
+    for (const { n, trace } of runs) assert.deepEqual(guideViolations(trace), [], report(trace, `run #${n}`));
+    for (const { n, trace } of runs) assert.deepEqual(sessionViolations(trace), [], report(trace, `run #${n}`));
+    const agents = (step: string) => runs.flatMap((r) => r.trace.effects.flatMap((e) => (e.kind === "agent" && e.step === step ? [e] : [])));
+    const count = (what: string, n: number, min: number): void => assert.ok(n >= min, `${what}: ${n} runs, expected at least ${min}`);
+    const kinds = new Map(sim.LISTING_KINDS.map((k) => [k, runs.filter((r) => r.listed.kind === k).length]));
+    for (const k of sim.LISTING_KINDS) count(`listing kind ${k}`, kinds.get(k) ?? 0, 20);
+    count("a design agent with a guide", agents("design").filter((e) => e.guides.length > 0).length, 300);
+    count("a design agent with two or more guides", agents("design").filter((e) => e.guides.length >= 2).length, 150);
+    count("a design agent without a guide", agents("design").filter((e) => e.guides.length === 0).length, 200);
+    count("a plan agent with a guide", agents("plan").filter((e) => e.guides.length > 0).length, 300);
+    count("a plan review agent with a guide", agents("plan_review").filter((e) => e.guides.length > 0).length, 300);
+    count("a cleanup agent with a guide", agents("cleanup").filter((e) => e.guides.length > 0).length, 200);
+    // M6.21b review M2: a scope ruling extends a slice with a path of another language, and an answer is sent on the handle it extended
+    const sessionsExtended = (t: Trace): string[] => [...new Set(t.run.ledger.flatMap((x) => {
+      const s = x.sources[0];
+      return x.scopeDelta.length > 0 ? [`${s.sliceId}-${s.step === "fix" ? "f" : "a"}${s.attempt}`] : [];
+    }))].filter((id) => t.effects.some((e) => isAnswerSend(e) && e.session === id));
+    const nix = runs.filter((r) => r.asked.extra === sim.EXTRA_PATH_NIX);
+    count("a run with a .nix extra path", nix.length, 300);
+    count("a handle extended by a .nix path with an answer send", nix.filter((r) => sessionsExtended(r.trace).length > 0).length, SESSION_MIN.extended);
+    count("a handle extended by an owner-approved .nix path with an answer send", nix.filter((r) => r.trace.run.ledger.some((x) => x.route === "owner" && x.scopeDelta.length > 0 && sessionsExtended(r.trace).length > 0)).length, SESSION_MIN.owner);
+    count("a run that warned of its listing", runs.filter((r) => r.trace.result.warnings.some((w) => w.startsWith("language listing:"))).length, 120);
+    count("a run that warned of its listing and went on to complete", runs.filter((r) => r.trace.result.status === "completed" && r.trace.result.warnings.some((w) => w.startsWith("language listing:"))).length, 50);
+  });
+
+  test("questions and the guardian (spec R7, §5.6, AC15; M6.21a): every run holds the consult properties, and the generator reaches every consult path", () => {
+    for (const { n, trace } of runs) assert.deepEqual(consultViolations(trace), [], report(trace, `run #${n}`));
+    const counted: string[] = [];
+    const short: string[] = [];
+    const count = (what: string, n: number, min: number): void => {
+      counted.push(`${what}: ${n}`);
+      if (n < min) short.push(`${what}: ${n}, expected at least ${min}`);
+    };
+    const having = (p: (t: Trace) => boolean): number => runs.filter((r) => p(r.trace)).length;
+    const guardians = (t: Trace) => t.effects.flatMap((e) => (e.kind === "agent" && e.step === "guardian" ? [e] : []));
+    count("runs with a guardian agent", having((t) => guardians(t).length > 0), 120);
+    count("runs with two or more guardian agents", having((t) => guardians(t).length >= 2), 30);
+    count("runs with a ledger write", having((t) => t.effects.some(isLedgerPair)), 120);
+    count("runs with an answer send", having((t) => t.effects.some(isAnswerSend)), 90);
+    count("runs with an answer send at the green turn", having((t) => t.effects.some((e) => isAnswerSend(e) && e.prompt.endsWith("Continue the green turn and answer in the same format."))), 40);
+    count("runs with a round cap reached", having((t) => roundCaps(t) > 0), 10);
+    count("runs stopped by the consult limit", having((t) => t.result.message.startsWith("guardian consult limit ")), 8);
+    count("runs stopped by a guardian failing twice", having((t) => /^guardian: AGENT_(FAILED|TIMEOUT): .*; question q[0-9, q]+ still blocking$/.test(t.result.message)), 4);
+    count("runs failed by a fatal guardian code", having((t) => t.result.message.startsWith("guardian: RESUME_STATE: ")), 5);
+    count("consult stops with the partial branch (ledger, partial, usage)", having((t) => {
+      const i = t.effects.findIndex((e) => e.kind === "shell" && e.label.startsWith("partial:"));
+      return i > 0 && isLedgerPair(t.effects[i - 1]) && t.result.partialBranch !== null;
+    }), 5);
+    count("runs with an sdlc-shift checkpoint", having((t) => t.effects.some((e) => e.kind === "checkpoint" && e.name.startsWith("sdlc-shift-q"))), 25);
+    count("runs stopped by an owner's No", having((t) => t.result.message.startsWith("shift proposal q") && t.result.status === "human_stop"), 10);
+    for (const reason of ["sends", "tokens", "failure"] as const) {
+      count(`runs with a rotation by ${reason}`, having((t) => t.run.ledgerEvents.some((x) => x.event === "rotation" && x.reason === reason)), 5);
+    }
+    count("variant F runs with two or more guardian sends", having((t) => guardians(t).length >= 2 && guardians(t).every((e) => e.session === null)), 10);
+    count("runs whose questions were dropped, the guardian off", having((t) => t.result.warnings.some((w) => w.startsWith("guardian off: "))), 15);
+    count("runs with a full queue", having((t) => t.result.warnings.some((w) => w.startsWith("guardian queue full "))), 30);
+    // a queued question is a non-blocking entry: the queue consult of the phase adjust empties the queue (M6.22)
+    count("runs with a queued question", having((t) => t.run.ledger.some((x) => !x.question.blocking)), 80);
+    count("runs with a queued review question", having((t) => t.run.ledger.some((x) => !x.question.blocking && x.sources[0].turn === null)), 30);
+    count("runs with a merged question", having((t) => t.run.ledger.some((x) => x.sources.length > 1)), 5);
+    // the paths the conservation property watches (M6.21a review M1): a review chunk after the first, an answer's result that asks
+    count("runs with a question of a review gate's chunk 2 or later", having((t) => askedIn(t).some((x) => (x.source.chunk ?? 0) >= 2)), 5);
+    count("runs with a question of chunk 1 of a gate of two or more chunks", having((t) => askedIn(t).some((x) => x.source.chunk === 1 && t.effects.some((e) => e.kind === "agent" && e.label === `${x.source.gate}:${x.source.sliceId}:${x.source.attempt}:2`))), 5);
+    count("runs with a question in an answer's result", having((t) => t.steps.some((s) => isAnswerSend(s.effect) && s.result.ok && (implValue(s.result.value)?.questions.length ?? 0) > 0)), 20);
+    count("runs with a non-blocking question in an answer's result", having((t) => t.steps.some((s) => isAnswerSend(s.effect) && s.result.ok && (implValue(s.result.value)?.questions.some((q) => !q.blocking && q.kind !== "scope") ?? false))), 5);
+    count("runs with an answer send naming a shared ref's id", having((t) => t.effects.some((e) => isAnswerSend(e) && / \(q[0-9]+\): /.test(e.prompt))), 3);
+    // M6.21b: the fix turn asks; scope rulings of both routes extend a slice, or pass its file bound; the scope gate decides
+    count("runs with a fix turn's question ruled by a consult", having((t) => t.run.ledger.some((x) => x.sources[0].step === "fix" && x.ruling !== null)), FIX_MIN.ruled);
+    count("runs with an answer send on a fix handle", having((t) => t.effects.some((e) => isAnswerSend(e) && e.step === "fix")), FIX_MIN.answered);
+    count("runs with a round cap at a fix turn", having((t) => roundCaps(t, "fix") > 0), FIX_MIN.capped);
+    count("runs with a queued question of a fix turn", having((t) => t.run.ledger.some((x) => !x.question.blocking && x.sources.some((s) => s.step === "fix"))), FIX_MIN.queued);
+    const extended = (t: Trace): boolean => t.run.plan?.slices.some((s) => sim.EXTRA_PATHS.some((p) => s.files.includes(p))) ?? false;
+    count("runs whose guardian extended a slice", having((t) => extended(t) && t.run.ledger.some((x) => x.route === "guardian" && x.scopeDelta.length > 0)), SCOPE_MIN.guardian);
+    count("runs whose owner approved a slice's extension", having((t) => extended(t) && t.run.ledger.some((x) => x.route === "owner" && x.decision === "approved" && x.scopeDelta.length > 0)), SCOPE_MIN.owner);
+    count("runs whose owner approved a ruling beyond slices.maxFiles (nothing added)", having((t) => t.run.ledger.some((x) => x.route === "owner" && x.decision === "approved" && (x.ruling?.addPaths.length ?? 0) > 0 && x.scopeDelta.length === 0)), SCOPE_MIN.beyond);
+    count("runs whose scope gate took an added path", having((t) => extraAtStatus(t, true)), SCOPE_MIN.taken);
+    count("runs whose scope gate refused an added path", having((t) => extraAtStatus(t, false)), SCOPE_MIN.refused);
+    // M6.24: the end flush, the final ledger write right before the usage (after a partial branch: AC4's other window end)
+    const usageAt = (t: Trace): number => t.effects.findIndex((e) => e.kind === "usage");
+    count("runs with the end flush after the partial branch", having((t) => {
+      const u = usageAt(t);
+      return u > 1 && isLedgerPair(t.effects[u - 1]) && t.effects[u - 2]?.kind === "shell" && (t.effects[u - 2] as { label: string }).label.startsWith("partial:");
+    }), 3); // 6 of the 1000 generated runs (measured 2026-12-20, M6.26: 2 before the generator scripted the phase adjust)
+    assert.deepEqual(short, [], counted.join("\n"));
+  });
+
+  test("the phase adjust and the consult count (spec §5.6, AC15, AC16; M6.26): the generator reaches every path of the queue consult, the owner's channel and the adjustment slice", () => {
+    const counted: string[] = [];
+    const short: string[] = [];
+    const count = (what: string, n: number, min: number): void => {
+      counted.push(`${what}: ${n}`);
+      if (n < min) short.push(`${what}: ${n}, expected at least ${min}`);
+    };
+    const having = (p: (t: Trace) => boolean): number => runs.filter((r) => p(r.trace)).length;
+    const has = (t: Trace, p: (e: Effect) => boolean): boolean => t.effects.some(p);
+    const warned = (t: Trace, prefix: string): boolean => t.result.warnings.some((w) => w.includes(prefix));
+    const evidence = (prefix: string) => (e: Effect): boolean => e.kind === "evidence" && e.label.startsWith(prefix);
+    const answered = (t: Trace, name: string, yes: boolean): boolean =>
+      t.steps.some((s) => s.effect.kind === "checkpoint" && s.effect.name === name && s.result.ok && (s.result.value as { approved: boolean }).approved === yes);
+    const sends = (t: Trace): AgentEffect[] => t.effects.filter(isGuardianAgent);
+    /** The count each guardian send makes (1-based), and whether it retries the send before it (only a ledger write between). */
+    const counts = (t: Trace): { e: AgentEffect; n: number; retry: boolean }[] => {
+      let prev = -1;
+      return t.effects.flatMap((e, i) => {
+        if (!isGuardianAgent(e)) return [];
+        const retry = prev !== -1 && i === prev + 2 && isLedgerPair(t.effects[prev + 1]);
+        prev = i;
+        return [{ e, n: 0, retry }];
+      }).map((x, k) => ({ ...x, n: k + 1 }));
+    };
+    const max = (t: Trace): number => t.info.cfg.workflows.hybrid.guardian.maxConsults;
+    count("runs with a phase adjust", having((t) => has(t, (e) => e.kind === "phase" && e.name === "adjust")), ADJUST_MIN.adjust);
+    count("runs with a queue batch that ruled", having((t) => has(t, evidence("guardian:queue:"))), ADJUST_MIN.ruled);
+    count("runs with two or more queue batches", having((t) => has(t, evidence("guardian:queue:2"))), ADJUST_MIN.batches);
+    count("runs with a queue batch retried", having((t) => counts(t).some((x) => x.retry && x.e.schema === "queueRuling")), ADJUST_MIN.retried);
+    count("runs with a queue or assess-only batch failed twice", having((t) => warned(t, "failed twice")), ADJUST_MIN.failedTwice);
+    count("runs with a later batch failed twice after one that ruled", having((t) => t.result.warnings.some((w) => /consult: batch [2-9] of/.test(w))), ADJUST_MIN.laterFailed);
+    count("runs failed by a fatal code of a queue batch", having((t) => t.result.message.startsWith("guardian: RESUME_STATE: ") && has(t, (e) => e.kind === "phase" && e.name === "adjust")), ADJUST_MIN.fatal);
+    count("runs with the owner's Yes at sdlc-adjust", having((t) => answered(t, "sdlc-adjust", true)), ADJUST_MIN.yes);
+    count("runs with the owner's No at sdlc-adjust", having((t) => answered(t, "sdlc-adjust", false)), ADJUST_MIN.no);
+    count("runs whose adjustment was not allowed", having((t) => warned(t, "an adjustment slice is not allowed")), ADJUST_MIN.notAllowed);
+    count("runs with an adjustment plan", having((t) => has(t, (e) => e.kind === "agent" && e.label === "plan:-:adj")), ADJUST_MIN.planned);
+    count("runs with an invalid or rejected adjustment plan", having((t) => warned(t, "adjustment slice plan ")), ADJUST_MIN.invalid);
+    count("runs with an adjustment slice opened", having((t) => has(t, (e) => e.kind === "openWorktree" && e.worktree === `slice-${sim.ADJ_SLICE_ID}`) && !warned(t, "adjustment slice not opened")), ADJUST_MIN.opened);
+    count("runs with an adjustment slice committed", having((t) => has(t, (e) => e.kind === "shell" && e.label.startsWith(`commit-id:${sim.ADJ_SLICE_ID}:`))), ADJUST_MIN.committed);
+    count("runs with an adjustment slice refused (WORKTREE_FAILED)", having((t) => warned(t, "adjustment slice not opened: WORKTREE_FAILED")), ADJUST_MIN.refused);
+    count("runs with an adjustment slice at a moved HEAD", having((t) => warned(t, "adjustment slice not opened: the checkout changed")), ADJUST_MIN.moved);
+    count("runs with an assess-only batch that ruled", having((t) => has(t, evidence("guardian:assess:"))), ADJUST_MIN.assessed);
+    count("runs with a blocking consult in the adjustment slice", having((t) => t.effects.some((e, i) => isGuardianAgent(e) && e.schema === "ruling" && t.effects.slice(0, i).some((x) => x.kind === "phase" && x.name === "adjust"))), ADJUST_MIN.blockingAdj);
+    count("runs with a rotation retry past maxConsults (by 1)", having((t) => counts(t).some((x) => x.retry && x.e.schema === "ruling" && x.n === max(t) + 1)), ADJUST_MIN.retryPast);
+    count("runs whose queue batches pass maxConsults (never refused)", having((t) => counts(t).some((x) => x.e.schema === "queueRuling" && x.n > max(t))), ADJUST_MIN.queuePast);
+    count("question-free runs compared guardian on with off", having((t) => t.info.cfg.workflows.hybrid.guardian.enable && t.run.questions === 0 && !t.steps.some((s) => s.effect.kind === "agent" && s.result.ok && ((s.result.value as { questions?: unknown[] }).questions?.length ?? 0) > 0)), ADJUST_MIN.onOff);
+    count("question-free runs compared guardian off with on", having((t) => !t.info.cfg.workflows.hybrid.guardian.enable && !t.result.warnings.some((w) => w.startsWith("guardian off: "))), ADJUST_MIN.offOn);
+    assert.deepEqual(short, [], counted.join("\n"));
+  });
+
   test("a run's trace is a function of its results: the same run twice gives equal traces", () => {
     for (let n = 0; n < 20; n++) {
       const { info, policy } = genRun(runRng(n), n);
@@ -333,6 +1084,11 @@ const stopped = (): Trace => sim.runScripted(infoOf({ name: "stopped", status: "
 /** Three slices; beta's ladder is exhausted, so the run ends with beta's `partial` branch, then `usage`. */
 const exhausted = (): Trace =>
   sim.runScripted(infoOf({ name: "exhausted", status: "human_stop", tier: "critical", plan: THREE }), {}, (e) => (e.kind === "shell" && e.label.startsWith("check:beta:") ? shell(1, "FAIL\n") : undefined));
+/** The first brief names no requirement: check 0 misses both ids, brief:-:1 passes. */
+const gated = (): Trace => sim.runScripted(infoOf({ name: "gated", status: "completed" }), { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }) });
+/** Both briefs name no requirement: the run fails at the second check. */
+const missed = (): Trace =>
+  sim.runScripted(infoOf({ name: "missed", status: "failed" }), { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }), "brief:-:1": ok({ overview: "# T\n\nstill words\n" }) });
 const isPartial = (e: Effect): boolean => e.kind === "shell" && e.label.startsWith("partial:");
 
 type Es = Effect[];
@@ -388,10 +1144,12 @@ const CONTIGUOUS = P("slice contiguity from the first implementer effect to the 
 const AFTER_USAGE = P("no effect naming a slice after the usage");
 const USAGE_ENDS = P("one usage, only the archive write after it, the run ends outside every scope");
 const CP_BEFORE_OPEN = P("every checkpoint before the first openWorktree");
+const LANGUAGES_FIRST = P("the language listing directly after the launch HEAD read, before recon");
 const C1_AFTER = P("every C1 after the brief agent and the launch write");
 const LISTING = P("the context listing only in recon, design, brief and plan");
 const CP_VALID = P("every checkpoint passes the validateCheckpoint mirror");
 const GATES = P("gate agents: active gates, list order, gate names");
+const OVERVIEW_GATE = P("the overview gate: checks, one retry, whole tokens, the core's sections");
 
 const listing = contextListing([SENTINEL]);
 const MUTATIONS: Mutation[] = [
@@ -415,6 +1173,15 @@ const MUTATIONS: Mutation[] = [
   { name: "a cleanup effect follows the usage", property: USAGE_ENDS, base: rich, mutate: (t) => withEffects(t, (es) => [...es, { kind: "shell", label: "late:-:0", cmd: "true", worktree: null, timeoutMs: 1000 }]) },
   { name: "the run ends inside slice beta's scope (usage dropped, last effect in the slice)", property: USAGE_ENDS, base: rich, mutate: (t) => withEffects(t, (es) => es.filter((e) => e.kind !== "usage" && !(e.kind === "writeFiles" && e.target === "archive")).slice(0, find(es, key("remove:alpha:0")))) },
   { name: "C2 asked after the first openWorktree", property: CP_BEFORE_OPEN, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("checkpoint sdlc-raise-critical")), find(es, key("open slice-alpha")), "after")) },
+  { name: "the check after the brief is dropped", property: OVERVIEW_GATE, base: rich, mutate: (t) => withEffects(t, (es) => es.filter((e) => !key("evidence overview-gate:0")(e))) },
+  { name: "the check lists other ids than the design's", property: OVERVIEW_GATE, base: rich, mutate: (t) => withEffects(t, (es) => at(es, find(es, key("evidence overview-gate:0")), (e) => ({ ...(e as Extract<Effect, { kind: "evidence" }>), content: JSON.stringify({ attempt: 0, required: ["AC-1"], missing: [] }) }))) },
+  { name: "the written overview names one id less", property: OVERVIEW_GATE, base: rich, mutate: (t) => withEffects(t, (es) => at(es, find(es, key("write launch")), (e) => ({ ...(e as Extract<Effect, { kind: "writeFiles" }>), files: { "overview.md": (e as Extract<Effect, { kind: "writeFiles" }>).files["overview.md"].replaceAll("AC-2", "AC-02") } }))) },
+  { name: "the written overview ends before the risk signals", property: OVERVIEW_GATE, base: rich, mutate: (t) => withEffects(t, (es) => at(es, find(es, key("write launch")), (e) => ({ ...(e as Extract<Effect, { kind: "writeFiles" }>), files: { "overview.md": (e as Extract<Effect, { kind: "writeFiles" }>).files["overview.md"].split("\n\n## Risk signals")[0] + "\n" } }))) },
+  { name: "a second brief that follows no miss", property: OVERVIEW_GATE, base: gated, mutate: (t) => withEffects(t, (es) => at(es, find(es, key("evidence overview-gate:0")), (e) => ({ ...(e as Extract<Effect, { kind: "evidence" }>), content: JSON.stringify({ attempt: 0, required: ["AC-1", "AC-2"], missing: [] }) }))) },
+  { name: "no second brief after a miss", property: OVERVIEW_GATE, base: gated, mutate: (t) => withEffects(t, (es) => es.filter((e) => !key("brief:-:1")(e))) },
+  { name: "a second miss that does not fail the run", property: OVERVIEW_GATE, base: missed, mutate: (t) => ({ ...t, result: { ...t.result, status: "completed" as const } }) },
+  { name: "a second miss and the overview is written anyway", property: OVERVIEW_GATE, base: missed, mutate: (t) => withEffects(t, (es) => { es.splice(find(es, key("evidence overview-gate:1")) + 1, 0, { kind: "writeFiles", target: "launch", worktree: null, files: { "overview.md": "AC-1 AC-2" } }); return es; }) },
+  { name: "the language listing comes after recon", property: LANGUAGES_FIRST, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("languages:-:0")), find(es, key("recon:-:0")), "after")) },
   { name: "C1 emitted before the brief agent", property: C1_AFTER, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("checkpoint sdlc-approve-design")), find(es, key("brief:-:0")), "before")) },
   { name: "C1 emitted before the launch write", property: C1_AFTER, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("checkpoint sdlc-approve-design")), find(es, key("write launch")), "before")) },
   { name: "no launch write at all", property: C1_AFTER, base: rich, mutate: (t) => withEffects(t, (es) => es.filter((e) => !key("write launch")(e))) },
@@ -511,5 +1278,736 @@ describe("RED: each property fails on a planted mutation and holds on its base t
       const own = sim.runMachine(t.info, (e) => world(e), false, counter());
       assert.ok(nondeterminism(own, counter).length > 0, "the counter machine's own trace does not replay on a fresh one");
     });
+  });
+});
+
+// ---------------------------------------------------------------- the v0.2.0 amendments (M6.20a, spec §16 AC4 rev 6.1, H1)
+// Hand-built traces on the shapes M6.16 to M6.19 produce (guardian effects: `guardianEffect`; ledger writes: `writeLedger`; proposal
+// writes: `proposalName`; checkpoints: `proposal.ts`). Each amendment has a control that passes and mutants that are the non-v0.2.0
+// case and must still fail.
+
+type AgentE = Extract<Effect, { kind: "agent" }>;
+type WriteE = Extract<Effect, { kind: "writeFiles" }>;
+const guardian = (n = 0): AgentE => ({ kind: "agent", model: "sdlc-hybrid-guardian", retries: 0, step: "guardian", worktree: null, session: `guardian-g${n}`, label: `guardian:-:${n}`, guides: [], prompt: "A worker asks.", schema: "ruling" });
+const launchWrite = (files: Record<string, string>): WriteE => ({ kind: "writeFiles", target: "launch", worktree: null, files });
+const proposalWrite = (q = "q1"): WriteE => launchWrite({ [`proposals/${q}.md`]: "# Proposal\n" });
+const ledgerWrite = (): WriteE => launchWrite({ "ledger.json": "{}\n", "ledger.md": "| q |\n" });
+const cp = (name: string): Effect => ({ kind: "checkpoint", name, prompt: "Approve?", context: [], view: null });
+const ev = (label: string): Effect => ({ kind: "evidence", label, content: "x" });
+const phaseE = (name: string): Effect => ({ kind: "phase", name });
+const sh = (label: string, worktree: string | null): Effect => ({ kind: "shell", label, cmd: "true", worktree, timeoutMs: 1000 });
+const ag = (step: AgentE["step"], label: string, worktree: string | null): Effect => ({ ...guardian(), step, label, worktree, session: null, schema: null });
+const openAdj: Effect = { kind: "openWorktree", worktree: "slice-adj1" };
+/** Inserts `add` right after the first effect with key `k` (before it: `where: "before"`). */
+const insertAt = (t: Trace, k: string, add: Effect[], where: "before" | "after" = "after"): Trace =>
+  withEffects(t, (es) => { const i = find(es, key(k), k); es.splice(where === "before" ? i : i + 1, 0, ...add); return es; });
+/** An adjustment slice after the last commit of `rich`: the phase, the owner's checkpoint, the evidence, the open, the head, the work, the commit. */
+const ADJUST_OPEN: Effect[] = [guardian(1), ledgerWrite(), ev("guardian:queue:1"), phaseE("adjust"), launchWrite({ "proposals/adjust.md": "# Adjust\n" }), cp("sdlc-adjust"), ag("plan", "plan:-:adj", null), ag("plan_review", "plan_review:-:adj", null), ev("plan:adjust"), openAdj, sh("slice-head:adj1:0", "slice-adj1"), ag("implement", "implement:adj1:0", "slice-adj1"), sh("commit-id:adj1:0", "slice-adj1")];
+const withAdjust = (t: Trace, es: Effect[] = ADJUST_OPEN): Trace => insertAt(t, "commit-id:beta:0", es);
+const all = (t: Trace): string[] => Object.entries(SYNC_PROPERTIES).flatMap(([n, c]) => c(t).map((v) => `${n}: ${v}`));
+const caught = (prop: string, t: Trace, why: RegExp): void => {
+  const found = SYNC_PROPERTIES[prop](t);
+  assert.ok(found.some((v) => why.test(v)), report(t, `${prop} did not fail for ${why}: ${JSON.stringify(found)}`));
+};
+
+describe("M6.20a: the AC4 checkers amended for the v0.2.0 trace shapes (spec §16 rev 6.1, H1)", () => {
+
+  describe("(1) orderOfPhases: design, plan, slices, [adjust], finalize", () => {
+    test("control: an adjust phase between slices and finalize passes every property; so does the run without one", () => {
+      assert.deepEqual(all(withAdjust(rich())), []);
+      assert.deepEqual(SYNC_PROPERTIES[PHASES_IN_ORDER](rich()), []);
+    });
+    test("mutant: adjust after finalize, before slices, before plan, twice: each fails", () => {
+      caught(PHASES_IN_ORDER, insertAt(rich(), "phase finalize", [phaseE("adjust")]), /phase adjust.*out of order/);
+      caught(PHASES_IN_ORDER, insertAt(rich(), "phase slices", [phaseE("adjust")], "before"), /phase slices.*out of order/);
+      caught(PHASES_IN_ORDER, insertAt(rich(), "phase plan", [phaseE("adjust")], "before"), /phase plan.*out of order/);
+      caught(PHASES_IN_ORDER, withAdjust(rich(), [phaseE("adjust"), phaseE("adjust")]), /phase adjust.*repeated/);
+    });
+    test("mutant: an unknown phase name is no phase of the order", () => {
+      caught(PHASES_IN_ORDER, withAdjust(rich(), [phaseE("review")]), /phase review/);
+    });
+  });
+
+  describe("(2) sliceContiguity: a consult's interleave inside slice k's window", () => {
+    const window = (t: Trace, add: Effect[]): Trace => insertAt(t, "implement:beta:0", add);
+    const interleave = (): Effect[] => [guardian(0), proposalWrite("q1"), cp("sdlc-shift-q1"), guardian(1), ledgerWrite(), ev("guardian:1")];
+    test("control: guardian agents, launch writes of proposals/q1.md, ledger.json and ledger.md, a checkpoint and evidence inside beta's window pass every property", () => {
+      const t = window(rich(), interleave());
+      assert.deepEqual(all(t), []);
+      assert.ok(t.effects.some((e) => e.kind === "writeFiles" && "proposals/q1.md" in e.files));
+    });
+    test("control: a window that stops after the partial branch may carry the final ledger write before the usage", () => {
+      assert.deepEqual(all(insertAt(exhausted(), "partial:beta:4", [ledgerWrite()])), []);
+      assert.deepEqual(all(insertAt(window(exhausted(), interleave()), "partial:beta:4", [ledgerWrite()])), []);
+    });
+    const mutants: [string, Effect[], RegExp][] = [
+      ["a non-guardian agent (design) with worktree null", [ag("design", "design:-:9", null)], /agent design:-:9 @-/],
+      ["a non-guardian agent (recon) with worktree null", [ag("recon", "recon:-:9", null)], /recon:-:9/],
+      ["a shell with worktree null", [sh("late:-:0", null)], /shell late:-:0 @-/],
+      ["a guardian agent in another slice's scope", [{ ...guardian(), worktree: "slice-alpha" }], /names slice-alpha/],
+      ["a guardian agent in a scope that is no slice's", [{ ...guardian(), worktree: "scratch" }], /names scratch/],
+      ["a launch write of another file", [launchWrite({ "design.md": "x" })], /writeFiles launch @-/],
+      ["a launch write of a proposal and a stray file", [launchWrite({ "proposals/q1.md": "x", "notes.md": "y" })], /writeFiles launch @-/],
+      ["a launch write of proposals/adjust.md (not q<n>)", [launchWrite({ "proposals/adjust.md": "x" })], /writeFiles launch @-/],
+      ["a launch write of proposals/qx.md", [launchWrite({ "proposals/qx.md": "x" })], /writeFiles launch @-/],
+      ["an archive write of proposals/q1.md", [{ kind: "writeFiles", target: "archive", worktree: null, files: { "proposals/q1.md": "x" } }], /writeFiles archive @-/],
+      ["an archive write of the ledger pair", [{ kind: "writeFiles", target: "archive", worktree: null, files: { "ledger.json": "{}", "ledger.md": "x" } }], /writeFiles archive @-/],
+      ["a worktree write of proposals/q1.md", [{ kind: "writeFiles", target: "worktree", worktree: null, files: { "proposals/q1.md": "x" } }], /writeFiles worktree @-/],
+      ["a launch write of proposals/q1.md that names another slice", [{ ...proposalWrite(), worktree: "slice-alpha" }], /names slice-alpha/],
+      ["a launch write of x/proposals/q1.md (prefix)", [launchWrite({ "x/proposals/q1.md": "x" })], /writeFiles launch @-/],
+      ["a launch write of proposals/q1.md.bak (suffix)", [launchWrite({ "proposals/q1.md.bak": "x" })], /writeFiles launch @-/],
+      ["a launch write of ledger.json alone", [launchWrite({ "ledger.json": "{}" })], /writeFiles launch @-/],
+      ["a launch write of ledger.md alone", [launchWrite({ "ledger.md": "x" })], /writeFiles launch @-/],
+      ["a launch write of a proposal and ledger.json", [launchWrite({ "proposals/q1.md": "x", "ledger.json": "{}" })], /writeFiles launch @-/],
+      ["a launch write of two proposals", [launchWrite({ "proposals/q1.md": "x", "proposals/q2.md": "y" })], /writeFiles launch @-/],
+      ["the ledger pair and a proposal", [launchWrite({ "ledger.json": "{}", "ledger.md": "x", "proposals/q1.md": "y" })], /writeFiles launch @-/],
+      ["an empty launch write", [launchWrite({})], /writeFiles launch @-/],
+      ["the archive write", [{ kind: "writeFiles", target: "archive", worktree: null, files: { "ledger.json": "{}" } }], /writeFiles archive @-/],
+      ["a worktree write of ledger.json", [{ kind: "writeFiles", target: "worktree", worktree: null, files: { "ledger.json": "{}" } }], /writeFiles worktree @-/],
+      ["a launch write of ledger.json that names another slice", [{ ...ledgerWrite(), worktree: "slice-alpha" }], /names slice-alpha/],
+    ];
+    for (const [name, add, why] of mutants) test(`mutant: ${name}`, () => caught(CONTIGUOUS, window(rich(), add), why));
+    test("a foreign effect is a violation only inside a window: after alpha's commit it is outside any", () => {
+      assert.deepEqual(SYNC_PROPERTIES[CONTIGUOUS](insertAt(rich(), "commit-id:alpha:1", [sh("late:-:0", null)])), []);
+      caught(CONTIGUOUS, insertAt(rich(), "commit-id:alpha:1", [sh("late:-:0", null)], "before"), /late:-:0/);
+    });
+    test("mutant: an effect other than the final ledger write between the partial branch and the usage", () => {
+      caught(CONTIGUOUS, insertAt(exhausted(), "partial:beta:4", [sh("late:-:0", null)]), /partial branch is not directly before the usage/);
+      caught(CONTIGUOUS, insertAt(exhausted(), "partial:beta:4", [guardian(0)]), /partial branch is not directly before the usage/);
+      caught(CONTIGUOUS, insertAt(exhausted(), "partial:beta:4", [ledgerWrite(), ledgerWrite()]), /partial branch is not directly before the usage/);
+      caught(CONTIGUOUS, insertAt(exhausted(), "partial:beta:4", [ledgerWrite(), sh("late:-:0", null)]), /partial branch is not directly before the usage/);
+    });
+    test("mutant: a ledger write that is not the final one (one file, or a proposal) after the partial branch", () => {
+      caught(CONTIGUOUS, insertAt(exhausted(), "partial:beta:4", [launchWrite({ "ledger.json": "{}" })]), /partial branch is not directly before the usage/);
+      caught(CONTIGUOUS, insertAt(exhausted(), "partial:beta:4", [proposalWrite()]), /partial branch is not directly before the usage/);
+      const pair = { "ledger.json": "{}\n", "ledger.md": "| q |\n" };
+      caught(CONTIGUOUS, insertAt(exhausted(), "partial:beta:4", [{ kind: "writeFiles", target: "archive", worktree: null, files: pair }]), /partial branch is not directly before the usage/);
+      caught(CONTIGUOUS, insertAt(exhausted(), "partial:beta:4", [{ kind: "writeFiles", target: "worktree", worktree: null, files: pair }]), /partial branch is not directly before the usage/);
+      caught(CONTIGUOUS, insertAt(exhausted(), "partial:beta:4", [{ ...ledgerWrite(), worktree: "slice-beta" }]), /partial branch is not directly before the usage/);
+    });
+    test("mutant: the partial branch and the ledger write without the usage, or slice work after the ledger write", () => {
+      caught(CONTIGUOUS, withEffects(insertAt(exhausted(), "partial:beta:4", [ledgerWrite()]), (es) => es.filter((e) => e.kind !== "usage")), /partial branch is not directly before the usage/);
+      caught(CONTIGUOUS, insertAt(exhausted(), "partial:beta:4", [ledgerWrite(), sh("slice-work:beta:5", "slice-beta")]), /partial branch is not directly before the usage/);
+    });
+  });
+
+  describe("(3) checkpointsBeforeOpen: sdlc-shift-q<n> and sdlc-adjust are exempt, sdlc-adjust only after phase adjust", () => {
+    test("control: sdlc-shift-q1 and sdlc-shift-q12 after the first open, sdlc-adjust after phase adjust", () => {
+      assert.deepEqual(SYNC_PROPERTIES[CP_BEFORE_OPEN](insertAt(rich(), "implement:alpha:0", [cp("sdlc-shift-q1"), cp("sdlc-shift-q12")])), []);
+      assert.deepEqual(SYNC_PROPERTIES[CP_BEFORE_OPEN](withAdjust(rich())), []);
+    });
+    for (const name of ["sdlc-adjust-x", "sdlc-shift", "sdlc-shift-q", "sdlc-shift-q1x", "sdlc-shift-1", "xsdlc-shift-q1", "sdlc-approve-design", "sdlc-raise-critical", "sdlc-whatever"]) {
+      test(`mutant: a checkpoint ${name} after the first openWorktree`, () => caught(CP_BEFORE_OPEN, insertAt(rich(), "implement:alpha:0", [cp(name)]), new RegExp(`checkpoint ${name}`)));
+    }
+    test("mutant: sdlc-adjust after the first openWorktree and before any phase adjust", () => {
+      caught(CP_BEFORE_OPEN, insertAt(rich(), "implement:alpha:0", [cp("sdlc-adjust")]), /checkpoint sdlc-adjust/);
+      caught(CP_BEFORE_OPEN, withAdjust(rich(), [cp("sdlc-adjust"), phaseE("adjust")]), /checkpoint sdlc-adjust/);
+    });
+    test("mutant: sdlc-adjust before the first open without phase adjust (in the plan phase, or in a run with no open)", () => {
+      caught(CP_BEFORE_OPEN, insertAt(rich(), "evidence plan", [cp("sdlc-adjust")], "before"), /checkpoint sdlc-adjust/);
+      caught(CP_BEFORE_OPEN, { ...rich(), effects: [sh("launch-head", null), cp("sdlc-adjust"), { kind: "usage" }] }, /checkpoint sdlc-adjust/);
+    });
+  });
+
+  describe("(4) openBeforeSliceWork: an open after the first slice work only after phase adjust and evidence plan:adjust", () => {
+    test("control: the adjustment slice's open after phase adjust and evidence plan:adjust", () => {
+      assert.deepEqual(SYNC_PROPERTIES[OPEN_FIRST](withAdjust(rich())), []);
+    });
+    test("mutant: an open after slice work with neither", () => {
+      caught(OPEN_FIRST, withAdjust(rich(), [openAdj]), /openWorktree slice-adj1.*not after phase adjust and evidence plan:adjust/);
+    });
+    test("mutant: phase adjust without the evidence plan:adjust", () => caught(OPEN_FIRST, withAdjust(rich(), [phaseE("adjust"), openAdj]), /openWorktree slice-adj1/));
+    test("mutant: the evidence plan:adjust after the open (phase adjust, open, plan:adjust)", () => caught(OPEN_FIRST, withAdjust(rich(), [phaseE("adjust"), openAdj, ev("plan:adjust")]), /openWorktree slice-adj1/));
+    test("mutant: the evidence plan:adjust without phase adjust", () => caught(OPEN_FIRST, withAdjust(rich(), [ev("plan:adjust"), openAdj]), /openWorktree slice-adj1/));
+    test("mutant: the evidence plan:adjust before phase adjust", () => caught(OPEN_FIRST, withAdjust(rich(), [ev("plan:adjust"), phaseE("adjust"), openAdj]), /openWorktree slice-adj1/));
+    test("mutant: another evidence label (plan) after phase adjust", () => caught(OPEN_FIRST, withAdjust(rich(), [phaseE("adjust"), ev("plan"), openAdj]), /openWorktree slice-adj1/));
+    test("mutant: a phase other than adjust before the evidence", () => caught(OPEN_FIRST, withAdjust(rich(), [phaseE("finalize"), ev("plan:adjust"), openAdj]), /openWorktree slice-adj1/));
+    test("mutant: the ordinary late open (slice beta after alpha's turn) stays caught on a trace that has adjust elsewhere", () => {
+      const t = withEffects(withAdjust(rich()), (es) => move(es, find(es, key("open slice-beta")), find(es, key("implement:alpha:0")), "after"));
+      caught(OPEN_FIRST, t, /openWorktree slice-beta/);
+    });
+  });
+
+  describe("(5) languages:-:0 directly after the launch HEAD read, before the recon agent", () => {
+    test("control: the base runs, and a run whose launch HEAD read failed (launch-head, usage)", () => {
+      assert.deepEqual(SYNC_PROPERTIES[LANGUAGES_FIRST](rich()), []);
+      assert.deepEqual(SYNC_PROPERTIES[LANGUAGES_FIRST]({ ...rich(), effects: [sh("launch-head", null), { kind: "usage" }] }), []);
+    });
+    test("mutant: the listing is missing", () => caught(LANGUAGES_FIRST, withEffects(rich(), (es) => es.filter((e) => !key("languages:-:0")(e))), /not the language listing directly after/));
+    test("mutant: the listing after the design phase announcement", () => caught(LANGUAGES_FIRST, withEffects(rich(), (es) => move(es, 1, 2, "after")), /not the language listing directly after/));
+    test("mutant: the listing after recon", () => caught(LANGUAGES_FIRST, withEffects(rich(), (es) => move(es, 1, find(es, key("recon:-:0")), "after")), /recon agent runs before the language listing/));
+    test("mutant: a second listing under another index label (languages:-:1)", () => caught(LANGUAGES_FIRST, insertAt(rich(), "recon:-:0", [sh("languages:-:1", null)]), /language listing is not directly after/));
+    test("mutant: the listing twice", () => caught(LANGUAGES_FIRST, insertAt(rich(), "recon:-:0", [sh("languages:-:0", null)]), /language listing is not directly after/));
+    test("mutant: the listing in a slice scope", () => caught(LANGUAGES_FIRST, withEffects(rich(), (es) => at(es, 1, (e) => inScope(e, "slice-alpha"))), /not the language listing directly after/));
+    test("mutant: an agent between the launch HEAD read and the listing", () => caught(LANGUAGES_FIRST, insertAt(rich(), "launch-head", [ag("recon", "recon:-:0", null)]), /not the language listing directly after/));
+  });
+});
+
+// ---------------------------------------------------------------- the consult properties (M6.21a) catch planted mutations
+
+describe("the consult properties of the slices phase catch planted mutations (spec R7, §5.6, AC15; M6.21a)", () => {
+  /** Alpha's red turn asks one blocking question; the guardian answers it (S1). */
+  const asked = (): Trace => sim.runScripted(infoOf({ name: "asked", status: "completed" }), { "implement:alpha:0": (n) => (n === 0 ? asksQ(true) : IMPLEMENTED) });
+  const caughtC = (t: Trace, why: RegExp): void => {
+    const found = consultViolations(t);
+    assert.ok(found.some((v) => why.test(v)), report(t, `not caught (${why}): ${JSON.stringify(found)}`));
+  };
+  const isLedger = (e: Effect): boolean => isLedgerPair(e);
+  const mapFirst = (t: Trace, p: (e: Effect) => boolean, f: (e: Effect) => Effect): Trace => {
+    const i = t.effects.findIndex(p);
+    assert.ok(i >= 0, "the base trace has the effect to plant on");
+    return withEffects(t, (es) => es.map((e, k) => (k === i ? f(e) : e)));
+  };
+  const drop = (t: Trace, p: (e: Effect) => boolean): Trace => {
+    assert.ok(t.effects.some(p), "the base trace has the effect to drop");
+    return withEffects(t, (es) => es.filter((e) => !p(e)));
+  };
+
+  test("control: the base trace has a consult and an answer, and passes", () => {
+    const t = asked();
+    assert.ok(t.effects.some(isGuardianAgent) && t.effects.some(isAnswerSend), report(t, "no consult"));
+    assert.deepEqual(consultViolations(t), []);
+  });
+  test("mutant: a guardian agent in the slice's scope", () => caughtC(mapFirst(asked(), isGuardianAgent, (e) => ({ ...e, worktree: "slice-alpha" }) as Effect), /runs in slice-alpha/));
+  test("mutant: a guardian agent on another handle", () => caughtC(mapFirst(asked(), isGuardianAgent, (e) => ({ ...e, session: "guardian-g2" }) as Effect), /on the handle guardian-g2/));
+  test("mutant: no ledger write after the guardian's result", () => caughtC(drop(asked(), isLedger), /no ledger write before/));
+  test("mutant: the answer on another handle, or outside the slice", () => {
+    caughtC(mapFirst(asked(), isAnswerSend, (e) => ({ ...e, session: "alpha-a1" }) as Effect), /the answer on alpha-a1/);
+    caughtC(mapFirst(asked(), isAnswerSend, (e) => ({ ...e, worktree: null }) as Effect), /the answer on alpha-a0 in null/);
+  });
+  test("mutant: the answer without the consult's evidence before it", () => caughtC(drop(asked(), (e) => e.kind === "evidence" && e.label === "guardian:1"), /does not follow a consult's evidence/));
+  test("mutant: the answer naming no turn", () => caughtC(mapFirst(asked(), isAnswerSend, (e) => ({ ...e, prompt: `${ANSWER_HEAD}\nunit: x` }) as Effect), /the answer names no turn/));
+  test("mutant: a send not counted, or past the limit", () => {
+    const t = asked();
+    caughtC({ ...t, run: { ...t.run, guardian: { ...t.run.guardian, consults: 0 } } }, /1 guardian sends, 0 counted/);
+    caughtC(withCfg(withEffects(t, (es) => { const g = es.find(isGuardianAgent) as Effect; es.splice(es.indexOf(g), 0, g, g); return es; }), (c) => { c.workflows.hybrid.guardian.maxConsults = 1; }), /3 guardian sends with maxConsults 1/);
+  });
+  test("mutant: an issued id without its ledger entry, a queued id that is no queued entry", () => {
+    const t = asked();
+    caughtC({ ...t, run: { ...t.run, ledger: [] } }, /ledger ids  for 1 issued/);
+    caughtC({ ...t, run: { ...t.run, queue: ["q1"] } }, /queued q1 is no queued ledger entry/);
+  });
+  test("mutant: the guardian off, yet a consult", () => caughtC(withCfg(asked(), (c) => { c.workflows.hybrid.guardian.enable = false; }), /the guardian is off/));
+  test("mutant: two guardian-off warnings, or one with the guardian on", () => {
+    const t = asked();
+    const w = "guardian off: the workers' questions are dropped (first: unit (alpha, attempt 0))";
+    caughtC({ ...t, result: { ...t.result, warnings: [w] } }, /1 guardian-off warnings with the guardian on/);
+    caughtC(withCfg({ ...t, result: { ...t.result, warnings: [w, w] } }, (c) => { c.workflows.hybrid.guardian.enable = false; }), /2 guardian-off warnings with the guardian off/);
+  });
+  test("mutant: a fatal guardian code that stops the run", () => {
+    const t = asked();
+    caughtC({ ...t, result: { ...t.result, status: "human_stop", message: "guardian: RESUME_STATE: no record" } }, /a fatal guardian code ended human_stop/);
+  });
+  test("mutant: a red check right after a blocking question", () => {
+    const t = rich();
+    const i = t.steps.findIndex((s) => s.effect.kind === "agent" && s.effect.step === "implement");
+    caughtC({ ...t, steps: t.steps.map((s, k) => (k === i ? { ...s, result: asksQ(true) } : s)) }, /red-check:alpha:0 after a blocking question/);
+  });
+  /** Questions of every way (M6.21a review M1), queueMax 2: alpha's red turn asks `unit` (blocking, q1) and `aside` (q2, queued);
+   * the green turn asks `aside` again (merged: q2 gains the green source); the pre_review's chunk asks `r` (q3, queued); the
+   * final_review's chunk asks `late`, which the full queue drops by name. */
+  const NB = (id: string, question: string) => ({ id, blocking: false, kind: "gap" as const, question, evidence: "", proposedDefault: "as is" });
+  const questioned = (policy?: sim.Policy): Trace =>
+    sim.runScripted(infoOf({ name: "questioned", status: "completed", cfg: (c) => { c.workflows.hybrid.guardian.queueMax = 2; } }), {
+      "implement:alpha:0": (n) =>
+        n === 0 ? ok({ claimedPassed: false, summary: "asking", questions: [{ id: "unit", blocking: true, kind: "gap", question: "Seconds?", evidence: "", proposedDefault: "s" }, NB("aside", "Also a directory?")] })
+        : n === 2 ? ok({ claimedPassed: false, summary: "green", questions: [NB("aside", "Also  a directory?")] }) : IMPLEMENTED,
+      "pre_review:alpha:0:1": ok({ verdict: "pass", findings: [], questions: [NB("r", "Why?")] }),
+      "final_review:alpha:0:1": ok({ verdict: "pass", findings: [], questions: [NB("late", "And later?")] }),
+    }, policy);
+  /** The queue consult's batch fails twice: its queued entries stay `queue`, `unassessed` (M6.26: the simulated guardian answers queue batches). */
+  const queueDown: sim.Policy = (e) => (e.kind === "agent" && e.schema === "queueRuling" ? err("AGENT_FAILED", "down") : undefined);
+  const withRun = (t: Trace, f: (r: Trace["run"]) => Partial<Trace["run"]>): Trace => ({ ...t, run: { ...t.run, ...f(t.run) } });
+
+  test("control: the questioned trace holds a blocking entry, a merged one, a review's, a drop by name, and passes", () => {
+    const t = questioned();
+    // the ledger in entry order: a queued question at once, an asked one when its consult has ruled
+    // (the queue consult of the phase adjust rules q2 and q3: route guardian, disposed backlog)
+    assert.deepEqual(t.run.ledger.map((e) => [e.qid, e.ref, e.sources.length, e.route, e.decision]), [["q2", "aside", 2, "guardian", "backlog"], ["q1", "unit", 1, "guardian", "answered"], ["q3", "r", 1, "guardian", "backlog"]]);
+    assert.ok(t.run.warnings.some((w) => w.startsWith("guardian queue full (queueMax 2): 1 question not queued: late (alpha, attempt 0)")), report(t, "no drop"));
+    assert.deepEqual(consultViolations(t), []);
+  });
+  test("mutant: a queued question lost (its entry and its queue place)", () => {
+    caughtC(withRun(questioned(), (r) => ({ ledger: r.ledger.filter((e) => e.qid !== "q3"), queue: r.queue.filter((q) => q !== "q3") })), /non-blocking r \(alpha, attempt 0, pre_review#1\) is neither queued nor dropped by name/);
+  });
+  test("mutant: a merged question's second source lost, or listed twice, or one no worker asked from", () => {
+    const t = questioned();
+    const q2 = (f: (s: LedgerSource[]) => LedgerSource[]) => withRun(t, (r) => ({ ledger: r.ledger.map((e): LedgerEntry => (e.qid === "q2" ? { ...e, sources: f([...e.sources]) } : e)) }));
+    caughtC(q2((s) => s.slice(0, 1)), /non-blocking aside \(alpha, attempt 0, green\) is neither queued nor dropped by name/);
+    caughtC(q2((s) => [...s, s[0]]), /q2 lists a source twice/);
+    caughtC(q2((s) => [s[0], { ...s[1], attempt: 1 }]), /q2 has a source no worker asked it from/);
+  });
+  test("mutant: a drop without its name, or a name no worker asked", () => {
+    caughtC(withRun(questioned(), (r) => ({ warnings: r.warnings.filter((w) => !w.startsWith("guardian queue full ")) })), /non-blocking late \(alpha, attempt 0, final_review#1\) is neither queued nor dropped by name/);
+    caughtC(withRun(questioned(), (r) => ({ warnings: [...r.warnings, "guardian queue full (queueMax 2): 1 question not queued: ghost (beta, attempt 0)"] })), /dropped by name, never asked: ghost \(beta, attempt 0\)/);
+  });
+  test("mutant: a blocking question entered with another source, or not at all; an entry no worker asked", () => {
+    const t = questioned();
+    caughtC(withRun(t, (r) => ({ ledger: r.ledger.map((e): LedgerEntry => (e.qid === "q1" ? { ...e, sources: [{ ...e.sources[0], turn: "green" }] } : e)) })), /blocking unit \(alpha, attempt 0, red\) has no ledger entry of its own/);
+    caughtC(withRun(t, (r) => ({ ledger: r.ledger.filter((e) => e.qid !== "q1") })), /blocking unit \(alpha, attempt 0, red\) has no ledger entry of its own/);
+    caughtC(withRun(t, (r) => ({ ledger: [...r.ledger, { ...(r.ledger.find((e) => e.qid === "q1") as LedgerEntry), qid: "q4" }], questions: 4 })), /q4 is a blocking entry no worker asked/);
+  });
+  test("mutant: a question of a review chunk the machine never heard (a result's question not in the ledger)", () => {
+    const t = questioned();
+    const i = t.steps.findIndex((s) => s.effect.kind === "agent" && s.effect.label === "final_review:beta:0:1");
+    assert.ok(i > 0);
+    caughtC({ ...t, steps: t.steps.map((s, k) => (k === i ? { ...s, result: ok({ verdict: "pass", findings: [], questions: [NB("unheard", "Heard?")] }) } : s)) }, /non-blocking unheard \(beta, attempt 0, final_review#1\) is neither queued nor dropped by name/);
+  });
+  test("mutant: a queued entry missing from the queue (before the queue consult), or left in it (after; M6.22)", () => {
+    const t = questioned(queueDown);
+    // the run as it stood before the phase adjust: its effects up to it, every queued entry still in the queue
+    const k = t.effects.findIndex((e) => e.kind === "phase" && e.name === "adjust");
+    assert.ok(k > 0);
+    const before: Trace = { ...t, effects: t.effects.slice(0, k), steps: t.steps.slice(0, k), run: { ...t.run, queue: ["q2", "q3"] } };
+    assert.deepEqual(questionViolations(before), []);
+    caughtC(withRun(before, (r) => ({ queue: r.queue.filter((q) => q !== "q2") })), /queued q2 is not in the queue once/);
+    caughtC(withRun(t, () => ({ queue: ["q2"] })), /queued q2 is still in the queue after the queue consult/);
+  });
+  test("mutant: more answer sends in one turn than maxRoundsPerTurn", () => {
+    const t = withCfg(asked(), (c) => { c.workflows.hybrid.guardian.maxRoundsPerTurn = 1; });
+    assert.deepEqual(consultViolations(t), []);
+    caughtC(withEffects(t, (es) => { const a = es.find(isAnswerSend) as Effect; es.splice(es.indexOf(a), 0, a); return es; }), /2 answer sends at implement:alpha:0 red with maxRoundsPerTurn 1/);
+  });
+  test("mutant: a limit message with another count; a consult stop that is not human_stop, or without the partial branch of an accepted slice", () => {
+    const t = asked();
+    caughtC({ ...t, result: { ...t.result, message: "guardian consult limit 20 reached (7 guardian consults this run); question q1 still blocking" } }, /the limit message names 20 and 7/);
+    caughtC({ ...t, result: { ...t.result, status: "failed", message: "guardian: AGENT_FAILED: x; question q1 still blocking" } }, /a consult stop ended failed/);
+    caughtC({ ...t, result: { ...t.result, status: "human_stop", message: "guardian: AGENT_FAILED: x; question q1 still blocking" } }, /a consult stop with 2 accepted slices made no partial branch/);
+  });
+});
+
+// ---------------------------------------------------------------- runs with an adjustment slice (M6.23)
+
+describe("the consult and AC4 properties on runs with an adjustment slice (spec §5.6 (4)–(8), Consult count and limit; M6.23)", () => {
+  const gamma = slice("gamma", { covers: ["AC-1"] });
+  const aside = ok({ claimedPassed: false, summary: "wrote the tests", questions: [{ id: "aside", blocking: false, kind: "gap", question: "Log the copy?", evidence: "", proposedDefault: "no" }] });
+  /** The guardian: the queue consult disposes every id `adjustment` and proposes the adjustment, the assess-only consult
+   * disposes every id backlog; a blocking consult is the simulated world's (S1 on each asked id). */
+  const guardianOf = (): sim.Policy => {
+    let k = 0;
+    return (e) => {
+      if (e.kind !== "agent" || e.schema !== "queueRuling") return undefined;
+      const ids = /one ruling for each of (q[0-9]+(?:, q[0-9]+)*), exactly once each/.exec(e.prompt)?.[1].split(", ") ?? [];
+      assert.ok(ids.length > 0, e.prompt);
+      const first = k++ === 0;
+      return {
+        ok: true,
+        value: {
+          rulings: ids.map((id) => sim.s1Ruling(id)),
+          dispositions: ids.map((id) => ({ id, disposition: first ? "adjustment" : "backlog", why: `why ${id}` })),
+          adjustment: first ? { goal: "Log the copy", rationale: "alpha asked", ids } : null,
+        },
+        contextTokens: 1000,
+      };
+    };
+  };
+  /** alpha's red turn queues q1, the queue consult adjusts, the planner answers gamma; gamma's implement handle answers `turns`. */
+  const adjusted = (turns: (n: number) => EffectResult, cfg: (c: SdlcConfig) => void = () => {}, over: Script = {}): Trace =>
+    sim.runScripted(infoOf({ name: "adjusted", status: "completed", cfg }), {
+      "implement:alpha:0": (n) => (n === 0 ? aside : IMPLEMENTED),
+      "plan:-:adj": ok({ slices: [gamma], suiteCheck: "npm test" }),
+      "implement:gamma:0": turns,
+      ...over,
+    }, guardianOf());
+  const all = (t: Trace): string[] => [...consultViolations(t), ...Object.entries(SYNC_PROPERTIES).flatMap(([name, c]) => c(t).map((v) => `${name}: ${v}`))];
+  const caughtA = (t: Trace, why: RegExp): void => {
+    const found = consultViolations(t);
+    assert.ok(found.some((v) => why.test(v)), report(t, `not caught (${why}): ${JSON.stringify(found)}`));
+  };
+  const withRun = (t: Trace, f: (r: Trace["run"]) => Partial<Trace["run"]>): Trace => ({ ...t, run: { ...t.run, ...f(t.run) } });
+  /** Two blocking rounds in gamma's red turn (queueMax 1: the queue consult's bound is 2 sends). */
+  const twoRounds = (): Trace => adjusted((n) => (n <= 1 ? asksQ(true) : n === 2 ? ok({ claimedPassed: false, summary: "wrote the tests" }) : IMPLEMENTED),
+    (c) => { c.workflows.hybrid.guardian.queueMax = 1; });
+  /** gamma's red turn queues q2; the assess-only consult takes it. */
+  const assessed = (): Trace => adjusted((n) => (n === 0 ? aside : IMPLEMENTED));
+  /** gamma's red turn queues q2, then its check fails on the one rung: the run stops inside gamma. */
+  const stopped = (): Trace => adjusted((n) => (n === 0 ? aside : IMPLEMENTED), (c) => {
+    for (const t of TIERS) c.workflows.hybrid.ladder[t] = ["sdlc-hybrid-fix1"];
+    c.workflows.hybrid.localRetryCap = 1;
+  }, { "check:gamma:0": shell(1, "FAIL\n") });
+
+  test("control: the adjustment slice's two blocking consults count as slice sends, not as queue consult sends; every property holds", () => {
+    const t = twoRounds();
+    assert.equal(t.result.status, "completed", report(t, "not completed"));
+    assert.deepEqual(t.effects.filter(isGuardianAgent).map((e) => e.schema), ["queueRuling", "ruling", "ruling"]);
+    assert.deepEqual(t.result.slices.map((s) => s.id), ["alpha", "beta", "gamma"]);
+    assert.deepEqual(all(t), [], report(t, "properties"));
+  });
+  test("control: the adjustment slice's queued question leaves the queue at the assess-only consult; every property holds", () => {
+    const t = assessed();
+    assert.equal(t.result.status, "completed", report(t, "not completed"));
+    assert.deepEqual(t.effects.filter(isGuardianAgent).map((e) => e.schema), ["queueRuling", "queueRuling"]);
+    assert.deepEqual(t.run.queue, []);
+    assert.deepEqual(t.run.ledger.map((e) => [e.qid, e.sources[0].sliceId, e.decision]), [["q1", "alpha", "adjustment"], ["q2", "gamma", "backlog"]]);
+    assert.deepEqual(all(t), [], report(t, "properties"));
+  });
+  test("control: a run that stops inside the adjustment slice keeps its queued question in the queue; every property holds", () => {
+    const t = stopped();
+    assert.equal(t.result.status, "human_stop", report(t, "not stopped"));
+    assert.deepEqual(t.run.queue, ["q2"]);
+    assert.deepEqual(all(t), [], report(t, "properties"));
+  });
+  test("mutant: the adjustment slice's blocking sends past the limit", () => caughtA(withCfg(twoRounds(), (c) => { c.workflows.hybrid.guardian.maxConsults = 0; }), /2 guardian sends with maxConsults 0/));
+  test("mutant: a queue-schema send before phase adjust", () => {
+    caughtA(withEffects(twoRounds(), (es) => move(es, es.findIndex((e) => isGuardianAgent(e) && e.schema === "queueRuling"), es.findIndex((e) => e.kind === "phase" && e.name === "adjust"), "before")),
+      /a queue-schema guardian send before phase adjust/);
+  });
+  test("mutant: more assess-only sends than its batches allow", () => {
+    const t = withCfg(assessed(), (c) => { c.workflows.hybrid.guardian.queueMax = 1; });
+    assert.deepEqual(consultViolations(t), []);
+    caughtA(withEffects(t, (es) => { const g = es.findLast((e) => isGuardianAgent(e)) as Effect; es.push(g, g); return es; }), /3 assess-only consult sends with queueMax 1/);
+  });
+  test("mutant: a queue-schema send inside the adjustment slice's attempts (before its commit), or a slice that never committed", () => {
+    const sendAt = (es: Effect[]): number => es.findLastIndex((e) => isGuardianAgent(e) && e.schema === "queueRuling");
+    const commitAt = (es: Effect[]): number => es.findIndex((e) => e.kind === "shell" && e.label === "commit-id:gamma:0");
+    const inside = withEffects(assessed(), (es) => move(es, sendAt(es), commitAt(es), "before"));
+    caughtA(inside, /a queue-schema guardian send inside the adjustment slice's attempts/);
+    const never = withEffects(assessed(), (es) => es.filter((e) => !(e.kind === "shell" && e.label === "commit-id:gamma:0")));
+    caughtA(never, /a queue-schema guardian send inside the adjustment slice's attempts/);
+  });
+  test("mutant: the adjustment slice's queued question left in the queue after the assess-only consult, or missing before it", () => {
+    // q2's entry as the slices phase queued it (route queue, unassessed), still in the queue: the assess-only consult never took it
+    const unassessed = (r: Trace["run"]): Partial<Trace["run"]> => ({
+      queue: ["q2"],
+      ledger: r.ledger.map((e) => (e.qid === "q2" ? { ...e, ruling: null, shift: null, route: "queue" as const, decision: "unassessed" as const, decidedBy: "machine" as const, consult: null, generation: null } : e)),
+    });
+    caughtA(withRun(assessed(), unassessed), /queued q2 is still in the queue after the queue consult/);
+    caughtA(withRun(assessed(), () => ({ queue: ["q2"] })), /queued q2 is no queued ledger entry/);
+    caughtA(withRun(stopped(), () => ({ queue: [] })), /queued q2 is not in the queue once/);
+  });
+});
+
+// ---------------------------------------------------------------- the fix turn and the scope (M6.21b) catch planted mutations
+
+describe("the fix turn's and the scope properties catch planted mutations (spec R7, §5.6 Applying, H3; M6.21b)", () => {
+  const caughtC = (t: Trace, why: RegExp): void => {
+    const found = consultViolations(t);
+    assert.ok(found.some((v) => why.test(v)), report(t, `not caught (${why}): ${JSON.stringify(found)}`));
+  };
+  const withRun = (t: Trace, f: (r: Trace["run"]) => Partial<Trace["run"]>): Trace => ({ ...t, run: { ...t.run, ...f(t.run) } });
+  const mapAt = (t: Trace, p: (e: Effect) => boolean, f: (e: Effect) => Effect): Trace => {
+    const i = t.effects.findIndex(p);
+    assert.ok(i >= 0, report(t, "the base trace has the effect to plant on"));
+    return withEffects(t, (es) => es.map((e, k) => (k === i ? f(e) : e)));
+  };
+  /** Attempt 0's check fails; the fix turn (attempt 1) asks one blocking question; the guardian answers it on the fix handle. */
+  const fixAsked = (): Trace => sim.runScripted(infoOf({ name: "fix asks", status: "completed" }), {
+    "check:alpha:0": shell(1, "FAIL: assertion\n"), "fix:alpha:1": (n) => (n === 0 ? asksQ(true) : IMPLEMENTED),
+  });
+  const isFixAnswer = (e: Effect): boolean => isAnswerSend(e) && e.step === "fix";
+
+  test("control: the fix trace has a consult and an answer on the fix handle, and passes", () => {
+    const t = fixAsked();
+    assert.ok(t.effects.some(isFixAnswer), report(t, "no fix answer"));
+    assert.deepEqual(consultViolations(t), []);
+    assert.deepEqual(violations(t), []);
+  });
+  test("mutant: the fix answer on the implement handle", () => caughtC(mapAt(fixAsked(), isFixAnswer, (e) => ({ ...e, session: "alpha-a1" }) as Effect), /the answer on alpha-a1/));
+  test("mutant: the fix answer naming the green turn", () => {
+    const t = mapAt(fixAsked(), isFixAnswer, (e) => ({ ...e, prompt: (e as AgentEffect).prompt.replace("Continue the fix turn", "Continue the green turn") }) as Effect);
+    caughtC(t, /names no turn of its fix handle/);
+  });
+  test("mutant: the checkout read right after a blocking fix result", () => {
+    const t = fixAsked();
+    const i = t.steps.findIndex((s, k) => isFixAnswer(s.effect) && t.effects[k + 1]?.kind === "shell");
+    assert.ok(i > 0);
+    caughtC({ ...t, steps: t.steps.map((s, k) => (k === i ? { ...s, result: asksQ(true) } : s)) }, /head:alpha:1 after a blocking question/);
+  });
+  test("mutant: the fix turn's question entered with the implement source", () => {
+    const t = withRun(fixAsked(), (r) => ({ ledger: r.ledger.map((e): LedgerEntry => ({ ...e, sources: [{ ...e.sources[0], step: "implement", turn: "green" }] })) }));
+    caughtC(t, /blocking unit \(alpha, attempt 1, fix\) has no ledger entry of its own/);
+  });
+
+  /** Alpha's red turn asks for `src/extra.ts`; the guardian rules S2 (or the owner S3 past the bound), the worker edits it. */
+  const scoped = (cfg?: (c: SdlcConfig) => void): Trace => sim.runScripted(infoOf({ name: "scoped", status: "completed", cfg }), {
+    "implement:alpha:0": (n) => (n === 0 ? EXTRA_Q : IMPLEMENTED), "guardian:-:1": scopeSays(2), "status:alpha:0": withExtra("alpha"), "diff:alpha:0": extraDiff("alpha"),
+  });
+  const beyond = (): Trace => scoped((c) => { c.slices.maxFiles = 1; });
+  const isCheck = (e: Effect): boolean => e.kind === "shell" && e.label === "check:alpha:0";
+
+  test("control: the S2 trace extends alpha and passes; so does the trace past the bound, where nothing is added", () => {
+    const t = scoped();
+    assert.deepEqual(t.run.plan?.slices[0].files, ["src/alpha.ts", sim.EXTRA_PATH]);
+    assert.ok(t.effects.some(isCheck));
+    assert.deepEqual(consultViolations(t), []);
+    assert.deepEqual(violations(t), []);
+    const b = beyond();
+    assert.deepEqual(b.run.plan?.slices[0].files, ["src/alpha.ts"]);
+    assert.ok(!b.effects.some(isCheck) && b.effects.some((e) => e.kind === "checkpoint" && e.name === "sdlc-shift-q1"), report(b, "no refused path"));
+    assert.deepEqual(consultViolations(b), []);
+  });
+  test("mutant: the plan without the extension", () => caughtC(withRun(scoped(), () => ({ plan: PLAN })), /the plan's slice alpha is \[\["src\/alpha.ts"\]/));
+  test("mutant: the extension in beta, not in the asking slice", () => {
+    const t = withRun(scoped(), () => ({ plan: { ...PLAN, slices: [{ ...PLAN.slices[0], files: [...PLAN.slices[0].files, sim.EXTRA_PATH] }, { ...PLAN.slices[1], files: [...PLAN.slices[1].files, sim.EXTRA_PATH] }] } }));
+    caughtC(t, /the plan's slice beta is/);
+  });
+  test("mutant: the extension applied past the file bound", () => {
+    const b = beyond();
+    caughtC(withRun(b, (r) => ({ plan: r.plan === null ? null : { ...r.plan, slices: r.plan.slices.map((s, k) => (k === 0 ? { ...s, files: [...s.files, sim.EXTRA_PATH] } : s)) } })), /the plan's slice alpha is/);
+  });
+  test("mutant: an entry whose scopeDelta is not the applied one", () => {
+    caughtC(withRun(scoped(), (r) => ({ ledger: r.ledger.map((e): LedgerEntry => ({ ...e, scopeDelta: [] })) })), /q1's scopeDelta \[\] is not the applied/);
+  });
+  test("mutant: the scope gate takes a path the slice does not hold (the ruling added nothing)", () => {
+    const t = withRun(scoped(), (r) => ({ plan: PLAN, ledger: r.ledger.map((e): LedgerEntry => (e.ruling === null ? e : { ...e, ruling: { ...e.ruling, addPaths: [] }, scopeDelta: [] })) }));
+    caughtC(t, /status:alpha:0 lists src\/extra.ts outside the scope, yet the check follows/);
+  });
+  test("mutant: the scope gate refuses a listing within the extended scope", () => {
+    caughtC(mapAt(scoped(), isCheck, (e) => ({ ...e, label: "verify:alpha:1" }) as Effect), /status:alpha:0 lists only paths of the scope, yet no check follows/);
+  });
+
+  // the guides of a handle the consult extended with a path of another language (M6.21b review M2)
+  const nixScoped = (): Trace => sim.runScripted(infoOf({ name: "nix scoped", status: "completed" }), {
+    "implement:alpha:0": (n) => (n === 0 ? EXTRA_Q : IMPLEMENTED),
+    "guardian:-:1": guardianSays({ shiftTier: 2, flags: { ...S3_FLAGS, changesAcceptance: false, needsScope: true }, addPaths: [{ path: sim.EXTRA_PATH_NIX, role: "file" }] }),
+    "status:alpha:0": shell(0, ["src/alpha.ts", sim.EXTRA_PATH_NIX, "test/alpha.test.ts"].map((p) => `?? ${p}\u0000`).join("")),
+    "diff:alpha:0": shell(0, fileDiff("src/alpha.ts", 3) + fileDiff(sim.EXTRA_PATH_NIX, 3) + fileDiff("test/alpha.test.ts", 3)),
+  });
+  const guides = (t: Trace, label: string): string[][] => t.effects.flatMap((e) => (e.kind === "agent" && e.label === label ? [e.guides] : []));
+  const guided = (t: Trace, p: (e: AgentEffect, i: number) => boolean, guide: string[]): Trace =>
+    withEffects(t, (es) => es.map((e, i) => (e.kind === "agent" && p(e, i) ? { ...e, guides: guide } : e)));
+
+  test("control: the .nix run's handle keeps its create's guides, its gates read the extended slice's, and both properties pass", () => {
+    const t = nixScoped();
+    assert.deepEqual(guides(t, "implement:alpha:0"), [["typescript"], ["typescript"], ["typescript"]]);
+    assert.deepEqual(guides(t, "pre_review:alpha:0:1"), [["nix", "typescript"]]);
+    assert.deepEqual(guideViolations(t), []);
+    assert.deepEqual(sessionViolations(t), []);
+  });
+  test("mutant: the green turn on the handle carries the extended slice's guides: a send on its session with other guides", () => {
+    const t = nixScoped();
+    const green = t.effects.map((e, i) => (e.kind === "agent" && e.label === "implement:alpha:0" ? i : -1)).filter((i) => i >= 0).pop() as number;
+    const bad = guided(t, (_, i) => i === green, ["nix", "typescript"]);
+    assert.ok(sessionViolations(bad).some((v) => /implement:alpha:0 on alpha-a0/.test(v)), JSON.stringify(sessionViolations(bad)));
+    assert.ok(guideViolations(bad).some((v) => /implement:alpha:0/.test(v)), JSON.stringify(guideViolations(bad)));
+  });
+  test("mutant: a gate that reads the slice as it was at the create, not as the consult extended it", () => {
+    const bad = guided(nixScoped(), (e) => e.label === "pre_review:alpha:0:1", ["typescript"]);
+    assert.ok(guideViolations(bad).some((v) => /pre_review:alpha:0:1.*not \["nix","typescript"\]/.test(v)), JSON.stringify(guideViolations(bad)));
+  });
+  test("mutant: a handle that carries the extended slice's guides on every send (consistent, but not its create's slice)", () => {
+    const bad = guided(nixScoped(), (e) => e.label === "implement:alpha:0", ["nix", "typescript"]);
+    assert.ok(guideViolations(bad).length > 0);
+    assert.deepEqual(sessionViolations(bad), []);
+  });
+});
+
+// ---------------------------------------------------------------- the consult properties of every run (M6.26) catch planted mutations
+
+describe("M6.26: each consult property of every run (spec AC15, §5.6 Consult count and limit, Queue resolution) fails on a planted trace mutant", () => {
+  const C = (name: string): string => {
+    assert.ok(Object.hasOwn(CONSULT_PROPERTIES, name), `no consult property ${name}`);
+    return name;
+  };
+  const IN_SCOPE = C("no guardian effect inside a scope");
+  const ONE_ENTRY = C("one ledger entry per question at the run's end, SdlcResult.ledger iff one was kept");
+  const LEDGER_AFTER = C("a ledger write after every guardian result");
+  const OWNER_OUTSIDE = C("every sdlc-shift-* and sdlc-adjust checkpoint outside every scope");
+  const COUNT = C("the consult count: maxConsults, the retry's +1, queue batches counted, never refused, ≤ QUEUE_BATCH_MAX ids");
+  const CONSERVED = C("queue conservation: batches of the queued ids in ledger order, a batch failing twice leaves the rest unassessed");
+  const ON_OFF = C("question-free runs: guardian on ≡ off on the AC15 fields");
+  const held = (prop: string, t: Trace): void => assert.deepEqual(CONSULT_PROPERTIES[prop](t), [], report(t, `${prop} fails on its base`));
+  const caughtP = (prop: string, t: Trace, why: RegExp): void => {
+    const found = CONSULT_PROPERTIES[prop](t);
+    assert.ok(found.some((v) => why.test(v)), report(t, `${prop} did not fail for ${why}: ${JSON.stringify(found)}`));
+  };
+  const mapAt = (t: Trace, p: (e: Effect) => boolean, f: (e: Effect) => Effect, nth = 0): Trace => {
+    const is = t.effects.flatMap((e, i) => (p(e) ? [i] : []));
+    assert.ok(is.length > nth, report(t, "the base trace has the effect to plant on"));
+    return withEffects(t, (es) => es.map((e, k) => (k === is[nth] ? f(e) : e)));
+  };
+  const withRun = (t: Trace, f: (r: Trace["run"]) => Partial<Trace["run"]>): Trace => ({ ...t, run: { ...t.run, ...f(t.run) } });
+  const isQueueSend = (e: Effect): boolean => isGuardianAgent(e) && e.schema === "queueRuling";
+  const entryIdsOf = (t: Trace): string[] => (JSON.parse((t.effects[t.effects.findLastIndex(isLedgerPair)] as Extract<Effect, { kind: "writeFiles" }>).files["ledger.json"]) as { entries: LedgerEntry[] }).entries.map((x) => x.qid);
+
+  /** Alpha's red turn asks one blocking question; the guardian answers it (S1). */
+  const asked = (cfg?: (c: SdlcConfig) => void, script: Script = {}): Trace =>
+    sim.runScripted(infoOf({ name: "asked", status: "completed", cfg }), { "implement:alpha:0": (n) => (n === 0 ? asksQ(true) : IMPLEMENTED), ...script });
+  /** The guardian fails the first send; its rotation retry (consult 2) answers, with maxConsults 1: the retry is one past the limit. */
+  const retried = (): Trace => asked((c) => { c.workflows.hybrid.guardian.maxConsults = 1; }, { "guardian:-:1": err("AGENT_FAILED", "crashed") });
+  /** An S3 ruling: the owner's checkpoint sdlc-shift-q1, Yes. */
+  const shifted = (): Trace => asked(undefined, { "guardian:-:1": guardianSays({ shiftTier: 3, flags: S3_FLAGS }) });
+  /** Alpha's red turn asks five non-blocking questions of their own, its green turn two more: the queue consult sends two batches
+   * (q1..q5, q6 q7); `failing` batches (by their first id) fail twice (M6.22 review L1). */
+  const nb = (from: number, n: number): EffectResult =>
+    ok({ claimedPassed: false, summary: "asking", questions: Array.from({ length: n }, (_, k) => ({ id: `n${from + k}`, blocking: false, kind: "gap", question: `Question ${from + k}?`, evidence: "", proposedDefault: "as is" })) });
+  const sevenQueued = (failing: readonly string[] = []): Trace =>
+    sim.runScripted(infoOf({ name: "seven queued", status: "completed" }), { "implement:alpha:0": (n) => (n === 0 ? nb(1, 5) : n === 1 ? nb(6, 2) : IMPLEMENTED) },
+      (e) => (isQueueSend(e) && failing.includes(sim.queueBatch((e as AgentEffect).prompt).ids[0]) ? err("AGENT_TIMEOUT", "slow") : undefined));
+  /** The adjust phase's owner channel: the queue consult routes q1 to the owner (S3), who says Yes at sdlc-adjust. */
+  const adjustAsked = (): Trace =>
+    sim.runScripted(infoOf({ name: "adjust asked", status: "completed" }), { "implement:alpha:0": (n) => (n === 0 ? asksQ(false) : IMPLEMENTED), "checkpoint sdlc-adjust": ok({ approved: true, viewWarning: null }) },
+      (e) => (isQueueSend(e) ? sim.queueRulingAnswer((e as AgentEffect).prompt, () => "backlog", () => ({ shiftTier: 3, flags: S3_FLAGS })) : undefined));
+
+  test("controls: every base passes every property (AC4's and the consult's) and has the path its mutants plant on", () => {
+    for (const [name, t] of [["asked", asked()], ["retried", retried()], ["shifted", shifted()], ["sevenQueued", sevenQueued()], ["sevenQueued, batch 2 failing", sevenQueued(["q6"])], ["adjustAsked", adjustAsked()], ["rich", rich()]] as const) {
+      assert.deepEqual(violations(t), [], report(t, name));
+      assert.deepEqual(consultViolations(t), [], report(t, name));
+    }
+    assert.deepEqual(retried().effects.filter(isGuardianAgent).map((e) => e.label), ["guardian:-:1", "guardian:-:2"]);
+    assert.equal(retried().run.guardian.consults, 2);
+    assert.ok(shifted().effects.some((e) => e.kind === "checkpoint" && e.name === "sdlc-shift-q1"));
+    assert.ok(adjustAsked().effects.some((e) => e.kind === "checkpoint" && e.name === "sdlc-adjust"), report(adjustAsked(), "no sdlc-adjust"));
+    assert.deepEqual(sevenQueued().effects.filter(isQueueSend).map((e) => sim.queueBatch((e as AgentEffect).prompt).ids.join()), ["q1,q2,q3,q4,q5", "q6,q7"]);
+    const failed = sevenQueued(["q6"]);
+    assert.deepEqual(failed.effects.filter(isQueueSend).map((e) => sim.queueBatch((e as AgentEffect).prompt).ids.join()), ["q1,q2,q3,q4,q5", "q6,q7", "q6,q7"]);
+    assert.deepEqual(failed.result.warnings, ["guardian queue consult: batch 2 of 2 failed twice (AGENT_TIMEOUT: slow); q6, q7 stay unassessed"]);
+    assert.equal(rich().run.questions, 0);
+  });
+
+  test(`${IN_SCOPE} — a guardian send inside slice alpha's scope; a consult's ledger write inside it`, () => {
+    held(IN_SCOPE, asked());
+    caughtP(IN_SCOPE, mapAt(asked(), isGuardianAgent, (e) => ({ ...e, worktree: "slice-alpha" }) as Effect), /a guardian send inside slice-alpha/);
+    caughtP(IN_SCOPE, mapAt(asked(), isLedgerPair, (e) => ({ ...e, worktree: "slice-alpha" }) as Effect), /a consult's write inside slice-alpha/);
+  });
+
+  test(`${ONE_ENTRY} — a question without a ledger entry; the last write without it; SdlcResult.ledger null with a question kept, or set without one`, () => {
+    held(ONE_ENTRY, asked());
+    held(ONE_ENTRY, sevenQueued(["q6"]));
+    held(ONE_ENTRY, rich());
+    caughtP(ONE_ENTRY, withRun(sevenQueued(), (r) => ({ ledger: r.ledger.filter((e) => e.qid !== "q7") })), /ledger entries q1,q2,q3,q4,q5,q6 for 7 questions issued/);
+    caughtP(ONE_ENTRY, withRun(sevenQueued(), (r) => ({ ledger: [...r.ledger, r.ledger[0]] })), /ledger entries .* for 7 questions issued/);
+    const lastWrite = (t: Trace): Trace => {
+      const i = t.effects.findLastIndex(isLedgerPair);
+      const e = t.effects[i] as Extract<Effect, { kind: "writeFiles" }>;
+      const json = JSON.parse(e.files["ledger.json"]) as { entries: LedgerEntry[] };
+      return withEffects(t, (es) => es.map((x, k) => (k === i ? { ...e, files: { ...e.files, "ledger.json": JSON.stringify({ ...json, entries: json.entries.slice(1) }) } } : x)));
+    };
+    caughtP(ONE_ENTRY, lastWrite(sevenQueued()), /the last ledger write holds q2,.*the run ends with q1,/);
+    caughtP(ONE_ENTRY, { ...asked(), result: { ...asked().result, ledger: null } }, /SdlcResult.ledger is null, the last ledger write answered \/agent/);
+    caughtP(ONE_ENTRY, { ...rich(), result: { ...rich().result, ledger: `${sim.LAUNCH_DIR}ledger.md` } }, /SdlcResult.ledger .* in a run that kept no question/);
+    caughtP(ONE_ENTRY, insertAt(rich(), "usage", [launchWrite({ "ledger.json": "{}\n", "ledger.md": "x" })], "before"), /1 ledger writes in a run that kept no question/);
+    caughtP(ONE_ENTRY, withEffects(asked(), (es) => es.filter((e) => !isLedgerPair(e))), /never wrote the ledger/);
+    // the last write's ids are right, its content is not the run's final ledger: a stale decision, dropped events (spec §5.6 Ledger)
+    const staleWrite = (t: Trace, f: (j: { entries: LedgerEntry[]; events: unknown[] }) => unknown): Trace => {
+      const i = t.effects.findLastIndex(isLedgerPair);
+      const e = t.effects[i] as Extract<Effect, { kind: "writeFiles" }>;
+      return withEffects(t, (es) => es.map((x, k) => (k === i ? { ...e, files: { ...e.files, "ledger.json": JSON.stringify(f(JSON.parse(e.files["ledger.json"]) as { entries: LedgerEntry[]; events: unknown[] })) } } : x)));
+    };
+    const stale = staleWrite(sevenQueued(), (j) => ({ ...j, entries: j.entries.map((x, k): LedgerEntry => (k === 0 ? { ...x, decision: x.decision === "backlog" ? "adjustment" : "backlog" } : x)) }));
+    assert.deepEqual(entryIdsOf(stale), entryIdsOf(sevenQueued()));
+    caughtP(ONE_ENTRY, stale, /the last ledger write's entries or events are not the run's final ledger/);
+    assert.ok(retried().run.ledgerEvents.length > 0, "the retried base has a rotation event");
+    caughtP(ONE_ENTRY, staleWrite(retried(), (j) => ({ ...j, events: [] })), /the last ledger write's entries or events are not the run's final ledger/);
+    // inserted effects shift the effect index, not the step index: the answer is the last ledger write's own
+    held(ONE_ENTRY, withEffects(asked(), (es) => [launchWrite({ "other.md": "x" }), ...es]));
+  });
+
+  test(`${LEDGER_AFTER} — a consult without its ledger write (a blocking one, a queue batch, a retried send)`, () => {
+    held(LEDGER_AFTER, retried());
+    held(LEDGER_AFTER, sevenQueued(["q6"]));
+    const dropAfter = (t: Trace, p: (e: Effect) => boolean, nth = 0): Trace => {
+      const i = t.effects.flatMap((e, k) => (p(e) ? [k] : []))[nth];
+      const j = t.effects.findIndex((e, k) => k > i && isLedgerPair(e));
+      assert.ok(i !== undefined && j > i);
+      return withEffects(t, (es) => es.filter((_, k) => k !== j));
+    };
+    caughtP(LEDGER_AFTER, dropAfter(asked(), isGuardianAgent), /guardian:-:1 @-: no ledger write after its result/);
+    caughtP(LEDGER_AFTER, dropAfter(sevenQueued(), isQueueSend, 1), /no ledger write after its result/);
+    caughtP(LEDGER_AFTER, dropAfter(retried(), isGuardianAgent), /guardian:-:1 @-: no ledger write after its result/);
+    // the ledger written, but after an effect that is no part of the consult (the answer send)
+    const t = asked();
+    const w = t.effects.findIndex(isLedgerPair);
+    caughtP(LEDGER_AFTER, withEffects(t, (es) => move(es, w, es.findIndex((e, k) => k > w && isAnswerSend(e)), "after")), /no ledger write after its result/);
+  });
+
+  test(`${OWNER_OUTSIDE} — an sdlc-shift-* or sdlc-adjust checkpoint inside a scope, or showing a file inside a slice's worktree`, () => {
+    held(OWNER_OUTSIDE, shifted());
+    held(OWNER_OUTSIDE, adjustAsked());
+    const named = (name: string) => (e: Effect): boolean => e.kind === "checkpoint" && e.name === name;
+    caughtP(OWNER_OUTSIDE, mapAt(shifted(), named("sdlc-shift-q1"), (e) => ({ ...e, worktree: "slice-alpha" }) as Effect), /checkpoint sdlc-shift-q1: names the worktree slice-alpha/);
+    caughtP(OWNER_OUTSIDE, mapAt(adjustAsked(), named("sdlc-adjust"), (e) => ({ ...e, worktree: "slice-beta" }) as Effect), /checkpoint sdlc-adjust: names the worktree slice-beta/);
+    caughtP(OWNER_OUTSIDE, mapAt(shifted(), named("sdlc-shift-q1"), (e) => ({ ...e, view: "/runs/r1/slice-alpha/proposals/q1.md" }) as Effect), /shows .* inside the worktree \/runs\/r1\/slice-alpha/);
+    // placement: the checkpoint directly after its own proposal's launch write, inside its consult's interleave
+    const moved = (t: Trace, name: string, anchor: (es: Effect[]) => number, where: "before" | "after"): Trace =>
+      withEffects(t, (es) => move(es, find(es, named(name)), anchor(es), where));
+    caughtP(OWNER_OUTSIDE, moved(shifted(), "sdlc-shift-q1", (es) => find(es, isAnswerSend), "after"), /checkpoint sdlc-shift-q1: not directly after the launch write of its proposal/);
+    caughtP(OWNER_OUTSIDE, moved(shifted(), "sdlc-shift-q1", (es) => find(es, key("check:alpha:0")), "after"), /checkpoint sdlc-shift-q1: not directly after the launch write of its proposal/);
+    caughtP(OWNER_OUTSIDE, moved(shifted(), "sdlc-shift-q1", (es) => find(es, named("sdlc-shift-q1")) - 1, "before"), /checkpoint sdlc-shift-q1: not directly after the launch write of its proposal/);
+    caughtP(OWNER_OUTSIDE, moved(adjustAsked(), "sdlc-adjust", (es) => find(es, key("phase finalize")), "after"), /checkpoint sdlc-adjust: not directly after the launch write of its proposal/);
+    // right proposal write, but no guardian send of its schema before it (a ruling's checkpoint after a queue consult's write)
+    caughtP(OWNER_OUTSIDE, withEffects(shifted(), (es) => es.map((e) => (isGuardianAgent(e) ? ({ ...e, schema: "queueRuling" } as Effect) : e))), /checkpoint sdlc-shift-q1: not inside a consult/);
+  });
+
+  test(`${COUNT} — a blocking consult's first send past maxConsults, a retry past it by 2, an uncounted send, a queue send of > QUEUE_BATCH_MAX ids, a refused queue consult`, () => {
+    held(COUNT, retried()); // the retry is consult 2 with maxConsults 1: allowed (+1)
+    held(COUNT, withCfg(sevenQueued(), (c) => { c.workflows.hybrid.guardian.maxConsults = 1; })); // queue batches are never refused
+    caughtP(COUNT, withCfg(asked(), (c) => { c.workflows.hybrid.guardian.maxConsults = 0; }), /a blocking consult's first send is consult 1, maxConsults 0/);
+    caughtP(COUNT, withCfg(retried(), (c) => { c.workflows.hybrid.guardian.maxConsults = 0; }), /a rotation retry is consult 2, maxConsults 0 \(\+1\)/);
+    caughtP(COUNT, withRun(asked(), (r) => ({ guardian: { ...r.guardian, consults: 2 } })), /1 guardian sends, 2 counted/);
+    const six = (e: Effect): Effect => ({ ...(e as AgentEffect), prompt: (e as AgentEffect).prompt.replace("one ruling for each of q1, q2, q3, q4, q5, exactly", "one ruling for each of q1, q2, q3, q4, q5, q6, exactly") });
+    caughtP(COUNT, mapAt(sevenQueued(), isQueueSend, six), /a batch of 6 ids \(1\.\.5\)/);
+    // a retry that keeps the failed send's handle (no rotation); a retry of a retry; a refusal at the limit before the limit
+    caughtP(COUNT, mapAt(retried(), isGuardianAgent, (e) => ({ ...e, label: "guardian:-:1", session: "guardian-g1" }) as Effect, 1), /the retry keeps the failed send's handle generation/);
+    const third = withEffects(retried(), (es) => {
+      const r = es.findLastIndex(isGuardianAgent);
+      es.splice(r + 2, 0, es[r], es[r + 1]);
+      return es;
+    });
+    caughtP(COUNT, third, /a second retry of one consult/);
+    const refused = (n: number): Trace => ({ ...asked(), result: { ...asked().result, message: `guardian consult limit ${n} reached (${n} guardian consults this run)` } });
+    caughtP(COUNT, refused(asked().info.cfg.workflows.hybrid.guardian.maxConsults), /a consult refused at 1 guardian sends, maxConsults/);
+    caughtP(COUNT, withEffects(sevenQueued(), (es) => { es.splice(find(es, key("phase adjust")) + 1, 0, launchWrite({ "proposals/adjust.md": "x" })); return es; }), /phase adjust is not followed by the queue consult's first batch/);
+  });
+
+  test(`${CONSERVED} — a batch never sent, ids out of ledger order, a failed batch whose warning leaves the wrong ids, a later batch's id ruled`, () => {
+    held(CONSERVED, sevenQueued());
+    held(CONSERVED, sevenQueued(["q6"]));
+    held(CONSERVED, sevenQueued(["q1"]));
+    held(CONSERVED, adjustAsked());
+    const second = (t: Trace): number => t.effects.flatMap((e, i) => (isQueueSend(e) ? [i] : []))[1];
+    caughtP(CONSERVED, withEffects(sevenQueued(), (es) => es.filter((_, i) => i < second(sevenQueued()) || i > second(sevenQueued()) + 2)), /the batches sent q1, q2, q3, q4, q5, the queue held q1, q2, q3, q4, q5, q6, q7/);
+    const swapped = (e: Effect): Effect => ({ ...(e as AgentEffect), prompt: (e as AgentEffect).prompt.replace("each of q6, q7, exactly", "each of q7, q6, exactly") });
+    caughtP(CONSERVED, mapAt(sevenQueued(), isQueueSend, swapped, 1), /queue batch 2 sends q7, q6, not q6, q7/);
+    const failed = sevenQueued(["q6"]);
+    caughtP(CONSERVED, withRun(failed, (r) => ({ warnings: r.warnings.map((w) => w.replace("q6, q7 stay", "q7 stay")) })), /the warning leaves q7 unassessed, not q6, q7/);
+    caughtP(CONSERVED, withRun(failed, (r) => ({ ledger: r.ledger.map((e): LedgerEntry => (e.qid === "q7" ? { ...e, decision: "backlog" } : e)) })), /q7 left unassessed by the warning is backlog/);
+    caughtP(CONSERVED, withRun(failed, (r) => ({ warnings: r.warnings.map((w) => w.replace("batch 2 of 2", "batch 1 of 2")) })), /batch 1 of 2 failed twice, with 2 batches sent of 2/);
+    caughtP(CONSERVED, withEffects(sevenQueued(), (es) => es.filter((e) => !key("phase adjust")(e) && !isQueueSend(e))), /queued q1, .* and no phase adjust before finalize/);
+    const entry = (t: Trace, qid: string, f: (e: LedgerEntry) => LedgerEntry): Trace => withRun(t, (r) => ({ ledger: r.ledger.map((e) => (e.qid === qid ? f(e) : e)) }));
+    // S4: the ids a batch ruled have their ruling; the ids no batch ruled stay unassessed on the queue
+    caughtP(CONSERVED, entry(sevenQueued(), "q2", (e) => ({ ...e, ruling: null, route: "queue", decision: "unassessed" })), /queue: q2 was ruled by its batch, its entry is queue unassessed/);
+    caughtP(CONSERVED, entry(sevenQueued(["q6"]), "q6", (e) => ({ ...e, route: "guardian", decision: "backlog" })), /queue: q6 no batch ruled is guardian backlog/);
+    // S5: a consult that failed twice leaves no adjustment; S5b: no adjustment ends with no adjustment slice run
+    caughtP(CONSERVED, entry(sevenQueued(["q6"]), "q1", (e) => ({ ...e, decision: "adjustment" })), /queue: q1 stays adjustment after batch 2 failed twice/);
+    caughtP(CONSERVED, entry(adjustAsked(), "q1", (e) => ({ ...e, decision: "adjustment" })), /q1 ends adjustment and no adjustment slice ran/);
+    const noted = sim.runScripted(infoOf({ name: "adjust no", status: "completed" }), { "implement:alpha:0": (n) => (n === 0 ? asksQ(false) : IMPLEMENTED), "checkpoint sdlc-adjust": ok({ approved: false, viewWarning: null }) },
+      (e) => (isQueueSend(e) ? sim.queueRulingAnswer((e as AgentEffect).prompt, () => "backlog", () => ({ shiftTier: 3, flags: S3_FLAGS })) : undefined));
+    held(CONSERVED, noted);
+    caughtP(CONSERVED, entry(noted, "q1", (e) => ({ ...e, decision: "adjustment" })), /q1 ends adjustment and no adjustment slice ran/);
+    // S6: the failing batch was sent twice: a batch that fails at its first send is not retried (its retry send and ledger write gone)
+    const once = withEffects(sevenQueued(["q6"]), (es) => {
+      const r = es.findLastIndex(isQueueSend);
+      es.splice(r, 2);
+      return es;
+    });
+    caughtP(CONSERVED, once, /queue: batch 2 failed twice after 1 sends/);
+  });
+
+  test(`${ON_OFF} — a question-free run with the guardian on whose compared fields differ from the run with it off`, () => {
+    held(ON_OFF, rich());
+    held(ON_OFF, withCfg(rich(), (c) => { c.workflows.hybrid.guardian.enable = false; }));
+    // not compared: prompts, evidence content, checkpoint texts; and a run that asked
+    held(ON_OFF, mapAt(rich(), key("implement:alpha:0"), (e) => ({ ...(e as AgentEffect), prompt: "another prompt" })));
+    held(ON_OFF, mapAt(rich(), key("evidence plan"), (e) => ({ ...(e as Extract<Effect, { kind: "evidence" }>), content: "other" })));
+    held(ON_OFF, mapAt(asked(), isGuardianAgent, (e) => ({ ...e, model: "another" }) as Effect));
+    const planted: [string, (e: Effect) => Effect, string][] = [
+      ["model", (e) => ({ ...(e as AgentEffect), model: "sdlc-hybrid-guardian" }), "implement:alpha:0"],
+      ["session", (e) => ({ ...(e as AgentEffect), session: "alpha-a9" }), "implement:alpha:0"],
+      ["guides", (e) => ({ ...(e as AgentEffect), guides: ["nix"] }), "implement:alpha:0"],
+      ["schema", (e) => ({ ...(e as AgentEffect), schema: "ruling" }), "implement:alpha:0"],
+      ["shell cmd", (e) => ({ ...(e as Extract<Effect, { kind: "shell" }>), cmd: "true" }), "check:alpha:0"],
+      ["checkpoint name", (e) => ({ ...(e as Extract<Effect, { kind: "checkpoint" }>), name: "sdlc-raise" }), "checkpoint sdlc-raise-critical"],
+      ["writeFiles file names", (e) => ({ ...(e as Extract<Effect, { kind: "writeFiles" }>), files: { "overview.md": "x", "ledger.md": "y" } }), "write launch"],
+    ];
+    for (const [what, f, k] of planted) {
+      const found = CONSULT_PROPERTIES[ON_OFF](mapAt(rich(), key(k), f));
+      assert.ok(found.some((v) => /#[0-9]+: .* with the guardian on, .* with it off/.test(v)), `${what} of ${k}: ${JSON.stringify(found)}`);
+    }
+    caughtP(ON_OFF, withEffects(rich(), (es) => es.filter((e) => !key("evidence plan")(e))), /with the guardian on/);
+  });
+
+  test("every consult property has at least one mutant here", () => {
+    assert.deepEqual(new Set([IN_SCOPE, ONE_ENTRY, LEDGER_AFTER, OWNER_OUTSIDE, COUNT, CONSERVED, ON_OFF]), new Set(Object.keys(CONSULT_PROPERTIES)));
   });
 });

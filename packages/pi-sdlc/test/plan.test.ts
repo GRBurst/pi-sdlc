@@ -8,6 +8,7 @@ import type { Slice, TddPlan, Tier } from "../src/core/types.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 
+const IDS = ["AC-1"];
 const MARKERS = defaultConfig().review.testPathMarkers;
 
 const slice = (over: Partial<Slice> = {}): Slice => ({
@@ -17,6 +18,7 @@ const slice = (over: Partial<Slice> = {}): Slice => ({
   tests: ["test/a.test.ts"],
   check: "npm test",
   estImplLines: 100,
+  covers: ["AC-1"],
   ...over,
 });
 const planOf = (slices: Slice[], suiteCheck: string | null = null): TddPlan => ({ slices, suiteCheck });
@@ -26,7 +28,7 @@ const cfgWith = (onExceed: "warn" | "reject"): SdlcConfig => {
   return c;
 };
 const check = (p: TddPlan, t: Tier = "standard", cfg: SdlcConfig = defaultConfig()): PlanVerdict =>
-  validatePlan(p, cfg, t);
+  validatePlan(p, cfg, t, IDS);
 const files = (n: number, dir = "src"): string[] => Array.from({ length: n }, (_, i) => `${dir}/f${i}.ts`);
 
 describe("validatePlan: structure", () => {
@@ -52,7 +54,7 @@ describe("validatePlan: structure", () => {
     const cfg = defaultConfig();
     cfg.maxSlices = 2;
     const p = planOf([slice({ id: "a" }), slice({ id: "b" }), slice({ id: "c" })]);
-    assert.equal(validatePlan(p, cfg, "standard").ok, false);
+    assert.equal(validatePlan(p, cfg, "standard", IDS).ok, false);
   });
 
   test("a duplicate id is an error on the second slice", () => {
@@ -178,15 +180,31 @@ describe("validatePlan: structure", () => {
     }
   });
 
-  test("startAtCloud below critical is an error; at critical, and false anywhere, it is fine", () => {
+  test("switch off: startAtCloud: true is rejected at every tier with the switch message; false is fine", () => {
+    const p = planOf([slice({ id: "sc", startAtCloud: true })]);
+    for (const t of ["low", "standard", "critical"] as const) {
+      const v = check(p, t);
+      assert.equal(v.ok, false, t);
+      assert.deepEqual(v.errors.filter((e) => /startAtCloud/.test(e)),
+        ["slice #1 (sc): startAtCloud: off (workflows.hybrid.startAtCloud is false)"], t);
+    }
+    for (const t of ["low", "standard", "critical"] as const) {
+      assert.equal(check(planOf([slice({ startAtCloud: false })]), t).ok, true, t);
+      assert.equal(check(planOf([slice()]), t).ok, true, t);
+    }
+  });
+
+  test("switch on: startAtCloud below critical is an error; at critical, and false anywhere, it is fine", () => {
+    const on = defaultConfig();
+    on.workflows.hybrid.startAtCloud = true;
     const p = planOf([slice({ id: "sc", startAtCloud: true })]);
     for (const t of ["low", "standard"] as const) {
-      const v = check(p, t);
+      const v = check(p, t, on);
       assert.equal(v.ok, false, t);
       assert.ok(v.errors.some((e) => e.includes("sc") && /startAtCloud/.test(e)), t);
     }
-    assert.equal(check(p, "critical").ok, true);
-    assert.equal(check(planOf([slice({ startAtCloud: false })]), "low").ok, true);
+    assert.equal(check(p, "critical", on).ok, true);
+    assert.equal(check(planOf([slice({ startAtCloud: false })]), "low", on).ok, true);
   });
 
   test("estImplLines must be a non-negative integer; 0 is fine (no lower bound)", () => {
@@ -275,10 +293,10 @@ describe("validatePlan: sizing (spec §5.3)", () => {
     cfg.slices.maxFiles = 3;
     cfg.slices.maxImplLines = 50;
     cfg.slices.mechanicalFactor = 2;
-    assert.equal(validatePlan(planOf([slice({ files: files(3), estImplLines: 50 })]), cfg, "low").warnings.length, 0);
-    assert.equal(validatePlan(planOf([slice({ files: files(4), estImplLines: 51 })]), cfg, "low").warnings.length, 2);
-    assert.equal(validatePlan(planOf([slice({ mechanical: true, files: files(6), estImplLines: 10 })]), cfg, "low").warnings.length, 0);
-    assert.equal(validatePlan(planOf([slice({ mechanical: true, files: files(7), estImplLines: 10 })]), cfg, "low").warnings.length, 1);
+    assert.equal(validatePlan(planOf([slice({ files: files(3), estImplLines: 50 })]), cfg, "low", IDS).warnings.length, 0);
+    assert.equal(validatePlan(planOf([slice({ files: files(4), estImplLines: 51 })]), cfg, "low", IDS).warnings.length, 2);
+    assert.equal(validatePlan(planOf([slice({ mechanical: true, files: files(6), estImplLines: 10 })]), cfg, "low", IDS).warnings.length, 0);
+    assert.equal(validatePlan(planOf([slice({ mechanical: true, files: files(7), estImplLines: 10 })]), cfg, "low", IDS).warnings.length, 1);
   });
 
   test("a structural error and a size warning are both reported", () => {
@@ -752,7 +770,7 @@ describe("properties over random plans (seeded)", () => {
       const { plan, defects } = dirtyPlan(r, tier);
       injected += defects.length;
       for (const mode of ["warn", "reject"] as const) {
-        const v = validatePlan(plan, cfgWith(mode), tier);
+        const v = validatePlan(plan, cfgWith(mode), tier, IDS);
         for (const d of defects) {
           assert.ok(
             v.errors.some((e) => (d.n === 0 ? true : e.startsWith(`slice #${d.n} (`)) && d.field.test(e)),
@@ -765,10 +783,10 @@ describe("properties over random plans (seeded)", () => {
       }
       // the same plan without its defects: sizes alone never error in warn mode
       const sized = sizedPlan(prng(seed + 10_000));
-      const warn = validatePlan(sized, cfgWith("warn"), tier);
+      const warn = validatePlan(sized, cfgWith("warn"), tier, IDS);
       assert.deepEqual(warn.errors, [], `seed ${seed}: size alone is no error in warn mode`);
       assert.equal(warn.ok, true, `seed ${seed}`);
-      const rej = validatePlan(sized, cfgWith("reject"), tier);
+      const rej = validatePlan(sized, cfgWith("reject"), tier, IDS);
       assert.equal(rej.errors.length, warn.warnings.length, `seed ${seed}: reject turns each warning into one error`);
       assert.equal(rej.ok, warn.warnings.length === 0, `seed ${seed}`);
     }
@@ -783,7 +801,7 @@ describe("properties over random plans (seeded)", () => {
           n + (s.files.length > (s.mechanical ? 20 : 8) ? 1 : 0) + (s.estImplLines > 400 ? 1 : 0),
         0,
       );
-      assert.equal(validatePlan(p, cfgWith("warn"), "standard").warnings.length, expected, `seed ${seed}`);
+      assert.equal(validatePlan(p, cfgWith("warn"), "standard", IDS).warnings.length, expected, `seed ${seed}`);
     }
   });
 
@@ -791,9 +809,9 @@ describe("properties over random plans (seeded)", () => {
     for (let seed = 1; seed <= SEEDS; seed++) {
       const { plan: p } = dirtyPlan(prng(seed), "low");
       const before = JSON.stringify(p);
-      const v = validatePlan(p, defaultConfig(), "low");
+      const v = validatePlan(p, defaultConfig(), "low", IDS);
       assert.equal(JSON.stringify(p), before, `seed ${seed}: input unchanged`);
-      assert.deepEqual(validatePlan(p, defaultConfig(), "low"), v, `seed ${seed}: deterministic`);
+      assert.deepEqual(validatePlan(p, defaultConfig(), "low", IDS), v, `seed ${seed}: deterministic`);
       for (const m of [...v.errors, ...v.warnings]) {
         assert.ok(/^(slices:|suiteCheck:|slice #[1-9][0-9]* \(.*\): [A-Za-z]+)/.test(m), `seed ${seed}: ${m}`);
       }
@@ -906,6 +924,81 @@ describe("generated diffs", () => {
       const lines = parsed.reduce((m, f) => m + f.hunks.reduce((k, h) => k + h.lines.filter((l) => l.kind !== " ").length, 0), 0);
       assert.equal(lines, total, `seed ${seed}: every +/- line is parsed once`);
       assert.ok(countImplLines(diff, sl, markers) <= total, `seed ${seed}`);
+    }
+  });
+});
+
+// ---- requirement coverage (spec §14.3 X2, AC17) ----
+
+describe("validatePlan: requirement coverage (X2)", () => {
+  const ids = ["AC-1", "AC-2", "NEG-1"];
+  const all = (over: Partial<Slice> = {}) => slice({ covers: ids, ...over });
+  const run = (p: TddPlan, design: readonly string[] = ids) => validatePlan(p, defaultConfig(), "standard", design);
+
+  test("every id known and covered: ok", () => {
+    const v = run(planOf([slice({ id: "a", covers: ["AC-1", "AC-2"] }), slice({ id: "b", covers: ["NEG-1"] })]));
+    assert.deepEqual(v, { ok: true, errors: [], warnings: [] });
+  });
+
+  test("an unknown id is named with its slice and field; the message is pinned", () => {
+    assert.deepEqual(run(planOf([all({ covers: [...ids, "AC-9"] })])).errors, [
+      'slice #1 (s1): covers: unknown requirement id "AC-9" (the design has AC-1, AC-2, NEG-1)',
+    ]);
+  });
+
+  test("a malformed id is unknown too; unknown ids come in the slice's order", () => {
+    const errors = run(planOf([all({ covers: ["ac 1", "AC-1", "AC-2", "NEG-1", "zz"] })])).errors;
+    assert.deepEqual(errors.map((e) => e.replace(/ \(the design has.*$/, "")), [
+      'slice #1 (s1): covers: unknown requirement id "ac 1"',
+      'slice #1 (s1): covers: unknown requirement id "zz"',
+    ]);
+  });
+
+  test("an uncovered id is named, in design order, after the slice errors", () => {
+    assert.deepEqual(run(planOf([slice({ covers: ["AC-2"] })])).errors, [
+      'slices: requirement "AC-1" is covered by no slice',
+      'slices: requirement "NEG-1" is covered by no slice',
+    ]);
+  });
+
+  test("two slices may cover one id; a repeated id in one list and an empty list are errors", () => {
+    assert.deepEqual(run(planOf([all({ id: "a" }), all({ id: "b" })])).errors, []);
+    assert.deepEqual(run(planOf([all({ covers: [...ids, "AC-1"] })])).errors, ['slice #1 (s1): covers: id "AC-1" is listed twice']);
+    assert.ok(run(planOf([all({ covers: [] })])).errors.includes("slice #1 (s1): covers: is empty (need ≥ 1)"));
+  });
+
+  test("more than 32 ids in one slice is an error", () => {
+    const many = Array.from({ length: 33 }, (_, i) => `AC-${i + 1}`);
+    assert.deepEqual(run(planOf([slice({ covers: many })]), many).errors, ["slice #1 (s1): covers: 33 ids exceed 32"]);
+  });
+
+  test("no design ids: every id is unknown", () => {
+    assert.deepEqual(run(planOf([slice()]), []).errors, [
+      'slice #1 (s1): covers: unknown requirement id "AC-1" (the design has no requirements)',
+    ]);
+  });
+
+  test("property (300 seeds): ok ⇔ covers ⊆ ids ∧ ∪ covers = ids; every defect is named", () => {
+    for (let seed = 1; seed <= 300; seed++) {
+      const r = prng(seed);
+      const pool = Array.from({ length: int(r, 1, 6) }, (_, i) => `AC-${i + 1}`);
+      const universe = [...pool, "AC-90", "NEG-9"];
+      const slices = Array.from({ length: int(r, 1, 5) }, (_, i) =>
+        slice({
+          id: `s${i}`,
+          files: [`src/${i}.ts`],
+          tests: [`test/${i}.test.ts`],
+          covers: Array.from(new Set(Array.from({ length: int(r, 1, 4) }, () => pick(r, universe)))),
+        })
+      );
+      const v = run(planOf(slices), pool);
+      const union = new Set(slices.flatMap((s) => s.covers));
+      const unknown = [...union].filter((c) => !pool.includes(c));
+      const uncovered = pool.filter((c) => !union.has(c));
+      assert.equal(v.ok, unknown.length === 0 && uncovered.length === 0, `seed ${seed}`);
+      if (v.ok) assert.deepEqual([...union].sort(), [...pool].sort(), `seed ${seed}`);
+      for (const u of unknown) assert.ok(v.errors.some((e) => e.includes(`unknown requirement id "${u}"`)), `seed ${seed}`);
+      for (const c of uncovered) assert.ok(v.errors.includes(`slices: requirement "${c}" is covered by no slice`), `seed ${seed}`);
     }
   });
 });

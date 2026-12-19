@@ -10,7 +10,8 @@ feature branch and a usage report.
 The idea: **checks decide before models**. Routing, escalation, sizing and
 chunking are plain tested code. Token-heavy work goes to cheap local models,
 judgement to cloud models, and a slice that keeps failing climbs a fixed ladder
-of stronger models until a human is asked.
+of stronger models until a human is asked. Since v0.2 a **concept guardian**
+answers the questions the workers raise and decides which ones reach you.
 
 It runs on [pi-extensible-workflows](https://www.npmjs.com/package/pi-extensible-workflows)
 ("pew", built and pinned by Nix) and installs as a Home Manager module. Measured
@@ -27,9 +28,9 @@ runtime facts: [`docs/runtime-facts.md`](docs/runtime-facts.md).
   checkpoint.
 - `--context` (repeatable) names a file the agents read first, e.g. a handover
   note; 256 KiB in total at most. Files are copied into the run's launch
-  directory (`<agentDir>/pi-sdlc/launch/<nonce>/`) when it starts (a snapshot: later edits do not reach the run) and
-  agents get paths, never the content in a message. Only recon, design, brief and
-  plan see them.
+  directory (`<agentDir>/pi-sdlc/launch/<nonce>/`) when it starts (a snapshot:
+  later edits do not reach the run) and agents get paths, never the content in a
+  message. Only recon, design, brief and plan see them.
 - Flags go before the task; `--` ends them.
 
 Prechecks report all failures at once: pew loaded, session idle, valid config, a
@@ -56,8 +57,12 @@ mid-conversation.
    and why, acceptance criteria, what changes for you) is written to the launch
    directory and shown for approval. On reject the run ends: give feedback in
    chat or a handover file and relaunch. C2 optionally asks to raise the run to
-   `critical` (`askRaiseToCritical`, default on). These are the only human
-   checkpoints; there is no plan approval.
+   `critical` (`askRaiseToCritical`, default on). The design carries numbered
+   requirements and risk signals (below); the overview must name every
+   requirement id, else one more brief agent is asked and a second miss fails
+   the run. Assumptions and risk signals are appended to it. C1 and C2 are the
+   fixed human checkpoints; there is no plan approval. Only a guardian
+   proposal (below) can add a checkpoint.
 3. **Plan and plan review.** Slices, each with files, a test, a check command and
    a size estimate, reviewed by a fresh agent (two rounds at most by default).
    The check commands run unseen by you; the review records and the report list
@@ -67,16 +72,24 @@ mid-conversation.
    run fails instead of blaming the slices. Per slice: a **red** turn (its check
    must fail), a **green** turn, then the gates in order: scope (only the slice's
    files changed), the slice's check, the suite check, the tier's review gates.
-   The machine commits, never an agent. A failing attempt moves up the
+   The machine commits, never an agent. A worker may end its turn with questions
+   (see "Questions and the guardian"). A failing attempt moves up the
    **escalation ladder**: fast local model, deep local model, then the cloud rungs
    (mid, top, top with more thinking), never back to local. `localRetryCap`
    (default 2) is how many local attempts a slice gets, the first included. A
    regression, a false "tests pass" claim or a repeated failure skips the
    remaining local attempts. When the ladder ends the run stops for a human; if
    any slice was accepted it leaves a partial branch (`<prefix><slug>-partial`).
-5. **Finalize.** Optional cleanup (re-checked against every slice's check and
-   the suite), optional committed artifacts, the feature branch, removal of the
-   slice worktrees, the usage report.
+5. **Adjustment** (only if questions were queued and the guardian is on). The
+   queued non-blocking questions get a disposition in a batched consult; at most
+   one extra slice may result, none if the plan is full (see "Owner proposals
+   and the adjustment slice").
+6. **Finalize.** Optional cleanup (re-checked against every slice's check and
+   the suite; the adjustment slice is a slice like the others), optional
+   committed artifacts, the feature branch, removal of the slice worktrees (and
+   of the worktree of an adjustment slice that could not be opened because the
+   checkout had moved; its branch is deleted even when nothing else points at
+   its commit, which your reflog keeps), the usage report.
 
 ## Routing
 
@@ -94,12 +107,15 @@ Roles by tier in slot notation `<slot>:<thinking>`. Defaults (`F` = `localFast`,
 | final review | D:xhigh | M:medium | T:high |
 | audit (a gate at `low` only) | M:medium | – | – |
 | cleanup | F:low | F:low | F:low |
+| guardian (questions, shifts) | T:high | T:high | T:high |
 | fix ladder, rungs 1–4 | D:xhigh, M:medium, T:high, T:xhigh | same | same |
 
-A critical slice marked to start in the cloud uses `implementCloud` (M:medium)
-as rung 0. `recon` and `design` run before a tier exists, so they read the
-`standard` cell (or the `--tier` floor if higher): their `low` cells are never
-read. Every cell is configurable, for all tiers or per tier.
+With `workflows.hybrid.startAtCloud` (default **off**) a critical slice the plan
+marks to start in the cloud uses `implementCloud` (M:medium) as rung 0; off, the
+plan prompt does not offer the flag and a plan that sets it is rejected. `recon`
+and `design` run before a tier exists, so they read the `standard` cell (or the
+`--tier` floor if higher): their `low` cells are never read. Every cell is
+configurable, for all tiers or per tier.
 
 ## Sizing and review chunking
 
@@ -134,6 +150,158 @@ programs.piSdlc.workflows.hybrid = {
 
 A list replaces the tier's default, so write all its gates. A gate whose role is
 not a key of `models` fails the build.
+
+## Requirements, risk floor and flags
+
+The design lists numbered requirements, each `<id> (<kind>): <text>` with a kind
+of `ac` (acceptance), `inv` (invariant), `neg` (forbidden behaviour) or
+`contract` (boundary contract). Every slice names the ids it `covers`; the plan
+is valid only if each id is covered. Plan, implement, fix and review prompts
+quote the covered requirements, and the report lists, per requirement, its
+slices and whether all of them were accepted.
+
+The design also reports **risk signals** (high fan-in, public or wire contract,
+auth/security/trust, schema or migration, concurrency or unsafe FFI, thin or
+missing tests), each with a path and a reason. `workflows.hybrid.riskFloor` is a
+list of rules `{when = [signal kinds]; tier}`: when a design reports every kind
+of a rule, the run's tier is at least that rule's tier. The effective tier is
+the highest of the design's proposal, `--tier` and this floor. It raises without
+asking; the overview names the signals and C1 shows the tier. The defaults put
+auth, migration, concurrency, and high fan-in with thin tests at `critical`, and
+public contracts at `standard`. A list replaces the defaults.
+
+Each slice diff is also scanned for **flags**. Hygiene flags are added lines
+with a marker of `review.hygieneMarkers` (`TODO`, `@ts-ignore`, `dbg!(` …).
+Tamper flags sit in test files that already existed: a removed assertion
+(`review.testKeep`), an added skip (`review.skipMarkers`) or a deleted test.
+Reviewers see the flags; by default they never block by themselves.
+`review.tamper = "fail"` makes a tamper flag fail the attempt before the review
+gates (a failure on the ladder like any other); the default is `"flag"`.
+
+## Language guides
+
+`languages.guides` maps a language to a short guide file (shipped: rust, nix,
+typescript). A language counts as present when a tracked file of the repository
+has one of its manifest names or extensions (detected once at run start with
+`git ls-files`; a failure means no guides and a warning). Design, plan and plan
+review get the repository's languages; implement, fix and the review gates get
+those of the slice's own files (by extension). Recon, brief and the guardian get
+none. At most `languages.max` (default 3; 0 turns guides off). Each guide's
+`steps` say where it applies. A new language is one list entry and one file; a
+list replaces the defaults.
+
+## Questions and the guardian
+
+A worker (implement or fix) or a reviewer can end its turn with questions (at
+most 5 for a worker, 3 for a reviewer), each with its kind (`clarify`, `gap`,
+`conflict`, `scope`), the evidence and what it would do by default. A
+**blocking** question stops the turn: the machine consults the guardian, routes
+each ruling, then sends the answer to the same worker session, which continues
+the turn (at most `guardian.maxRoundsPerTurn` rounds, default 2; a question
+still blocking after that fails the attempt). A **non-blocking** one (every
+reviewer question) is queued, the worker continues with its default, and the
+adjustment phase resolves the queue. A worker's `scope` question always blocks.
+Questions beyond `guardian.queueMax` (20) are counted and named in one warning,
+not queued.
+
+The guardian is a read-only agent (role `guardian`, no web) that reads the
+asking slice's worktree. It ranks each question as a **shift**: S1 stays inside
+the approved design and slice; S2 changes the design, or needs up to
+`guardian.maxAddedPaths` more paths (default 2) within the plan's file bound; S3
+changes acceptance or the overview, raises the risk, or needs more scope than S2
+allows. The machine derives a floor from the guardian's own flags and path list,
+so a ruling can be ranked up, never down. Who answers:
+
+| shift | `low` | `standard` | `critical` |
+|---|---|---|---|
+| S1 | guardian | guardian | guardian |
+| S2 | guardian | guardian | owner |
+| S3, or the guardian escalates | owner | owner | owner |
+
+The owner is you, the person running pi. `guardian.humanAt.shift1` (default
+`never`) and `humanAt.shift2` (default `critical`) are the lowest tier at which
+that shift goes to you; S3 and an escalation always do. A guardian-routed answer
+goes to the worker, and its added paths extend the slice's scope; later prompts
+carry the applied S2/S3 decisions (`guardian.inForceBytes`, default 8192). One
+guardian conversation serves several consults; a fresh one (seeded with the
+design, overview, plan and a ledger digest) takes over after
+`guardian.rotateAfterSends` sends (8) or at `rotateAtTokens` (100000) context
+tokens. `guardian.enable = false` restores v0.1 behaviour: every question is
+dropped with one warning. The other v0.2 items do not depend on it.
+
+**The consult count and limit.** `guardian.maxConsults` (default 20) caps the
+guardian's *sends* in a run, one metric for every purpose. Every send counts: a
+blocking consult's first send and its retry, and each batch (with its retry) of
+the queue consult and of the assess-only consult (run once after the adjustment
+slice, for the questions raised inside it). A batch holds at most 5 question ids
+(fixed), so a full queue takes `⌈queueMax / 5⌉` sends. Only the **first send of
+a blocking consult** is checked: it goes out only if `consults + 1 ≤ maxConsults`,
+else the run stops (below). A retry on a fresh guardian (after a failed or
+undecodable answer) is not checked again, so the count may exceed the limit by
+one. The queue and assess-only consults are never refused, but their sends
+reduce what the adjustment slice's blocking consults may use.
+
+The limit, a guardian that fails twice on a blocking question and a rejected
+proposal each end the run as a `human_stop`, the ledger written first; the
+message names the question still blocking. A queue consult that fails twice
+leaves its remaining items unassessed (listed in the backlog), and the run goes on.
+
+## Owner proposals and the adjustment slice
+
+For each ruling routed to you the machine writes `proposals/q<n>.md` (the
+question, evidence, the worker's default, the design's baseline for the decision
+and the decision itself, the guardian's assessment, reversibility, the
+requirement ids it touches, options) and asks the checkpoint `sdlc-shift-q<n>`.
+Yes applies the decision; No stops the run with `shift proposal q<n> rejected`
+and the proposal's path in the result. Relaunch with your decision in the task
+or a `--context` file. The checkpoint is yes/no only, the one binding channel:
+it takes no free text.
+
+After the slices, the queue consult gives every queued question a disposition:
+`adjustment` (a new slice does it), `backlog` (later), `moot` (no longer
+applies) or `as_built` (the code already does it). If any is `adjustment`, the
+guardian proposes **one** slice (at most one per run; it counts toward
+`maxSlices`, so a full plan gets none; `guardian.adjustment = false` turns it
+off). The plan and plan-review agents draft it; it must keep the plan valid and
+the approved suite check, otherwise its items go to the backlog. Rulings routed
+to you are bundled in `proposals/adjust.md` behind one checkpoint,
+`sdlc-adjust`; No stops the run (partial branch of the last accepted slice, as above). The slice then runs like any other, on the same
+ladder; if it exhausts the ladder the run stops with the partial branch. The
+backlog (every `backlog` and unassessed item) is listed in the ledger and the
+report.
+
+## The ledger and the report
+
+After every consult the machine writes `ledger.json` and `ledger.md` into the
+launch directory, and the proposals under `proposals/`. Each entry holds the
+question and every asker, the ruling, the shift, the route (`guardian`, `owner`
+or `queue`), the decision, who decided, the added paths and the consult number;
+rotations and guardian failures are events. The report gains the requirements
+table, per-slice flags, the languages and a **Conceptual Shift Overview**: the
+design's baseline against what shipped for each applied S2/S3 decision,
+per-slice impact, the backlog, the drift rate (shifts per accepted slice) and
+the guardian's consults, generations and rotations (its cost has a usage row of
+its own). The run result names the ledger file and a rejected
+proposal's path, and counts questions by shift and those the owner decided.
+
+## Recovery
+
+- **Quitting pi** (an orderly exit; measured with SIGTERM) while a run is
+  attached in the foreground *cancels* it, with no recovery: relaunch with
+  `/sdlc-hybrid`. A failed run is relaunched too, never retried
+  (`workflow_retry` is blocked). Pew's per-run branches and worktrees never
+  collide with a new run's, but the feature branch `<prefix><slug>` must be
+  free: delete the old one first. `/workflow` can delete a run's kept worktrees.
+- **A crash** leaves the run interrupted: pi offers `Resume: sdlc-hybrid` at the
+  next start and `/workflow` lists it as interrupted. Resume continues it under
+  the same run id and replays its finished agent work without new model
+  requests. Only a person can resume, **in the TUI**: the model's
+  `workflow_resume` is refused, and pi's RPC mode exits at startup when that
+  prompt is raised. A run whose state cannot be replayed stops with an error
+  that says to relaunch.
+- **A killed process (SIGKILL)** can leave pew's worker (`pi-wf-*/child.cjs`)
+  running and `pi-wf-*` directories in the runtime temporary directory. Kill the
+  worker and remove those directories before relaunching.
 
 ## Guards
 
@@ -216,9 +384,16 @@ Without the entry `/sdlc-hybrid` stops at its first check, "pew loaded".
 (`timeouts.checkMs`), agent 20 min (`agentMs`), implement/fix 45 min
 (`implementMs`), 40 turns per implement attempt (`budget.implementTurns`).
 
+**Config version 2.** `config.json` has `version = 2`; a version 1 file from
+0.1.x is rejected with one error: update the input and re-render with Home
+Manager. Every v0.2 option has a default; two change behaviour: the guardian is
+on, and `startAtCloud` is off (v0.1 allowed the slice flag at `critical`).
+
 **Other options.** `workflows.hybrid.*` (models, ladder, reviews, caps,
-`askRaiseToCritical`, `finalizeCleanup`), `slices.*`, `review.*`, `budget.*`,
-`timeouts.*`, `steps.<step>.*`, `featureBranchPrefix` (default `sdlc/`), `gitDotDirs`
+`askRaiseToCritical`, `finalizeCleanup`, `startAtCloud`, `riskFloor`,
+`guardian.*`), `slices.*`, `review.*`, `budget.*` (`guardianTurns`, default 15),
+`languages.*`, `timeouts.*`, `steps.<step>.*`, `featureBranchPrefix` (default
+`sdlc/`), `gitDotDirs`
 (absolute git dirs of dotfile repositories the precheck refuses),
 `childExtensions.research` (extra extensions for design, plan, plan-review and
 review agents, e.g. web search), `artifacts.*`. Every option, default and bound
@@ -237,12 +412,16 @@ activation. Do not use it; change slots and cells in Nix.
 ## Artifacts
 
 - Each run's **launch directory** `<agentDir>/pi-sdlc/launch/<nonce>/` (the
-  recorded call, the `--context` snapshot, `overview.md`) is kept.
-- `artifacts.commit = true` also commits `overview.md`, `design.md` and `plan.md`
-  to the feature branch under `artifacts.dir/<slug>/` (default `docs/sdlc`; off by default).
-- `artifacts.archiveDir` (absolute, default null) archives those three texts,
-  every kept review record and check output and the report to
-  `<archiveDir>/<slug>-<runId>/`.
+  recorded call, the `--context` snapshot, `overview.md`, and with questions
+  `ledger.json`, `ledger.md` and `proposals/`) is kept.
+- `artifacts.commit = true` also commits `overview.md`, `design.md` (with the
+  design's assumptions, rejected alternatives and risk signals), `plan.md` (each
+  slice's `covers`; the adjustment slice marked) and a non-empty `ledger.md` to
+  the feature branch under `artifacts.dir/<slug>/` (default `docs/sdlc`; off by
+  default).
+- `artifacts.archiveDir` (absolute, default null) archives those texts, the
+  ledger and `proposals/`, every kept review record and check output and the
+  report to `<archiveDir>/<slug>-<runId>/`.
 - The result is the branch `<featureBranchPrefix><slug>` (`<slug>`: the task
   text reduced to `[a-z0-9-]`, at most 40 characters). A run that stops for a
   human after accepting slices leaves `<prefix><slug>-partial`; worktrees of a run
@@ -254,18 +433,19 @@ activation. Do not use it; change slots and cells in Nix.
 Gates are data; phases are code (one pure module each). A new step is a registry
 entry, an instructions file, a config default and a module option.
 
-## Requirements
+## Prerequisites
 
 pi 1.10.0 and pew 6.4.0 (this flake pins pew), `git`, and coreutils (`timeout`,
 `mktemp`, `tail`, `wc`, `cat`, `rm`) and `/bin/sh` on the pi process's `PATH`.
 
-## Limits and follow-ups (v1)
+## Limits and follow-ups
 
 - Normal git repositories only: no dotfile repositories, none without a commit.
 - One agent at a time (concurrency 1); parallel cloud agents are a follow-up.
 - Starting context is files only. A chat export, starting from a given plan, and
   context for review and fix prompts are not supported yet.
-- A failed run is relaunched, not retried (`workflow_retry` is blocked).
+- A free-text note channel at a proposal's checkpoint (an ask tool) and design
+  clarification rounds at C1 are follow-ups.
 - Open: phases as data, local-only and cloud-only workflows, a plan checkpoint
   for tier `critical`, pruning of launch directories.
 

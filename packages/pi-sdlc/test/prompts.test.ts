@@ -23,7 +23,8 @@ import { chunkDiff } from "../src/core/review-chunks.ts";
 import type { ChunkedDiff, ReviewChunk } from "../src/core/review-chunks.ts";
 import { CHECK_TAIL_BYTES, checkTail } from "../src/core/signature.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
-import { FAILURE_KINDS } from "../src/core/types.ts";
+import { FAILURE_KINDS, RISK_SIGNAL_KINDS } from "../src/core/types.ts";
+import { SCHEMAS } from "../src/core/schemas.ts";
 import type { Design, FailureKind, Finding, ReviewGate, RunInput, Slice, TddPlan } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 
@@ -44,7 +45,10 @@ const DESIGN: Design = {
   title: "A --context flag",
   summary: "Copy each file into the launch dir and name it in the call.",
   design: "Parse the flags, stat the files, copy them, list them in args.startContext.",
-  acceptance: ["--context a.md b.md copies both", "no context is a [] startContext"],
+  requirements: [{ id: "AC-1", kind: "ac", text: "--context a.md b.md copies both" }, { id: "AC-2", kind: "ac", text: "no context is a [] startContext" }],
+  assumptions: [],
+  alternatives: [],
+  riskSignals: [],
   tier: "standard",
   tierRationale: "The task names no tier.",
 };
@@ -55,6 +59,7 @@ const SLICE: Slice = {
   tests: ["test/launch-args.test.ts"],
   check: "node --test test/launch-args.test.ts",
   estImplLines: 90,
+  covers: ["AC-1"],
 };
 const SLICE2: Slice = {
   id: "ctx-copy",
@@ -63,6 +68,7 @@ const SLICE2: Slice = {
   tests: ["test/copy.test.ts"],
   check: 'node --test --test-name-pattern="copy" test/copy.test.ts',
   estImplLines: 40,
+  covers: ["AC-2"],
 };
 const SUITE = "node --test test/*.test.ts";
 const PLAN: TddPlan = { slices: [SLICE], suiteCheck: SUITE };
@@ -155,10 +161,34 @@ describe("every prompt carries its inputs", () => {
     assert.ok(!p.includes(JSON.stringify(SLICE)));
   });
 
-  test("design: `acceptance` is an array, one criterion per entry (F3)", () => {
+  test("design: `requirements` is an array, one requirement per entry; no `acceptance` (F3, §14.3 X2)", () => {
     const p = designPrompt(INPUT, RECON);
-    assert.ok(/"acceptance" \(an array: one criterion per entry\)/.test(p));
+    assert.ok(p.includes('"requirements" (an array: one requirement per entry, {"id", "kind", "text"}'), p);
     assert.ok(!/per line/.test(p));
+    assert.ok(!/acceptance/i.test(p), "the field and the word are gone");
+  });
+
+  test("design: the answer shape names every field of the schema, in its order (§14.3)", () => {
+    const p = designPrompt(INPUT, RECON);
+    const fields = Object.keys(SCHEMAS.design.properties);
+    const at = fields.map((f) => p.indexOf(`"${f}"`));
+    for (const [i, f] of fields.entries()) assert.ok(at[i] >= 0, f);
+    assert.deepEqual([...at].sort((a, b) => a - b), at, "in the schema's order");
+  });
+
+  test("design: the id form ties each prefix to its kind, and at least one ac (§14.3, AC17)", () => {
+    const p = designPrompt(INPUT, RECON);
+    for (const pair of ['"AC-<n>" for "ac"', '"INV-<n>" for "inv"', '"NEG-<n>" for "neg"', '"CT-<n>" for "contract"']) {
+      assert.ok(p.includes(pair), pair);
+    }
+    assert.ok(/unique/.test(p) && /at least one "ac"/.test(p));
+  });
+
+  test("design: the risk signals' shape names the six kinds (§5.1, §14.3)", () => {
+    const p = designPrompt(INPUT, RECON);
+    assert.ok(p.includes('"riskSignals" (an array of {"signal", "path", "why"}'));
+    for (const k of RISK_SIGNAL_KINDS) assert.ok(p.includes(`"${k}"`), k);
+    assert.ok(p.includes('"alternatives" (an array of {"option", "whyRejected"})'));
   });
 
   test("plan: the task, the design, the listing, and the duty to read the context in full (T5)", () => {
@@ -185,13 +215,34 @@ describe("every prompt carries its inputs", () => {
     assert.ok(p.includes('"mechanical"') && !p.includes("mechanical?"));
   });
 
-  test("plan: a path is listed once within one slice's list, not plan-wide; the answer shape names startAtCloud (M1.10 spot S3, S6c)", () => {
+  test("plan: the design's requirements as `<id> (<kind>): <text>`, in design order; covers in the answer shape (§14.3 X2)", () => {
+    const design: Design = {
+      ...DESIGN,
+      requirements: [...DESIGN.requirements, { id: "NEG-1", kind: "neg", text: "no copy outside the launch dir" }],
+    };
+    const p = planPrompt(INPUT, design, cfg, "standard");
+    const lines = design.requirements.map((r) => `- ${r.id} (${r.kind}): ${r.text}`);
+    assert.ok(p.includes(`Requirements of the design:\n${lines.join("\n")}\n`), p);
+    assert.ok(p.includes('"covers" (the ids of the requirements that the slice\'s tests cover)'));
+    assert.ok(!/acceptance/i.test(p));
+  });
+
+  test("plan: the rules state the coverage rule with the design's ids (X2)", () => {
+    const p = planPrompt(INPUT, DESIGN, cfg, "standard");
+    const ids = DESIGN.requirements.map((r) => r.id).join(", ");
+    assert.ok(
+      p.includes(`- Every slice's \`covers\` lists 1 to 32 requirement ids of the design, each of ${ids} and each at most once; every one of ${ids} is covered by at least one slice.`),
+      p,
+    );
+  });
+
+  test("plan: a path is listed once within one slice's list, not plan-wide (M1.10 spot S3, S6c)", () => {
     for (const tier of ["standard", "critical"] as const) {
       const p = planPrompt(INPUT, DESIGN, cfg, tier);
       assert.ok(p.includes("a path is listed once within one slice's `files` or `tests`"), tier);
       assert.ok(p.includes("two slices may list the same path"), tier);
       assert.ok(!p.includes("a path is listed once."), tier);
-      assert.ok(p.includes('"mechanical" (optional boolean), "startAtCloud" (optional boolean, tier critical only)'), tier);
+      assert.ok(p.includes('"mechanical" (optional boolean)'), tier);
     }
   });
 
@@ -214,11 +265,23 @@ describe("every prompt carries its inputs", () => {
     assert.ok(/warning/i.test(planReviewPrompt(INPUT, DESIGN, PLAN, [], oddCfg("warn"))));
   });
 
-  test("plan: startAtCloud is offered at tier critical only (F2)", () => {
-    const crit = planPrompt(INPUT, DESIGN, cfg, "critical");
-    const std = planPrompt(INPUT, DESIGN, cfg, "standard");
-    assert.ok(/"startAtCloud": true/.test(crit) && !/Do not set "startAtCloud"/.test(crit));
-    assert.ok(/Do not set "startAtCloud"/.test(std));
+  test("plan: startAtCloud is invited iff switch on ∧ tier critical; otherwise only 'do not set it' (M6.6, spec §6 rev 6.1)", () => {
+    for (const on of [true, false]) {
+      const c = defaultConfig();
+      c.workflows.hybrid.startAtCloud = on;
+      for (const tier of ["low", "standard", "critical"] as const) {
+        const p = planPrompt(INPUT, DESIGN, c, tier);
+        const rules = p.slice(p.indexOf("Plan rules:"), p.indexOf("Answer with the plan JSON"));
+        const invited = on && tier === "critical";
+        const label = `switch=${on} ${tier}`;
+        assert.equal(/"startAtCloud": true/.test(rules), invited, label);
+        assert.equal(/Do not set "startAtCloud"/.test(rules), !invited, label);
+        assert.equal(/only at tier critical|allowed only/.test(rules), false, label);
+        // the rule line, and the answer shape only when it is invited
+        assert.equal(p.split("startAtCloud").length - 1, invited ? 2 : 1, label);
+        assert.equal(p.includes('"startAtCloud" (optional boolean'), invited, label);
+      }
+    }
   });
 
   test("plan: a re-plan carries the rejected plan and its findings, strings included (F7)", () => {
@@ -258,6 +321,12 @@ describe("every prompt carries its inputs", () => {
   test("plan review: the size guidance comes from the config (T1, T3)", () => {
     const p = planReviewPrompt(INPUT, DESIGN, PLAN, [], oddCfg("warn"));
     assert.ok(p.includes("123") && p.includes("3 to 4 files"));
+  });
+
+  test("plan review: coverage is judged against the design's requirements, no acceptance criteria (§14.3 X2)", () => {
+    const p = planReviewPrompt(INPUT, DESIGN, PLAN, [], cfg);
+    assert.ok(p.includes("does it cover every requirement of the design"));
+    assert.ok(!/acceptance/i.test(p));
   });
 
   test("plan review: a rejection means re-plan, not a blocked slice or attempt (F4a)", () => {

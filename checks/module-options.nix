@@ -16,7 +16,43 @@
   tiers = ["low" "standard" "critical"];
   all = v: lib.genAttrs tiers (_: v);
   tm = low: standard: critical: {inherit low standard critical;};
-  stepNames = ["recon" "design" "brief" "plan" "plan_review" "implement" "fix" "pre_review" "final_review" "audit" "cleanup"];
+  stepNames = ["recon" "design" "brief" "plan" "plan_review" "implement" "fix" "pre_review" "final_review" "audit" "cleanup" "guardian"];
+  # v0.2.0 (spec §14.1): the default guides' steps, the default risk floor, the default markers
+  langSteps = ["design" "plan" "plan_review" "implement" "fix" "pre_review" "final_review" "audit" "cleanup"];
+  langNames = ["rust" "nix" "typescript"];
+  guideDefaults = pkg: [
+    {
+      name = "rust";
+      guide = "${pkg}/lang/rust.md";
+      manifests = ["Cargo.toml"];
+      extensions = [".rs"];
+      steps = langSteps;
+    }
+    {
+      name = "nix";
+      guide = "${pkg}/lang/nix.md";
+      manifests = ["flake.nix" "default.nix" "shell.nix"];
+      extensions = [".nix"];
+      steps = langSteps;
+    }
+    {
+      name = "typescript";
+      guide = "${pkg}/lang/typescript.md";
+      manifests = ["tsconfig.json"];
+      extensions = [".ts" ".tsx" ".mts" ".cts"];
+      steps = langSteps;
+    }
+  ];
+  rule = when: tier: {inherit when tier;};
+  riskFloorDefault = [
+    (rule ["auth_security_trust"] "critical")
+    (rule ["schema_serialization_migration"] "critical")
+    (rule ["concurrency_unsafe_ffi"] "critical")
+    (rule ["high_fan_in" "thin_or_missing_tests"] "critical")
+    (rule ["public_or_wire_contract"] "standard")
+  ];
+  hygieneDefault = ["@ts-ignore" "@ts-expect-error" "eslint-disable" "#[allow(" ".unwrap()" "dbg!(" "console.log(" "TODO" "FIXME" "XXX" "noqa" "nolint" "builtins.trace"];
+  skipDefault = [".skip(" ".only(" "xit(" "xdescribe(" "#[ignore]" "@Disabled" "mark.skip" "t.Skip(" "skip: true"];
 
   try = v: let
     r = builtins.tryEval (builtins.deepSeq v v);
@@ -109,10 +145,24 @@
     if o == null
     then "<missing>"
     else ((o.type.getSubOptions modelsPath).${role} or {description = "<missing>";}).description;
+  # v0.2.0: one guide, one risk-floor rule, with these fields changed
+  rustGuide = {
+    name = "rust";
+    guide = "/x/rust.md";
+    manifests = ["Cargo.toml"];
+    extensions = [".rs"];
+  };
+  guidesPath = ["languages" "guides"];
+  guidesWith = guides: accepts guidesPath {languages.guides = guides;};
+  guideAccepts = fields: guidesWith [(rustGuide // fields)];
+  guideWithout = field: guidesWith [(removeAttrs rustGuide [field])];
+  riskFloorPath = ["workflows" "hybrid" "riskFloor"];
+  ruleAccepts = r: accepts riskFloorPath {workflows.hybrid.riskFloor = [r];};
+  guardianPath = ["workflows" "hybrid" "guardian"];
   # infix test without a regex (AGENTS.md); `what` is non-empty
   mentions = what: text: builtins.isString text && builtins.replaceStrings [what] [""] text != text;
 in {
-  "options: models defaults are the literal table (the 11 fixed roles)" = {
+  "options: models defaults are the literal table (the 12 fixed roles)" = {
     expected = defaultModels;
     actual = normModels (defOf modelsPath);
   };
@@ -120,7 +170,7 @@ in {
     expected = defaultLadder;
     actual = normLadder (defOf ["workflows" "hybrid" "ladder"]);
   };
-  "options: the defaults over the fixture slots give the 21 aliases" = {
+  "options: the defaults over the fixture slots give the 22 aliases" = {
     expected = defaultAliases;
     actual = valueOf ["aliases"] {inherit slots;};
   };
@@ -140,6 +190,7 @@ in {
         finalReview = perTier "finalReview";
         audit = uniform "audit";
         cleanup = uniform "cleanup";
+        guardian = uniform "guardian";
       };
       ladderAliases = all ["sdlc-hybrid-fix1" "sdlc-hybrid-fix2" "sdlc-hybrid-fix3" "sdlc-hybrid-fix4"];
     };
@@ -149,7 +200,7 @@ in {
   "options: bare defaults (no slots): the resolver names all four slots and their cells" = {
     expected = [
       "slots.cloudMid: is not set (cells: models.audit, models.brief, models.finalReview.standard, models.implementCloud, models.plan.low, models.plan.standard, models.plan.critical, models.planReview.low, models.planReview.standard, models.planReview.critical, ladder[2])"
-      "slots.cloudTop: is not set (cells: models.design, models.finalReview.critical, ladder[3], ladder[4])"
+      "slots.cloudTop: is not set (cells: models.design, models.finalReview.critical, models.guardian, ladder[3], ladder[4])"
       "slots.localDeep: is not set (cells: models.finalReview.low, ladder[1])"
       "slots.localFast: is not set (cells: models.cleanup, models.implement, models.preReview, models.recon)"
     ];
@@ -194,8 +245,16 @@ in {
         chunkLines = 150;
         testPathMarkers = ["test/" "tests/" "__tests__/" ".test." ".spec." "_test."];
         testKeep = ["assert" "expect(" "test(" "it(" "describe(" "def test" "func Test" "#[test]"];
+        hygieneMarkers = hygieneDefault;
+        skipMarkers = skipDefault;
+        tamper = "flag";
       };
-      budget.implementTurns = 40;
+      budget = {
+        implementTurns = 40;
+        guardianTurns = 15;
+      };
+      # the guides name package paths: "language guide defaults" below
+      languages.max = 3;
       childExtensions = {
         base = [];
         research = [];
@@ -215,7 +274,25 @@ in {
         localRetryCap = 2;
         planReviewRounds = 2;
         askRaiseToCritical = true;
+        startAtCloud = false;
         finalizeCleanup = true;
+        riskFloor = riskFloorDefault;
+        guardian = {
+          enable = true;
+          humanAt = {
+            shift1 = "never";
+            shift2 = "critical";
+          };
+          rotateAfterSends = 8;
+          rotateAtTokens = 100000;
+          seedLedgerBytes = 16384;
+          inForceBytes = 8192;
+          maxRoundsPerTurn = 2;
+          maxConsults = 20;
+          maxAddedPaths = 2;
+          queueMax = 20;
+          adjustment = true;
+        };
       };
     };
     actual = try (let
@@ -223,16 +300,17 @@ in {
       w = c.workflows or {};
     in
       removeAttrs c ["package" "pew" "steps" "aliasTable"]
-      // {workflows = w // {hybrid = removeAttrs (w.hybrid or {}) ["models" "ladder"];};});
+      // {workflows = w // {hybrid = removeAttrs (w.hybrid or {}) ["models" "ladder"];};}
+      // {languages = removeAttrs (c.languages or {}) ["guides"];});
   };
 
   # models: declared fixed roles plus a freeform part (plan m5)
-  "options: an extra role keeps the 11 fixed-role defaults" = {
+  "options: an extra role keeps the 12 fixed-role defaults" = {
     expected = defaultModels // {finalReview2 = tm "localDeep:xhigh" "cloudMid:medium" "cloudTop:high";};
     actual = normModels (modelsWith {finalReview2 = tm "localDeep:xhigh" "cloudMid:medium" "cloudTop:high";});
   };
   "options: an extra role adds its 3 aliases" = {
-    expected = 24;
+    expected = 25;
     actual = let
       a = valueOf ["aliases"] {
         inherit slots;
@@ -307,7 +385,7 @@ in {
     expected = {
       ladderAliases = all ["sdlc-hybrid-fix1"];
       rungs = {"sdlc-hybrid-fix1" = "cloud/top:high";};
-      count = 18;
+      count = 19;
     };
     actual = let
       settings = {
@@ -628,6 +706,268 @@ in {
       requirementName = accepts ["providerRequirements"] {providerRequirements.cloud = "auth-ext";};
       localProvidersEmptyName = accepts ["localProviders"] {localProviders = [""];};
       markerEmpty = accepts ["review"] {review.testPathMarkers = [""];};
+    };
+  };
+
+  # v0.2.0 (plan M6.35; spec §14.1, §13): the guardian, the risk floor, startAtCloud, the review
+  # flags, the guardian's budget, the language guides
+  "options: models.guardian is a declared fixed role, cloudTop:high at every tier" = {
+    expected = {
+      declared = true;
+      default = all "cloudTop:high";
+    };
+    actual = {
+      declared = roleDescription "guardian" != "<missing>";
+      default = (normModels (defOf modelsPath)).guardian or "<missing>";
+    };
+  };
+  "options: steps.guardian: the package's steps/guardian.md, no skills, project and cwd" = {
+    expected = {
+      instructions = "${fixturePkg}/steps/guardian.md";
+      skills = [];
+      contextFiles = ["project" "cwd"];
+    };
+    actual = valueOf ["steps" "guardian"] {package = fixturePkg;};
+  };
+  "options: steps.guardian's skills keep the other step defaults" = {
+    expected = let
+      d = stepDefaults fixturePkg;
+    in
+      d // {guardian = d.guardian // {skills = ["decide"];};};
+    actual = valueOf ["steps"] {
+      package = fixturePkg;
+      steps.guardian.skills = ["decide"];
+    };
+  };
+  "options: models.guardian given keeps the other fixed roles" = {
+    expected = defaultModels // {guardian = all "cloudMid:high";};
+    actual = normModels (modelsWith {guardian = "cloudMid:high";});
+  };
+  "options: guardian, startAtCloud, budget.guardianTurns and languages.max are bounded like parseConfig" = bounds [
+    (boundCase (guardianPath ++ ["enable"]) false true)
+    (boundCase (guardianPath ++ ["enable"]) "yes" false)
+    (boundCase (guardianPath ++ ["adjustment"]) false true)
+    (boundCase (guardianPath ++ ["adjustment"]) 1 false)
+    (boundCase (guardianPath ++ ["rotateAfterSends"]) 0 false)
+    (boundCase (guardianPath ++ ["rotateAfterSends"]) 1 true)
+    (boundCase (guardianPath ++ ["rotateAfterSends"]) 50 true)
+    (boundCase (guardianPath ++ ["rotateAfterSends"]) 51 false)
+    (boundCase (guardianPath ++ ["rotateAfterSends"]) 1.5 false)
+    (boundCase (guardianPath ++ ["rotateAtTokens"]) null true)
+    (boundCase (guardianPath ++ ["rotateAtTokens"]) 9999 false)
+    (boundCase (guardianPath ++ ["rotateAtTokens"]) 10000 true)
+    (boundCase (guardianPath ++ ["rotateAtTokens"]) 10000.5 false)
+    (boundCase (guardianPath ++ ["rotateAtTokens"]) 1000000000 true)
+    (boundCase (guardianPath ++ ["seedLedgerBytes"]) 1023 false)
+    (boundCase (guardianPath ++ ["seedLedgerBytes"]) 1024 true)
+    (boundCase (guardianPath ++ ["seedLedgerBytes"]) 65536 true)
+    (boundCase (guardianPath ++ ["seedLedgerBytes"]) 65537 false)
+    (boundCase (guardianPath ++ ["inForceBytes"]) (-1) false)
+    (boundCase (guardianPath ++ ["inForceBytes"]) 0 true)
+    (boundCase (guardianPath ++ ["inForceBytes"]) 0.5 false)
+    (boundCase (guardianPath ++ ["inForceBytes"]) 32768 true)
+    (boundCase (guardianPath ++ ["inForceBytes"]) 32769 false)
+    (boundCase (guardianPath ++ ["maxRoundsPerTurn"]) 0 false)
+    (boundCase (guardianPath ++ ["maxRoundsPerTurn"]) 1 true)
+    (boundCase (guardianPath ++ ["maxRoundsPerTurn"]) 5 true)
+    (boundCase (guardianPath ++ ["maxRoundsPerTurn"]) 6 false)
+    (boundCase (guardianPath ++ ["maxConsults"]) 0 false)
+    (boundCase (guardianPath ++ ["maxConsults"]) 1 true)
+    (boundCase (guardianPath ++ ["maxConsults"]) 100 true)
+    (boundCase (guardianPath ++ ["maxConsults"]) 101 false)
+    (boundCase (guardianPath ++ ["maxAddedPaths"]) (-1) false)
+    (boundCase (guardianPath ++ ["maxAddedPaths"]) 0 true)
+    (boundCase (guardianPath ++ ["maxAddedPaths"]) 8 true)
+    (boundCase (guardianPath ++ ["maxAddedPaths"]) 9 false)
+    (boundCase (guardianPath ++ ["queueMax"]) (-1) false)
+    (boundCase (guardianPath ++ ["queueMax"]) 0 true)
+    (boundCase (guardianPath ++ ["queueMax"]) 50 true)
+    (boundCase (guardianPath ++ ["queueMax"]) 51 false)
+    (boundCase ["workflows" "hybrid" "startAtCloud"] true true)
+    (boundCase ["workflows" "hybrid" "startAtCloud"] "yes" false)
+    (boundCase ["budget" "guardianTurns"] 0 false)
+    (boundCase ["budget" "guardianTurns"] 1 true)
+    (boundCase ["budget" "guardianTurns"] 100 true)
+    (boundCase ["budget" "guardianTurns"] 101 false)
+    (boundCase ["languages" "max"] (-1) false)
+    (boundCase ["languages" "max"] 0 true)
+    (boundCase ["languages" "max"] 8 true)
+    (boundCase ["languages" "max"] 9 false)
+    (boundCase ["review" "tamper"] "flag" true)
+    (boundCase ["review" "tamper"] "fail" true)
+    (boundCase ["review" "tamper"] "warn" false)
+  ];
+  # S3 always goes to the owner: humanAt names the lowest tier, or never (spec §5.6)
+  "options: guardian.humanAt is a tier or never" = bounds (lib.concatMap (s: [
+    (boundCase (guardianPath ++ ["humanAt" s]) "low" true)
+    (boundCase (guardianPath ++ ["humanAt" s]) "standard" true)
+    (boundCase (guardianPath ++ ["humanAt" s]) "critical" true)
+    (boundCase (guardianPath ++ ["humanAt" s]) "never" true)
+    (boundCase (guardianPath ++ ["humanAt" s]) "always" false)
+    (boundCase (guardianPath ++ ["humanAt" s]) null false)
+  ]) ["shift1" "shift2"]);
+  "options: risk-floor rules: kinds and tiers from their lists, nothing else" = {
+    expected = {
+      oneKind = true;
+      twoKinds = true;
+      none = true;
+      # rule (e)'s non-empty and unique `when` is an assertion (M6.36), not the type
+      emptyWhen = true;
+      unknownKind = false;
+      kindNotAList = false;
+      unknownTier = false;
+      missingTier = false;
+      # an undefined list option of a submodule reads as [] (pinned nixpkgs): rule (e)'s assertion, as emptyWhen
+      missingWhen = true;
+      unknownField = false;
+    };
+    actual = {
+      oneKind = ruleAccepts (rule ["auth_security_trust"] "critical");
+      twoKinds = ruleAccepts (rule ["high_fan_in" "thin_or_missing_tests"] "low");
+      none = accepts riskFloorPath {workflows.hybrid.riskFloor = [];};
+      emptyWhen = ruleAccepts (rule [] "critical");
+      unknownKind = ruleAccepts (rule ["auth"] "critical");
+      kindNotAList = ruleAccepts (rule "auth_security_trust" "critical");
+      unknownTier = ruleAccepts (rule ["auth_security_trust"] "high");
+      missingTier = ruleAccepts {when = ["auth_security_trust"];};
+      missingWhen = ruleAccepts {tier = "critical";};
+      unknownField = ruleAccepts (rule ["auth_security_trust"] "critical" // {floor = "critical";});
+    };
+  };
+  "options: a risk floor given replaces the default rules whole" = {
+    expected = [(rule ["public_or_wire_contract"] "critical")];
+    actual = valueOf riskFloorPath {workflows.hybrid.riskFloor = [(rule ["public_or_wire_contract"] "critical")];};
+  };
+  # stricter than parseConfig on purpose (it takes a whitespace-only marker): a build-time rejection, recorded here as a decision
+  "options: review markers are non-empty strings" = {
+    expected = {
+      hygieneEmpty = false;
+      skipEmpty = false;
+      hygieneBlank = false;
+      skipTab = false;
+      hygieneNone = true;
+      skipGiven = ["pending("];
+    };
+    actual = {
+      hygieneEmpty = accepts ["review"] {review.hygieneMarkers = [""];};
+      skipEmpty = accepts ["review"] {review.skipMarkers = [""];};
+      hygieneBlank = accepts ["review"] {review.hygieneMarkers = [" "];};
+      skipTab = accepts ["review"] {review.skipMarkers = ["\t"];};
+      hygieneNone = accepts ["review"] {review.hygieneMarkers = [];};
+      skipGiven = valueOf ["review" "skipMarkers"] {review.skipMarkers = ["pending("];};
+    };
+  };
+  "options: language guide defaults: rust, nix, typescript, each the package's lang/<name>.md" = {
+    expected = guideDefaults fixturePkg;
+    actual = valueOf guidesPath {package = fixturePkg;};
+  };
+  "options: the default package's guide files" = {
+    expected = try (map (n: "${get ["package"] def}/lang/${n}.md") langNames);
+    # total: tryEval catches no type error
+    actual = try (let
+      gs = get guidesPath def;
+    in
+      if builtins.isList gs
+      then map (g: g.guide or "<missing>") gs
+      else gs);
+  };
+  "options: every default guide file ships in the package source" = {
+    expected = map (_: true) langNames;
+    actual = map (n: builtins.pathExists ../packages/pi-sdlc/lang/${n + ".md"}) langNames;
+  };
+  "options: a guide given gets no manifests, no extensions and the default steps unless set" = {
+    expected = [
+      {
+        name = "go";
+        guide = "/x/go.md";
+        manifests = [];
+        extensions = [".go"];
+        steps = langSteps;
+      }
+    ];
+    actual = valueOf guidesPath {
+      languages.guides = [
+        {
+          name = "go";
+          guide = "/x/go.md";
+          extensions = [".go"];
+        }
+      ];
+    };
+  };
+  # parseConfig's languageGuide; manifests and extensions as spec 6.5 (review M6.5 F4): a manifest is
+  # a path's last segment, an extension ext(p) with one leading dot
+  "options: guide fields are bounded like parseConfig" = {
+    expected = {
+      control = true;
+      nameDash = true;
+      nameUpper = false;
+      nameDigitFirst = false;
+      nameUnderscore = false;
+      nameEmpty = false;
+      guideRelative = false;
+      guideAbsolute = true;
+      manifestDotfile = true;
+      manifestEmpty = false;
+      manifestSlash = false;
+      extensionUpper = true;
+      extensionNoDot = false;
+      extensionTwoDots = false;
+      extensionDotOnly = false;
+      extensionEmpty = false;
+      extensionSlash = false;
+      stepGuardian = true;
+      stepsNone = true;
+      stepUnknown = false;
+      unknownField = false;
+      missingName = false;
+      missingGuide = false;
+    };
+    actual = {
+      control = guideAccepts {};
+      nameDash = guideAccepts {name = "c-sharp";};
+      nameUpper = guideAccepts {name = "Rust";};
+      nameDigitFirst = guideAccepts {name = "1c";};
+      nameUnderscore = guideAccepts {name = "c_sharp";};
+      nameEmpty = guideAccepts {name = "";};
+      guideRelative = guideAccepts {guide = "lang/rust.md";};
+      guideAbsolute = guideAccepts {guide = "/own/rust.md";};
+      manifestDotfile = guideAccepts {manifests = [".envrc"];};
+      manifestEmpty = guideAccepts {manifests = [""];};
+      manifestSlash = guideAccepts {manifests = ["crate/Cargo.toml"];};
+      extensionUpper = guideAccepts {extensions = [".R"];};
+      extensionNoDot = guideAccepts {extensions = ["rs"];};
+      extensionTwoDots = guideAccepts {extensions = [".d.ts"];};
+      extensionDotOnly = guideAccepts {extensions = ["."];};
+      extensionEmpty = guideAccepts {extensions = [""];};
+      extensionSlash = guideAccepts {extensions = ["./x"];};
+      stepGuardian = guideAccepts {steps = ["guardian"];};
+      stepsNone = guideAccepts {steps = [];};
+      stepUnknown = guideAccepts {steps = ["review"];};
+      unknownField = guideAccepts {language = "rust";};
+      missingName = guideWithout "name";
+      missingGuide = guideWithout "guide";
+    };
+  };
+  # rev 6.1 (L5): no guardian.askTool until M6b
+  "options: unknown v0.2.0 options are rejected" = {
+    expected = {
+      askTool = false;
+      guardianUnknown = false;
+      humanAtShift3 = false;
+      reviewUnknown = false;
+      languagesUnknown = false;
+      budgetUnknown = false;
+      control = 5;
+    };
+    actual = {
+      askTool = accepts guardianPath {workflows.hybrid.guardian.askTool = "question";};
+      guardianUnknown = accepts guardianPath {workflows.hybrid.guardian.maxSends = 5;};
+      humanAtShift3 = accepts guardianPath {workflows.hybrid.guardian.humanAt.shift3 = "critical";};
+      reviewUnknown = accepts ["review"] {review.tamperMode = "fail";};
+      languagesUnknown = accepts ["languages"] {languages.min = 1;};
+      budgetUnknown = accepts ["budget"] {budget.consultTurns = 5;};
+      control = valueOf (guardianPath ++ ["maxConsults"]) {workflows.hybrid.guardian.maxConsults = 5;};
     };
   };
 }

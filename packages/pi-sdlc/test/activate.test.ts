@@ -5,7 +5,7 @@
 // I/O that activate makes itself (exec, fetch, removeLaunchDir, random) is checked against the real thing.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -14,6 +14,7 @@ import type { ActivateDeps, ActivateFactories, ExecFileFn } from "../src/adapter
 import { COMMAND_NAME, makeCommand } from "../src/adapter/command.ts";
 import type { CommandDeps } from "../src/adapter/command.ts";
 import { agentDir } from "../src/adapter/config-io.ts";
+import { makeContextTokenEntries } from "../src/adapter/context-tokens.ts";
 import { makeToolCallGuard, RETRY_REASON } from "../src/adapter/guards.ts";
 import type { GuardDeps } from "../src/adapter/guards.ts";
 import { makeSdlcStepHook } from "../src/adapter/hook.ts";
@@ -49,12 +50,13 @@ function seams() {
   };
   const interpreters: InterpreterDeps[] = [];
   const machine: Machine = {
-    start: (input) => ({ state: null as never, effect: null, result: resultOf(initialFacts(input), "failed", "stub") }),
+    start: (input) => ({ state: null as never, effect: null, result: resultOf(initialFacts(input, true), "failed", "stub") }),
     advance: () => assert.fail("no effect was asked"),
   };
   const factories: ActivateFactories = {
     createLaunchStore: wrap("createLaunchStore", createLaunchStore),
     makeBudgetMarks: wrap("makeBudgetMarks", makeBudgetMarks),
+    makeContextTokenEntries: wrap("makeContextTokenEntries", makeContextTokenEntries),
     makeCommand: wrap("makeCommand", makeCommand),
     makeSdlcHybrid: wrap("makeSdlcHybrid", (d: SdlcHybridDeps) =>
       makeSdlcHybrid({ ...d, machine, makeInterpreter: (ctx, i) => (interpreters.push(i), makeInterpreter(ctx, i)) })),
@@ -204,6 +206,47 @@ describe("activate: one shared object each", () => {
     assert.equal(w.interpreters[0].budgetMarks, marks);
   });
 
+  test("one contextTokens store (M6.28): the setup hook's and the run's interpreter's", async () => {
+    const w = world();
+    const entries = w.one<ReturnType<typeof makeContextTokenEntries>>("makeContextTokenEntries").result;
+    assert.equal((w.one("makeTurnBudgetHook").args[0] as TurnBudgetDeps).contextTokens, entries);
+    assert.equal((w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps).contextTokens, entries);
+    await w.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result.record(CALL);
+    await w.one<ReturnType<typeof makeSdlcHybrid>>("makeSdlcHybrid").result.run(structuredClone(CALL.args), runCtx as never);
+    assert.equal(w.interpreters[0].contextTokens, entries);
+  });
+
+  test("activate per runtime instance (P6b, rev 6.4 (c)): a second activate on a fresh pi registers again, its state starts empty", async () => {
+    const a = world();
+    const b = world();
+    for (const w of [a, b]) {
+      assert.equal(w.log.registered.length, 1, "no process-global 'registered' guard");
+      assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call"]);
+      assert.equal(w.log.commands.length, 1);
+      assert.equal(w.log.renderers.length, 1);
+    }
+    for (const name of ["createLaunchStore", "makeBudgetMarks", "makeContextTokenEntries", "makeTurnBudgetHook", "makeSdlcStepHook", "makeSdlcHybrid", "makeToolCallGuard", "makeCommand", "makeOverviewRenderer"]) {
+      assert.notEqual(a.one(name).result, b.one(name).result, `${name}: one per activate`);
+    }
+    // the first instance's state: a budget mark, a contextTokens entry, a recorded launch
+    a.one<ReturnType<typeof makeBudgetMarks>>("makeBudgetMarks").result.set("r1:s1-a0", 40);
+    const aEntries = a.one<ReturnType<typeof makeContextTokenEntries>>("makeContextTokenEntries").result;
+    aEntries.open("r1:guardian-g1");
+    aEntries.update("r1:guardian-g1", 5);
+    await a.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result.record(CALL);
+    // the second's maps are empty
+    assert.equal(b.one<ReturnType<typeof makeBudgetMarks>>("makeBudgetMarks").result.take("r1:s1-a0"), undefined);
+    const bEntries = b.one<ReturnType<typeof makeContextTokenEntries>>("makeContextTokenEntries").result;
+    assert.equal(bEntries.take("r1:guardian-g1"), undefined);
+    assert.equal((await b.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result.consume(structuredClone(CALL.args), "r1")).status, "unknown");
+    // the second's setup hook writes the second's entries only
+    const agent = { options: { sdlcStep: "guardian", sdlcTurnToken: "r1:guardian-g2" }, transport: { id: "pi", createSession: async () => ({ subscribe: () => () => undefined, abort: async () => undefined, dispose: () => undefined }) } };
+    await b.one<ReturnType<typeof makeTurnBudgetHook>>("makeTurnBudgetHook").result.setup(agent, { run: { runId: "r1" }, identity: { handle: "h" } });
+    assert.deepEqual(bEntries.take("r1:guardian-g2"), { tokens: null });
+    assert.equal(aEntries.take("r1:guardian-g2"), undefined);
+    assert.deepEqual(aEntries.take("r1:guardian-g1"), { tokens: 5 }, "the first instance keeps its own");
+  });
+
   test("one io and one agent dir (config-io's): the config, the hooks, the store's call.json, the run's launch dir", async () => {
     const w = world();
     const io = (w.one("makeCommand").args[0] as CommandDeps).io;
@@ -318,6 +361,32 @@ describe("activate: production I/O made from injectable defaults", () => {
     }
   });
 
+  test("M6.28b: the store's production writer and reader: call.json 0600, and a second activate on the same agent dir passes the bound run (cold resume)", async () => {
+    const base = await mkdtemp(join(tmpdir(), "sdlc-act-cold-"));
+    try {
+      const agent = join(base, "agent");
+      const storeOf = () => {
+        const s = seams();
+        const pi = { on: () => undefined, registerCommand: () => undefined, registerEntryRenderer: () => undefined, appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };
+        activate(pi, { register: () => undefined, RunStore: class { async loadStatus() { return {}; } }, source: SOURCE, tui: fakeTui(), factories: s.factories, system: { env: { PI_CODING_AGENT_DIR: agent }, home: base } });
+        return s.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result;
+      };
+      assert.equal((await createLaunchDir(agent, "n-1", [])).ok, true);
+      const first = storeOf();
+      assert.equal((await first.record(CALL)).ok, true);
+      const file = join(agent, "pi-sdlc", "launch", "n-1", "call.json");
+      assert.equal(statSync(file).mode & 0o777, 0o600);
+      assert.equal((await first.consume(structuredClone(CALL.args), "r1")).status, "ok");
+      assert.equal(statSync(file).mode & 0o777, 0o600);
+      assert.deepEqual(readdirSync(dirname(file)).sort(), ["call.json", "context"], "no temp file left");
+      const second = storeOf(); // a pi restart or a /resume reload: a new store, nothing in memory
+      assert.deepEqual(await second.consume(structuredClone(CALL.args), "r1"), { status: "ok" });
+      assert.equal((await second.consume(structuredClone(CALL.args), "r2")).status, "reused");
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
   test("without system overrides: process.env, the home dir, and the agent dir from them", () => {
     const s = seams();
     const pi = { on: () => undefined, registerCommand: () => undefined, registerEntryRenderer: () => undefined, appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };
@@ -348,6 +417,13 @@ describe("activate: the production default path (no factories override)", () => 
     assert.equal(log.commands[0][0], COMMAND_NAME);
     assert.equal(typeof (log.commands[0][1] as { handler: unknown }).handler, "function");
     assert.equal(log.renderers[0][0], OVERVIEW_ENTRY);
+    // a runtime replacement (P6b: /resume reloads the extensions in the same process) activates again on a new pi: it registers again
+    const again = { registered: [] as Record<string, Record<string, any>>[], on: [] as unknown[], commands: [] as unknown[], renderers: [] as unknown[] };
+    const pi2 = { on: (...a: unknown[]) => void again.on.push(a), registerCommand: (...a: unknown[]) => void again.commands.push(a), registerEntryRenderer: (...a: unknown[]) => void again.renderers.push(a), appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };
+    activate(pi2 as never, { register: (x) => void again.registered.push(x as never), RunStore: class { async loadStatus() { return {}; } }, source: SOURCE, tui: fakeTui(), system: { env: {}, home: HOME } });
+    assert.deepEqual([again.registered.length, again.on.length, again.commands.length, again.renderers.length], [1, 1, 1, 1]);
+    assert.notEqual(again.registered[0].agentSetupHooks.sdlcTurns, turns);
+    assert.notEqual(again.registered[0].functions.sdlcHybrid, r.functions.sdlcHybrid);
     const box = (log.renderers[0][1] as (e: unknown, o: unknown, t: unknown) => { children: { constructor: { name: string } }[] })({ data: { path: "/o/overview.md", text: "# O" } }, { expanded: false }, {});
     assert.deepEqual(box.children.slice(1).map((c) => c.constructor.name), ["Text", "Markdown"]);
   });

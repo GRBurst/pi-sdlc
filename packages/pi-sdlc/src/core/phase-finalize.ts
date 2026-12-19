@@ -3,29 +3,37 @@
 // implementer turn (its own commits are folded back), then the scope gate over every slice's files and tests, every
 // slice's check and the suiteCheck, the staged paths, and the commit `sdlc(<slug>): cleanup`; any failure there
 // discards the cleanup (`git reset --hard` to the commit it started from, `git clean`; a warning) and the run goes
-// on. Then the artifacts (iff `artifacts.commit`): overview.md, design.md and plan.md written into the worktree and
-// committed; a write or a commit that fails is reset, with a warning. Then, outside every scope: (1) the caller's
+// on. The scope gate, the checks and the cleanup's languages read `run.plan`: every slice's files and tests as the
+// S2 scope deltas left them, the adjustment slice's among them. Then the artifacts (iff `artifacts.commit`):
+// overview.md, design.md and plan.md, and ledger.md iff the ledger is non-empty, written into the worktree and committed;
+// a write or a commit that fails is reset, with a warning. Then, outside every scope: (1) the caller's
 // HEAD and tree (a change, or a read that cannot be trusted, is recorded, the run goes on, nothing is removed), (2)
-// every slice branch an ancestor of the last, (3) the feature branch, (4) iff (1) held, each slice's worktree removed,
-// then its branch deleted (two effects; the branch only once its worktree is gone, and a failure of either half is
-// named as that half), (5) the usage, (6) the archive iff `archiveDir`. A failing (2) or (3) ends the run `failed` with the
+// every slice branch an ancestor of the last, (3) the feature branch, (4) iff (1) held, each worktree of the run removed
+// (`run.worktrees`: the slices', then the moved-HEAD worktree of an adjustment slice that could not be opened, which is
+// in no plan, spec §5.6 (6)), then its branch deleted (two effects; the branch only once its worktree is gone, and a
+// failure of either half is named as that half), (5) the usage, (6) the archive iff `archiveDir`. A failing (2) or (3) ends the run `failed` with the
 // rest listed; the machine reads the usage then.
 //
 // Destructive git only ever touches the run's own worktrees and branches: the resets run in the last slice's scope
 // behind a guard that refuses any checkout not on that slice's branch, and a worktree is removed (and then its branch)
-// only when its branch is the one pew made for this slice and the worktree at the stored path is checked out on it
+// only when its branch is the one pew made for this slice (the adjustment's included) and the worktree at the stored path
+// is checked out on it
 // (tested in the removal's own command, so a wrong path in the state removes nothing, and no branch is deleted for it).
 // Pure: no node, pi or pew imports.
 import { READ_CAP, checkCmd, classifyCheck, classifyRead, gitCmd, q, readCmd, userCheckCmd } from "./commands.ts";
 import type { CheckVerdict, ShellCommand, ShellOutput } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
 import { COMMIT_ID, clip, isObj, shellValue, textValue, usageRead, writeValue } from "./decode.ts";
+import { guidesFor, pathLanguages } from "./languages.ts";
+import { ledgerJson, ledgerMarkdown } from "./ledger.ts";
 import { featureBranch } from "./plan.ts";
 import { STATUS_CMD, headCmd, parseHead, parseStatus } from "./phase-slices.ts";
-import { cleanupPrompt } from "./prompts.ts";
-import { isUsageReport, renderReport } from "./report.ts";
+import { cleanupPrompt, indentRest, requirementLine } from "./prompts.ts";
+import { isUsageReport, renderReport, reportFacts } from "./report.ts";
 import { checkTail } from "./signature.ts";
-import { finish, freshAgent, openedPlan, proceed, resultOf, sliceWorktreeName } from "./state.ts";
+import { assumptionBullets, signalBullet } from "./brief.ts";
+import { inline, oneLine, span } from "./text.ts";
+import { adjustmentSlice, finish, freshAgent, openedPlan, proceed, resultOf, sliceWorktreeName } from "./state.ts";
 import type { Finished, OpenedPlan, Phase, PhaseAdvance, RunFacts, RunState, SliceWorktree } from "./state.ts";
 import { CLEANUP_OUTCOMES } from "./types.ts";
 import type { CleanupOutcome, Design, Effect, EffectResult, SdlcResult, Status, TddPlan, Tier, UsageReport } from "./types.ts";
@@ -137,6 +145,7 @@ const checksOf = (plan: TddPlan): string[] => [...plan.slices.map((s) => s.check
 function whatOf(sub: Sub, c: Ctx, cfg: SdlcConfig, run: RunFacts): string {
   const id = c.last.id;
   const idAt = (i: number): string => c.opened.plan.slices[i]?.id ?? "?";
+  const worktreeAt = (i: number): string => run.worktrees[i]?.id ?? "?";
   switch (sub.step) {
     case "phase": return "phase finalize";
     case "cleanup": return "cleanup agent";
@@ -155,8 +164,8 @@ function whatOf(sub: Sub, c: Ctx, cfg: SdlcConfig, run: RunFacts): string {
     case "caller": return "the caller's checkout";
     case "ancestry": return `ancestry of slice ${idAt(sub.index)}`;
     case "branch": return `feature branch ${featureName(cfg, run)}`;
-    case "remove": return `removal of the worktree of slice ${idAt(sub.index)}`;
-    case "delete_branch": return `the worktree of slice ${idAt(sub.index)} was removed; deleting its branch ${c.opened.worktrees[sub.index]?.branch ?? "?"}`;
+    case "remove": return `removal of the worktree of slice ${worktreeAt(sub.index)}`;
+    case "delete_branch": return `the worktree of slice ${worktreeAt(sub.index)} was removed; deleting its branch ${run.worktrees[sub.index]?.branch ?? "?"}`;
     case "usage": return "usage";
     case "archive": return "archive";
   }
@@ -222,9 +231,10 @@ function skippedAfter(from: "caller" | "ancestry" | "branch", c: Ctx, cfg: SdlcC
   ];
 }
 
-/** What a failing removal of slice `index` skips: the removals after it and the archive. */
-function skippedRemovals(c: Ctx, cfg: SdlcConfig, index: number): string[] {
-  const rest = c.opened.plan.slices.slice(index + 1).map((s) => s.id);
+/** What a failing removal of the run's worktree `index` skips: the removals after it (an adjustment slice's moved-HEAD
+ * worktree among them) and the archive. */
+function skippedRemovals(run: RunFacts, cfg: SdlcConfig, index: number): string[] {
+  const rest = run.worktrees.slice(index + 1).map((w) => w.id);
   const removals = rest.length === 0 ? [] : [rest.length === 1 ? `removing the worktree of slice ${rest[0]}` : `removing the worktrees of slices ${rest.join(", ")}`];
   return [...removals, ...(cfg.artifacts.archiveDir === null ? [] : ["the archive"])];
 }
@@ -297,8 +307,14 @@ const STAGED_CMD = "git add -A && git diff --cached --name-only -z --no-renames"
 
 // --- the cleanup (spec §9), in the last slice's scope ---
 
+/** The cleanup's languages (spec §6, L3): those of the cleanup's scope, the files and tests of every slice of the plan, by
+ * the slice rule (extensions only; a manifest name counts not). */
+const cleanupLanguages = (plan: TddPlan, cfg: SdlcConfig): string[] =>
+  pathLanguages(plan.slices.flatMap((s) => [...s.files, ...s.tests]), cfg);
+
 function askCleanup(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance {
-  const fresh = freshAgent(cfg, "cleanup", "cleanup", c.opened.tier, 0, cleanupPrompt(run.input, c.opened.plan));
+  const guides = guidesFor("cleanup", cleanupLanguages(c.opened.plan, cfg), cfg);
+  const fresh = freshAgent(cfg, "cleanup", "cleanup", c.opened.tier, 0, cleanupPrompt(run.input, c.opened.plan), guides);
   const agent: Effect = fresh.kind === "agent" ? { ...fresh, worktree: c.last.name } : fresh;
   return proceed(at(run, { step: "cleanup", fin }), agent);
 }
@@ -338,39 +354,50 @@ const noChange = (run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvanc
 /** `artifacts.dir` as path segments: a trailing or doubled slash adds no empty segment. */
 const artifactsDir = (cfg: SdlcConfig): string => cfg.artifacts.dir.split("/").filter((s) => s !== "").join("/");
 
-/** design.md: the approved design, its acceptance and the effective tier with the proposed one. */
+/** design.md: the approved design, its requirements (`<id> (<kind>): <text>`, §14.3), its assumptions, the alternatives it
+ * rejected and its risk signals (the model's text one escaped line each, as the overview's appended sections have it; an
+ * empty section says so), and the effective tier with the proposed one. */
 function designMarkdown(d: Design, tier: Tier): string {
+  const assumptions = assumptionBullets(d);
+  const options = d.alternatives.filter((a) => oneLine(a.option) !== "");
+  const alternatives = options.length === 0 ? ["None."] : options.map((a) => `- ${inline(a.option)} (rejected: ${inline(a.whyRejected)})`);
+  const signals = d.riskSignals.length === 0 ? ["None."] : d.riskSignals.map(signalBullet);
   return [
-    `# ${d.title}`, "", d.summary, "", "## Design", "", d.design, "", "## Acceptance", "",
-    ...(d.acceptance.length === 0 ? ["none"] : d.acceptance.map((a) => `- ${a}`)), "",
+    `# ${d.title}`, "", d.summary, "", "## Design", "", d.design, "", "## Requirements", "",
+    ...d.requirements.map((r) => `- ${indentRest(requirementLine(r))}`), "",
+    "## Assumptions", "", ...assumptions, "", "## Alternatives", "", ...alternatives, "", "## Risk signals", "", ...signals, "",
     "## Tier", "", `${tier} (proposed ${d.tier}): ${d.tierRationale}`, "",
   ].join("\n");
 }
 
-/** plan.md: the suite check and every slice with its goal, paths and check. */
-function planMarkdown(plan: TddPlan): string {
+/** plan.md: the suite check and every slice with its goal, paths, check, the requirement ids it covers, and a line that marks the
+ * adjustment slice (`adjustment`: its id, null when none was opened). */
+function planMarkdown(plan: TddPlan, adjustment: string | null): string {
   const lines = ["# Plan", "", `Suite check: ${plan.suiteCheck ?? "none"}`, ""];
   for (const s of plan.slices) {
     lines.push(
-      `## Slice ${s.id}`, "", `- goal: ${s.goal}`, `- files: ${s.files.join(", ")}`, `- tests: ${s.tests.join(", ")}`, `- check: ${s.check}`,
-      `- estimated implementation lines: ${s.estImplLines}`,
-      ...(s.mechanical === true ? ["- mechanical: yes"] : []), ...(s.startAtCloud === true ? ["- starts at the cloud rung: yes"] : []), "",
+      `## Slice ${s.id}`, "", `- goal: ${inline(s.goal)}`, `- files: ${s.files.join(", ")}`, `- tests: ${s.tests.join(", ")}`, `- check: ${span(s.check)}`,
+      `- estimated implementation lines: ${s.estImplLines}`, `- covers: ${s.covers.join(", ")}`,
+      ...(s.mechanical === true ? ["- mechanical: yes"] : []), ...(s.startAtCloud === true ? ["- starts at the cloud rung: yes"] : []),
+      ...(s.id === adjustment ? ["- adjustment slice: yes"] : []), "",
     );
   }
   return lines.join("\n");
 }
 
-/** The three texts of the artifacts and the archive, by file name (spec §9: exactly these three). */
-const documents = (c: Ctx): [string, string][] => [
+/** The texts of the artifacts and the archive, by file name (spec §9: overview.md, design.md and plan.md, and ledger.md iff the
+ * ledger is non-empty: the entries decide, not the events nor the file the last ledger write answered). */
+const documents = (run: RunFacts, c: Ctx): [string, string][] => [
   ["overview.md", c.opened.overview.text],
   ["design.md", designMarkdown(c.opened.design, c.opened.tier)],
-  ["plan.md", planMarkdown(c.opened.plan)],
+  ["plan.md", planMarkdown(c.opened.plan, adjustmentSlice(run))],
+  ...(run.ledger.length === 0 ? [] : [["ledger.md", ledgerMarkdown(run.ledger, run.ledgerEvents)] as [string, string]]),
 ];
 
 function toArtifacts(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance {
   if (!cfg.artifacts.commit) return askCaller(run, cfg, c, fin);
   const dir = `${artifactsDir(cfg)}/${run.input.slug}`;
-  const files = Object.fromEntries(documents(c).map(([name, text]) => [`${dir}/${name}`, text]));
+  const files = Object.fromEntries(documents(run, c).map(([name, text]) => [`${dir}/${name}`, text]));
   return proceed(at(run, { step: "artifacts_write", fin }), { kind: "writeFiles", target: "worktree", worktree: c.last.name, files });
 }
 
@@ -380,8 +407,9 @@ const askArtifactsReset = (run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, rea
 
 function askArtifactsCommit(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance {
   const dir = `${artifactsDir(cfg)}/${run.input.slug}`;
-  const paths = documents(c).map(([name]) => q(`${dir}/${name}`)).join(" ");
-  const message = `sdlc(${run.input.slug}): overview, design and plan`;
+  const docs = documents(run, c);
+  const paths = docs.map(([name]) => q(`${dir}/${name}`)).join(" ");
+  const message = `sdlc(${run.input.slug}): ${run.ledger.length === 0 ? "overview, design and plan" : "overview, design, plan and ledger"}`;
   return inLast(
     run, { step: "artifacts_commit", fin }, c, cfg, "artifacts-commit:-:0",
     () => checkCmd(`git add -- ${paths} && git -c commit.gpgsign=false commit -q -m ${q(message)}`, cfg.timeouts.checkMs),
@@ -472,14 +500,15 @@ const removeCmd = (w: SliceWorktree): ShellCommand =>
  * has shown that the worktree was on exactly this branch. */
 const deleteBranchCmd = (w: SliceWorktree): ShellCommand => gitCmd(`git branch -D ${q(w.branch)}`);
 
-/** Step (4) from slice `index` on: each worktree is removed, then its branch deleted, except for one whose branch is not
- * the run's (kept, and the run fails; a path that is not that branch's worktree is refused by the command itself, and
- * then no branch is deleted); then step (5). */
+/** Step (4) from the run's worktree `index` on (`run.worktrees`: the slices' in plan order, then the moved-HEAD worktree of an
+ * adjustment slice that was not opened, spec §5.6 (6)): each worktree is removed, then its branch deleted, except for one whose
+ * branch is not the run's (kept, and the run fails; a path that is not that branch's worktree is refused by the command itself,
+ * and then no branch is deleted); then step (5). */
 function askRemove(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, index: number): PhaseAdvance {
   let next = fin;
-  for (let i = index; i < c.opened.worktrees.length; i++) {
-    const w = c.opened.worktrees[i];
-    const why = notRemoved(w, i, c.opened.worktrees);
+  for (let i = index; i < run.worktrees.length; i++) {
+    const w = run.worktrees[i];
+    const why = notRemoved(w, i, run.worktrees);
     if (why === null) {
       return outside(
         run, { step: "remove", fin: next, index: i }, c, cfg, `remove:${w.id}:0`,
@@ -491,9 +520,9 @@ function askRemove(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, index: numb
   return proceed(at(run, { step: "usage", fin: next }), { kind: "usage" });
 }
 
-/** The deletion of the branch of slice `index`, whose worktree was removed. */
+/** The deletion of the branch of the run's worktree `index`, which was removed. */
 function askDeleteBranch(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, index: number): PhaseAdvance {
-  const w = c.opened.worktrees[index];
+  const w = run.worktrees[index];
   return outside(run, { step: "delete_branch", fin, index }, c, cfg, `delete-branch:${w.id}:0`, () => deleteBranchCmd(w));
 }
 
@@ -501,9 +530,12 @@ function askDeleteBranch(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, index
 function afterUsage(state: RunState<Sub>, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance {
   const { run } = state;
   if (cfg.artifacts.archiveDir === null) return conclude(at(run, { step: "usage", fin }), cfg, c, fin, null);
-  const files = Object.fromEntries(documents(c));
+  const files = Object.fromEntries(documents(run, c));
+  // The ledger's two files iff a question was kept (the launch dir has none otherwise), then every proposal the run wrote.
+  if (run.ledger.length > 0) files["ledger.json"] = ledgerJson(run.ledger, run.ledgerEvents);
+  for (const p of run.proposals) files[p.name] = p.text;
   // The report as the run stands before the archive write: its own dir and a later write failure are not in it.
-  files["report.md"] = renderReport(conclude(state, cfg, c, fin, null).result, run.input.startContext);
+  files["report.md"] = renderReport(conclude(state, cfg, c, fin, null).result, run.input.startContext, reportFacts(run, cfg));
   for (const e of run.evidence) files[`evidence/${e.label.replaceAll(":", ".").replace(/[^A-Za-z0-9._-]/g, "_")}.txt`] = e.content;
   return proceed(at(run, { step: "archive", fin }), { kind: "writeFiles", target: "archive", worktree: null, files });
 }
@@ -540,7 +572,11 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
   const { run } = state;
   const c = look(run);
   if ("missing" in c) return lost(state, c.missing);
-  if ("index" in sub && c.opened.plan.slices[sub.index] === undefined) return lost(state, `slice #${sub.index + 1}`);
+  // A removal's index counts the run's worktrees (an unopened adjustment's moved-HEAD one is beyond the plan), every other index the plan's slices.
+  if ("index" in sub) {
+    const known = sub.step === "remove" || sub.step === "delete_branch" ? run.worktrees[sub.index] : c.opened.plan.slices[sub.index];
+    if (known === undefined) return lost(state, `slice #${sub.index + 1}`);
+  }
   const { fin } = sub;
   const what = whatOf(sub, c, cfg, run);
   const fail = (line: string): Finished => failed(state, c, fin, line);
@@ -565,7 +601,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
         return failed(state, c, fin, line, skippedAfter("branch", c, cfg, run, fin));
       case "remove":
       case "delete_branch":
-        return failed(state, c, fin, line, skippedRemovals(c, cfg, sub.index));
+        return failed(state, c, fin, line, skippedRemovals(run, cfg, sub.index));
       default:
         return fail(line);
     }
@@ -600,7 +636,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
         return failed(state, c, fin, line, skippedAfter("branch", c, cfg, run, fin));
       case "remove":
       case "delete_branch":
-        return failed(state, c, fin, line, skippedRemovals(c, cfg, sub.index));
+        return failed(state, c, fin, line, skippedRemovals(run, cfg, sub.index));
       default:
         return fail(line);
     }
@@ -703,7 +739,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       return next.mismatch === null ? askRemove(run, cfg, c, next, 0) : proceed(at(run, { step: "usage", fin: next }), { kind: "usage" });
     }
     case "remove": {
-      const w = c.opened.worktrees[sub.index];
+      const w = run.worktrees[sub.index];
       // Worktree and branch kept: no branch is deleted for a worktree that is still there.
       if (out.exitCode !== 0) {
         const next = { ...fin, problems: [...fin.problems, exitLine(`removing the worktree of slice ${w.id} failed: git`, out, REMOVAL_STDERR_BYTES)] };
@@ -713,7 +749,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
     }
     case "delete_branch": {
       // The worktree is gone (`removed`, so not listed as kept); only the branch is left, and the line names it.
-      const w = c.opened.worktrees[sub.index];
+      const w = run.worktrees[sub.index];
       const next = out.exitCode === 0
         ? fin
         : { ...fin, problems: [...fin.problems, exitLine(`the worktree of slice ${w.id} was removed; deleting its branch ${w.branch} failed: git`, out, REMOVAL_STDERR_BYTES)] };

@@ -6,6 +6,8 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeInterpreter } from "../src/adapter/interpreter.ts";
+import { makeShowOverview, OVERVIEW_ENTRY } from "../src/adapter/overview-view.ts";
+import { adjustCheckpoint, shiftCheckpoint } from "../src/core/proposal.ts";
 import { C1_CONTEXT_MAX, TRUNCATION_LINE, c1Checkpoint } from "../src/core/brief.ts";
 import { checkpointValue, writeValue } from "../src/core/decode.ts";
 import type { Design, Effect } from "../src/core/types.ts";
@@ -105,7 +107,10 @@ const DESIGN: Design = {
   title: "A --context flag",
   summary: "Copy each file into the launch dir.",
   design: "Parse the flags, copy the files.",
-  acceptance: ["a", "b"],
+  requirements: [{ id: "AC-1", kind: "ac", text: "a" }, { id: "AC-2", kind: "ac", text: "b" }],
+  assumptions: [],
+  alternatives: [],
+  riskSignals: [],
   tier: "standard",
   tierRationale: "The task names no tier.",
 };
@@ -266,4 +271,77 @@ test("writeFiles: an existing regular file is overwritten", async () => {
   assert.ok(res.ok);
   assert.equal(await readFile(join(r.root, "wt", "docs", "plan.md"), "utf8"), "NEW");
   await r.done();
+});
+
+// M6.30: the guardian's proposals (`sdlc-shift-q<n>`, `sdlc-adjust`) take the same display path as C1's overview:
+// one `sdlc-overview` entry {path, text} before the dialog, only for a foreground attached run; pew sees {name, prompt, context}.
+const FG = { mode: "foreground", state: "attached" };
+type Delivery = { mode: string; state: string } | null;
+
+function viewRig(delivery: Delivery, files: Record<string, string>, answer = true) {
+  const order: string[] = [];
+  const entries: { type: string; data: unknown }[] = [];
+  const ctx = makeFakeCtx({ respond: () => (order.push("dialog"), answer) });
+  const interpret = makeInterpreter(ctx, {
+    timeouts: TIMEOUTS,
+    budgetMarks: { take: () => undefined },
+    readUsage: async () => ({ usage: null, usageError: "x" }),
+    showOverview: makeShowOverview({
+      pi: { appendEntry: (type, data) => (order.push("entry"), void entries.push({ type, data })) },
+      readText: async (p) => files[p] ?? Promise.reject(new Error(`ENOENT: ${p}`)),
+      delivery: async () => delivery,
+    }),
+  });
+  return { order, entries, ctx, interpret };
+}
+const asEffect = (c: ReturnType<typeof shiftCheckpoint>): Checkpoint => ({ kind: "checkpoint", ...c });
+
+test("sdlc-shift-q3: the proposal is appended as an sdlc-overview entry before the dialog; pew gets only {name, prompt, context}", async () => {
+  const path = "/home/u/.pi/agent/pi-sdlc/launch/n/proposals/q3.md";
+  const md = "# Shift proposal q3\n\nWhy: S3\n";
+  const r = viewRig(FG, { [path]: md });
+  const c = shiftCheckpoint("q3", 3, "s2", path, md);
+  assert.deepEqual(await r.interpret(asEffect(c)), { ok: true, value: { approved: true, viewWarning: null } });
+  assert.deepEqual(r.order, ["entry", "dialog"]);
+  assert.deepEqual(r.entries, [{ type: OVERVIEW_ENTRY, data: { path, text: md } }]);
+  assert.deepEqual(r.ctx.calls, [{ op: "checkpoint", input: { name: "sdlc-shift-q3", prompt: c.prompt, context: c.context } }]);
+});
+
+test("sdlc-adjust: the adjustment proposal takes the same path", async () => {
+  const path = "/home/u/.pi/agent/pi-sdlc/launch/n/proposals/adjust.md";
+  const md = "# Adjustment proposal\n";
+  const r = viewRig(FG, { [path]: md });
+  const c = adjustCheckpoint(2, path, md);
+  assert.deepEqual(await r.interpret(asEffect(c)), { ok: true, value: { approved: true, viewWarning: null } });
+  assert.deepEqual(r.order, ["entry", "dialog"]);
+  assert.deepEqual(r.entries, [{ type: "sdlc-overview", data: { path, text: md } }]);
+  assert.deepEqual(r.ctx.calls, [{ op: "checkpoint", input: { name: "sdlc-adjust", prompt: c.prompt, context: c.context } }]);
+});
+
+test("a proposal's display is skipped, the dialog still runs, for a background or detached run", async () => {
+  const path = "/l/n/proposals/q1.md";
+  for (const delivery of [{ mode: "background", state: "attached" }, { mode: "foreground", state: "detached" }, null]) {
+    const r = viewRig(delivery, { [path]: "# q1\n" });
+    assert.deepEqual(await r.interpret(asEffect(shiftCheckpoint("q1", 2, "s1", path, "# q1\n"))), { ok: true, value: { approved: true, viewWarning: null } });
+    assert.deepEqual(r.order, ["dialog"]);
+    assert.deepEqual(r.entries, []);
+  }
+});
+
+test("an unreadable proposal file is a viewWarning; the dialog still runs and no entry is appended", async () => {
+  const path = "/l/n/proposals/q4.md";
+  const r = viewRig(FG, {});
+  assert.deepEqual(await r.interpret(asEffect(shiftCheckpoint("q4", 2, "s1", path, "# q4\n"))), {
+    ok: true,
+    value: { approved: true, viewWarning: `overview: ENOENT: ${path}` },
+  });
+  assert.deepEqual(r.order, ["dialog"]);
+  assert.deepEqual(r.entries, []);
+});
+
+test("a No on sdlc-shift-q3 is approved: false, after the display", async () => {
+  const path = "/l/n/proposals/q3.md";
+  const r = viewRig(FG, { [path]: "# q3\n" }, false);
+  assert.deepEqual(await r.interpret(asEffect(shiftCheckpoint("q3", 3, "s2", path, "# q3\n"))), { ok: true, value: { approved: false, viewWarning: null } });
+  assert.deepEqual(r.order, ["entry", "dialog"]);
 });

@@ -422,6 +422,52 @@ test(
 );
 
 test(
+  "M6.28b: the parent launch/ is created 0700; an existing one loses its group and other bits (G2 trusts call.json only under it)",
+  withTemp(async (base) => {
+    const agent = join(base, "agent");
+    const parent = join(agent, "pi-sdlc", "launch");
+    assert.equal((await createLaunchDir(agent, NONCE, [])).ok, true);
+    assert.equal(statSync(parent).mode & 0o777, 0o700);
+    for (const [before, after] of [[0o755, 0o700], [0o750, 0o700], [0o705, 0o700], [0o777, 0o700], [0o700, 0o700]] as const) {
+      rmSync(parent, { recursive: true });
+      mkdirSync(parent);
+      chmodSync(parent, before);
+      assert.equal((await createLaunchDir(agent, NONCE, [])).ok, true);
+      assert.equal(statSync(parent).mode & 0o777, after, before.toString(8));
+      assert.equal(statSync(join(parent, NONCE)).mode & 0o777, 0o700);
+    }
+  }),
+);
+
+test(
+  "M6.28b: the missing ancestors of launch/ are created 0700 too (<agentDir>/pi-sdlc)",
+  withTemp(async (base) => {
+    const agent = join(base, "deep", "agent");
+    assert.equal((await createLaunchDir(agent, NONCE, [])).ok, true);
+    assert.equal(statSync(join(agent, "pi-sdlc")).mode & 0o777, 0o700);
+    assert.equal(statSync(join(agent, "pi-sdlc", "launch")).mode & 0o777, 0o700);
+  }),
+);
+
+test(
+  "M6.28b: a symbolic link as the parent launch/ → {ok:false}, nothing created behind it, its target's mode unchanged",
+  withTemp(async (base) => {
+    const agent = join(base, "agent");
+    const target = join(base, "elsewhere");
+    mkdirSync(target);
+    chmodSync(target, 0o755);
+    mkdirSync(join(agent, "pi-sdlc"), { recursive: true });
+    symlinkSync(target, join(agent, "pi-sdlc", "launch"));
+    const r = await createLaunchDir(agent, NONCE, []);
+    assert.equal(r.ok, false);
+    if (r.ok) return;
+    assert.match(r.reason, /symbolic link/);
+    assert.deepEqual(readdirSync(target), []);
+    assert.equal(statSync(target).mode & 0o777, 0o755);
+  }),
+);
+
+test(
   "F4: a denied parent and a symlink loop are reported with their cause, not as missing without one",
   { skip: isRoot ? "root passes every permission" : false },
   withTemp(async (base) => {

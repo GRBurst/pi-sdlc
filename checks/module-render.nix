@@ -14,7 +14,7 @@
   tiers = ["low" "standard" "critical"];
   all = v: lib.genAttrs tiers (_: v);
   tm = low: standard: critical: {inherit low standard critical;};
-  stepNames = ["recon" "design" "brief" "plan" "plan_review" "implement" "fix" "pre_review" "final_review" "audit" "cleanup"];
+  stepNames = ["recon" "design" "brief" "plan" "plan_review" "implement" "fix" "pre_review" "final_review" "audit" "cleanup" "guardian"];
 
   try = v: let
     r = builtins.tryEval (builtins.deepSeq v v);
@@ -142,6 +142,7 @@
     finalReview = perTier "finalReview";
     audit = uniform "audit";
     cleanup = uniform "cleanup";
+    guardian = uniform "guardian";
   };
   stepsOf = pkg:
     lib.genAttrs stepNames (s: {
@@ -149,9 +150,64 @@
       skills = [];
       contextFiles = ["project" "cwd"];
     });
+  # spec §14.1's default markers (v0.2.0, X10)
+  hygieneDefault = ["@ts-ignore" "@ts-expect-error" "eslint-disable" "#[allow(" ".unwrap()" "dbg!(" "console.log(" "TODO" "FIXME" "XXX" "noqa" "nolint" "builtins.trace"];
+  skipDefault = [".skip(" ".only(" "xit(" "xdescribe(" "#[ignore]" "@Disabled" "mark.skip" "t.Skip(" "skip: true"];
+  # spec §14.1's v0.2.0 defaults: the risk floor (X3), the guardian (§5.6) and the language guides (X7)
+  rule = when: tier: {inherit when tier;};
+  riskFloorDefault = [
+    (rule ["auth_security_trust"] "critical")
+    (rule ["schema_serialization_migration"] "critical")
+    (rule ["concurrency_unsafe_ffi"] "critical")
+    (rule ["high_fan_in" "thin_or_missing_tests"] "critical")
+    (rule ["public_or_wire_contract"] "standard")
+  ];
+  guardianDefault = {
+    enable = true;
+    humanAt = {
+      shift1 = "never";
+      shift2 = "critical";
+    };
+    rotateAfterSends = 8;
+    rotateAtTokens = 100000;
+    seedLedgerBytes = 16384;
+    inForceBytes = 8192;
+    maxRoundsPerTurn = 2;
+    maxConsults = 20;
+    maxAddedPaths = 2;
+    queueMax = 20;
+    adjustment = true;
+  };
+  langSteps = ["design" "plan" "plan_review" "implement" "fix" "pre_review" "final_review" "audit" "cleanup"];
+  langGuide = guide: name: manifests: extensions: {
+    inherit guide name manifests extensions;
+    steps = langSteps;
+  };
+  guidesOf = pkg: [
+    (langGuide "${pkg}/lang/rust.md" "rust" ["Cargo.toml"] [".rs"])
+    (langGuide "${pkg}/lang/nix.md" "nix" ["flake.nix" "default.nix" "shell.nix"] [".nix"])
+    (langGuide "${pkg}/lang/typescript.md" "typescript" ["tsconfig.json"] [".ts" ".tsx" ".mts" ".cts"])
+  ];
+  # every guardian key away from its default (the bounds' other edges)
+  guardianSet = {
+    enable = false;
+    humanAt = {
+      shift1 = "low";
+      shift2 = "never";
+    };
+    rotateAfterSends = 1;
+    rotateAtTokens = null;
+    seedLedgerBytes = 1024;
+    inForceBytes = 0;
+    maxRoundsPerTurn = 5;
+    maxConsults = 100;
+    maxAddedPaths = 0;
+    queueMax = 50;
+    adjustment = false;
+  };
   # config.json of the fixture slots with every other default (spec §14.1)
   defaultDocument = {
-    version = 1;
+    version = 2;
     aliases = defaultAliases;
     localProviders = ["local"];
     workflows.hybrid = {
@@ -166,6 +222,13 @@
       planReviewRounds = 2;
       askRaiseToCritical = true;
       finalizeCleanup = true;
+      startAtCloud = false;
+      riskFloor = riskFloorDefault;
+      guardian = guardianDefault;
+    };
+    languages = {
+      max = 3;
+      guides = guidesOf fixturePkg;
     };
     maxSlices = 8;
     localHealthUrl = null;
@@ -186,8 +249,14 @@
       chunkLines = 150;
       testPathMarkers = ["test/" "tests/" "__tests__/" ".test." ".spec." "_test."];
       testKeep = ["assert" "expect(" "test(" "it(" "describe(" "def test" "func Test" "#[test]"];
+      hygieneMarkers = hygieneDefault;
+      skipMarkers = skipDefault;
+      tamper = "flag";
     };
-    budget.implementTurns = 40;
+    budget = {
+      implementTurns = 40;
+      guardianTurns = 15;
+    };
     steps = stepsOf fixturePkg;
     childExtensions = {
       base = [];
@@ -276,7 +345,7 @@ in {
     expected = defaultDocument;
     actual = configOf on;
   };
-  "render: on: pew's settings: concurrency 1, the 21 aliases, no retention" = {
+  "render: on: pew's settings: concurrency 1, the 22 aliases, no retention" = {
     expected = {
       settings = {
         concurrency = 1;
@@ -293,7 +362,7 @@ in {
   };
   "render: AC13: a second final gate at critical on finalReview2 adds its 3 aliases and renders the gate" = {
     expected = {
-      count = 24;
+      count = 25;
       models = perTier "finalReview2";
       critical = [preGate finalGate final2Gate];
       low = [preGate finalGate auditGate];
@@ -313,7 +382,7 @@ in {
   };
   "render: a per-tier override of one role gives 3 aliases instead of 1" = {
     expected = {
-      count = 23;
+      count = 24;
       cleanup = perTier "cleanup";
       aliases = {
         "sdlc-hybrid-cleanup-low" = "local/fast:low";
@@ -395,8 +464,14 @@ in {
         chunkLines = 20;
         testPathMarkers = ["t/"];
         testKeep = ["check("];
+        hygieneMarkers = ["HACK"];
+        skipMarkers = [];
+        tamper = "fail";
       };
-      budget.implementTurns = 7;
+      budget = {
+        implementTurns = 7;
+        guardianTurns = 100;
+      };
       timeouts = {
         agentMs = 3;
         implementMs = 4;
@@ -427,6 +502,21 @@ in {
           standard = [preGate finalGate];
           critical = [preGate finalGate];
         };
+        startAtCloud = true;
+        riskFloor = [(rule ["high_fan_in" "public_or_wire_contract"] "low")];
+        guardian = guardianSet;
+      };
+      languages = {
+        max = 8;
+        guides = [
+          {
+            name = "go";
+            guide = "/own/go.md";
+            manifests = ["go.mod"];
+            extensions = [];
+            steps = ["implement" "guardian"];
+          }
+        ];
       };
       rungs = {
         "sdlc-hybrid-fix1-low" = "local/deep:xhigh";
@@ -457,8 +547,14 @@ in {
             chunkLines = 20;
             testPathMarkers = ["t/"];
             testKeep = ["check("];
+            hygieneMarkers = ["HACK"];
+            skipMarkers = [];
+            tamper = "fail";
           };
-          budget.implementTurns = 7;
+          budget = {
+            implementTurns = 7;
+            guardianTurns = 100;
+          };
           timeouts = {
             agentMs = 3;
             implementMs = 4;
@@ -477,12 +573,26 @@ in {
             askRaiseToCritical = false;
             finalizeCleanup = false;
             reviews.low = [];
+            startAtCloud = true;
+            riskFloor = [(rule ["high_fan_in" "public_or_wire_contract"] "low")];
+            guardian = guardianSet;
+          };
+          languages = {
+            max = 8;
+            guides = [
+              {
+                name = "go";
+                guide = "/own/go.md";
+                manifests = ["go.mod"];
+                steps = ["implement" "guardian"];
+              }
+            ];
           };
         });
       h = get ["workflows" "hybrid"] d;
     in {
-      inherit (getAll ["localHealthUrl" "gitDotDirs" "featureBranchPrefix" "artifacts" "maxSlices" "slices" "review" "budget" "timeouts" "localProviders" "steps"] d) localHealthUrl gitDotDirs featureBranchPrefix artifacts maxSlices slices review budget timeouts localProviders steps;
-      hybrid = getAll ["ladder" "localRetryCap" "planReviewRounds" "askRaiseToCritical" "finalizeCleanup" "reviews"] h;
+      inherit (getAll ["localHealthUrl" "gitDotDirs" "featureBranchPrefix" "artifacts" "maxSlices" "slices" "review" "budget" "timeouts" "localProviders" "steps" "languages"] d) localHealthUrl gitDotDirs featureBranchPrefix artifacts maxSlices slices review budget timeouts localProviders steps languages;
+      hybrid = getAll ["ladder" "localRetryCap" "planReviewRounds" "askRaiseToCritical" "finalizeCleanup" "reviews" "startAtCloud" "riskFloor" "guardian"] h;
       rungs = withPrefix "sdlc-hybrid-fix" (get ["aliases"] d);
     });
   };
@@ -525,7 +635,7 @@ in {
   "render: assertions: bare enable names every slot with its cells, and the empty localProviders" = {
     expected = sorted [
       (slotLine "cloudMid" "models.audit, models.brief, models.finalReview.standard, models.implementCloud, models.plan.low, models.plan.standard, models.plan.critical, models.planReview.low, models.planReview.standard, models.planReview.critical, ladder[2]")
-      (slotLine "cloudTop" "models.design, models.finalReview.critical, ladder[3], ladder[4]")
+      (slotLine "cloudTop" "models.design, models.finalReview.critical, models.guardian, ladder[3], ladder[4]")
       (slotLine "localDeep" "models.finalReview.low, ladder[1]")
       (slotLine "localFast" "models.cleanup, models.implement, models.preReview, models.recon")
       localProvidersLine
@@ -542,7 +652,7 @@ in {
   };
   "render: assertions: a malformed slot, named once (with its cells if a cell names it)" = {
     expected = {
-      used = ["programs.piSdlc.slots.cloudTop: bad must be provider/model (provider without '/', ':' or space, non-empty model without space) (cells under ${at}: models.design, models.finalReview.critical, ladder[3], ladder[4])"];
+      used = ["programs.piSdlc.slots.cloudTop: bad must be provider/model (provider without '/', ':' or space, non-empty model without space) (cells under ${at}: models.design, models.finalReview.critical, models.guardian, ladder[3], ladder[4])"];
       unused = ["programs.piSdlc.slots.cloudTop: p/m:high must not end in a thinking level"];
     };
     actual = {
@@ -554,6 +664,7 @@ in {
             models = {
               design = "cloudMid:high";
               finalReview = tm "localDeep:xhigh" "cloudMid:medium" "cloudMid:high";
+              guardian = "cloudMid:high";
             };
             ladder = ["localDeep:xhigh" "cloudMid:medium"];
           };
@@ -576,7 +687,7 @@ in {
     expected = {
       missing = ["programs.piSdlc.providerRequirements.local = \"l-ext\": the aliases sdlc-hybrid-cleanup, sdlc-hybrid-finalReview-low, sdlc-hybrid-fix1, sdlc-hybrid-implement, sdlc-hybrid-preReview, sdlc-hybrid-recon route to provider local, so every child of it needs l-ext: add it to programs.piSdlc.childExtensions.base"];
       present = [];
-      inResearchOnly = ["programs.piSdlc.providerRequirements.cloud = \"auth-ext\": the aliases sdlc-hybrid-audit, sdlc-hybrid-brief, sdlc-hybrid-design, sdlc-hybrid-finalReview-critical, sdlc-hybrid-finalReview-standard, sdlc-hybrid-fix2, sdlc-hybrid-fix3, sdlc-hybrid-fix4, sdlc-hybrid-implementCloud, sdlc-hybrid-plan-critical, sdlc-hybrid-plan-low, sdlc-hybrid-plan-standard, sdlc-hybrid-planReview-critical, sdlc-hybrid-planReview-low, sdlc-hybrid-planReview-standard route to provider cloud, so every child of it needs auth-ext: add it to programs.piSdlc.childExtensions.base"];
+      inResearchOnly = ["programs.piSdlc.providerRequirements.cloud = \"auth-ext\": the aliases sdlc-hybrid-audit, sdlc-hybrid-brief, sdlc-hybrid-design, sdlc-hybrid-finalReview-critical, sdlc-hybrid-finalReview-standard, sdlc-hybrid-fix2, sdlc-hybrid-fix3, sdlc-hybrid-fix4, sdlc-hybrid-guardian, sdlc-hybrid-implementCloud, sdlc-hybrid-plan-critical, sdlc-hybrid-plan-low, sdlc-hybrid-plan-standard, sdlc-hybrid-planReview-critical, sdlc-hybrid-planReview-low, sdlc-hybrid-planReview-standard route to provider cloud, so every child of it needs auth-ext: add it to programs.piSdlc.childExtensions.base"];
       unrouted = [];
     };
     actual = {
@@ -631,7 +742,7 @@ in {
     actual = failedOf cloudOnly;
   };
   "render: assertions: a provider with a second '/' in its refs is cut at the first (an aggregator's model path)" = {
-    expected = ["programs.piSdlc.providerRequirements.agg = \"agg-ext\": the aliases sdlc-hybrid-design, sdlc-hybrid-finalReview-critical, sdlc-hybrid-fix3, sdlc-hybrid-fix4 route to provider agg, so every child of it needs agg-ext: add it to programs.piSdlc.childExtensions.base"];
+    expected = ["programs.piSdlc.providerRequirements.agg = \"agg-ext\": the aliases sdlc-hybrid-design, sdlc-hybrid-finalReview-critical, sdlc-hybrid-fix3, sdlc-hybrid-fix4, sdlc-hybrid-guardian route to provider agg, so every child of it needs agg-ext: add it to programs.piSdlc.childExtensions.base"];
     actual = failedOf (on
       // {
         slots = slots // {cloudTop = "agg/vendor/top";};
@@ -654,5 +765,124 @@ in {
       "${at}.reviews.low: gate plan is named after step plan, not its own step pre_review (their usage rows would merge)"
     ];
     actual = failedOf (on // {workflows.hybrid.reviews.low = [(gate "plan" "pre_review" "preReview" "first_attempt" 1) (gate "plan" "pre_review" "preReview" "first_attempt" 1)];});
+  };
+  # v0.2.0: the build-time mirrors of spec §14.2 (d), (e) and the list bounds no option type holds
+  "render: assertions: a gate named guardian, a step since v0.2.0 (M6.4 review F5)" = {
+    expected = ["${at}.reviews.low: gate guardian is named after step guardian, not its own step final_review (their usage rows would merge)"];
+    actual = failedOf (on // {workflows.hybrid.reviews.low = [(gate "guardian" "final_review" "finalReview" "every_attempt" 1)];});
+  };
+  "render: assertions: language guides (names unique, a manifest or an extension each; spec §14.2 (d))" = let
+    guidesLine = "programs.piSdlc.languages.guides";
+    guides = gs: failedOf (on // {languages.guides = gs;});
+  in {
+    expected = {
+      twoNix = ["${guidesLine}: guide name nix occurs more than once (names are unique)"];
+      unmatched = ["${guidesLine}.0: guide go has no manifest and no extension, so it applies to no path"];
+      manifestOnly = [];
+      extensionOnly = [];
+      none = [];
+      both = sorted [
+        "${guidesLine}: guide name go occurs more than once (names are unique)"
+        "${guidesLine}.0: guide go has no manifest and no extension, so it applies to no path"
+        "${guidesLine}.1: guide go has no manifest and no extension, so it applies to no path"
+        "${guidesLine}.2: guide go has no manifest and no extension, so it applies to no path"
+      ];
+    };
+    actual = {
+      twoNix = guides [
+        {
+          name = "nix";
+          guide = "/g/nix.md";
+          extensions = [".nix"];
+        }
+        {
+          name = "nix";
+          guide = "/g/nix2.md";
+          manifests = ["flake.nix"];
+        }
+      ];
+      unmatched = guides [
+        {
+          name = "go";
+          guide = "/g/go.md";
+        }
+      ];
+      manifestOnly = guides [
+        {
+          name = "go";
+          guide = "/g/go.md";
+          manifests = ["go.mod"];
+        }
+      ];
+      extensionOnly = guides [
+        {
+          name = "go";
+          guide = "/g/go.md";
+          extensions = [".go"];
+        }
+      ];
+      none = guides [];
+      both = guides (lib.genList (_: {
+          name = "go";
+          guide = "/g/go.md";
+        })
+        3);
+    };
+  };
+  "render: assertions: the risk floor (0..16 rules; when 1..6 kinds, each once; spec §14.2 (e))" = let
+    floor = rs: failedOf (on // {workflows.hybrid.riskFloor = rs;});
+    kinds = ["high_fan_in" "public_or_wire_contract" "auth_security_trust" "schema_serialization_migration" "concurrency_unsafe_ffi" "thin_or_missing_tests"];
+  in {
+    expected = {
+      emptyWhen = ["${at}.riskFloor.0.when is empty: a rule needs 1..6 signal kinds"];
+      missingWhen = ["${at}.riskFloor.1.when is empty: a rule needs 1..6 signal kinds"];
+      repeated = ["${at}.riskFloor.0.when: kind high_fan_in occurs more than once"];
+      twoRepeated = sorted [
+        "${at}.riskFloor.2.when: kind high_fan_in occurs more than once"
+        "${at}.riskFloor.2.when: kind thin_or_missing_tests occurs more than once"
+      ];
+      sixKinds = [];
+      none = [];
+      sixteen = [];
+      seventeen = ["${at}.riskFloor: 17 rules, at most 16"];
+    };
+    actual = {
+      emptyWhen = floor [(rule [] "critical")];
+      missingWhen = floor [(rule ["high_fan_in"] "low") {tier = "critical";}];
+      repeated = floor [(rule ["high_fan_in" "auth_security_trust" "high_fan_in" "high_fan_in"] "critical")];
+      twoRepeated = floor [(rule ["high_fan_in"] "low") (rule ["high_fan_in"] "low") (rule ["high_fan_in" "thin_or_missing_tests" "high_fan_in" "thin_or_missing_tests"] "standard")];
+      sixKinds = floor [(rule kinds "critical")];
+      none = floor [];
+      sixteen = floor (lib.genList (_: rule kinds "critical") 16);
+      seventeen = floor (lib.genList (_: rule ["high_fan_in"] "low") 17);
+    };
+  };
+  "render: assertions: review markers (0..64 each)" = let
+    markers = n: lib.genList (i: "m${toString i}") n;
+  in {
+    expected = {
+      hygiene = ["programs.piSdlc.review.hygieneMarkers: 65 markers, at most 64"];
+      skip = ["programs.piSdlc.review.skipMarkers: 65 markers, at most 64"];
+      both64 = [];
+      none = [];
+    };
+    actual = {
+      hygiene = failedOf (on // {review.hygieneMarkers = markers 65;});
+      skip = failedOf (on // {review.skipMarkers = markers 65;});
+      both64 = failedOf (on
+        // {
+          review = {
+            hygieneMarkers = markers 64;
+            skipMarkers = markers 64;
+          };
+        });
+      none = failedOf (on
+        // {
+          review = {
+            hygieneMarkers = [];
+            skipMarkers = [];
+          };
+        });
+    };
   };
 }

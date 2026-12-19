@@ -13,12 +13,14 @@ import type { SdlcConfig } from "../src/core/config.ts";
 import { PHASES, createMachine } from "../src/core/machine.ts";
 import { PEW_BRANCH_ROOT, phaseFinalize } from "../src/core/phase-finalize.ts";
 import { phaseSlices } from "../src/core/phase-slices.ts";
-import { renderReport } from "../src/core/report.ts";
+import { phaseAdjust } from "../src/core/phase-adjust.ts";
+import { ledgerJson, ledgerMarkdown } from "../src/core/ledger.ts";
+import { renderReport, reportFacts } from "../src/core/report.ts";
 import { cleanupPrompt } from "../src/core/prompts.ts";
 import { finish, handOver, initialFacts } from "../src/core/state.ts";
 import type { Advance, Phase, RunFacts, RunState } from "../src/core/state.ts";
 import { utf8Bytes } from "../src/core/text.ts";
-import type { Design, Effect, EffectResult, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
+import type { Design, Effect, EffectResult, LedgerEntry, LedgerEvent, LedgerSource, Question, RunInput, Ruling, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
 import type { GitSandbox } from "./support/git.ts";
@@ -32,18 +34,21 @@ const DESIGN: Design = {
   title: "A --context flag",
   summary: "Copy each file into the launch dir and name it in the call.",
   design: "Parse the flags, stat the files, copy them, list them in args.startContext.",
-  acceptance: ["--context a.md b.md copies both", "a missing file is an error"],
+  requirements: [{ id: "AC-1", kind: "ac", text: "--context a.md b.md copies both" }, { id: "AC-2", kind: "ac", text: "a missing file is an error" }],
+  assumptions: [],
+  alternatives: [],
+  riskSignals: [],
   tier: "low",
   tierRationale: "The task names no tier.",
 };
 const LAUNCH_DIR = "/agent/pi-sdlc/launch/n-1";
-const OVERVIEW = { path: `${LAUNCH_DIR}/overview.md`, text: "# A --context flag\n\nStart a run from notes: ünïcode ✓\n" };
+const OVERVIEW = { path: `${LAUNCH_DIR}/overview.md`, text: "# A --context flag\n\nAC-1 and AC-2: start a run from notes: ünïcode ✓\n" };
 const ARCHIVE_DIR = "/archive/context-flag-r1/";
 const DISPLAY_WARNING = "C1: the overview could not be shown: no display";
 const SIZE_WARNING = "slice beta: 9 files > maxFiles 8";
 
 const slice = (id: string, over: Partial<Slice> = {}): Slice => ({
-  id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, ...over,
+  id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, covers: ["AC-1", "AC-2"], ...over,
 });
 const ALPHA = slice("alpha");
 const BETA = slice("beta");
@@ -275,12 +280,15 @@ const HAPPY_RESULT: SdlcResult = {
   overview: OVERVIEW.path,
   launchDir: LAUNCH_DIR,
   message: "Feature branch sdlc/context-flag: 2 slices accepted, cleanup committed.",
+  ledger: null,
+  proposal: null,
+  shifts: { questions: 0, blocking: 0, consults: 0, s1: 0, s2: 0, s3: 0, owner: 0, adjustment: null, backlog: 0 },
 };
 
 describe("the phase", () => {
-  test("the default machine has the finalize phase after the slices phase, and it is the last phase", () => {
+  test("the default machine has the finalize phase after the slices phase (and the adjust phase between them, M6.22), and it is the last phase", () => {
     assert.equal(PHASES.finalize, phaseFinalize);
-    assert.equal(phaseSlices.next, "finalize");
+    assert.deepEqual([phaseSlices.next, PHASES.adjust?.next], ["adjust", "finalize"]);
     assert.equal(phaseFinalize.next, null);
   });
 
@@ -405,9 +413,55 @@ describe("the cleanup agent (spec §9, §15)", () => {
     const agent = effects.find((e) => e.kind === "agent");
     assert.deepEqual(agent, {
       kind: "agent", label: "cleanup:-:0", step: "cleanup", model: "sdlc-hybrid-cleanup", prompt: cleanupPrompt(INPUT, PLAN),
-      schema: null, worktree: "slice-beta", session: null, retries: 0,
+      schema: null, worktree: "slice-beta", session: null, retries: 0, guides: ["typescript"],
     });
     assert.equal(effects.filter((e) => e.kind === "agent").length, 1);
+  });
+
+  describe("its guides: the languages of the plan's files and tests, by the slice rule (spec §6, L3)", () => {
+    const planOf = (...paths: [string[], string[]][]): TddPlan => ({
+      slices: paths.map(([files, tests], i) => slice(`s${i + 1}`, { files, tests })), suiteCheck: null,
+    });
+    const guidesOf = (o: Options): string[] => {
+      const agent = drive({}, o).effects.find((e) => e.kind === "agent");
+      return agent?.kind === "agent" ? agent.guides : ["no agent"];
+    };
+    const MIXED = planOf([["src/a.rs"], ["tests/a.rs"]], [["nix/pkgs.nix"], ["nix/check.nix"]]);
+
+    test("the union over every slice, in config order: not the last slice's, not the run's", () => {
+      assert.deepEqual(guidesOf({ plan: MIXED, facts: { languages: ["typescript"] } }), ["rust", "nix"]);
+      assert.deepEqual(guidesOf({ plan: MIXED, facts: { languages: [] } }), ["rust", "nix"]);
+      assert.deepEqual(guidesOf({ plan: planOf([["a.nix"], ["t.nix"]], [["b.rs"], ["t.rs"]]) }), ["rust", "nix"], "config order");
+    });
+
+    test("a test file counts as well as a source file", () => {
+      assert.deepEqual(guidesOf({ plan: planOf([["README.md"], ["tests/a.rs"]]), facts: { languages: [] } }), ["rust"]);
+    });
+
+    test("a source file counts as well as a test file: the files of a slice are not the tests' shadow", () => {
+      assert.deepEqual(guidesOf({ plan: planOf([["src/a.rs"], ["tests/a.ts"]]), facts: { languages: [] } }), ["rust", "typescript"]);
+      assert.deepEqual(guidesOf({ plan: planOf([["src/a.rs"], ["README.md"]]), facts: { languages: [] } }), ["rust"]);
+    });
+
+    test("a plan whose files give no language gives none: the run's languages are not a fallback", () => {
+      assert.deepEqual(guidesOf({ plan: planOf([["Cargo.toml"], ["tsconfig.json"]]), facts: { languages: ["rust"] } }), []);
+      assert.deepEqual(guidesOf({ plan: planOf([["README.md"], ["tests/x.txt"]]), facts: { languages: ["rust", "nix"] } }), []);
+    });
+
+    test("a manifest name is no language of a slice (the extension rule only)", () => {
+      assert.deepEqual(guidesOf({ plan: planOf([["Cargo.toml", "src/b.ts"], ["t/b.ts"]]) }), ["typescript"]);
+      assert.deepEqual(guidesOf({ plan: planOf([["flake.nix"], ["tests.nix"]]) }), ["nix"]);
+      assert.deepEqual(guidesOf({ plan: planOf([["Cargo.toml"], ["tsconfig.json"]]) }), []);
+    });
+
+    test("the cleanup step's guides only, at most languages.max", () => {
+      const noNix = cfgWith((c) => { c.languages.guides[1].steps = ["design", "implement"]; });
+      assert.deepEqual(guidesOf({ plan: MIXED, cfg: noNix }), ["rust"]);
+      const one = cfgWith((c) => { c.languages.max = 1; });
+      assert.deepEqual(guidesOf({ plan: MIXED, cfg: one }), ["rust"]);
+      const none = cfgWith((c) => { c.languages.max = 0; });
+      assert.deepEqual(guidesOf({ plan: MIXED, cfg: none }), []);
+    });
   });
 
   test("its model is the cleanup role's alias at the run's tier", () => {
@@ -820,10 +874,22 @@ const DESIGN_MD = [
   "",
   "Parse the flags, stat the files, copy them, list them in args.startContext.",
   "",
-  "## Acceptance",
+  "## Requirements",
   "",
-  "- --context a.md b.md copies both",
-  "- a missing file is an error",
+  "- AC-1 (ac): --context a.md b.md copies both",
+  "- AC-2 (ac): a missing file is an error",
+  "",
+  "## Assumptions",
+  "",
+  "None stated.",
+  "",
+  "## Alternatives",
+  "",
+  "None.",
+  "",
+  "## Risk signals",
+  "",
+  "None.",
   "",
   "## Tier",
   "",
@@ -841,16 +907,18 @@ const PLAN_MD = [
   "- goal: Do alpha",
   "- files: src/alpha.ts",
   "- tests: test/alpha.test.ts",
-  "- check: node --test test/alpha.test.ts",
+  "- check: `node --test test/alpha.test.ts`",
   "- estimated implementation lines: 40",
+  "- covers: AC-1, AC-2",
   "",
   "## Slice beta",
   "",
   "- goal: Do beta",
   "- files: src/beta.ts",
   "- tests: test/beta.test.ts",
-  "- check: node --test test/beta.test.ts",
+  "- check: `node --test test/beta.test.ts`",
   "- estimated implementation lines: 40",
+  "- covers: AC-1, AC-2",
   "",
 ].join("\n");
 
@@ -875,9 +943,18 @@ describe("artifacts.commit (spec §9, OQ6, §19 A2)", () => {
     assert.equal(w.files["docs/sdlc/context-flag/overview.md"], OVERVIEW.text);
   });
 
-  test("design.md: the design, its acceptance and the effective tier with the proposed one", () => {
+  test("design.md: the design, its requirements as `<id> (<kind>): <text>` and the effective tier with the proposed one", () => {
     const w = writeOf(drive({}, { cfg: ARTIFACTS() }).effects, "worktree");
     assert.equal(w.files["docs/sdlc/context-flag/design.md"], DESIGN_MD);
+  });
+
+  test("design.md: a multi-line requirement is a fenced block indented under its bullet, whitespace kept (M6.20b)", () => {
+    const design = { ...DESIGN, requirements: [{ id: "AC-1", kind: "ac" as const, text: "one\n  - indented  two\n\n```\nx" }] };
+    const w = writeOf(drive({}, { cfg: ARTIFACTS(), facts: { design } }).effects, "worktree");
+    const lines = (w.files["docs/sdlc/context-flag/design.md"] as string).split("\n");
+    const at = lines.indexOf("- AC-1 (ac):");
+    assert.ok(at > 0);
+    assert.deepEqual(lines.slice(at + 1, at + 8), ["  ````", "  one", "    - indented  two", "", "  ```", "  x", "  ````"]);
   });
 
   test("plan.md: the suite check and every slice with its files, tests and check", () => {
@@ -890,7 +967,7 @@ describe("artifacts.commit (spec §9, OQ6, §19 A2)", () => {
     const w = writeOf(drive({}, { cfg: ARTIFACTS(), plan, tier: "critical" }).effects, "worktree");
     assert.equal(w.files["docs/sdlc/context-flag/plan.md"], [
       "# Plan", "", "Suite check: none", "", "## Slice alpha", "", "- goal: Do alpha", "- files: src/alpha.ts", "- tests: test/alpha.test.ts",
-      "- check: node --test test/alpha.test.ts", "- estimated implementation lines: 40", "- mechanical: yes", "- starts at the cloud rung: yes", "",
+      "- check: `node --test test/alpha.test.ts`", "- estimated implementation lines: 40", "- covers: AC-1, AC-2", "- mechanical: yes", "- starts at the cloud rung: yes", "",
     ].join("\n"));
   });
 
@@ -1511,9 +1588,9 @@ describe("finalize (5) and (6): usage, then the archive iff archiveDir (spec §9
   });
 
   test("report.md is the report of the result as it stands before the write: status, usage, no archive line", () => {
-    const { effects, result } = drive({}, { cfg: ARCHIVE() });
+    const { effects, result, last } = drive({}, { cfg: ARCHIVE() });
     const report = writeOf(effects, "archive").files["report.md"];
-    assert.equal(report, renderReport({ ...result, archive: null }, INPUT.startContext));
+    assert.equal(report, renderReport({ ...result, archive: null }, INPUT.startContext, reportFacts(last.state.run, ARCHIVE())));
     assert.ok(report.includes("- status: completed\n"));
     assert.equal(report.includes("- archive:"), false);
   });
@@ -1960,10 +2037,486 @@ describe("every git effect of the phase against a real repository (the commands,
   });
 });
 
+// ---------------------------------------------------------------- M6.25 (spec §9 artifacts, archive, finalize (4); §5.6 (6) H2; §11 report)
+
+const QSRC = (sliceId: string, over: Partial<LedgerSource> = {}): LedgerSource => ({ step: "implement", sliceId, attempt: 0, turn: "red", gate: null, chunk: null, ...over });
+const QN = (id: string, question: string, blocking: boolean): Question => ({ id, blocking, kind: "gap", question, evidence: "", proposedDefault: "seconds" });
+const RU = (qid: string, over: Partial<Ruling> = {}): Ruling => ({
+  id: qid, shiftTier: 1, flags: { changesAcceptance: false, contradictsOverview: false, raisesRisk: false, changesDesign: false, needsScope: false },
+  addPaths: [], baseline: `base ${qid}`, decision: `ships ${qid}`, answer: `answer ${qid}`, assessment: `assessed ${qid}`, escalate: false,
+  escalateReason: "", reversibility: "easy", impactedIds: [], options: [], wouldChange: "", ...over,
+});
+const LE = (qid: string, over: Partial<LedgerEntry> = {}): LedgerEntry => ({
+  qid, ref: qid, sources: [QSRC("alpha")], question: QN(qid, `Question ${qid}?`, true), ruling: RU(qid), shift: 1, route: "guardian",
+  decision: "answered", decidedBy: "guardian", scopeDelta: [], consult: 1, generation: 1, ...over,
+});
+const QLEDGER: LedgerEntry[] = [
+  LE("q1"),
+  LE("q2", { sources: [QSRC("beta")], question: QN("w2", "Nest it?", false), shift: 2, route: "queue", decision: "adjustment", consult: 2, ruling: RU("q2", { shiftTier: 2, baseline: "flat", decision: "nested" }) }),
+];
+const QEVENTS: LedgerEvent[] = [{ event: "rotation", consult: 2, generation: 2, reason: "sends" }];
+const LEDGER_PATH = `${LAUNCH_DIR}/ledger.md`;
+const PROPOSALS = [
+  { name: "proposals/q1.md", text: "# Question q1\n\nSeconds or ms?\n" },
+  { name: "proposals/adjust.md", text: "# Adjustment\n\nNest it.\nünïcode ✓\n" },
+];
+/** A run that kept two questions, the ledger written to the launch dir. */
+const WITH_LEDGER: Partial<RunFacts> = { ledger: QLEDGER, ledgerEvents: QEVENTS, ledgerFile: LEDGER_PATH };
+const ART_DIR = "docs/sdlc/context-flag";
+
+describe("M6.25 artifacts.commit with a ledger (spec §9: ledger.md joins the write iff the ledger is non-empty)", () => {
+  test("a non-empty ledger: exactly four files, ledger.md the ledger of the state as ledger.md renders it", () => {
+    const w = writeOf(drive({}, { cfg: ARTIFACTS(), facts: WITH_LEDGER }).effects, "worktree");
+    assert.deepEqual(Object.keys(w.files).sort(), [`${ART_DIR}/design.md`, `${ART_DIR}/ledger.md`, `${ART_DIR}/overview.md`, `${ART_DIR}/plan.md`]);
+    assert.equal(w.files[`${ART_DIR}/ledger.md`], ledgerMarkdown(QLEDGER, QEVENTS));
+    assert.ok((w.files[`${ART_DIR}/ledger.md`] as string).startsWith("# Decision ledger\n\n| q | asked by |"));
+  });
+
+  test("the other three texts are the ledger-free run's, byte for byte", () => {
+    const plain = writeOf(drive({}, { cfg: ARTIFACTS() }).effects, "worktree").files;
+    const w = writeOf(drive({}, { cfg: ARTIFACTS(), facts: WITH_LEDGER }).effects, "worktree").files;
+    for (const name of ["overview.md", "design.md", "plan.md"]) assert.equal(w[`${ART_DIR}/${name}`], plain[`${ART_DIR}/${name}`], name);
+  });
+
+  test("the commit adds the four paths, ledger last, with the subject `sdlc(<slug>): overview, design, plan and ledger`", () => {
+    const { effects } = drive({}, { cfg: ARTIFACTS(), facts: WITH_LEDGER });
+    const four = ["overview.md", "design.md", "plan.md", "ledger.md"].map((n) => `'${ART_DIR}/${n}'`).join(" ");
+    assert.deepEqual(shellOf(effects, "artifacts-commit:-:0"), {
+      kind: "shell", label: "artifacts-commit:-:0", worktree: "slice-beta",
+      ...checkCmd(`git add -- ${four} && git -c commit.gpgsign=false commit -q -m 'sdlc(context-flag): overview, design, plan and ledger'`, CHECK_MS),
+    });
+  });
+
+  test("an empty ledger: three files and the old subject, whatever the events say (the ledger's entries decide)", () => {
+    const { effects } = drive({}, { cfg: ARTIFACTS(), facts: { ledgerEvents: QEVENTS } });
+    assert.equal(Object.keys(writeOf(effects, "worktree").files).length, 3);
+    assert.deepEqual(shellOf(effects, "artifacts-commit:-:0"), { kind: "shell", label: "artifacts-commit:-:0", worktree: "slice-beta", ...ARTIFACTS_COMMIT() });
+  });
+
+  test("a ledger the end flush has not written yet (ledgerFile null) is committed all the same: the state is the source", () => {
+    const w = writeOf(drive({}, { cfg: ARTIFACTS(), facts: { ...WITH_LEDGER, ledgerFile: null } }).effects, "worktree");
+    assert.equal(w.files[`${ART_DIR}/ledger.md`], ledgerMarkdown(QLEDGER, QEVENTS));
+  });
+
+  test("a commit that fails with a ledger resets as before: a warning, the run completes", () => {
+    const { result, effects } = drive({ "artifacts-commit:-:0": shell(1, "hook\n") }, { cfg: ARTIFACTS(), facts: WITH_LEDGER });
+    assert.equal(shellOf(effects, "artifacts-reset:-:0").cmd, RESET(branchOf("beta"), CLEAN).cmd);
+    assert.equal(result.status, "completed");
+    assert.equal(result.warnings.at(-1), "artifacts were not committed: the commit exited 1\nhook");
+  });
+});
+
+describe("M6.25 design.md lists the requirements, the assumptions, the alternatives and the risk signals", () => {
+  const RICH: Design = {
+    ...DESIGN,
+    assumptions: ["Files are UTF-8", "Globs are *not* expanded\nby the shell"],
+    alternatives: [{ option: "Symlink the files", whyRejected: "Breaks on Windows (no admin)." }, { option: "Copy lazily", whyRejected: "Racy." }],
+    riskSignals: [
+      { signal: "public_or_wire_contract", path: "src/cli.ts:12", why: "The flag is a public contract." },
+      { signal: "thin_or_missing_tests", path: "src/copy.ts", why: "No tests | none" },
+    ],
+  };
+  const designOf = (design: Design): string => drive({}, { cfg: ARTIFACTS(), facts: { design } }).effects
+    .flatMap((e) => (e.kind === "writeFiles" && e.target === "worktree" ? [e.files[`${ART_DIR}/design.md`] as string] : []))[0];
+
+  test("the text, section by section: requirements, assumptions, alternatives, risk signals, then the tier", () => {
+    assert.equal(designOf(RICH), [
+      "# A --context flag", "", "Copy each file into the launch dir and name it in the call.", "",
+      "## Design", "", "Parse the flags, stat the files, copy them, list them in args.startContext.", "",
+      "## Requirements", "", "- AC-1 (ac): --context a.md b.md copies both", "- AC-2 (ac): a missing file is an error", "",
+      "## Assumptions", "", "- Files are UTF\\-8", "- Globs are \\*not\\* expanded by the shell", "",
+      "## Alternatives", "", "- Symlink the files (rejected: Breaks on Windows \\(no admin\\)\\.)", "- Copy lazily (rejected: Racy\\.)", "",
+      "## Risk signals", "", "- `public_or_wire_contract` at `src/cli.ts:12`: The flag is a public contract\\.",
+      "- `thin_or_missing_tests` at `src/copy.ts`: No tests \\| none", "",
+      "## Tier", "", "standard (proposed low): The task names no tier.", "",
+    ].join("\n"));
+  });
+
+  test("a section without items says so: assumptions `None stated.`, alternatives and risk signals `None.`", () => {
+    const text = designOf({ ...RICH, assumptions: [] }).split("\n");
+    assert.deepEqual(text.slice(text.indexOf("## Assumptions"), text.indexOf("## Assumptions") + 4), ["## Assumptions", "", "None stated.", ""]);
+    const none = designOf({ ...RICH, alternatives: [], riskSignals: [] }).split("\n");
+    assert.deepEqual(none.slice(none.indexOf("## Alternatives"), none.indexOf("## Alternatives") + 4), ["## Alternatives", "", "None.", ""]);
+    assert.deepEqual(none.slice(none.indexOf("## Risk signals"), none.indexOf("## Risk signals") + 4), ["## Risk signals", "", "None.", ""]);
+    assert.ok(none.includes("- Files are UTF\\-8"));
+  });
+
+  test("the model's text is one escaped line each: a line break cannot open a heading, a list item or a table", () => {
+    const text = designOf({
+      ...RICH, assumptions: ["x\n# Not a heading\n- not an item"], alternatives: [{ option: "a\n## B", whyRejected: "c\n| d |" }],
+      riskSignals: [{ signal: "high_fan_in", path: "p\n# q", why: "w\n> quote" }],
+    });
+    const heads = text.split("\n").filter((l) => l.startsWith("#"));
+    assert.deepEqual(heads, ["# A --context flag", "## Design", "## Requirements", "## Assumptions", "## Alternatives", "## Risk signals", "## Tier"]);
+    assert.ok(text.includes("- x \\# Not a heading \\- not an item\n"));
+  });
+});
+
+describe("M6.25 plan.md lists each slice's covers and marks the adjustment slice", () => {
+  const GAMMA = slice("gamma", { covers: ["AC-2"], goal: "Log the copy" });
+  const ADJ: TddPlan = { slices: [ALPHA, BETA, GAMMA], suiteCheck: "npm test" };
+  const planOf = (o: Options): string => drive({}, { cfg: ARTIFACTS(), ...o }).effects
+    .flatMap((e) => (e.kind === "writeFiles" && e.target === "worktree" ? [e.files[`${ART_DIR}/plan.md`] as string] : []))[0];
+
+  test("covers: the ids of the slice joined by `, `, after the estimate and before the mechanical and cloud lines", () => {
+    const plan: TddPlan = { slices: [slice("alpha", { covers: ["AC-1", "INV-2", "AC-3"], mechanical: true, startAtCloud: true })], suiteCheck: null };
+    const lines = planOf({ plan, tier: "critical" }).split("\n");
+    assert.deepEqual(lines.slice(-5), ["- estimated implementation lines: 40", "- covers: AC-1, INV-2, AC-3", "- mechanical: yes", "- starts at the cloud rung: yes", ""]);
+  });
+
+  for (const stage of ["slice", "assess"] as const) {
+    test(`an opened adjustment slice (run.adjust ${stage}) is marked, the planned slices are not`, () => {
+      const text = planOf({ plan: ADJ, facts: { adjust: stage } });
+      assert.equal(text, [
+        PLAN_MD,
+        "## Slice gamma", "", "- goal: Log the copy", "- files: src/gamma.ts", "- tests: test/gamma.test.ts", "- check: `node --test test/gamma.test.ts`",
+        "- estimated implementation lines: 40", "- covers: AC-2", "- adjustment slice: yes", "",
+      ].join("\n"));
+    });
+  }
+
+  test("a plan whose last slice was planned (no adjustment opened) marks no slice", () => {
+    assert.equal(planOf({ plan: ADJ }).includes("adjustment"), false);
+  });
+});
+
+describe("M6.25 the archive adds ledger.json, ledger.md and proposals/*.md (spec §9)", () => {
+  const archiveOf = (script: Script = {}, o: Options = {}): Record<string, string> => writeOf(drive(script, { cfg: ARCHIVE(), ...o }).effects, "archive").files;
+
+  test("a run with questions: the ledger pair and every proposal file, byte for byte, beside the three texts, the report and the evidence", () => {
+    const files = archiveOf({}, { facts: { ...WITH_LEDGER, proposals: PROPOSALS } });
+    assert.deepEqual(Object.keys(files).sort(), [
+      "design.md", "evidence/design.txt", "evidence/overview.txt", "evidence/plan.txt", "evidence/review.final_review.alpha.0.txt",
+      "ledger.json", "ledger.md", "overview.md", "plan.md", "proposals/adjust.md", "proposals/q1.md", "report.md",
+    ]);
+    assert.equal(files["ledger.json"], ledgerJson(QLEDGER, QEVENTS));
+    assert.ok(files["ledger.json"].startsWith("{\n  \"entries\": ["));
+    assert.equal(files["ledger.md"], ledgerMarkdown(QLEDGER, QEVENTS));
+    assert.equal(files["proposals/q1.md"], PROPOSALS[0].text);
+    assert.equal(files["proposals/adjust.md"], PROPOSALS[1].text);
+  });
+
+  test("a question-free run: no ledger and no proposals in the archive (what the launch dir does not hold)", () => {
+    const keys = Object.keys(archiveOf()).filter((k) => k.startsWith("ledger") || k.startsWith("proposals"));
+    assert.deepEqual(keys, []);
+  });
+
+  test("the conditions are independent: proposals without a ledger entry are archived, the ledger files stay out; events alone add none", () => {
+    const keys = Object.keys(archiveOf({}, { facts: { proposals: PROPOSALS, ledgerEvents: QEVENTS } })).filter((k) => k.startsWith("ledger") || k.startsWith("proposals"));
+    assert.deepEqual(keys.sort(), ["proposals/adjust.md", "proposals/q1.md"]);
+  });
+
+  test("the archive's ledger.md and the commit's are one text, as are the other three", () => {
+    const cfg = ARTIFACTS();
+    cfg.artifacts.archiveDir = "/archive";
+    const { effects } = drive({}, { cfg, facts: WITH_LEDGER });
+    const commit = writeOf(effects, "worktree").files;
+    const archive = writeOf(effects, "archive").files;
+    for (const name of ["overview.md", "design.md", "plan.md", "ledger.md"]) {
+      assert.equal(archive[name], commit[`${ART_DIR}/${name}`], name);
+      assert.ok(archive[name].length > 0, `the archive holds ${name}`);
+    }
+  });
+
+  test("report.md is the report with the run's facts: the ledger's overview, not the empty one", () => {
+    const { effects, result, last } = drive({}, { cfg: ARCHIVE(), facts: { ...WITH_LEDGER, proposals: PROPOSALS } });
+    const report = writeOf(effects, "archive").files["report.md"];
+    assert.equal(report, renderReport({ ...result, archive: null }, INPUT.startContext, reportFacts(last.state.run, ARCHIVE())));
+    assert.equal(report.includes("No questions were asked."), false);
+    assert.ok(report.includes("- `alpha`: 1 question (1 blocking), S1/S2/S3 1/0/0, 0 added paths, 1 round\n"), report);
+    assert.ok(report.includes("- `beta`: 1 question (0 blocking), S1/S2/S3 0/1/0, 0 added paths, 0 rounds\n"), report);
+    assert.ok(report.includes(`- ledger: \`${LEDGER_PATH}\`\n`), report);
+  });
+
+  test("a failed run (the caller moved) archives the ledger and the proposals as well", () => {
+    const files = archiveOf({ "caller:-:0": shell(0, `${MOVED}\n`) }, { facts: { ...WITH_LEDGER, proposals: PROPOSALS } });
+    assert.ok("ledger.json" in files && "ledger.md" in files && "proposals/q1.md" in files);
+    assert.ok(files["report.md"].includes("- status: failed\n"));
+  });
+});
+
+describe("M6.25 the adjustment slice: the cleanup, the scope gate and the checks run over run.plan (spec §9)", () => {
+  const GAMMA = slice("gamma", { covers: ["AC-2"], goal: "Log the copy" });
+  const ADJ: TddPlan = { slices: [ALPHA, BETA, GAMMA], suiteCheck: "npm test" };
+  const adj = (facts: Partial<RunFacts> = {}, plan: TddPlan = ADJ): Options => ({ plan, facts: { adjust: "assess", ...facts } });
+  const GSCRIPT: Script = { "cleanup-status:-:0": shell(0, porcelain(" M src/gamma.ts")), "cleanup-staged:-:0": shell(0, zPaths("src/gamma.ts", "test/gamma.test.ts")) };
+  const warn = (script: Script, o: Options): string | undefined => drive(script, o).result.warnings.find((w) => w.startsWith("cleanup"));
+
+  test("the trace: the cleanup in the adjustment slice's scope, every slice's check and the suite, every earlier branch an ancestor of the adjustment's", () => {
+    const { trace, effects, result } = drive(GSCRIPT, adj());
+    assert.deepEqual(trace, [
+      "phase finalize",
+      "agent cleanup:-:0 @slice-gamma", "shell cleanup-head:-:0 @slice-gamma", "shell cleanup-status:-:0 @slice-gamma",
+      "shell cleanup-check:alpha:0 @slice-gamma", "shell cleanup-check:beta:0 @slice-gamma", "shell cleanup-check:gamma:0 @slice-gamma",
+      "shell cleanup-suite:-:0 @slice-gamma", "shell cleanup-staged:-:0 @slice-gamma", "shell cleanup-commit:-:0 @slice-gamma", "shell cleanup-commit-id:-:0 @slice-gamma",
+      "shell caller:-:0 @-", "shell ancestry:alpha:0 @-", "shell ancestry:beta:0 @-", "shell branch:-:0 @-",
+      "shell remove:alpha:0 @-", "shell delete-branch:alpha:0 @-", "shell remove:beta:0 @-", "shell delete-branch:beta:0 @-",
+      "shell remove:gamma:0 @-", "shell delete-branch:gamma:0 @-", "usage",
+    ]);
+    assert.deepEqual(shellOf(effects, "branch:-:0"), { kind: "shell", label: "branch:-:0", worktree: null, ...BRANCH("sdlc/context-flag", branchOf("gamma")) });
+    assert.deepEqual(shellOf(effects, "cleanup-check:gamma:0"), {
+      kind: "shell", label: "cleanup-check:gamma:0", worktree: "slice-gamma", ...userCheckCmd(GAMMA.check, CHECK_MS),
+    });
+    assert.equal(result.status, "completed", result.message);
+    assert.equal(result.cleanup, "committed");
+    assert.deepEqual(result.checks, [...CHECKS.slice(0, 2), GAMMA.check, "npm test"]);
+    assert.equal(result.message, "Feature branch sdlc/context-flag: 3 slices accepted, cleanup committed.");
+    assert.deepEqual(result.worktrees, []);
+  });
+
+  test("the adjustment slice's files and tests are in the union: a status of its two paths is no stray", () => {
+    assert.equal(warn({ "cleanup-status:-:0": shell(0, porcelain(" M src/gamma.ts", " M test/gamma.test.ts")), "cleanup-staged:-:0": GSCRIPT["cleanup-staged:-:0"] }, adj()), undefined);
+  });
+
+  test("a path no slice names (the adjustment's included) discards the cleanup, the stray ones named sorted", () => {
+    const status = shell(0, porcelain(" M src/gamma.ts", "?? notes/z.md", " M docs/a.md"));
+    assert.equal(warn({ "cleanup-status:-:0": status }, adj()), "cleanup discarded: paths outside the scope: docs/a.md, notes/z.md");
+  });
+
+  test("the staged paths are held to the same union: the adjustment's paths pass, a stray one discards", () => {
+    assert.equal(warn({ ...GSCRIPT, "cleanup-staged:-:0": shell(0, zPaths("src/gamma.ts", "src/other.ts")) }, adj()), "cleanup discarded: staged paths outside the scope: src/other.ts");
+  });
+
+  test("a path added to a slice by an S2 scope delta (run.plan's files and tests) is in scope", () => {
+    const grown: TddPlan = {
+      slices: [slice("alpha", { files: ["src/alpha.ts", "src/helper.ts"], tests: ["test/alpha.test.ts", "test/helper.test.ts"] }), BETA, GAMMA], suiteCheck: "npm test",
+    };
+    const script: Script = {
+      "cleanup-status:-:0": shell(0, porcelain(" M src/helper.ts", " M test/helper.test.ts")),
+      "cleanup-staged:-:0": shell(0, zPaths("src/helper.ts", "test/helper.test.ts")),
+    };
+    const d = drive(script, adj({}, grown));
+    assert.equal(d.result.cleanup, "committed");
+    assert.deepEqual(d.result.warnings, [DISPLAY_WARNING, SIZE_WARNING]);
+  });
+
+  test("the cleanup's guides are the languages of every slice of run.plan, the adjustment slice's among them", () => {
+    const plan: TddPlan = { slices: [slice("alpha", { files: ["src/a.ts"], tests: ["test/a.ts"] }), BETA, slice("gamma", { files: ["src/g.rs"], tests: ["tests/g.rs"] })], suiteCheck: null };
+    const agent = drive({}, adj({}, plan)).effects.find((e) => e.kind === "agent");
+    assert.deepEqual(agent?.kind === "agent" ? agent.guides : ["no agent"], ["rust", "typescript"]);
+  });
+
+  test("a failing check of the adjustment slice discards the cleanup, naming it", () => {
+    assert.equal(warn({ ...GSCRIPT, "cleanup-check:gamma:0": shell(1, "red\n") }, adj()), "cleanup discarded: check of slice gamma exited 1\nred");
+  });
+
+  test("the artifacts of a run with an adjustment slice and a ledger: plan.md marks it, ledger.md joins the commit", () => {
+    const { effects } = drive(GSCRIPT, { ...adj({ ...WITH_LEDGER }), cfg: ARTIFACTS() });
+    const w = writeOf(effects, "worktree");
+    assert.equal(w.worktree, "slice-gamma");
+    assert.ok((w.files[`${ART_DIR}/plan.md`] as string).includes("- covers: AC-2\n- adjustment slice: yes\n"));
+    assert.equal(Object.keys(w.files).length, 4);
+  });
+});
+
+describe("M6.25 an adjustment slice that could not be opened: its moved-HEAD worktree is removed after the slices' (spec §5.6 (6) H2, §9 (4))", () => {
+  const EXTRA_BRANCH = `${PEW_BRANCH_ROOT}/r1/0123456789abcdef`;
+  const GAMMA_WT = { id: "gamma", name: "slice-gamma", path: pathOf("gamma"), branch: EXTRA_BRANCH };
+  const NOT_OPENED = "adjustment slice not opened: the checkout changed during the run: slice-gamma opened at fedcba98, the run started at 01234567; q1 go to the backlog";
+  const moved = (over: Partial<RunFacts> = {}): Options => ({
+    facts: { worktrees: [...(accepted().worktrees ?? []), GAMMA_WT], warnings: [DISPLAY_WARNING, SIZE_WARNING, NOT_OPENED], ...over },
+  });
+  const GAMMA_KEPT = { name: "slice-gamma", path: pathOf("gamma"), branch: EXTRA_BRANCH };
+
+  test("(1) held: alpha and beta first, then gamma, each as remove then delete-branch, outside every scope; no ancestry check for it", () => {
+    const { trace, effects, result } = drive({}, moved());
+    assert.deepEqual(trace, ["phase finalize", ...CLEANUP_TRACE, "shell caller:-:0 @-", "shell ancestry:alpha:0 @-", "shell branch:-:0 @-",
+      "shell remove:alpha:0 @-", "shell delete-branch:alpha:0 @-", "shell remove:beta:0 @-", "shell delete-branch:beta:0 @-",
+      "shell remove:gamma:0 @-", "shell delete-branch:gamma:0 @-", "usage"]);
+    assert.deepEqual(shellOf(effects, "remove:gamma:0"), { kind: "shell", label: "remove:gamma:0", worktree: null, ...REMOVE(pathOf("gamma"), EXTRA_BRANCH) });
+    assert.deepEqual(shellOf(effects, "delete-branch:gamma:0"), { kind: "shell", label: "delete-branch:gamma:0", worktree: null, ...DELETE_BRANCH(EXTRA_BRANCH) });
+    assert.equal(result.status, "completed", result.message);
+    assert.deepEqual(result.worktrees, []);
+    assert.equal(result.message, "Feature branch sdlc/context-flag: 2 slices accepted, cleanup committed.");
+    assert.deepEqual(result.warnings, [DISPLAY_WARNING, SIZE_WARNING, NOT_OPENED]);
+  });
+
+  test("the feature branch is created before the removal, from the last planned slice, never from the moved-HEAD branch", () => {
+    const { effects, trace } = drive({}, moved());
+    assert.ok(trace.indexOf("shell branch:-:0 @-") < trace.indexOf("shell remove:gamma:0 @-"));
+    assert.deepEqual(shellOf(effects, "branch:-:0"), { kind: "shell", label: "branch:-:0", worktree: null, ...BRANCH("sdlc/context-flag", branchOf("beta")) });
+  });
+
+  test("the caller moved or dirty (1): nothing is removed, the three worktrees are kept and listed", () => {
+    const { trace, result } = drive({ "caller:-:0": shell(0, `${MOVED}\n`) }, moved());
+    assert.equal(trace.some((t) => t.startsWith("shell remove") || t.startsWith("shell delete-branch")), false);
+    assert.equal(result.status, "failed");
+    assert.deepEqual(result.worktrees, [...KEPT, GAMMA_KEPT]);
+  });
+
+  test("a removal the guard refuses (its worktree is not on the branch): kept, listed, no branch -D, the others removed; failed", () => {
+    const stderr = `the worktree ${pathOf("gamma")} is not on ${EXTRA_BRANCH}: nothing was removed\n`;
+    const { trace, result } = drive({ "remove:gamma:0": shell(1, "", stderr) }, moved());
+    assert.equal(trace.includes("shell delete-branch:gamma:0 @-"), false);
+    assert.ok(trace.includes("shell delete-branch:beta:0 @-"));
+    assert.equal(result.status, "failed");
+    assert.equal(result.message, `removing the worktree of slice gamma failed: git exited 1: ${stderr.trim()}\nfeature branch sdlc/context-flag created`);
+    assert.deepEqual(result.worktrees, [GAMMA_KEPT]);
+    assert.deepEqual(result.usage, USAGE);
+  });
+
+  test("its removal's stderr is clipped to 200 bytes like a slice's", () => {
+    const { result } = drive({ "remove:gamma:0": shell(128, "", "x".repeat(500)) }, moved());
+    const line = result.message.split("\n")[0];
+    const prefix = "removing the worktree of slice gamma failed: git exited 128: ";
+    assert.ok(line.startsWith(`${prefix}xxx`));
+    assert.ok(utf8Bytes(line.slice(prefix.length)) <= 200);
+  });
+
+  test("the worktree is removed but its branch is not deleted: the line names the branch, gamma is no longer listed", () => {
+    const { result } = drive({ "delete-branch:gamma:0": shell(1, "", "error: cannot delete\n") }, moved());
+    assert.equal(result.status, "failed");
+    assert.equal(result.message, `the worktree of slice gamma was removed; deleting its branch ${EXTRA_BRANCH} failed: git exited 1: error: cannot delete\nfeature branch sdlc/context-flag created`);
+    assert.deepEqual(result.worktrees, []);
+  });
+
+  test("a removal effect that fails for gamma ends the run at once; it is kept; the archive is skipped", () => {
+    const { result, trace } = drive({ "remove:gamma:0": err("CANCELLED", "stopped") }, { cfg: ARCHIVE(), ...moved() });
+    assert.deepEqual(trace.slice(-2), ["shell remove:gamma:0 @-", "usage"]);
+    assert.equal(result.message, "removal of the worktree of slice gamma: CANCELLED: stopped\nskipped: the archive\nfeature branch sdlc/context-flag created");
+    assert.deepEqual(result.worktrees, [GAMMA_KEPT]);
+  });
+
+  test("a branch-deletion effect that fails for gamma ends the run at once; its worktree was removed, so it is not listed; the branch is named", () => {
+    const { result, trace } = drive({ "delete-branch:gamma:0": err("CANCELLED", "stopped") }, moved());
+    assert.deepEqual(trace.slice(-3), ["shell remove:gamma:0 @-", "shell delete-branch:gamma:0 @-", "usage"]);
+    assert.equal(result.message, `the worktree of slice gamma was removed; deleting its branch ${EXTRA_BRANCH}: CANCELLED: stopped\nfeature branch sdlc/context-flag created`);
+    assert.deepEqual(result.worktrees, []);
+  });
+
+  for (const label of ["remove:gamma:0", "delete-branch:gamma:0"]) {
+    test(`${label}: an answer that is no shell result ends the run at once, naming gamma`, () => {
+      const { result } = drive({ [label]: ok("x") }, moved());
+      assert.equal(result.status, "failed");
+      const first = result.message.split("\n")[0];
+      assert.ok(first.includes("slice gamma") && first.endsWith(": unexpected result (a shell result)"), first);
+      assert.equal(first.includes(EXTRA_BRANCH), label.startsWith("delete-branch"), first);
+      assert.deepEqual(result.worktrees, label.startsWith("delete-branch") ? [] : [GAMMA_KEPT]);
+    });
+  }
+
+  test("a failing removal of an earlier slice lists gamma's among the removals it skips", () => {
+    const { result } = drive({ "remove:alpha:0": err("CANCELLED", "stopped") }, moved());
+    assert.equal(
+      result.message,
+      "removal of the worktree of slice alpha: CANCELLED: stopped\nskipped: removing the worktrees of slices beta, gamma\nfeature branch sdlc/context-flag created",
+    );
+    assert.deepEqual(result.worktrees, [...KEPT, GAMMA_KEPT]);
+  });
+
+  test("a failing branch deletion of beta lists the removal of gamma as skipped; gamma is kept", () => {
+    const { result } = drive({ "delete-branch:beta:0": err("CANCELLED", "stopped") }, moved());
+    assert.equal(result.message.split("\n")[1], "skipped: removing the worktree of slice gamma");
+    assert.deepEqual(result.worktrees, [GAMMA_KEPT]);
+  });
+
+  test("a branch that is not one the run created is never removed: no effect for it, kept, failed; the others go", () => {
+    const { result, trace, effects } = drive({}, moved({ worktrees: [...(accepted().worktrees ?? []), { ...GAMMA_WT, branch: "main" }] }));
+    assert.equal(trace.includes("shell remove:gamma:0 @-"), false);
+    assert.equal(effects.some((e) => e.kind === "shell" && e.cmd.includes("'main'")), false);
+    assert.equal(result.message.split("\n")[0], "the worktree of slice gamma was not removed: its branch main is not one this run created");
+    assert.deepEqual(result.worktrees, [{ ...GAMMA_KEPT, branch: "main" }]);
+  });
+
+  test("a branch an earlier worktree records already is not removed a second time: named a duplicate", () => {
+    const worktrees = (accepted().worktrees ?? []).map((w) => (w.id === "alpha" ? { ...w, branch: EXTRA_BRANCH } : w));
+    const { result, trace } = drive({}, { facts: { worktrees: [...worktrees, GAMMA_WT], warnings: [NOT_OPENED] }, cfg: NO_CLEANUP() });
+    assert.ok(trace.includes("shell remove:alpha:0 @-"));
+    assert.equal(trace.includes("shell remove:gamma:0 @-"), false);
+    assert.equal(result.message.split("\n")[0], `the worktree of slice gamma was not removed: slice alpha records the same branch ${EXTRA_BRANCH} (a duplicate record)`);
+  });
+
+  test("a dirty caller at the open (WORKTREE_FAILED) left no worktree: finalize's trace is the plain one", () => {
+    const { trace } = drive({}, { facts: { warnings: [DISPLAY_WARNING, SIZE_WARNING, "adjustment slice not opened: WORKTREE_FAILED: uncommitted changes; q1 go to the backlog"] } });
+    assert.deepEqual(trace, ["phase finalize", ...CLEANUP_TRACE, ...OUTSIDE_TRACE]);
+  });
+
+  test("the archive's texts are the planned slices': the plan holds no gamma", () => {
+    const { effects } = drive({}, { cfg: ARCHIVE(), ...moved() });
+    const files = writeOf(effects, "archive").files;
+    assert.equal(files["plan.md"].includes("gamma"), false);
+    assert.equal(files["report.md"].includes("- kept worktree"), false);
+  });
+
+  test("the sub-states of the removal index the run's worktrees, the plan's slices stay the index of the cleanup and the ancestry (a replayed state)", () => {
+    const cfg = defaultConfig();
+    const m = machineFor();
+    const FIN = { cleanup: "committed", tip: CLEAN, mismatch: null, featureBranch: "sdlc/context-flag", removed: [], problems: [], usage: null };
+    const run: RunFacts = { ...initialFacts(INPUT, true), ...accepted(), ...moved().facts } as RunFacts;
+    const next = (sub: unknown, r: EffectResult = shell(0)): Advance => m.advance({ phase: "finalize", run, sub } as RunState, r, cfg);
+    assert.equal(tag(next({ step: "remove", fin: FIN, index: 1 }).effect as Effect), "shell delete-branch:beta:0 @-");
+    assert.equal(tag(next({ step: "remove", fin: FIN, index: 2 }).effect as Effect), "shell delete-branch:gamma:0 @-");
+    assert.equal(tag(next({ step: "delete_branch", fin: FIN, index: 1 }).effect as Effect), "shell remove:gamma:0 @-");
+    assert.equal(tag(next({ step: "delete_branch", fin: FIN, index: 2 }).effect as Effect), "usage");
+    for (const step of ["remove", "delete_branch"]) {
+      let adv: Advance = next({ step, fin: FIN, index: 3 });
+      while (adv.effect !== null) adv = m.advance(adv.state, happyAnswer(adv.effect), cfg);
+      assert.equal(adv.result.message, "finalize phase: the state has no slice #4", step);
+    }
+    for (const step of ["cleanup_check", "ancestry"]) {
+      let adv: Advance = next({ step, fin: FIN, index: 2 });
+      while (adv.effect !== null) adv = m.advance(adv.state, happyAnswer(adv.effect), cfg);
+      assert.equal(adv.result.message, "finalize phase: the state has no slice #3", step);
+    }
+  });
+});
+
+describe("M6.25 the moved-HEAD worktree against a real repository", () => {
+  const EXTRA_BRANCH = `${PEW_BRANCH_ROOT}/r1/0123456789abcdef`;
+  /** The owner commits in the launch checkout, pew opens the adjustment worktree there, the owner resets the checkout to the launch commit. */
+  function withMovedWorktree(r: RealRepo): RunFacts["worktrees"][number] {
+    r.git("commit", "-q", "--allow-empty", "-m", "the owner's commit");
+    r.git("worktree", "add", "-q", "-b", EXTRA_BRANCH, r.wt("gamma"), "HEAD");
+    r.git("reset", "-q", "--hard", r.launch);
+    return { id: "gamma", name: "slice-gamma", path: r.wt("gamma"), branch: EXTRA_BRANCH };
+  }
+
+  test("(1) held again: gamma's worktree and branch are removed with the others, the caller untouched", () => {
+    const box = gitSandbox("sdlc-finalize-moved-");
+    try {
+      const r = realRepo(box, "moved");
+      const gamma = withMovedWorktree(r);
+      assert.equal(existsSync(r.wt("gamma")), true);
+      const { result } = driveReal(r, defaultConfig(), { facts: { worktrees: [...(r.facts.worktrees ?? []), gamma] } });
+      assert.equal(result.status, "completed", result.message);
+      assert.deepEqual(result.worktrees, []);
+      assert.equal(existsSync(r.wt("gamma")), false);
+      assert.equal(r.git("branch", "--list", "pi-extensible-workflows/*"), "");
+      assert.equal(r.git("worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, 1);
+      assert.equal(r.git("rev-parse", "HEAD"), r.launch);
+      assert.equal(r.git("symbolic-ref", "HEAD"), "refs/heads/main");
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("gamma's worktree detached (not on its branch): the guard refuses, it and its branch stay, the others go; failed", () => {
+    const box = gitSandbox("sdlc-finalize-moved-detached-");
+    try {
+      const r = realRepo(box, "moved-detached");
+      const gamma = withMovedWorktree(r);
+      box.git(r.wt("gamma"))("checkout", "-q", "--detach");
+      const { result, trace } = (() => {
+        const d = driveReal(r, defaultConfig(), { facts: { worktrees: [...(r.facts.worktrees ?? []), gamma] } });
+        return { result: d.result, trace: d.effects.map(tag) };
+      })();
+      assert.equal(trace.includes("shell delete-branch:gamma:0 @-"), false);
+      assert.equal(result.status, "failed");
+      assert.ok(result.message.startsWith(`removing the worktree of slice gamma failed: git exited 1: the worktree ${r.wt("gamma")} is not on ${EXTRA_BRANCH}: nothing was removed`), result.message);
+      assert.deepEqual(result.worktrees, [{ name: "slice-gamma", path: r.wt("gamma"), branch: EXTRA_BRANCH }]);
+      assert.deepEqual(branches(r, "pi-extensible-workflows/*"), [EXTRA_BRANCH]);
+      assert.equal(existsSync(r.wt("gamma")), true);
+      assert.equal(existsSync(r.wt("alpha")) || existsSync(r.wt("beta")), false);
+    } finally {
+      box.remove();
+    }
+  });
+});
+
 describe("the real slices phase into finalize", () => {
   test("the slices' last commit hands over: phase finalize follows the commit id, and the run completes", () => {
     const facts: Partial<RunFacts> = { ...accepted(), slices: [], warnings: [], evidence: [] };
-    const m = createMachine({ design: { ...stubSlices(facts), next: "slices" }, slices: phaseSlices, finalize: phaseFinalize });
+    const m = createMachine({ design: { ...stubSlices(facts), next: "slices" }, slices: phaseSlices, adjust: phaseAdjust, finalize: phaseFinalize });
     const cfg = defaultConfig();
     const effects: Effect[] = [];
     const turns = new Map<string, number>();
@@ -2061,7 +2614,7 @@ describe("determinism and plain data", () => {
 describe("a malformed sub-state fails the run instead of throwing (the state is plain data an adapter may copy)", () => {
   const cfg = defaultConfig();
   const m = machineFor();
-  const facts: RunFacts = { ...initialFacts(INPUT), ...accepted() } as RunFacts;
+  const facts: RunFacts = { ...initialFacts(INPUT, true), ...accepted() } as RunFacts;
   const FIN = { cleanup: null, tip: shaOf("beta"), mismatch: null, featureBranch: null, removed: [], problems: [], usage: null };
   const end = (sub: unknown, r: EffectResult = shell(0)): SdlcResult => {
     let adv: Advance = m.advance({ phase: "finalize", run: facts, sub } as RunState, r, cfg);
@@ -2192,3 +2745,76 @@ function fullAnswer(e: Effect, turns: Map<string, number>): EffectResult {
     default: return sliceAnswer(e, turns);
   }
 }
+
+// ---------------------------------------------------------------- M6.25 review: ready tests for the reviewer's surviving mutants (R01–R03, R06, R07)
+describe("M6.25 review ready tests", () => {
+  const EXTRA = `${PEW_BRANCH_ROOT}/r1/0123456789abcdef`;
+  const GAMMA_WT = { id: "gamma", name: "slice-gamma", path: pathOf("gamma"), branch: EXTRA };
+  const movedFacts = (): Partial<RunFacts> => ({ worktrees: [...(accepted().worktrees ?? []), GAMMA_WT] });
+
+  test("R01: a ledger with entries but no answered write (ledgerFile null) commits four paths under the ledger subject", () => {
+    const { effects } = drive({}, { cfg: ARTIFACTS(), facts: { ...WITH_LEDGER, ledgerFile: null } });
+    const four = ["overview.md", "design.md", "plan.md", "ledger.md"].map((n) => `'${ART_DIR}/${n}'`).join(" ");
+    assert.equal(shellOf(effects, "artifacts-commit:-:0").cmd,
+      checkCmd(`git add -- ${four} && git -c commit.gpgsign=false commit -q -m 'sdlc(context-flag): overview, design, plan and ledger'`, CHECK_MS).cmd);
+  });
+
+  test("R02: the end flush failed (ledgerFile stays null): the archive still holds ledger.json and ledger.md (the entries decide)", () => {
+    const { effects, result } = drive({ "write launch": err("WRITE_FAILED", "disk full") }, { cfg: ARCHIVE(), facts: { ...WITH_LEDGER, ledgerFile: null } });
+    assert.ok(result.warnings.some((w) => w.startsWith("final ledger write:")), result.warnings.join("\n"));
+    const files = writeOf(effects, "archive").files;
+    assert.equal(files["ledger.json"], ledgerJson(QLEDGER, QEVENTS));
+    assert.equal(files["ledger.md"], ledgerMarkdown(QLEDGER, QEVENTS));
+  });
+
+  test("R03: a planned slice's removal that git refuses does not stop the moved-HEAD worktree's removal", () => {
+    const { trace, result } = drive({ "remove:beta:0": shell(1, "", "locked\n") }, { facts: movedFacts() });
+    assert.ok(trace.includes("shell remove:gamma:0 @-") && trace.includes("shell delete-branch:gamma:0 @-"), trace.join("\n"));
+    assert.deepEqual(result.worktrees, [{ name: "slice-beta", path: pathOf("beta"), branch: branchOf("beta") }]);
+  });
+
+  test("R03b: a planned slice's branch deletion that git refuses does not stop the moved-HEAD worktree's removal", () => {
+    const { trace } = drive({ "delete-branch:beta:0": shell(1, "", "locked\n") }, { facts: movedFacts() });
+    assert.ok(trace.includes("shell remove:gamma:0 @-"), trace.join("\n"));
+  });
+
+  test("R06: the adjustment mark is the slice's last bullet, after the mechanical line", () => {
+    const plan: TddPlan = { slices: [ALPHA, BETA, slice("gamma", { covers: ["AC-2"], mechanical: true })], suiteCheck: null };
+    const w = writeOf(drive({}, { cfg: ARTIFACTS(), plan, facts: { adjust: "assess" } }).effects, "worktree");
+    const lines = (w.files[`${ART_DIR}/plan.md`] as string).split("\n");
+    assert.deepEqual(lines.slice(-4), ["- covers: AC-2", "- mechanical: yes", "- adjustment slice: yes", ""]);
+  });
+
+  test("R07: a proposal name written twice keeps the last text in the archive", () => {
+    const proposals = [{ name: "proposals/q1.md", text: "first\n" }, { name: "proposals/q1.md", text: "second\n" }];
+    const files = writeOf(drive({}, { cfg: ARCHIVE(), facts: { ...WITH_LEDGER, proposals } }).effects, "archive").files;
+    assert.equal(files["proposals/q1.md"], "second\n");
+  });
+});
+
+describe("M6.25 review N1/N2: blank list items and the plan's model text", () => {
+  const designOf = (design: Design): string => drive({}, { cfg: ARTIFACTS(), facts: { design } }).effects
+    .flatMap((e) => (e.kind === "writeFiles" && e.target === "worktree" ? [e.files[`${ART_DIR}/design.md`] as string] : []))[0];
+  const planOf = (plan: TddPlan): string => drive({}, { cfg: ARTIFACTS(), plan }).effects
+    .flatMap((e) => (e.kind === "writeFiles" && e.target === "worktree" ? [e.files[`${ART_DIR}/plan.md`] as string] : []))[0];
+
+  test("N1: a whitespace-only assumption is skipped; all blank reads as `None stated.`", () => {
+    const some = designOf({ ...DESIGN, assumptions: [" ", "Real one", "\n\t"] }).split("\n");
+    assert.deepEqual(some.slice(some.indexOf("## Assumptions") + 1, some.indexOf("## Alternatives")), ["", "- Real one", ""]);
+    const none = designOf({ ...DESIGN, assumptions: [" ", "\n"] }).split("\n");
+    assert.deepEqual(none.slice(none.indexOf("## Assumptions") + 1, none.indexOf("## Alternatives")), ["", "None stated.", ""]);
+  });
+
+  test("N1: a whitespace-only alternative option is skipped", () => {
+    const l = designOf({ ...DESIGN, alternatives: [{ option: "  ", whyRejected: "x" }] }).split("\n");
+    assert.deepEqual(l.slice(l.indexOf("## Alternatives") + 1, l.indexOf("## Risk signals")), ["", "None.", ""]);
+  });
+
+  test("N2: plan.md's goal is one escaped line and the check a code span", () => {
+    const plan: TddPlan = { slices: [slice("alpha", { goal: "Do it\n# Heading *x*", check: "sh -c 'a `b`'\n# x" })], suiteCheck: null };
+    const lines = planOf(plan).split("\n");
+    assert.ok(lines.includes("- goal: Do it \\# Heading \\*x\\*"), lines.join("\n"));
+    assert.ok(lines.includes("- check: ``sh -c 'a `b`' # x``"), lines.join("\n"));
+    assert.equal(lines.filter((l) => l.startsWith("#")).length, 2);
+  });
+});

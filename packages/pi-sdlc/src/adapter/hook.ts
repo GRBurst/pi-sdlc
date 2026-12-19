@@ -2,7 +2,7 @@
 // shapes below are the structural part of pew's `AgentPreparation` this hook touches.
 import { loadConfig, message } from "./config-io.ts";
 import type { IoDeps } from "./config-io.ts";
-import type { ContextScope } from "../core/config.ts";
+import type { ContextScope, LanguageGuide } from "../core/config.ts";
 import { stepContextFiles, stepExtensions, stepSkills, stepTools } from "../core/steps.ts";
 import { STEPS } from "../core/types.ts";
 import type { Step } from "../core/types.ts";
@@ -33,8 +33,33 @@ const isStep = (v: unknown): v is Step => typeof v === "string" && (STEPS as rea
 /** Open schema (pew checks it against the whole options object): no `additionalProperties`. */
 const OPTIONS_SCHEMA: JsonSchema = {
   type: "object",
-  properties: { sdlcStep: { enum: [...STEPS] }, sdlcTurnToken: { type: "string" } },
+  properties: {
+    sdlcStep: { enum: [...STEPS] },
+    sdlcTurnToken: { type: "string" },
+    sdlcGuides: { type: "array", items: { type: "string" } },
+  },
 };
+
+const clip = (t: string): string => (t.length > 200 ? `${t.slice(0, 200)}…` : t);
+
+/** `Language guide: <name>\n<bytes>` per requested name, in order; throws `sdlcGuides: …`. */
+async function guideSections(deps: IoDeps, known: readonly LanguageGuide[], req: unknown): Promise<string[]> {
+  if (req === undefined) return [];
+  if (!Array.isArray(req) || !req.every((n) => typeof n === "string")) {
+    throw new Error(`sdlcGuides: expected an array of language names, got ${clip(JSON.stringify(req))}`);
+  }
+  const out: string[] = [];
+  for (const name of req as string[]) {
+    const g = known.find((k) => k.name === name);
+    if (g === undefined) throw new Error(`sdlcGuides: unknown language ${JSON.stringify(name)}`);
+    try {
+      out.push(`Language guide: ${name}\n${await deps.readFile(g.guide)}`);
+    } catch (e) {
+      throw new Error(`sdlcGuides: cannot read the guide of ${name} (${g.guide}): ${message(e)}`);
+    }
+  }
+  return out;
+}
 
 export function makeSdlcStepHook(deps: IoDeps): SdlcStepHook {
   return {
@@ -53,8 +78,10 @@ export function makeSdlcStepHook(deps: IoDeps): SdlcStepHook {
       } catch (e) {
         throw new Error(`sdlcStep: cannot read the instructions of ${s} (${path}): ${message(e)}`);
       }
+      const guides = await guideSections(deps, cfg.languages.guides, context.options.sdlcGuides);
       const had = configuration.systemPromptAppend;
-      configuration.systemPromptAppend = had === "" ? text : `${had}\n\n${text}`;
+      const body = [text, ...guides].join("\n\n");
+      configuration.systemPromptAppend = had === "" ? body : `${had}\n\n${body}`;
       configuration.skills = stepSkills(s, cfg);
       configuration.extensions = stepExtensions(s, cfg);
       configuration.tools = stepTools(s);

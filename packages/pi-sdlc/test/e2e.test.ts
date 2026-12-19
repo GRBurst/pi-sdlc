@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { makeContextTokenEntries } from "../src/adapter/context-tokens.ts";
 import { createLaunchDir } from "../src/adapter/launch-dir.ts";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
 import { makeSdlcHybrid } from "../src/adapter/workflow.ts";
@@ -18,6 +19,7 @@ import { buildLaunchCall } from "../src/core/launch.ts";
 import { STATUS_CMD, parseStatus } from "../src/core/phase-slices.ts";
 import { contextListing } from "../src/core/prompts.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
+import { stepTools } from "../src/core/steps.ts";
 import type { Design, RunInput, SdlcResult, Slice, TddPlan } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { makeGitCtx } from "./support/git-ctx.ts";
@@ -26,14 +28,17 @@ import { gitSandbox } from "./support/git.ts";
 import type { GitSandbox } from "./support/git.ts";
 import { jsonValue, validateCheckpoint } from "./support/pew-validation.ts";
 import { schemaErrors } from "./support/schema-validate.ts";
-import { Rng, designOf, slice } from "./support/sim.ts";
+import { Rng, askedIds, designOf, s1Ruling, slice } from "./support/sim.ts";
 
 // --- the world: a toy repository, a two-slice plan whose checks are real shell scripts ---
 
 const TASK = "Add a context flag";
 /** Every `test/*.sh` of the stack, so the suite sees the slices below it. Green at the launch HEAD (no test there yet). */
 const SUITE = 'for t in test/*.sh; do [ -e "$t" ] || continue; sh "$t" || exit 1; done';
-const OVERVIEW = '# A context flag\n\nStart a run from notes: "quoted" and \'single\'.\n';
+const OVERVIEW = '# A context flag\n\nAC-1 and AC-2: start a run from notes: "quoted" and \'single\'.\n';
+/** What the core appends to the brief for the sim's design (no assumption, no risk signal): overview.md is the brief and this (spec §8). */
+const SECTIONS = "## Design assumptions\n\nNone stated.\n\n## Risk signals\n\nNo risk signal raised the tier.\n";
+const written = (brief: string): string => `${brief.trimEnd()}\n\n${SECTIONS}`;
 const DESIGN: Design = {
   ...designOf("standard"),
   summary: "Copy each file into the launch dir and name it in the call.",
@@ -50,6 +55,7 @@ interface SliceFiles {
  * (the stack), so a run that did not stack its slices fails beta's check. */
 const filesOf = (betaLines: number): Record<string, SliceFiles> => ({
   alpha: { test: ["test/alpha.sh", "grep -q 'alpha ok' src/alpha.txt\n"], impl: ["src/alpha.txt", "alpha ok\n"] },
+  gamma: { test: ["test/gamma.sh", "grep -q 'gamma ok' src/gamma.txt\n"], impl: ["src/gamma.txt", "gamma ok\n"] },
   beta: {
     test: ["test/beta.sh", "test -f src/alpha.txt && grep -q 'beta ok' src/beta.txt\n"],
     impl: ["src/beta.txt", `${Array.from({ length: betaLines }, (_, i) => `beta ok ${i}`).join("\n")}\n`],
@@ -83,6 +89,12 @@ interface Options {
   /** Answers before the default script: `n` counts the calls of this label (1-based); `undefined` leaves the call to it. */
   agent?: (c: AgentCall, n: number, s: Scenario) => unknown;
   shell?: GitCtxOptions["shell"];
+  /** Files committed in the launch commit, besides the README. */
+  seed?: Record<string, string>;
+  /** The owner's answer to a checkpoint by name (default: Yes to the design's approval alone, No to every other). */
+  checkpoint?: (name: string) => boolean;
+  /** The guardian's answer to a consult (`ids`: the machine's ids it asks for); default: an S1 ruling for each (a queue batch: disposed `backlog`). */
+  guardian?: (c: AgentCall, ids: string[], queue: boolean) => unknown;
 }
 
 interface Scenario {
@@ -121,6 +133,7 @@ async function scenario(o: Options = {}): Promise<Scenario> {
     const git = box.git(repo);
     git("init", "-q", "-b", "main");
     writeFileSync(join(repo, "README.md"), "# a toy project\n");
+    for (const [path, content] of Object.entries(o.seed ?? {})) writeAt(repo, [path, content]);
     git("add", "-A");
     git("commit", "-q", "-m", "init");
     const launchHead = git("rev-parse", "HEAD");
@@ -151,6 +164,7 @@ async function scenario(o: Options = {}): Promise<Scenario> {
     const files = filesOf(betaLines);
     const counts = new Map<string, number>();
     const calls: AgentCall[] = [];
+    const tokens = makeContextTokenEntries();
     let s!: Scenario;
     const script = (c: AgentCall): unknown => {
       calls.push(c);
@@ -174,6 +188,18 @@ async function scenario(o: Options = {}): Promise<Scenario> {
           writeAt(c.cwd, red ? f.test : f.impl);
           return { claimedPassed: false, summary: red ? "wrote the test" : "wrote the code" };
         }
+        case "guardian": {
+          // what the setup hook records of a live guardian send (the context the run reads back)
+          const token = String(c.options.sdlcTurnToken);
+          tokens.open(token);
+          tokens.update(token, 1000);
+          const queue = "dispositions" in ((c.schema as { properties: object }).properties);
+          const ids = (queue ? /one ruling for each of (q[0-9]+(?:, q[0-9]+)*), exactly once each/.exec(c.prompt)?.[1].split(", ") : askedIds(c.prompt)) ?? [];
+          if (o.guardian !== undefined) return o.guardian(c, ids, queue);
+          return queue
+            ? { rulings: ids.map((id) => s1Ruling(id)), dispositions: ids.map((id) => ({ id, disposition: "backlog", why: "later" })), adjustment: null }
+            : { rulings: ids.map((id) => s1Ruling(id)) };
+        }
         case "cleanup": return "Nothing to clean up.";
         default: throw new Error(`no script for the step ${c.step}`);
       }
@@ -183,13 +209,14 @@ async function scenario(o: Options = {}): Promise<Scenario> {
       run: { args: structuredClone(input) },
       agent: script,
       ...(o.shell === undefined ? {} : { shell: o.shell }),
-      checkpoint: (i) => i.name === "sdlc-approve-design", // C1 approved, C2 (raise to critical) declined
+      checkpoint: (i) => o.checkpoint?.(i.name) ?? i.name === "sdlc-approve-design", // C1 approved, C2 (raise to critical) and every shift declined
     });
     const deps: SdlcHybridDeps = {
       io: { env: {}, home: box.home, readFile: (p) => readFile(p, "utf8") },
       launches,
       runs: new Set(),
       budgetMarks: { take: () => undefined },
+      contextTokens: tokens,
       RunStore: runStoreOf(() => g),
       sleep: async () => {},
     };
@@ -313,7 +340,7 @@ describe("AC7: a whole run on a real repository", () => {
       // the launch dir: overview.md in the agent dir, named by C1; the archive; the usage
       const overview = join(s.agentDir, "pi-sdlc", "launch", "n-1", "overview.md");
       assert.equal(r.overview, overview);
-      assert.equal(readFileSync(overview, "utf8"), OVERVIEW);
+      assert.equal(readFileSync(overview, "utf8"), written(OVERVIEW));
       const [c1, c2] = s.g.log.flatMap((l) => (l.op === "checkpoint" ? [l] : []));
       assert.equal(c1.name, "sdlc-approve-design");
       assert.ok(c1.prompt.includes(overview), c1.prompt);
@@ -535,7 +562,7 @@ describe("AC7 [r5, 5.1]: the launch dir, the context listing, a large overview",
   // 6 KiB of newlines, double and single quotes, backslashes, backticks and dollar signs
   const BIG = (() => {
     const row = (i: number): string => `- row ${i}: He said "run it", then 'quoted' \\ back \`tick\` $HOME {"k": "v"}\n\n`;
-    let text = "# A large overview\n\n";
+    let text = "# A large overview\n\nAC-1 and AC-2 are the requirements.\n\n";
     for (let i = 0; Buffer.byteLength(text) < 6 * 1024; i++) text += row(i);
     return text;
   })();
@@ -564,7 +591,7 @@ describe("AC7 [r5, 5.1]: the launch dir, the context listing, a large overview",
       assert.equal(bound.runId, "r1");
 
       // the overview: byte for byte, and C1 as pew's validateCheckpoint takes it
-      assert.equal(readFileSync(join(s.agentDir, "pi-sdlc", "launch", "n-1", "overview.md"), "utf8"), BIG);
+      assert.equal(readFileSync(join(s.agentDir, "pi-sdlc", "launch", "n-1", "overview.md"), "utf8"), written(BIG));
       const c1 = s.g.log.find((l) => l.op === "checkpoint" && l.name === "sdlc-approve-design");
       assert.ok(c1?.op === "checkpoint");
       const input = { name: c1.name, prompt: c1.prompt, context: c1.context };
@@ -1172,5 +1199,352 @@ describe("the read wrapper on a real sh (§5.5, M1.10a review F12)", () => {
     } finally {
       box.remove();
     }
+  });
+});
+
+// --- M6.31: the guardian, the ledger and the adjustment slice on a real repository (spec §5.6, §9, §15; AC16, AC17) ---
+
+const ALPHA_IMPL = "implement:alpha:0";
+/** An implementer's turn ending on one blocking `gap` question. */
+const asks = (summary = "asking before going on"): unknown => ({
+  claimedPassed: false, summary,
+  questions: [{ id: "unit", blocking: true, kind: "gap", question: "Seconds or milliseconds?", evidence: "", proposedDefault: "seconds" }],
+});
+/** What a slice's own worker answers on its `nth` call of `label`, or nothing for the script's default. */
+const at = (label: string, nth: number, answer: (c: AgentCall, s: Scenario) => unknown) => (c: AgentCall, n: number, s: Scenario): unknown =>
+  c.label === label && n === nth ? answer(c, s) : undefined;
+const launchDirOf = (s: Scenario): string => join(s.agentDir, "pi-sdlc", "launch", s.input.nonce);
+const ledgerOf = (dir: string): { entries: { qid: string; decision: string; scopeDelta: unknown[]; route: string }[] } =>
+  JSON.parse(readFileSync(join(dir, "ledger.json"), "utf8"));
+const ARTIFACTS = (c: SdlcConfig): void => {
+  c.artifacts.commit = true;
+};
+const SLUG = "add-a-context-flag";
+
+describe("M6.31: a blocking gap at green (spec §5.6 Blocking, §9; AC16)", () => {
+  test("alpha asks in its green turn: the guardian answers outside every scope, the answer goes to the same handle in the same worktree path, the slice is accepted, ledger.{json,md} are in the launch dir and the archive", async () => {
+    await e2e({ archive: true, agent: at(ALPHA_IMPL, 2, () => asks()) }, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "completed", r.message);
+      assertStrict(r);
+      assert.deepEqual(r.slices.map((x) => [x.id, x.attempts]), [["alpha", 1], ["beta", 1]]);
+
+      // red, the asking green turn, the answer: one handle, one worktree path, three sends
+      const turns = s.calls.filter((c) => c.label === ALPHA_IMPL);
+      assert.equal(turns.length, 3);
+      const path = s.g.pathOf("slice-alpha");
+      assert.ok(path !== undefined);
+      for (const t of turns) {
+        assert.equal(t.cwd, path);
+        assert.equal(t.scope, "slice-alpha");
+        assert.ok(t.handle !== null);
+      }
+      assert.equal(new Set(turns.map((t) => t.handle)).size, 1, "one session handle for the attempt");
+      assert.ok(turns[2].prompt.startsWith("Answers to your questions:"), turns[2].prompt);
+      assert.ok(turns[1].entry < turns[2].entry, "the answer re-enters the scope after the consult left it");
+      assert.equal(s.g.entries[turns[1].entry - 1], "slice-alpha");
+      assert.equal(s.g.entries[turns[2].entry - 1], "slice-alpha");
+      assert.equal(s.g.created.filter((c) => c.name === "slice-alpha").length, 1, "alpha's worktree was made once");
+
+      // the guardian: one consult, outside every scope, in the caller's directory, on a handle of its own
+      const guardian = s.calls.filter((c) => c.step === "guardian");
+      assert.equal(guardian.length, 1);
+      assert.equal(guardian[0].scope, null);
+      assert.equal(guardian[0].entry, 0);
+      assert.equal(guardian[0].cwd, s.repo);
+      assert.ok(guardian[0].handle !== null && guardian[0].handle !== turns[0].handle);
+      // P4: the guardian child's tool list is the read class (the hook that applies it is not in this layer; hook.test.ts pins it per step)
+      const tools = stepTools("guardian");
+      for (const t of ["read", "grep", "find", "ls"]) assert.ok(tools.includes(t), `the guardian's tools: ${tools.join(",")}`);
+      assert.equal(tools.includes("edit") || tools.includes("write") || tools.includes("bash") || tools.includes("*"), false, "read-only");
+      assert.deepEqual(s.g.log.flatMap((l) => (l.op === "agent" && l.step === "guardian" ? [l.scope] : [])), [null]);
+      const agents = s.g.log.flatMap((l) => (l.op === "agent" ? [l.step === "guardian" ? "guardian" : l.label] : []));
+      const ask = agents.indexOf(ALPHA_IMPL, agents.indexOf(ALPHA_IMPL) + 1);
+      assert.deepEqual(agents.slice(ask, ask + 3), [ALPHA_IMPL, "guardian", ALPHA_IMPL], "the asking send, the guardian, the answer");
+
+      // the ledger: in the launch dir, and kept in the archive
+      const dir = launchDirOf(s);
+      assert.deepEqual(ledgerOf(dir).entries.map((e) => [e.qid, e.decision]), [["q1", "answered"]]);
+      assert.ok(readFileSync(join(dir, "ledger.md"), "utf8").includes("q1"));
+      assert.ok(r.archive !== null);
+      assert.deepEqual(readdirSync(r.archive).sort(), ["design.md", "evidence", "ledger.json", "ledger.md", "overview.md", "plan.md", "report.md"]);
+      assert.equal(readFileSync(join(r.archive, "ledger.json"), "utf8"), readFileSync(join(dir, "ledger.json"), "utf8"));
+      assert.ok(readdirSync(join(r.archive, "evidence")).some((f) => f.startsWith("guardian")), readdirSync(join(r.archive, "evidence")).join(","));
+      assert.deepEqual(worktreePaths(s.git), [s.repo]);
+      assertCallerUnchanged(s);
+    });
+  });
+});
+
+const NO_FLAGS = { changesAcceptance: false, contradictsOverview: false, raisesRisk: false, changesDesign: false, needsScope: false };
+const EXTRA = "src/extra.txt";
+
+describe("M6.31: an S2 scope ruling (spec §5.6 Applying, §9; AC16)", () => {
+  test("needsScope with one added path: the scope gate accepts the extra file, the cleanup may edit it, and ledger.md joins the artifacts commit (four files, one subject)", async () => {
+    await e2e({
+      cfg: ARTIFACTS,
+      guardian: (_c, ids) => ({ rulings: ids.map((id) => s1Ruling(id, { shiftTier: 2, flags: { ...NO_FLAGS, needsScope: true }, addPaths: [{ path: EXTRA, role: "file" }] })) }),
+      agent: (c, n) => {
+        if (c.label === ALPHA_IMPL && n === 2) return asks();
+        if (c.label === ALPHA_IMPL && n === 3) writeAt(c.cwd, [EXTRA, "extra\n"]); // the default turn writes alpha's own file besides
+        if (c.step === "cleanup") {
+          assert.ok(c.prompt.includes(EXTRA), "the cleanup's union names the added path");
+          writeAt(c.cwd, [EXTRA, "extra, tidied\n"]);
+          return "Tidied the extra file.";
+        }
+        return undefined;
+      },
+    }, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "completed", r.message);
+      assertStrict(r);
+      assert.equal(r.cleanup, "committed");
+      assert.deepEqual(ledgerOf(launchDirOf(s)).entries.map((e) => [e.qid, e.decision, e.scopeDelta.length]), [["q1", "answered", 1]]);
+
+      // alpha's commit holds the extra path (the scope gate read it as inside), the cleanup's commit its tidied text
+      assert.equal(s.git("show", `${FEATURE}~3:${EXTRA}`), "extra");
+      assert.deepEqual(r.slices.map((x) => [x.id, x.attempts]), [["alpha", 1], ["beta", 1]]);
+      assert.equal(s.git("show", `${FEATURE}:${EXTRA}`), "extra, tidied");
+
+      // the stack: alpha, beta, the cleanup, then the artifacts with the ledger
+      assert.deepEqual(lines(s.git("log", "--reverse", "--format=%s", `${s.launchHead}..${FEATURE}`)), [
+        `sdlc(${SLUG}/alpha): Do alpha`,
+        `sdlc(${SLUG}/beta): Do beta`,
+        `sdlc(${SLUG}): cleanup`,
+        `sdlc(${SLUG}): overview, design, plan and ledger`,
+      ]);
+      assert.deepEqual(lines(s.git("show", "--name-only", "--format=", FEATURE)), ["design.md", "ledger.md", "overview.md", "plan.md"].map((n) => `docs/sdlc/${SLUG}/${n}`), "git lists the four paths sorted");
+      assert.equal(s.git("show", `${FEATURE}:docs/sdlc/${SLUG}/ledger.md`), readFileSync(join(launchDirOf(s), "ledger.md"), "utf8").trimEnd());
+      // the added path joined alpha as a file, not a test (extendSlice keeps the ruling's role)
+      const alphaPlan = s.git("show", `${FEATURE}:docs/sdlc/${SLUG}/plan.md`).split("## Slice beta")[0].split("## Slice alpha")[1] ?? "";
+      const planLine = (k: string): string[] => alphaPlan.split("\n").filter((l) => l.startsWith(`- ${k}: `));
+      assert.equal(planLine("files").length, 1, alphaPlan);
+      assert.ok(planLine("files")[0].split(": ")[1].split(", ").includes(EXTRA), alphaPlan);
+      assert.ok(!planLine("tests").some((l) => l.split(": ")[1].split(", ").includes(EXTRA)), alphaPlan);
+      assert.deepEqual(worktreePaths(s.git), [s.repo]);
+      assertCallerUnchanged(s);
+    });
+  });
+});
+
+const escalate = (_c: AgentCall, ids: string[]): unknown => ({ rulings: ids.map((id) => s1Ruling(id, { escalate: true, escalateReason: "the owner named this file" })) });
+
+const BETA_IMPL = "implement:beta:0";
+const PARTIAL = `sdlc/${SLUG}-partial`;
+
+describe("M6.31: an owner-routed ruling (spec §5.6 Owner channel, §9; AC16)", () => {
+  test("the owner says No at beta's question: `human_stop` naming the proposal in the launch dir, the partial branch at alpha's tip on the launch HEAD, the worktrees kept, the ledger written", async () => {
+    await e2e({ guardian: escalate, agent: at(BETA_IMPL, 2, () => asks()) }, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "human_stop", r.message);
+      assertStrict(r);
+      const dir = launchDirOf(s);
+      assert.equal(r.proposal, join(dir, "proposals", "q1.md"));
+      assert.ok(readFileSync(r.proposal, "utf8").includes("Seconds or milliseconds?"));
+      assert.equal(r.message, "shift proposal q1 rejected: Seconds or milliseconds?");
+      assert.deepEqual(s.g.log.flatMap((l) => (l.op === "checkpoint" ? [l.name] : [])).slice(-1), ["sdlc-shift-q1"]);
+      assert.equal(r.ledger, join(dir, "ledger.md"));
+      assert.deepEqual(ledgerOf(dir).entries.map((e) => [e.qid, e.route]), [["q1", "owner"]]);
+
+      // the partial branch holds the accepted slice alone: alpha's commit on the launch HEAD, no beta file
+      assert.equal(r.partialBranch, PARTIAL);
+      assert.equal(r.featureBranch, null);
+      assert.deepEqual(r.slices.map((x) => x.id), ["alpha"]);
+      assert.deepEqual(lines(s.git("log", "--reverse", "--format=%s", `${s.launchHead}..${PARTIAL}`)), [`sdlc(${SLUG}/alpha): Do alpha`]);
+      assert.equal(s.git("show", `${PARTIAL}:src/alpha.txt`), "alpha ok");
+      assert.equal(s.box.sh(`git cat-file -e ${PARTIAL}:src/beta.txt`, s.repo).status !== 0, true);
+      // a stop keeps the worktrees for the owner; the caller is as launched
+      assert.deepEqual(r.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta"]);
+      for (const w of r.worktrees) assert.equal(existsSync(w.path), true, w.path);
+      assert.deepEqual(worktreePaths(s.git).slice(1).sort(), r.worktrees.map((w) => w.path).sort());
+      assertCallerUnchanged(s);
+    });
+  });
+
+  test("the owner says Yes: the run goes on and completes, and the archive holds the proposal beside the ledger (`proposals/*.md` are archived through the adapter)", async () => {
+    await e2e({ archive: true, guardian: escalate, checkpoint: (n) => n === "sdlc-approve-design" || n === "sdlc-shift-q1", agent: at(ALPHA_IMPL, 2, () => asks()) }, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "completed", r.message);
+      assertStrict(r);
+      const dir = launchDirOf(s);
+      assert.ok(r.archive !== null);
+      assert.equal(r.archive, join(s.box.base, "archive", `${s.input.slug}-r1`));
+      assert.deepEqual(readdirSync(r.archive).sort(), ["design.md", "evidence", "ledger.json", "ledger.md", "overview.md", "plan.md", "proposals", "report.md"]);
+      assert.deepEqual(readdirSync(join(r.archive, "proposals")), ["q1.md"]);
+      assert.equal(readFileSync(join(r.archive, "proposals", "q1.md"), "utf8"), readFileSync(join(dir, "proposals", "q1.md"), "utf8"));
+      assert.deepEqual(ledgerOf(dir).entries.map((e) => [e.qid, e.route, e.decision]), [["q1", "owner", "approved"]]);
+      assertCallerUnchanged(s);
+    });
+  });
+});
+
+/** alpha's red turn: the test is written and one non-blocking question is queued. */
+const queues = (c: AgentCall): unknown => {
+  writeAt(c.cwd, filesOf(3).alpha.test);
+  return {
+    claimedPassed: false, summary: "wrote the test",
+    questions: [{ id: "later", blocking: false, kind: "gap", question: "Should gamma cover the empty file?", evidence: "", proposedDefault: "yes" }],
+  };
+};
+const GAMMA = slice("gamma", { files: ["src/gamma.txt"], tests: ["test/gamma.sh"], check: "sh test/gamma.sh", estImplLines: 1 });
+/** The queue consult disposes q1 `adjustment`; the planner plans gamma; the rest is the script's. */
+const adjusting = (extra: Options["agent"] = undefined): Options => ({
+  guardian: (_c, ids, queue) => {
+    assert.ok(queue, "only the queue consult runs");
+    return {
+      rulings: ids.map((id) => s1Ruling(id)),
+      dispositions: ids.map((id) => ({ id, disposition: "adjustment", why: "a slice of its own" })),
+      adjustment: { goal: "Cover the empty file", rationale: "the queue asked for it", ids },
+    };
+  },
+  agent: (c, n, s) => {
+    if (c.label === "implement:alpha:0" && n === 1) return queues(c);
+    if (c.label === "plan:-:adj") return { slices: [structuredClone(GAMMA)], suiteCheck: SUITE };
+    return extra?.(c, n, s);
+  },
+});
+
+describe("M6.31: an adjustment slice end to end (spec §5.6 Queue resolution (4)–(8); AC17)", () => {
+  test("a queued question disposed `adjustment`: planned, reviewed, opened from the launch HEAD, run as the third slice, stacked on beta, accepted; the ledger names the disposition", async () => {
+    await e2e({ ...adjusting(), cfg: ARTIFACTS }, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "completed", r.message);
+      assertStrict(r);
+      assert.deepEqual(r.slices.map((x) => [x.id, x.attempts]), [["alpha", 1], ["beta", 1], ["gamma", 1]]);
+      assert.deepEqual(r.warnings, ["cleanup made no change"]);
+      assert.deepEqual(s.calls.filter((c) => c.label.endsWith(":-:adj")).map((c) => [c.step, c.scope]), [["plan", null], ["plan_review", null]]);
+      assert.deepEqual(s.g.created.map((c) => [c.name, c.base]), [["slice-alpha", s.launchHead], ["slice-beta", s.launchHead], ["slice-gamma", s.launchHead]]);
+      assert.deepEqual(lines(s.git("log", "--reverse", "--format=%s", `${s.launchHead}..${FEATURE}`)), [
+        `sdlc(${SLUG}/alpha): Do alpha`,
+        `sdlc(${SLUG}/beta): Do beta`,
+        `sdlc(${SLUG}/gamma): Do gamma`,
+        `sdlc(${SLUG}): overview, design, plan and ledger`,
+      ]);
+      assert.equal(s.git("show", `${FEATURE}:src/gamma.txt`), "gamma ok");
+      assert.equal(s.git("show", `${FEATURE}:src/alpha.txt`), "alpha ok", "gamma's tip stacks on beta's");
+      assert.ok(s.git("show", `${FEATURE}:docs/sdlc/${SLUG}/plan.md`).includes("gamma"));
+      assert.deepEqual(ledgerOf(launchDirOf(s)).entries.map((e) => [e.qid, e.decision]), [["q1", "adjustment"]]);
+      assert.deepEqual(r.checks, ["sh test/alpha.sh", "sh test/beta.sh", "sh test/gamma.sh", SUITE]);
+      assert.ok(r.evidence.includes("plan:adjust"), r.evidence.join(","));
+      assert.deepEqual(r.worktrees, []);
+      assert.deepEqual(worktreePaths(s.git), [s.repo]);
+      assert.deepEqual(heads(s.git), ["refs/heads/main", `refs/heads/${FEATURE}`]);
+      assertCallerUnchanged(s);
+    });
+  });
+});
+
+describe("M6.31: a commit in the launch checkout before the adjustment slice opens (spec §5.6 (6), H2; AC17)", () => {
+  test("the slice's worktree is made from the moved HEAD: no adjustment slice, the item goes to the backlog with a warning, the planned slices are finalized, and the moved worktree is listed with the others (finalize (1) found the caller's change)", async () => {
+    const o = adjusting();
+    const inner = o.agent;
+    let owner = "";
+    await e2e({
+      ...o,
+      agent: (c, n, s) => {
+        if (c.label === "plan:-:adj") {
+          writeFileSync(join(s.repo, "OWNER.md"), "an edit of the owner\n");
+          s.git("add", "OWNER.md");
+          s.git("commit", "-q", "-m", "owner: a commit before the adjustment opens");
+          owner = s.git("rev-parse", "HEAD");
+        }
+        return inner?.(c, n, s);
+      },
+    }, async (s) => {
+      const r = await s.run();
+      assert.notEqual(owner, "");
+      assert.equal(r.status, "failed", r.message);
+      assertStrict(r);
+      const moved = (what: string): string => `adjustment slice not opened: the checkout changed during the run: slice-gamma opened at ${owner}, the run started at ${s.launchHead}; q1 go to the backlog${what}`;
+      assert.deepEqual(r.warnings, [moved(""), "cleanup made no change"]);
+      assert.ok(r.message.includes(`HEAD moved from ${s.launchHead} to ${owner}; every worktree is kept`), r.message);
+      assert.deepEqual(r.slices.map((x) => x.id), ["alpha", "beta"], "the planned slices are finalized, no gamma slice ran");
+      assert.deepEqual(lines(s.git("log", "--reverse", "--format=%s", `${s.launchHead}..${FEATURE}`)), [`sdlc(${SLUG}/alpha): Do alpha`, `sdlc(${SLUG}/beta): Do beta`]);
+      assert.deepEqual(ledgerOf(launchDirOf(s)).entries.map((e) => [e.qid, e.decision]), [["q1", "backlog"]]);
+      // finalize (1) found the owner's commit: nothing is removed, the moved worktree is listed after the slices', on the owner's commit
+      assert.deepEqual(r.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta", "slice-gamma"]);
+      for (const w of r.worktrees) assert.equal(existsSync(w.path), true, w.path);
+      assert.equal(s.box.git(r.worktrees[2].path)("rev-parse", "HEAD"), owner);
+      assert.equal(existsSync(join(r.worktrees[2].path, "src", "gamma.txt")), false);
+      assert.deepEqual(worktreePaths(s.git).slice(1).sort(), r.worktrees.map((w) => w.path).sort());
+    });
+  });
+});
+
+describe("M6.31: the moved-HEAD worktree and finalize (spec §9 finalize (4), H2)", () => {
+  test("the caller's checkout is back at the launch HEAD when finalize reads it: the planned slices are finalized and the moved worktree is removed after the slices', with its branch", async () => {
+    const o = adjusting();
+    const inner = o.agent;
+    let owner = "";
+    await e2e({
+      ...o,
+      agent: (c, n, s) => {
+        if (c.label === "plan:-:adj") {
+          writeFileSync(join(s.repo, "OWNER.md"), "an edit of the owner\n");
+          s.git("add", "OWNER.md");
+          s.git("commit", "-q", "-m", "owner: a commit before the adjustment opens");
+          owner = s.git("rev-parse", "HEAD");
+        }
+        if (c.step === "cleanup") s.git("reset", "-q", "--hard", s.launchHead); // the owner took the commit back before finalize reads the checkout
+        return inner?.(c, n, s);
+      },
+    }, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "completed", r.message);
+      assertStrict(r);
+      assert.equal(r.warnings[0].startsWith("adjustment slice not opened: the checkout changed during the run: slice-gamma opened at " + owner), true, r.warnings[0]);
+      assert.deepEqual(r.slices.map((x) => x.id), ["alpha", "beta"]);
+      assert.deepEqual(r.worktrees, []);
+      assert.equal(s.g.created.length, 3);
+      for (const c of s.g.created) assert.equal(existsSync(c.path), false, c.path);
+      assert.deepEqual(worktreePaths(s.git), [s.repo]);
+      assert.deepEqual(heads(s.git), ["refs/heads/main", `refs/heads/${FEATURE}`]);
+      assert.deepEqual(lines(s.git("log", "--reverse", "--format=%s", `${s.launchHead}..${FEATURE}`)), [`sdlc(${SLUG}/alpha): Do alpha`, `sdlc(${SLUG}/beta): Do beta`]);
+      assertCallerUnchanged(s);
+    });
+  });
+});
+
+describe('M6.31: `review.tamper = "fail"` on a real diff (spec §3 R3 (c′), §5.4)', () => {
+  const OLD = "test/old.sh";
+  const tampering: Options = {
+    seed: { [OLD]: "exit 0\n" },
+    alpha: { tests: ["test/alpha.sh", OLD] },
+    cfg: (c) => {
+      c.review.tamper = "fail";
+    },
+    agent: (c) => {
+      if (c.step === "implement" && c.label === ALPHA_IMPL && c.prompt.length > 0 && existsSync(join(c.cwd, OLD)) && existsSync(join(c.cwd, "test/alpha.sh"))) rmSync(join(c.cwd, OLD)); // the green turn deletes a test that existed
+      return undefined;
+    },
+  };
+  test("a green turn that deletes a pre-existing test ends every attempt as test_tamper before any review gate: the ladder ends, `human_stop`, the fix turns are told the flag, nothing is committed", async () => {
+    await e2e(tampering, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "human_stop", r.message);
+      assertStrict(r);
+      assert.equal(r.message, `slice alpha: attempt 4 failed with test_tamper; the ladder ends here\ntest tamper: ${OLD}:1: test_deleted`);
+      assert.deepEqual(s.calls.filter((c) => c.step === "pre_review" || c.step === "final_review"), [], "no review gate saw the diff");
+      const fixes = s.calls.filter((c) => c.step === "fix");
+      assert.equal(fixes.length, 4);
+      assert.ok(fixes[0].prompt.includes("this attempt failed as test_tamper because of the tamper flags below"), fixes[0].prompt);
+      assert.ok(fixes[0].prompt.includes(OLD), "the flag names the deleted test");
+      assert.deepEqual(r.slices, []);
+      assert.equal(s.git("rev-parse", "main"), s.launchHead);
+      assert.equal(s.git("rev-list", "--count", `${s.launchHead}..${s.g.created[0].branch}`), "0", "alpha's branch has no commit");
+    });
+  });
+
+  test("control: with the default (flag only) the same deletion is counted, shown to the reviewers and the slice is accepted", async () => {
+    await e2e({ ...tampering, cfg: (c) => {
+      assert.notEqual(c.review.tamper, "fail");
+    } }, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "completed", r.message);
+      const pre = s.calls.find((c) => c.step === "pre_review" && c.label.includes(":alpha:"));
+      assert.ok(pre !== undefined && pre.prompt.includes("test_deleted"), pre?.prompt);
+      assert.equal(s.git("show", `${FEATURE}:src/alpha.txt`), "alpha ok");
+      assert.equal(s.box.sh(`git cat-file -e ${FEATURE}:${OLD}`, s.repo).status !== 0, true, "the deletion is on the feature branch");
+    });
   });
 });

@@ -4,12 +4,18 @@
 // Pure: no node, pi or pew imports.
 import type { SdlcConfig } from "./config.ts";
 import { clip } from "./decode.ts";
+import { firstGeneration } from "./guardian.ts";
+import type { GuardianGen } from "./guardian.ts";
+import { shiftCounts } from "./ledger.ts";
 import { roleAlias } from "./routing.ts";
 import { stepRetries, stepSchema } from "./steps.ts";
-import type { Design, Effect, EffectResult, Role, RunInput, SdlcResult, Status, Step, TddPlan, Tier } from "./types.ts";
+import { utf8Bytes } from "./text.ts";
+import type {
+  Design, Effect, EffectResult, LedgerEntry, LedgerEvent, Role, RunInput, SdlcResult, Status, Step, TddPlan, Tier,
+} from "./types.ts";
 
 /** The phase modules of spec §13, in run order. */
-export const PHASE_NAMES = ["design", "plan", "slices", "finalize"] as const;
+export const PHASE_NAMES = ["design", "plan", "slices", "adjust", "finalize"] as const;
 export type PhaseName = (typeof PHASE_NAMES)[number];
 
 /** `overview.md` as written to the launch dir: its absolute path and its text (kept for the
@@ -52,6 +58,37 @@ export interface SliceOutcome {
   readonly finalModel: string;
 }
 
+/** The guardian's counters (spec §5.6): a `GuardianGen` (generation, sends, last context tokens) and the run's `consults`,
+ * the number of guardian sends of the run (the limit's metric, M4). The rotation functions read the `GuardianGen` part and
+ * keep `consults` (`nextGeneration` is generic). */
+export interface GuardianFacts extends GuardianGen {
+  readonly consults: number;
+}
+
+/** A proposal file the run wrote (spec §5.6 Owner channel): `name` is its path in the launch dir (`proposals/q<n>.md`,
+ * `proposals/adjust.md`), `text` its content: the archive's source, as `KeptEvidence` is for the evidence. M6.21b–M6.23 own these values and may change them. */
+export interface ProposalFile {
+  readonly name: string;
+  readonly text: string;
+}
+
+/** The review flags of one attempt's staged diff, as the slices phase counted them at its diff step (spec §11 Flags, X10): the
+ * exact counts, the listed flags (`flagLines`, ≤ 4 KiB) and whether the attempt failed as `test_tamper` on them. Only an attempt
+ * whose diff has a flag is kept. */
+export interface AttemptFlags {
+  readonly sliceId: string;
+  readonly attempt: number;
+  readonly hygiene: number;
+  readonly tamper: number;
+  readonly lines: readonly string[];
+  readonly failed: boolean;
+}
+
+/** Where the adjust phase stands for the phases that hand over to each other (spec §5.6 Queue resolution): `null` before
+ * an adjustment slice was opened, `"slice"` while the slices phase runs it (from index |planned|), `"assess"` once it
+ * ended and its non-blocking questions wait for the assess-only consult. */
+export type AdjustStage = "slice" | "assess";
+
 /** What every phase may read and add to: the run's facts, collected as the phases go. A phase
  * returns a copy with its additions; later phases add their own fields here. */
 export interface RunFacts {
@@ -62,7 +99,7 @@ export interface RunFacts {
   readonly launchDir: string | null;
   readonly overview: Overview | null;
   readonly design: Design | null;
-  /** The effective tier: `max(design.tier, floor)`, `critical` once C2 approved; null before the design. */
+  /** The effective tier: `max(design.tier, floor, signalFloor)` (spec §5.1), `critical` once C2 approved; null before the design. */
   readonly tier: Tier | null;
   readonly warnings: readonly string[];
   /** The evidence effects that succeeded, in order, with their content: the archive's source (spec §9)
@@ -76,14 +113,50 @@ export interface RunFacts {
   readonly baseline: Baseline | null;
   /** The slices accepted so far, in plan order (the slices phase adds one per commit). */
   readonly slices: readonly SliceOutcome[];
+  /** v0.2.0 (spec §5.6, §14.3): every question of the run, one entry each, never removed (L1: a merged duplicate adds a source). */
+  readonly ledger: readonly LedgerEntry[];
+  /** The rotations and guardian failures, in arrival order, each with its consult number (L1). */
+  readonly ledgerEvents: readonly LedgerEvent[];
+  /** The qids of the ledger entries that wait for the queue or the assess-only consult, in ledger order (a non-blocking
+   * question enters the ledger at once and the queue at the same time; the consult takes them out). */
+  readonly queue: readonly string[];
+  /** The question ids issued so far (`q1`..`q<questions>`, spec §5.6): the only source of ids, never the ledger's length, so an
+   * asked question that no consult entered (the round cap) keeps its id. 0 until the first question. */
+  readonly questions: number;
+  readonly guardian: GuardianFacts;
+  /** The absolute path of the proposal the owner rejected (`SdlcResult.proposal`); null until then. */
+  readonly proposal: string | null;
+  /** The proposal files written so far, in order. */
+  readonly proposals: readonly ProposalFile[];
+  /** The repository's languages, by name, as the design phase read them (`languages:-:0`); [] until then. */
+  readonly languages: readonly string[];
+  /** Owned by M6.21b–M6.23: they may change the values of `AdjustStage` and the use of this field. */
+  readonly adjust: AdjustStage | null;
+  /** Where the ledger stands on disk (spec §5.6 Ledger, M7): the absolute path of `ledger.md` as the last ledger write answered
+   * it; null before the first write and whenever the ledger changed after the last write that succeeded (the not-yet-written
+   * marker: `normalise` and `enterAsked` set it when they add, every ledger write until its answer). A non-empty ledger with
+   * null is one the end flush writes (`ledgerUnwritten`); `SdlcResult.ledger` reads it. */
+  readonly ledgerFile: string | null;
+  /** `guardian.enable` of the run's config, so that the result knows whether it has `shifts` (spec §14.3: null iff off). */
+  readonly guardianOn: boolean;
+  /** The attempts whose staged diff had a review flag, in the order the diff steps ran (the report's Flags section). */
+  readonly flags: readonly AttemptFlags[];
 }
 
-export function initialFacts(input: RunInput): RunFacts {
+export function initialFacts(input: RunInput, guardianOn: boolean): RunFacts {
   return {
     input, launchHead: null, launchDir: null, overview: null, design: null, tier: null, warnings: [], evidence: [],
     plan: null, worktrees: [], baseline: null, slices: [],
+    ledger: [], ledgerEvents: [], queue: [], questions: 0, guardian: { ...firstGeneration(), consults: 0 }, proposal: null, proposals: [],
+    languages: [], adjust: null, ledgerFile: null, guardianOn, flags: [],
   };
 }
+
+/** The run keeps a question whose ledger no write holds yet (spec §5.6, M7): the end flush writes it before the usage. */
+export const ledgerUnwritten = (run: RunFacts): boolean => run.ledger.length > 0 && run.ledgerFile === null;
+
+/** The id of the adjustment slice once one was opened (`run.adjust` set: the plan's last slice), else null. */
+export const adjustmentSlice = (run: RunFacts): string | null => (run.adjust === null ? null : run.plan?.slices.at(-1)?.id ?? null);
 
 /** The facts after an evidence effect answered `ok` (the label and content of that effect). */
 export const withEvidence = (run: RunFacts, label: string, content: string): RunFacts => ({
@@ -119,11 +192,14 @@ export interface OpenedPlan extends ApprovedDesign {
 }
 
 /** The narrowing of the hand-over from the plan phase, as `approvedDesign` is the design phase's: null
- * unless the design is approved and every slice of the plan has its worktree, in order. */
+ * unless the design is approved and every slice of the plan has its worktree, in order. A worktree beyond
+ * the plan's (an adjustment slice's that its moved HEAD kept out of the plan, spec §5.6 (6)) stays in
+ * `run.worktrees` but is not the plan's. */
 export function openedPlan(run: RunFacts): OpenedPlan | null {
   const base = approvedDesign(run);
-  const { plan, worktrees, baseline } = run;
+  const { plan, baseline } = run;
   if (base === null || plan === null || baseline === null) return null;
+  const worktrees = run.worktrees.slice(0, plan.slices.length);
   if (worktrees.length !== plan.slices.length || worktrees.some((w, i) => w.id !== plan.slices[i].id)) return null;
   return { ...base, plan, worktrees, baseline };
 }
@@ -142,6 +218,8 @@ export interface RunState<Sub = unknown> {
   readonly run: RunFacts;
   readonly sub: Sub;
   readonly end?: Ended;
+  /** Set by the machine, never by a phase: the end flush's ledger write is awaited, then the `usage` it precedes (spec §5.6 M7). */
+  readonly flush?: true;
 }
 
 /** The next effect to run; the adapter answers it with an `EffectResult` for `advance`. */
@@ -180,10 +258,13 @@ export function proceed(state: RunState, effect: Effect): Continue {
 }
 
 /** A step's agent effect in a fresh session outside every scope (spec §11 label
- * `<step>:-:<attempt>`): the alias `role` has at `tier`, the step's schema and retries. The config
+ * `<step>:-:<attempt>`; the adjustment slice's planner and reviewer have the attempt `adj`, §5.6 (4), (5)): the alias `role` has at `tier`, the step's schema and retries, the language `guides` the caller
+ * chose (copied: the effect owns its array). The config
  * names every fixed role (parseConfig), so a role without a model is a broken config, a RangeError,
  * not a run failure. */
-export function freshAgent(cfg: SdlcConfig, role: Role, step: Step, tier: Tier, attempt: number, prompt: string): Effect {
+export function freshAgent(
+  cfg: SdlcConfig, role: Role, step: Step, tier: Tier, attempt: number | "adj", prompt: string, guides: readonly string[],
+): Effect {
   const model = roleAlias(cfg, role, tier);
   if (model === undefined) throw new RangeError(`config has no model for role ${role}`);
   return {
@@ -196,11 +277,54 @@ export function freshAgent(cfg: SdlcConfig, role: Role, step: Step, tier: Tier, 
     worktree: null,
     session: null,
     retries: stepRetries(step),
+    guides: [...guides],
   };
 }
 
 export function handOver(state: RunState): Handover {
   return { state, effect: null, result: null };
+}
+
+/** The result's size cap (spec §11, §14.3, RC §Q1): 50 KiB of JSON. */
+export const RESULT_MAX_BYTES = 50 * 1024;
+
+/** The bytes the warnings may take in the serialised result: 8 KiB. `warnings` is the one field the core does not bound
+ * in count (a ruling's out-of-bound paths, a queue that was full, a decode warning: one clipped line each, 1 KiB at most),
+ * so it gets a fixed share of the 51200 bytes and every other field the rest. The others are bounded by the plan and the
+ * config (at most 50 slices and the adjustment slice, ids of 24 bytes: `SLICE_ID`) and by `clip` (1024 bytes) or by their own
+ * line caps (a removal's stderr, 200); the allowances (JSON bytes, 51 slices; the usage and message ones are design
+ * limits, `AC22`'s test builds a result at each):
+ *   slices      51 × 173            8823   (id 24, finalModel 64, two 9-digit counts)
+ *   worktrees   51 × 208           10608   (name 30, path 96, branch 48; kept: a run that does not complete, a removal that failed)
+ *   message                         6144   (a finalize failure lists one clipped line per slice that failed)
+ *   usage                           6656   (26 rows of 212 bytes and three totals; `usageError` ≤ 1024 excludes it)
+ *   checks                          3072   (51 plan checks of 56 bytes)
+ *   evidence                        2048   (51 labels of 37 bytes)
+ *   the paths, branches, the rest   3072   (status, tier, shifts, 5 paths of 300 bytes, 2 branches of 100)
+ *                                  40423
+ * and 40423 + 8192 = 48615 ≤ 51200 leaves 2585 bytes of headroom. The bytes of a warning are those of its JSON string (an
+ * escape costs its bytes: a control character 6) and a comma. The caller that appends a warning to an ended result
+ * (the end flush) builds the list again with `capWarnings`. */
+export const WARNINGS_MAX_BYTES = 8192;
+
+/** Room for the last line `… <n> more warnings not shown` (about 40 bytes, a comma among them). */
+const NOT_SHOWN_BYTES = 64;
+
+/** The warnings within `WARNINGS_MAX_BYTES`, in order: all of them when they fit, else the first ones that fit beside the last
+ * line `… <n> more warnings not shown` (n counted; the first warning that does not fit and all after it are not shown). */
+export function capWarnings(warnings: readonly string[]): string[] {
+  const cost = (w: string): number => utf8Bytes(JSON.stringify(w)) + 1;
+  if (2 + warnings.reduce((n, w) => n + cost(w), 0) <= WARNINGS_MAX_BYTES) return [...warnings];
+  const room = WARNINGS_MAX_BYTES - NOT_SHOWN_BYTES - 2;
+  const kept: string[] = [];
+  let used = 0;
+  for (const w of warnings) {
+    if (used + cost(w) > room) break;
+    used += cost(w);
+    kept.push(w);
+  }
+  const more = warnings.length - kept.length;
+  return [...kept, `… ${more} more ${more === 1 ? "warning" : "warnings"} not shown`];
 }
 
 /** The result of a run with these facts: every field they know, the rest at its empty value (strict
@@ -217,7 +341,7 @@ export function resultOf(run: RunFacts, status: Status, message: string): SdlcRe
     checks: [],
     slices: run.slices.map(({ id, attempts, finalModel, audited, implLines }) => ({ id, attempts, finalModel, audited, implLines })),
     worktrees: status === "completed" ? [] : run.worktrees.map(({ name, path, branch }) => ({ name, path, branch })),
-    warnings: [...run.warnings],
+    warnings: capWarnings(run.warnings),
     cleanup: null,
     usage: null,
     usageError: null,
@@ -226,6 +350,9 @@ export function resultOf(run: RunFacts, status: Status, message: string): SdlcRe
     overview: run.overview === null ? null : run.overview.path,
     launchDir: run.launchDir,
     message,
+    ledger: run.ledgerFile,
+    proposal: run.proposal,
+    shifts: run.guardianOn ? shiftCounts(run.ledger, { consults: run.guardian.consults, adjustment: adjustmentSlice(run) }) : null,
   };
 }
 

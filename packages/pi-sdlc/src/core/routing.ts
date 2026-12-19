@@ -3,7 +3,7 @@
 import { parsePhysicalRef } from "./model-ref.ts";
 import type { SdlcConfig } from "./config.ts";
 import { tierRank } from "./types.ts";
-import type { Role, Tier } from "./types.ts";
+import type { RiskSignal, RiskSignalKind, Role, Tier } from "./types.ts";
 
 /** Spec §4 alias naming: `sdlc-hybrid-<r>` when the tiers resolve equal, else `sdlc-hybrid-<r>-<tier>`. */
 export function hybridAliasName(role: string, tier?: Tier): string {
@@ -43,17 +43,41 @@ export function aliasIsLocal(cfg: SdlcConfig, alias: string): boolean | undefine
   return ref === undefined ? undefined : isLocal(cfg, ref);
 }
 
-/** `t = max(proposed, floor)` (spec §5.1); no floor means the proposal. */
-export function effectiveTier(proposed: Tier, floor?: Tier): Tier {
-  return floor !== undefined && tierRank(floor) > tierRank(proposed) ? floor : proposed;
+/** `t = max(proposed, floor, signalFloor)` (spec §5.1); an absent floor adds nothing. */
+export function effectiveTier(proposed: Tier, floor?: Tier, signalFloor?: Tier): Tier {
+  return [floor, signalFloor].reduce<Tier>((t, f) => (f !== undefined && tierRank(f) > tierRank(t) ? f : t), proposed);
 }
+
+/** The risk-signal floor and what set it (spec §5.1, §8): `tier` is `signalFloor`; `kinds` are the signal kinds of the
+ * matched rules whose tier is that floor, each once, in the order of the rules and of their `when`: what the brief
+ * tells the owner raised the tier. Empty when no rule matched. */
+export interface SignalFloorBasis {
+  readonly tier: Tier;
+  readonly kinds: readonly RiskSignalKind[];
+}
+
+/**
+ * The risk-signal floor (spec §5.1, X3) with the kinds that set it: the max tier of the `riskFloor` rules whose
+ * `when` kinds are all among the design's signal kinds, and `low` when none is. A rule with two kinds needs both;
+ * it only ever raises, so the tier is monotone in the signal set.
+ */
+export function signalFloorBasis(cfg: SdlcConfig, signals: readonly RiskSignal[]): SignalFloorBasis {
+  const reported = new Set(signals.map((s) => s.signal));
+  const matched = cfg.workflows.hybrid.riskFloor.filter((r) => r.when.every((k) => reported.has(k)));
+  const tier = matched.reduce<Tier>((t, r) => (tierRank(r.tier) > tierRank(t) ? r.tier : t), "low");
+  return { tier, kinds: [...new Set(matched.filter((r) => r.tier === tier).flatMap((r) => r.when))] };
+}
+
+/** The risk-signal floor (spec §5.1, X3): the tier of `signalFloorBasis`. */
+export const signalFloor = (cfg: SdlcConfig, signals: readonly RiskSignal[]): Tier => signalFloorBasis(cfg, signals).tier;
 
 /** C2 (spec §8) is offered iff askRaiseToCritical and the tier is not critical yet. */
 export function raiseOffered(cfg: SdlcConfig, tier: Tier): boolean {
   return cfg.workflows.hybrid.askRaiseToCritical && tier !== "critical";
 }
 
-/** Rung 0 (spec §5.2): implementCloud iff critical ∧ startAtCloud, else implement. */
-export function rung0Role(tier: Tier, startAtCloud: boolean | undefined): Role {
-  return tier === "critical" && startAtCloud === true ? "implementCloud" : "implement";
+/** Rung 0 (spec §5.2): implementCloud iff the switch `workflows.hybrid.startAtCloud` (`on`) ∧ critical ∧
+ * the slice's flag, else implement. */
+export function rung0Role(tier: Tier, startAtCloud: boolean | undefined, on: boolean): Role {
+  return on && tier === "critical" && startAtCloud === true ? "implementCloud" : "implement";
 }

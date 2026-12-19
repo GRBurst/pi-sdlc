@@ -30,6 +30,7 @@ export const DEFAULT_CELLS: Readonly<Record<string, Cells>> = Object.freeze({
   finalReview: cells("D:xhigh", "M:medium", "T:high"),
   audit: cells("M:medium", "M:medium", "M:medium"),
   cleanup: cells("F:low", "F:low", "F:low"),
+  guardian: cells("T:high", "T:high", "T:high"), // v0.2.0 (D22)
 });
 
 /** Spec §4: the fix rungs 1..4, the same at every tier. */
@@ -66,6 +67,9 @@ function gates(): TierMap<ReviewGate[]> {
 }
 
 const EXT = "/agent/extensions";
+const LANG_STEPS: Step[] = [
+  "design", "plan", "plan_review", "implement", "fix", "pre_review", "final_review", "audit", "cleanup",
+];
 
 /** A fresh deep object on every call: tests mutate their copy. */
 export function defaultConfig(): SdlcConfig {
@@ -84,7 +88,7 @@ export function defaultConfig(): SdlcConfig {
     ]),
   ) as Record<Step, StepConfig>;
   return {
-    version: 1,
+    version: 2,
     aliases,
     localProviders: ["local"],
     workflows: {
@@ -95,7 +99,28 @@ export function defaultConfig(): SdlcConfig {
         localRetryCap: 2,
         planReviewRounds: 2,
         askRaiseToCritical: true,
+        startAtCloud: false,
         finalizeCleanup: true,
+        riskFloor: [
+          { when: ["auth_security_trust"], tier: "critical" },
+          { when: ["schema_serialization_migration"], tier: "critical" },
+          { when: ["concurrency_unsafe_ffi"], tier: "critical" },
+          { when: ["high_fan_in", "thin_or_missing_tests"], tier: "critical" },
+          { when: ["public_or_wire_contract"], tier: "standard" },
+        ],
+        guardian: {
+          enable: true,
+          humanAt: { shift1: "never", shift2: "critical" },
+          rotateAfterSends: 8,
+          rotateAtTokens: 100000,
+          seedLedgerBytes: 16384,
+          inForceBytes: 8192,
+          maxRoundsPerTurn: 2,
+          maxConsults: 20,
+          maxAddedPaths: 2,
+          queueMax: 20,
+          adjustment: true,
+        },
       },
     },
     maxSlices: 8,
@@ -108,8 +133,30 @@ export function defaultConfig(): SdlcConfig {
       chunkLines: 150,
       testPathMarkers: ["test/", "tests/", "__tests__/", ".test.", ".spec.", "_test."],
       testKeep: ["assert", "expect(", "test(", "it(", "describe(", "def test", "func Test", "#[test]"],
+      hygieneMarkers: [
+        "@ts-ignore", "@ts-expect-error", "eslint-disable", "#[allow(", ".unwrap()", "dbg!(", "console.log(",
+        "TODO", "FIXME", "XXX", "noqa", "nolint", "builtins.trace",
+      ],
+      skipMarkers: [
+        ".skip(", ".only(", "xit(", "xdescribe(", "#[ignore]", "@Disabled", "mark.skip", "t.Skip(", "skip: true",
+      ],
+      tamper: "flag",
     },
-    budget: { implementTurns: 40 },
+    languages: {
+      max: 3,
+      guides: [
+        { name: "rust", guide: "/pkg/pi-sdlc/lang/rust.md", manifests: ["Cargo.toml"], extensions: [".rs"], steps: [...LANG_STEPS] },
+        {
+          name: "nix", guide: "/pkg/pi-sdlc/lang/nix.md", manifests: ["flake.nix", "default.nix", "shell.nix"],
+          extensions: [".nix"], steps: [...LANG_STEPS],
+        },
+        {
+          name: "typescript", guide: "/pkg/pi-sdlc/lang/typescript.md", manifests: ["tsconfig.json"],
+          extensions: [".ts", ".tsx", ".mts", ".cts"], steps: [...LANG_STEPS],
+        },
+      ],
+    },
+    budget: { implementTurns: 40, guardianTurns: 15 },
     steps,
     childExtensions: {
       base: [`${EXT}/auth-ext/**`, `${EXT}/meter-ext/**`],

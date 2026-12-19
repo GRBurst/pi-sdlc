@@ -10,7 +10,7 @@
 #    Tool names such as web_search are not install names and pass.
 # 2. Over shipped code and tests, the vendor terms: no model id and no provider
 #    in the code (spec §13). Paths, relative to the root: packages/pi-sdlc/{src,
-#    test,steps,index.ts,package.json}, modules/, checks/**/*.{nix,ts} (not checks/npm) and flake.nix.
+#    test,steps,lang,index.ts,package.json}, modules/, checks/**/*.{nix,ts} (not checks/npm) and flake.nix.
 #    docs/ and README.md hold neutral placeholders by rule, not by this scan.
 #
 # Skipped by both: .git, node_modules, .worktrees and lock files (flake.lock,
@@ -55,7 +55,7 @@
         echo "pi-sdlc-boundary-scan: a public install name is spelled out (lines above)" >&2
         exit 1
       fi
-      paths=(packages/pi-sdlc/src packages/pi-sdlc/test packages/pi-sdlc/steps packages/pi-sdlc/index.ts \
+      paths=(packages/pi-sdlc/src packages/pi-sdlc/test packages/pi-sdlc/steps packages/pi-sdlc/lang packages/pi-sdlc/index.ts \
         packages/pi-sdlc/package.json flake.nix)
       [ ! -d modules ] || paths+=(modules)
       mapfile -t top < <(find checks -type f \( -name '*.nix' -o -name '*.ts' \) -not -path 'checks/npm/*' | LC_ALL=C sort)
@@ -89,6 +89,10 @@ in {
     "boundary-vendor-checks-ts" = "echo '// qwen' >> checks/config-parse.ts";
     "boundary-vendor-checks-lib" = "echo '# llama' >> checks/lib/hm-eval.nix";
     "boundary-vendor-steps" = "echo 'use gemma-sonnet' >> packages/pi-sdlc/steps/design.md";
+    "boundary-vendor-lang" = "echo 'use claude' >> packages/pi-sdlc/lang/rust.md";
+    "boundary-install-name-lang" = "echo 'load token-meter' >> packages/pi-sdlc/lang/nix.md";
+    "boundary-install-name-guardian" = "echo 'token-meter' >> packages/pi-sdlc/steps/guardian.md";
+    "control-tool-name-guardian" = "echo 'web_search' >> packages/pi-sdlc/steps/guardian.md";
     "boundary-vendor-package-json" = "echo 'Anthropic' >> packages/pi-sdlc/package.json";
     "boundary-vendor-flake" = "echo '# Opus' >> flake.nix";
     "control-tool-name" = "echo '// tool: web_search' >> packages/pi-sdlc/src/core/steps.ts";

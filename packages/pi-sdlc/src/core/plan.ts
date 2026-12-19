@@ -1,6 +1,7 @@
 // Plan validation and slice sizing (spec §5.3, §14.1 TddPlan, R2). Pure: no node, pi or pew imports.
 import { utf8Encode } from "./text.ts";
 import type { SdlcConfig } from "./config.ts";
+import { MAX_COVERS } from "./types.ts";
 import type { Slice, TddPlan, Tier } from "./types.ts";
 
 export interface PlanVerdict {
@@ -14,7 +15,7 @@ export const SLICE_ID = /^[a-z0-9][a-z0-9-]{0,23}$/;
 
 /** `path` as a git reports it: no leading `./`, repeated slashes collapsed. Comparison only: the
  * validator rejects a path that is not already in this form. */
-function normPath(path: string): string {
+export function normPath(path: string): string {
   return path.split("/").filter((seg, i) => seg !== "" && !(seg === "." && i === 0)).join("/");
 }
 
@@ -22,7 +23,7 @@ function normPath(path: string): string {
  * absolute, no empty, `.` or `..` segment (so `./x`, `a//b`, `a/`, `a/../b` are errors: the scope
  * gate compares git's spelling, and two spellings of one file would hide an overlap). The message
  * of a fixable spelling says how to fix it. */
-function pathProblem(path: string): string | null {
+export function pathProblem(path: string): string | null {
   if (path === "") return "is empty";
   if (path.includes("\u0000")) return NUL_PROBLEM;
   if (path.startsWith("/")) return "is absolute (paths are relative to the repository top level)";
@@ -48,11 +49,26 @@ function commandProblem(cmd: string): string | null {
   return cmd.startsWith("-") || cmd.startsWith("+") ? OPTION_PROBLEM : null;
 }
 
+/** The errors of one slice's `covers` against the design's requirement ids (X2, §14.3). */
+function coverProblems(at: string, covers: readonly string[], ids: readonly string[]): string[] {
+  const out: string[] = [];
+  if (covers.length === 0) out.push(`${at}: covers: is empty (need ≥ 1)`);
+  if (covers.length > MAX_COVERS) out.push(`${at}: covers: ${covers.length} ids exceed ${MAX_COVERS}`);
+  const known = ids.length === 0 ? "the design has no requirements" : `the design has ${ids.join(", ")}`;
+  const seen = new Set<string>();
+  for (const id of covers) {
+    if (!ids.includes(id)) out.push(`${at}: covers: unknown requirement id ${JSON.stringify(id)} (${known})`);
+    else if (seen.has(id)) out.push(`${at}: covers: id ${JSON.stringify(id)} is listed twice`);
+    seen.add(id);
+  }
+  return out;
+}
+
 /** Spec §5.3 / R2: the structural rules are errors; the size limits (`files.length ≤ maxFiles`, ×
  * `mechanicalFactor` for a `mechanical` slice, `tests` not counted; `estImplLines ≤ maxImplLines`,
  * never relaxed; no lower bound) are warnings under `onExceed = warn` and errors under `reject`.
  * Every message names the slice id and the field. */
-export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier): PlanVerdict {
+export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: readonly string[]): PlanVerdict {
   const errors: string[] = [];
   const warnings: string[] = [];
   const { maxFiles, maxImplLines, mechanicalFactor, onExceed } = cfg.slices;
@@ -98,7 +114,10 @@ export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier): PlanVerdi
       const why = commandProblem(s.check);
       if (why !== null) errors.push(`${at}: check: ${why}`);
     }
-    if (s.startAtCloud === true && t !== "critical") {
+    errors.push(...coverProblems(at, s.covers, ids));
+    if (s.startAtCloud === true && !cfg.workflows.hybrid.startAtCloud) {
+      errors.push(`${at}: startAtCloud: off (workflows.hybrid.startAtCloud is false)`);
+    } else if (s.startAtCloud === true && t !== "critical") {
       errors.push(`${at}: startAtCloud: only allowed at tier critical (tier is ${t})`);
     }
 
@@ -114,6 +133,10 @@ export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier): PlanVerdi
           (s.mechanical === true ? ` (maxFiles ${maxFiles} × mechanical factor ${mechanicalFactor})` : ` (maxFiles ${maxFiles})`),
       );
     }
+  }
+  const covered = new Set(plan.slices.flatMap((s) => s.covers));
+  for (const id of ids) {
+    if (!covered.has(id)) errors.push(`slices: requirement ${JSON.stringify(id)} is covered by no slice`);
   }
   return { ok: errors.length === 0, errors, warnings };
 }

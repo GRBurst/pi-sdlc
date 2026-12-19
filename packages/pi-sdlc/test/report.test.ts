@@ -1,9 +1,15 @@
 // The usage report and the run report (plan M1.16; spec §11, §9, §14.3, §15).
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { usageValue } from "../src/core/decode.ts";
-import { isUsageReport, labelKey, renderReport, summarizeUsage } from "../src/core/report.ts";
-import type { UsageRecord } from "../src/core/report.ts";
+import { clip, usageValue } from "../src/core/decode.ts";
+import { isUsageReport, labelKey, renderReport, reportFacts, summarizeUsage } from "../src/core/report.ts";
+import type { ReportFacts, UsageRecord } from "../src/core/report.ts";
+import { initialFacts, resultOf, RESULT_MAX_BYTES, WARNINGS_MAX_BYTES } from "../src/core/state.ts";
+import { Rng } from "./support/sim.ts";
+import { normalise } from "../src/core/consult.ts";
+import { utf8Bytes } from "../src/core/text.ts";
+import type { RunFacts } from "../src/core/state.ts";
+import type { LedgerEntry, LedgerSource, Question, Ruling } from "../src/core/types.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import type { SdlcResult, UsageReport, UsageRow, UsageTotals } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
@@ -238,17 +244,20 @@ const RESULT: SdlcResult = {
   worktrees: [], warnings: ["size guidance exceeded in alpha"], cleanup: "committed", usage: summarizeUsage(cfg, SAMPLE),
   usageError: null, evidence: ["design", "plan"], archive: null, overview: "/agent/pi-sdlc/launch/n-1/overview.md",
   launchDir: "/agent/pi-sdlc/launch/n-1", message: "Feature branch sdlc/flag: 2 slices accepted, cleanup committed.",
+  ledger: null, proposal: null, shifts: null,
 };
+/** The facts of a run without requirements, slices, questions, flags or languages (the guardian off). */
+const NONE: ReportFacts = { requirements: [], slices: [], ledger: [], events: [], guardian: null, flags: [], languages: [] };
 const CONTEXT = [{ path: "/agent/pi-sdlc/launch/n-1/0-notes.md", bytes: 1234 }, { path: "/agent/pi-sdlc/launch/n-1/1-spec.txt", bytes: 7 }];
-const lines = (r: SdlcResult = RESULT, c = CONTEXT): string[] => renderReport(r, c).split("\n");
+const lines = (r: SdlcResult = RESULT, c = CONTEXT): string[] => renderReport(r, c, NONE).split("\n");
 const has = (text: string, part: string): boolean => text.split(part).length > 1;
 
 describe("renderReport", () => {
-  const text = renderReport(RESULT, CONTEXT);
-  test("deterministic: the same input, the same text", () => assert.equal(renderReport(RESULT, CONTEXT), text));
+  const text = renderReport(RESULT, CONTEXT, NONE);
+  test("deterministic: the same input, the same text", () => assert.equal(renderReport(RESULT, CONTEXT, NONE), text));
   test("pure: the inputs are not changed", () => {
     const r = structuredClone(RESULT);
-    renderReport(r, CONTEXT);
+    renderReport(r, CONTEXT, NONE);
     assert.deepEqual(r, RESULT);
   });
   test("starts with the title, ends with one newline", () => {
@@ -307,7 +316,7 @@ describe("renderReport: archive and launch dir only when set", () => {
   test("launchDir null: no launch dir line", () => assert.equal(lines({ ...RESULT, launchDir: null }).some((l) => l.startsWith("- launch dir:")), false));
   test("launchDir set: its line", () => assert.ok(lines().includes("- launch dir: `/agent/pi-sdlc/launch/n-1`")));
   test("a failed run before the launch write has neither line", () => {
-    const t = renderReport({ ...RESULT, status: "failed", launchDir: null, overview: null, archive: null }, []);
+    const t = renderReport({ ...RESULT, status: "failed", launchDir: null, overview: null, archive: null }, [], NONE);
     assert.equal(has(t, "launch dir"), false);
     assert.equal(has(t, "- archive:"), false);
   });
@@ -333,7 +342,7 @@ describe("renderReport: the usage table", () => {
     for (const row of l.filter((x) => x.startsWith("|"))) assert.equal(row.split(/(?<!\\)\|/).length, 9, row);
   });
   test("usage null: the usage error instead of tables", () => {
-    const t = renderReport({ ...RESULT, usage: null, usageError: "usage: agent x is still running" }, []);
+    const t = renderReport({ ...RESULT, usage: null, usageError: "usage: agent x is still running" }, [], NONE);
     assert.ok(t.split("\n").includes("Usage unavailable: usage: agent x is still running"));
     assert.equal(has(t, "| step |"), false);
   });
@@ -342,12 +351,12 @@ describe("renderReport: the usage table", () => {
     assert.ok(lines({ ...RESULT, usage: u }).includes("| a\\|b | 1 | 10 | 5 | 0 | 0 | $0.4200 |"));
   });
   test("an empty usage report renders its tables without rows", () => {
-    const t = renderReport({ ...RESULT, usage: summarizeUsage(cfg, []) }, []);
+    const t = renderReport({ ...RESULT, usage: summarizeUsage(cfg, []) }, [], NONE);
     assert.ok(t.split("\n").includes("| total | 0 | 0 | 0 | 0 | 0 | $0.0000 |"));
   });
   test("costs have four decimals, whatever the value", () => {
     const u: UsageReport = { ...USAGE, total: { ...USAGE.total, cost: 1 / 3 } };
-    assert.ok(has(renderReport({ ...RESULT, usage: u }, []), "$0.3333 |"));
+    assert.ok(has(renderReport({ ...RESULT, usage: u }, [], NONE), "$0.3333 |"));
   });
 });
 
@@ -503,5 +512,309 @@ describe("renderReport: untrusted strings stay inert (review F4, F5)", () => {
   test("a label with controls in a row name is one clean cell", () => {
     const u: UsageReport = { ...USAGE, keys: [{ ...USAGE.keys[0], name: "check\u0000\t|x" }] };
     assert.ok(lines({ ...RESULT, usage: u }).includes("| check \\|x | 1 | 10 | 5 | 0 | 0 | $0.4200 |"));
+  });
+});
+
+// ---------------------------------------------------------------- v0.2.0 sections (spec §11; plan M6.24)
+
+const SRC = (sliceId: string, over: Partial<LedgerSource> = {}): LedgerSource => ({ step: "implement", sliceId, attempt: 0, turn: "red", gate: null, chunk: null, ...over });
+const QN = (id: string, question: string, blocking: boolean): Question => ({ id, blocking, kind: "gap", question, evidence: "", proposedDefault: "" });
+const RU = (qid: string, over: Partial<Ruling> = {}): Ruling => ({
+  id: qid, shiftTier: 1, flags: { changesAcceptance: false, contradictsOverview: false, raisesRisk: false, changesDesign: false, needsScope: false },
+  addPaths: [], baseline: `base ${qid}`, decision: `ships ${qid}`, answer: `answer ${qid}`, assessment: `assessed ${qid}`, escalate: false,
+  escalateReason: "", reversibility: "easy", impactedIds: [], options: [], wouldChange: "", ...over,
+});
+const E = (qid: string, over: Partial<LedgerEntry>): LedgerEntry => ({
+  qid, ref: qid, sources: [SRC("alpha")], question: QN(qid, `Question ${qid}?`, true), ruling: RU(qid), shift: 1, route: "guardian",
+  decision: "answered", decidedBy: "guardian", scopeDelta: [], consult: 1, generation: 1, ...over,
+});
+const LEDGER: LedgerEntry[] = [
+  E("q1", {}),
+  E("q2", { sources: [SRC("alpha", { turn: "green" })], shift: 3, route: "owner", decision: "approved", decidedBy: "owner", consult: 2, generation: 2,
+    ruling: RU("q2", { baseline: "ms", decision: "seconds" }), scopeDelta: [{ path: "src/x.ts", role: "file" }] }),
+  E("q3", { sources: [SRC("beta", { step: "final_review", turn: null, gate: "final_review", chunk: 1 })], question: QN("r1", "Is the cache needed?\nsecond line", false),
+    shift: 2, route: "queue", decision: "backlog", consult: 3, generation: 2, ruling: RU("q3", { assessment: "Later." }) }),
+  E("q4", { sources: [SRC("beta")], question: QN("w4", "Which port?", false), ruling: null, shift: null, route: "queue", decision: "unassessed",
+    decidedBy: "machine", consult: null, generation: null }),
+  E("q5", { sources: [SRC("beta")], question: QN("w5", "Drop the flag?", false), shift: 3, route: "owner", decision: "rejected", decidedBy: "owner", consult: 3, generation: 2 }),
+  E("q6", { question: QN("w6", "Nest it?", false), shift: 2, route: "queue", decision: "adjustment", consult: 3, generation: 2,
+    ruling: RU("q6", { baseline: "flat", decision: "nested" }) }),
+];
+const FACTS: ReportFacts = {
+  requirements: [
+    { id: "AC-1", kind: "ac", text: "copies both" },
+    { id: "AC-2", kind: "ac", text: "a missing file stops" },
+    { id: "INV-1", kind: "inv", text: "nothing is copied twice" },
+  ],
+  slices: [
+    { id: "alpha", covers: ["AC-1"], languages: ["typescript"], adjustment: false },
+    { id: "beta", covers: ["AC-2", "INV-1"], languages: ["nix", "typescript"], adjustment: false },
+    { id: "adj", covers: ["AC-2"], languages: [], adjustment: true },
+  ],
+  ledger: LEDGER,
+  events: [{ event: "rotation", consult: 2, generation: 2, reason: "sends" }, { event: "guardian_failed", consult: 3, code: "AGENT_FAILED", message: "x" }],
+  guardian: { consults: 3, generation: 2 },
+  flags: [
+    { sliceId: "beta", attempt: 1, hygiene: 2, tamper: 0, lines: ["hygiene (2):", "- src/b.ts:1: TODO: a", "- src/b.ts:2: TODO: b"], failed: false },
+    { sliceId: "beta", attempt: 0, hygiene: 0, tamper: 1, lines: ["removed_assertion (1):", "- test/b.test.ts:2: removed_assertion: assert(x)"], failed: true },
+    { sliceId: "beta", attempt: 2, hygiene: 1, tamper: 0, lines: ["hygiene (1):", "- src/b.ts:4: TODO: // TODO"], failed: false },
+  ],
+  languages: ["nix", "typescript"],
+};
+const V2: SdlcResult = { ...RESULT, ledger: "/agent/pi-sdlc/launch/n-1/ledger.md", proposal: "/agent/pi-sdlc/launch/n-1/proposals/q5.md" };
+const v2Lines = (r: SdlcResult = V2, f: ReportFacts = FACTS): string[] => renderReport(r, CONTEXT, f).split("\n");
+
+describe("renderReport (v0.2.0, spec §11): the sections and their order", () => {
+  test("the sections in order: Requirements before Slices, the Conceptual Shift Overview right after them, then Flags and Languages", () => {
+    assert.deepEqual(v2Lines().filter((l) => l.startsWith("## ")), [
+      "## Message", "## Branches", "## Requirements", "## Slices", "## Conceptual Shift Overview", "## Flags", "## Languages",
+      "## Checks", "## Warnings", "## Cleanup", "## Evidence", "## Context files", "## Usage",
+    ]);
+  });
+  test("the ledger and the rejected proposal: a line each, only when set", () => {
+    assert.ok(v2Lines().includes("- ledger: `/agent/pi-sdlc/launch/n-1/ledger.md`"));
+    assert.ok(v2Lines().includes("- proposal: `/agent/pi-sdlc/launch/n-1/proposals/q5.md`"));
+    assert.equal(lines().some((l) => l.startsWith("- ledger:") || l.startsWith("- proposal:")), false);
+  });
+  test("deterministic and pure: the same text twice, the facts unchanged", () => {
+    const f = structuredClone(FACTS);
+    assert.equal(renderReport(V2, CONTEXT, f), renderReport(V2, CONTEXT, FACTS));
+    assert.deepEqual(f, FACTS);
+  });
+});
+
+describe("renderReport: Requirements (X2)", () => {
+  test("one row per requirement id: its kind, text, the covering slices in plan order, accepted iff every covering slice was", () => {
+    assert.deepEqual(sectionOf(v2Lines(), "Requirements"), [
+      "| id | kind | requirement | slices | accepted |",
+      "| --- | --- | --- | --- | --- |",
+      "| AC-1 | ac | copies both | alpha | yes |",
+      "| AC-2 | ac | a missing file stops | beta, adj | no |",
+      "| INV-1 | inv | nothing is copied twice | beta | yes |",
+    ]);
+  });
+  test("a requirement no slice covers: slices -, not accepted", () => {
+    const f = { ...FACTS, requirements: [{ id: "NEG-1", kind: "neg" as const, text: "never" }] };
+    assert.ok(sectionOf(v2Lines(V2, f), "Requirements").includes("| NEG-1 | neg | never | - | no |"));
+  });
+  test("no requirement: none", () => assert.deepEqual(sectionOf(v2Lines(V2, NONE), "Requirements"), ["none"]));
+  test("a requirement's text is one cell: line ends gone, pipes and backslashes escaped", () => {
+    const f = { ...FACTS, requirements: [{ id: "AC-1", kind: "ac" as const, text: "a|b\n## H\\" }] };
+    assert.ok(sectionOf(v2Lines(V2, f), "Requirements").includes("| AC-1 | ac | a\\|b ## H\\\\ | alpha | yes |"));
+  });
+});
+
+describe("renderReport: the Conceptual Shift Overview (D22, GD §8)", () => {
+  test("the scripted ledger: baseline vs shipped, the S1 count, slice impact, the backlog, the owner's rejections, the drift rate, the guardian", () => {
+    assert.deepEqual(sectionOf(v2Lines(), "Conceptual Shift Overview"), [
+      "| q | slice | S | decided by | baseline | shipped |",
+      "| --- | --- | --- | --- | --- | --- |",
+      "| q2 | alpha | S3 | owner | ms | seconds |",
+      "| q6 | alpha | S2 | guardian | flat | nested |",
+      "S1 entries: 1",
+      "### Slice impact",
+      "- `alpha`: 3 questions (2 blocking), S1/S2/S3 1/1/1, 1 added path, 2 rounds",
+      "- `beta`: 3 questions (0 blocking), S1/S2/S3 0/1/1, 0 added paths, 0 rounds",
+      "- `adj` (adjustment slice): 0 questions (0 blocking), S1/S2/S3 0/0/0, 0 added paths, 0 rounds",
+      "### Deferred backlog",
+      "- q3: Is the cache needed? (assessed: Later\\.)",
+      "- q4: Which port? (not assessed)",
+      "### Rejected by the owner",
+      "- q5: Drop the flag?",
+      "### Drift",
+      "- drift rate: 1.00 (2 shifts over 2 accepted slices)",
+      "- slices without a shift: 1 of 2",
+      "- guardian: 3 consults, 2 generations, 1 rotation",
+    ]);
+  });
+  test("an empty ledger: No questions were asked.", () => {
+    assert.deepEqual(sectionOf(v2Lines(V2, { ...FACTS, ledger: [], events: [] }), "Conceptual Shift Overview"), ["No questions were asked."]);
+    assert.deepEqual(sectionOf(v2Lines(V2, NONE), "Conceptual Shift Overview"), ["No questions were asked."]);
+  });
+  test("the drift rate has two decimals, half-up: 1 shift over 3 accepted slices is 0.33, 2 over 3 is 0.67", () => {
+    const three = { ...V2, slices: [...V2.slices, { id: "adj", attempts: 1, finalModel: CLOUD, audited: false, implLines: 1 }] };
+    const drift = (ledger: LedgerEntry[]): string | undefined => sectionOf(v2Lines(three, { ...FACTS, ledger }), "Conceptual Shift Overview").find((l) => l.startsWith("- drift rate:"));
+    assert.equal(drift(LEDGER), "- drift rate: 0.67 (2 shifts over 3 accepted slices)");
+    assert.equal(drift(LEDGER.filter((e) => e.qid !== "q6")), "- drift rate: 0.33 (1 shift over 3 accepted slices)");
+  });
+  test("a shift is S ≥ 2 and applied (answered, approved, adjustment): a rejected or deferred S3 is none, nor an answered S1", () => {
+    const only = (e: LedgerEntry): string[] => sectionOf(v2Lines(V2, { ...FACTS, ledger: [e] }), "Conceptual Shift Overview");
+    assert.ok(only(E("q9", { shift: 2, decision: "answered" })).includes("| q9 | alpha | S2 | guardian | base q9 | ships q9 |"));
+    for (const decision of ["rejected", "backlog", "moot", "as_built"] as const) {
+      const s = only(E("q9", { shift: 3, decision }));
+      assert.ok(s.includes("No shift (S ≥ 2) was applied."), decision);
+      assert.ok(s.includes("- drift rate: 0.00 (0 shifts over 2 accepted slices)"), decision);
+      assert.ok(s.includes("- slices without a shift: 2 of 2"), decision);
+    }
+  });
+  test("model text is inert: cells escaped, list items one line with markdown escaped", () => {
+    const evil = E("q7", { shift: 3, decision: "approved", ruling: RU("q7", { baseline: "a|b\n## H", decision: "c\\" }) });
+    const back = E("q8", { sources: [SRC("beta")], question: QN("w8", "## H [x](y) <b>", false), shift: 2, decision: "backlog", ruling: RU("q8", { assessment: "*bold*\n## G" }) });
+    const s = sectionOf(v2Lines(V2, { ...FACTS, ledger: [evil, back] }), "Conceptual Shift Overview");
+    assert.ok(s.includes("| q7 | alpha | S3 | guardian | a\\|b ## H | c\\\\ |"), s.join("\n"));
+    assert.ok(s.includes("- q8: \\#\\# H \\[x\\]\\(y\\) \\<b\\> (assessed: \\*bold\\* \\#\\# G)"), s.join("\n"));
+    assert.equal(s.some((l) => l.startsWith("## ")), false);
+  });
+  test("the backlog's question is its first line; S1 entries count every S1 whatever its decision", () => {
+    const s = sectionOf(v2Lines(), "Conceptual Shift Overview");
+    assert.equal(s.some((l) => l.includes("second line")), false);
+    const twoS1 = sectionOf(v2Lines(V2, { ...FACTS, ledger: [...LEDGER, E("q9", { shift: 1, decision: "backlog", route: "queue" })] }), "Conceptual Shift Overview");
+    assert.ok(twoS1.includes("S1 entries: 2"));
+  });
+  test("rounds are the consults that answered the slice's blocking questions: a round cap's entry (no consult) adds none", () => {
+    const capped = E("q9", { ruling: null, shift: null, decision: "unassessed", decidedBy: "machine", consult: null, generation: null });
+    const s = sectionOf(v2Lines(V2, { ...FACTS, ledger: [...LEDGER, capped] }), "Conceptual Shift Overview");
+    assert.ok(s.includes("- `alpha`: 4 questions (3 blocking), S1/S2/S3 1/1/1, 1 added path, 2 rounds"), s.join("\n"));
+  });
+  test("singular words for one: 1 question, 1 added path, 1 round, 1 consult, 1 generation", () => {
+    const f: ReportFacts = { ...FACTS, ledger: [LEDGER[1]], events: [], guardian: { consults: 1, generation: 1 } };
+    const s = sectionOf(v2Lines(V2, f), "Conceptual Shift Overview");
+    assert.ok(s.includes("- `alpha`: 1 question (1 blocking), S1/S2/S3 0/0/1, 1 added path, 1 round"), s.join("\n"));
+    assert.ok(s.includes("- guardian: 1 consult, 1 generation, 0 rotations"), s.join("\n"));
+    assert.ok(s.includes("- drift rate: 0.50 (1 shift over 2 accepted slices)"), s.join("\n"));
+    assert.ok(s.includes("### Deferred backlog") && s[s.indexOf("### Deferred backlog") + 1] === "none", s.join("\n"));
+    assert.equal(s.includes("### Rejected by the owner"), false);
+  });
+});
+
+describe("renderReport: Flags (X10) and Languages (X7)", () => {
+  test("per slice: its attempts failed as test_tamper, then the accepted attempt's counts, each with its listed flags in a code block", () => {
+    assert.deepEqual(sectionOf(v2Lines(), "Flags"), [
+      "- `alpha`: 0 hygiene, 0 tamper",
+      "- `beta`, attempt 0, failed as test_tamper: 0 hygiene, 1 tamper",
+      "  ```", "  removed_assertion (1):", "  - test/b.test.ts:2: removed_assertion: assert(x)", "  ```",
+      "- `beta`: 1 hygiene, 0 tamper",
+      "  ```", "  hygiene (1):", "  - src/b.ts:4: TODO: // TODO", "  ```",
+    ]);
+  });
+  test("the accepted attempt is the last one (attempts − 1): an earlier flagged attempt that failed otherwise is not shown", () => {
+    const f = { ...FACTS, flags: [{ sliceId: "beta", attempt: 1, hygiene: 2, tamper: 0, lines: ["hygiene (2):"], failed: false }] };
+    assert.deepEqual(sectionOf(v2Lines(V2, f), "Flags"), ["- `alpha`: 0 hygiene, 0 tamper", "- `beta`: 0 hygiene, 0 tamper"]);
+  });
+  test("no slice: none", () => assert.deepEqual(sectionOf(v2Lines(V2, NONE), "Flags"), ["none"]));
+  test("a listed flag with backticks cannot close its block", () => {
+    const f = { ...FACTS, flags: [{ sliceId: "alpha", attempt: 0, hygiene: 1, tamper: 0, lines: ["hygiene (1):", "- a.ts:1: TODO: ```\n## H"], failed: false }] };
+    const s = sectionOf(v2Lines(V2, f), "Flags");
+    assert.ok(s.includes("  ````"), s.join("\n"));
+    assert.equal(s.some((l) => l.startsWith("## ")), false);
+  });
+  test("the run's languages, then each slice's, as code; none when there are none", () => {
+    assert.deepEqual(sectionOf(v2Lines(), "Languages"), ["- run: `nix`, `typescript`", "- `alpha`: `typescript`", "- `beta`: `nix`, `typescript`", "- `adj`: none"]);
+    assert.deepEqual(sectionOf(v2Lines(V2, NONE), "Languages"), ["- run: none"]);
+  });
+});
+
+describe("reportFacts (spec §11: the facts taken from the state)", () => {
+  const cfg2 = defaultConfig();
+  const plan = {
+    slices: [
+      { id: "alpha", goal: "g", files: ["src/alpha.ts"], tests: ["test/alpha.test.ts"], check: "c", estImplLines: 1, covers: ["AC-1"] },
+      { id: "adj", goal: "g", files: ["flake.nix"], tests: [], check: "c", estImplLines: 1, covers: ["AC-2"] },
+    ],
+    suiteCheck: null,
+  };
+  const design = {
+    title: "t", summary: "s", design: "d", requirements: FACTS.requirements.map((r) => ({ ...r })), assumptions: [], alternatives: [], riskSignals: [],
+    tier: "standard" as const, tierRationale: "r",
+  };
+  const run: RunFacts = {
+    ...initialFacts({ task: "t", slug: "s", seed: "ab12cd34", nonce: "n", startContext: [] }, true), design, plan, adjust: "assess",
+    ledger: LEDGER, ledgerEvents: FACTS.events, flags: FACTS.flags, languages: ["nix", "typescript"],
+    guardian: { generation: 2, sends: 1, consults: 3, lastContextTokens: null },
+  };
+  test("requirements, the plan's slices (covers, languages by path, the adjustment slice marked), ledger, events, guardian, flags, languages", () => {
+    assert.deepEqual(reportFacts(run, cfg2), {
+      requirements: FACTS.requirements,
+      slices: [
+        { id: "alpha", covers: ["AC-1"], languages: ["typescript"], adjustment: false },
+        { id: "adj", covers: ["AC-2"], languages: ["nix"], adjustment: true },
+      ],
+      ledger: LEDGER, events: FACTS.events, guardian: { consults: 3, generation: 2 }, flags: FACTS.flags, languages: ["nix", "typescript"],
+    });
+  });
+  test("no adjustment slice unless one was opened (run.adjust); the guardian off: null; no design or plan: empty", () => {
+    assert.deepEqual(reportFacts({ ...run, adjust: null }, cfg2).slices.map((s) => s.adjustment), [false, false]);
+    assert.equal(reportFacts({ ...run, guardianOn: false }, cfg2).guardian, null);
+    const bare = reportFacts({ ...run, design: null, plan: null }, cfg2);
+    assert.deepEqual([bare.requirements, bare.slices], [[], []]);
+  });
+});
+
+describe("AC22: SdlcResult ≤ 50 KiB with queueMax questions of maximal length (spec §11, §14.3; M6.24 review M1)", () => {
+  const big = (i: number): string => `${i} `.padEnd(1000, "\u{1F600}").slice(0, 1000);
+  const sliceId = (i: number): string => `s${i}`.padEnd(24, "x");
+  const path = (n: number): string => `/${"p".repeat(n - 1)}`;
+  const row = (name: string): UsageRow => ({ name: name.padEnd(40, "n"), agents: 9007199254740991, input: 9007199254740991, output: 9007199254740991, cacheRead: 9007199254740991, cacheWrite: 9007199254740991, cost: 9007199254740991 });
+  const totals: UsageTotals = { agents: 9007199254740991, input: 9007199254740991, output: 9007199254740991, cacheRead: 9007199254740991, cacheWrite: 9007199254740991, cost: 9007199254740991 };
+  /** 18 step rows and 8 model rows of 212 bytes each, three totals: at the usage allowance (6656 bytes, the table in state.ts). */
+  const usage: UsageReport = { keys: Array.from({ length: 18 }, (_, i) => row(`key${i}`)), models: Array.from({ length: 8 }, (_, i) => row(`model${i}`)), local: totals, cloud: totals, total: totals };
+
+  /** Every field but `warnings` at its allowance (state.ts, `WARNINGS_MAX_BYTES`: 51 slices, 51 kept worktrees, a message of 6000
+   * bytes, the usage above, 51 checks and evidence labels, seven paths and two branches), built as finalize builds its result. */
+  function atAllowance(run: RunFacts): SdlcResult {
+    const withFields: RunFacts = {
+      ...run, launchDir: path(300), ledgerFile: path(300), proposal: path(300), overview: { path: path(300), text: "" },
+      slices: Array.from({ length: 51 }, (_, i) => ({ id: sliceId(i), commit: "c", implLines: 999999999, audited: false, attempts: 999999999, finalModel: "m".repeat(64) })),
+      worktrees: Array.from({ length: 51 }, (_, i) => ({ id: sliceId(i), name: `slice-${sliceId(i)}`.slice(0, 30), path: path(96), branch: "b".repeat(48) })),
+      evidence: Array.from({ length: 51 }, (_, i) => ({ label: `e${i}`.padEnd(37, "l"), content: "" })),
+    };
+    return {
+      ...resultOf(withFields, "failed", "m".repeat(6000)),
+      checks: Array.from({ length: 51 }, () => "c".repeat(56)), featureBranch: "f".repeat(100), partialBranch: "p".repeat(100), archive: path(300), usage,
+    };
+  }
+
+  test("the other fields at their allowances leave the warnings' 8 KiB: the arithmetic of WARNINGS_MAX_BYTES", () => {
+    const rest = atAllowance(initialFacts({ task: "t", slug: "s", seed: "ab12cd34", nonce: "n", startContext: [] }, true));
+    assert.equal(rest.warnings.length, 0);
+    const bytes = utf8Bytes(JSON.stringify(rest));
+    assert.ok(bytes <= RESULT_MAX_BYTES - WARNINGS_MAX_BYTES, `${bytes} bytes without warnings, ${RESULT_MAX_BYTES - WARNINGS_MAX_BYTES} allowed`);
+    assert.deepEqual(schemaErrors(SCHEMAS.sdlcResult, rest), []);
+  });
+
+  test("random runs (seeded): queueMax questions of maximal length, up to 300 warnings of every kind, every other field at its allowance: ≤ 51200 bytes", () => {
+    const kinds = ["a", "\n", "\u0001", "\u{1F600}", '"', "\\", "é"];
+    let capped = 0;
+    for (let seed = 1; seed <= 80; seed++) {
+      const rng = new Rng(seed);
+      const c = defaultConfig();
+      const queueMax = rng.int(1, 50);
+      c.workflows.hybrid.guardian.queueMax = queueMax;
+      let run: RunFacts = initialFacts({ task: "t", slug: "s", seed: "ab12cd34", nonce: "n", startContext: [] }, true);
+      for (let k = 0; k < Math.ceil(queueMax / 5) + 2; k++) {
+        const qs = Array.from({ length: 5 }, (_, j): Question => ({
+          id: `w${k * 5 + j}`.padEnd(24, "x"), blocking: false, kind: "gap", question: big(k * 5 + j), evidence: big(j).repeat(2), proposedDefault: big(j),
+        }));
+        run = normalise(run, c, qs, SRC(`slice-${k}`.padEnd(24, "s"), { step: "final_review", turn: null, gate: "final_review", chunk: 1 })).run;
+      }
+      assert.equal(run.ledger.length, queueMax);
+      const warnings = Array.from({ length: rng.int(0, 300) }, () => {
+        const text = rng.pick(kinds).repeat(rng.pick([1, 80, 400, 1500, 6000]));
+        return rng.chance(0.1) ? text.repeat(4) : clip(text); // a tenth unclipped, as the queue's own warning is
+      });
+      const result = atAllowance({ ...run, warnings: [...run.warnings, ...warnings] });
+      const bytes = utf8Bytes(JSON.stringify(result));
+      assert.ok(bytes <= RESULT_MAX_BYTES, `seed ${seed}: ${bytes} bytes`);
+      assert.equal(result.shifts?.questions, queueMax);
+      if (result.warnings.at(-1)?.endsWith(" not shown")) capped++;
+    }
+    assert.ok(capped > 20, `the cap engaged in ${capped} of 80 runs`);
+  });
+});
+
+// ---- M6.24 review: ready tests for the reviewer's survivors (R21, R30) ----
+describe("M6.24 review: report survivors (R21, R30)", () => {
+  test("R30: a listed flag with a line end cannot open a heading anywhere in the report", () => {
+    const f = { ...FACTS, flags: [{ sliceId: "alpha", attempt: 0, hygiene: 1, tamper: 0, lines: ["hygiene (1):", "- a.ts:1: TODO: x\n## H\r## I\u2028## J"], failed: false }] };
+    assert.deepEqual(v2Lines(V2, f).filter((l) => l.startsWith("## ")), [
+      "## Message", "## Branches", "## Requirements", "## Slices", "## Conceptual Shift Overview", "## Flags", "## Languages",
+      "## Checks", "## Warnings", "## Cleanup", "## Evidence", "## Context files", "## Usage",
+    ]);
+  });
+  test("R21: an unassessed entry that the guardian ruled (an owner route never asked) shows its assessment; one without a ruling does not", () => {
+    const ruledUnasked = E("q9", { sources: [SRC("beta")], shift: 3, route: "owner", decision: "unassessed", decidedBy: "machine", ruling: RU("q9", { assessment: "Ruled." }) });
+    const s = sectionOf(v2Lines(V2, { ...FACTS, ledger: [ruledUnasked, LEDGER[3]] }), "Conceptual Shift Overview");
+    assert.ok(s.includes("- q9: Question q9? (assessed: Ruled\\.)"), s.join("\n"));
+    assert.ok(s.includes("- q4: Which port? (not assessed)"), s.join("\n"));
   });
 });

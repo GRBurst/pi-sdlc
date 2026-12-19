@@ -10,6 +10,8 @@ import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import type { SdlcConfig } from "../core/config.ts";
 import { SCHEMAS } from "../core/schemas.ts";
 import type { Effect, EffectResult, UsageReport } from "../core/types.ts";
+import { makeContextTokenEntries, readRecorded, RECORD_FILE, writeRecorded } from "./context-tokens.ts";
+import type { ContextTokenEntries } from "./context-tokens.ts";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Options = { [key: string]: Json };
@@ -38,9 +40,12 @@ export interface BudgetMarks {
 export interface InterpreterDeps {
   timeouts: Pick<SdlcConfig["timeouts"], "agentMs" | "implementMs">;
   budgetMarks: BudgetMarks;
+  /** The guardian sends' contexts the setup hook keeps (one store per activate, M6.28). Absent → no send is ever seen live,
+   * so every guardian handle send fails closed (`RESUME_STATE`) and a variant-F guardian answers null. */
+  contextTokens?: ContextTokenEntries;
   /** This run's usage read (M2.4); a throw is a failed effect, the core reports it as `usageError`. */
   readUsage(): Promise<{ usage: UsageReport | null; usageError: string | null }>;
-  /** M2.2a's display of the overview file; absent → a checkpoint's `view` is ignored. A throw is the `viewWarning`. */
+  /** M2.2a's display of a checkpoint's `view` (C1's overview.md, the proposals q<n>.md and adjust.md, M6.30: one path, the file's name as title); absent → a checkpoint's `view` is ignored. A throw is the `viewWarning`. */
   showOverview?: (path: string) => Promise<void>;
   /** Absent → every `writeFiles` is refused. */
   dirs?: WriteDirs;
@@ -90,12 +95,52 @@ async function prepare(root: string, rel: string): Promise<void> {
 
 const fault = (code: string, message: string): Error => Object.assign(new Error(message), { code });
 
+const resumeState = (message: string): EffectResult => ({ ok: false, code: "RESUME_STATE", message: `contextTokens: ${message}` });
+const why = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
 /** One interpreter per run: it keeps the run's session handles, so a session name is created once. */
 export function makeInterpreter(ctx: PewContext, deps: InterpreterDeps): Interpret {
   const handles = new Map<string, { handle: PewHandle; config: string }>();
+  /** Per session name: the sends of this function invocation, so `k` = pew's `turn:<k>` (a resumed invocation counts its
+   * replayed sends again, in the same order). */
+  const sends = new Map<string, number>();
+  const entries = deps.contextTokens ?? makeContextTokenEntries(); // not wired: never live, so fail closed
+
+  /** The `contextTokens` of a guardian send that answered `ok` (spec §5.3), from `live`, the hook's entry taken after the send:
+   * present (a live send) → written to the record, then returned; absent (pew replayed the send) → the record's value; variant F
+   * (no session): the live value or null, the record untouched. */
+  async function withContext(e: AgentEffect, live: { readonly tokens: number | null } | undefined, k: number, outcome: Extract<EffectResult, { ok: true }>): Promise<EffectResult> {
+    if (e.session === null) return { ...outcome, contextTokens: live?.tokens ?? null };
+    const runId = ctx.run.runId;
+    const what = `send ${String(k)} on ${e.session} of run ${runId}`;
+    let dir: string | undefined;
+    try {
+      dir = deps.dirs?.launch();
+    } catch (err) {
+      return resumeState(`no launch dir to keep ${RECORD_FILE} in (${what}): ${why(err)}`);
+    }
+    if (dir === undefined || !isAbsolute(dir)) return resumeState(`no launch dir to keep ${RECORD_FILE} in (${what})`);
+    if (live !== undefined) {
+      try {
+        await writeRecorded(dir, runId, e.session, k, live.tokens);
+      } catch (err) {
+        return resumeState(`cannot write ${join(dir, RECORD_FILE)} (${what}): ${why(err)}`);
+      }
+      return { ...outcome, contextTokens: live.tokens };
+    }
+    let recorded: number | null | undefined;
+    try {
+      recorded = await readRecorded(dir, runId, e.session, k);
+    } catch (err) {
+      return resumeState(`cannot read ${join(dir, RECORD_FILE)} (${what}, a replayed send): ${why(err)}`);
+    }
+    if (recorded === undefined) return resumeState(`no record of ${what} in ${join(dir, RECORD_FILE)} (a replayed send); relaunch`);
+    return { ...outcome, contextTokens: recorded };
+  }
 
   /** The handle of `session`, created on first use; the create config is every later send's, so a
-   * session named again with other metadata is a core fault, caught before it reaches a send. */
+   * session named again with other metadata is a core fault, caught before it reaches a send. The guides (`sdlcGuides`) are part of
+   * the create config: every later send on a handle must carry its create's guides. */
   function handleFor(session: string, meta: Options, worktree: string | null): PewHandle {
     const config = JSON.stringify([meta, worktree]); // pew refuses a send from another scope; the worktree is the scope's key
     const known = handles.get(session);
@@ -105,7 +150,7 @@ export function makeInterpreter(ctx: PewContext, deps: InterpreterDeps): Interpr
       return handle;
     }
     if (known.config !== config) {
-      throw fault("INVALID_METADATA", `session ${session} was created with other label, model, step, retries or worktree`);
+      throw fault("INVALID_METADATA", `session ${session} was created with other label, model, step, guides, retries or worktree`);
     }
     return known.handle;
   }
@@ -113,21 +158,30 @@ export function makeInterpreter(ctx: PewContext, deps: InterpreterDeps): Interpr
   async function agent(e: AgentEffect): Promise<EffectResult> {
     const token = `${ctx.run.runId}:${e.session ?? e.label}`; // the marks are one store per extension, shared by runs
     const timeoutMs = e.step === "implement" || e.step === "fix" ? deps.timeouts.implementMs : deps.timeouts.agentMs;
-    const meta: Options = { label: e.label, model: e.model, sdlcStep: e.step, sdlcTurnToken: token, retries: e.retries };
+    const meta: Options = { label: e.label, model: e.model, sdlcStep: e.step, sdlcTurnToken: token, sdlcGuides: [...e.guides], retries: e.retries };
     const answer: Options = e.schema === null ? { timeoutMs } : { outputSchema: SCHEMAS[e.schema], timeoutMs };
+    const guardian = e.step === "guardian";
+    const k = e.session === null ? 0 : (sends.get(e.session) ?? 0) + 1;
+    if (guardian) entries.clear(token); // an entry of an earlier send is never this send's
     let outcome: EffectResult;
     try {
       // `handle.send` takes only outputSchema and timeoutMs (pew: INVALID_METADATA); the rest is the create config.
-      outcome = ok(e.session === null ? await ctx.agent(e.prompt, { ...meta, ...answer }) : await handleFor(e.session, meta, e.worktree).send(e.prompt, answer));
+      if (e.session === null) outcome = ok(await ctx.agent(e.prompt, { ...meta, ...answer }));
+      else {
+        const handle = handleFor(e.session, meta, e.worktree);
+        sends.set(e.session, k);
+        outcome = ok(await handle.send(e.prompt, answer));
+      }
     } catch (err) {
       outcome = failure(err);
     }
-    // The mark is per send: read it after every call, so that a stale one never meets a later failure.
+    // The mark and the entry are per send: read them after every call, so that a stale one never meets a later send.
     const limit = deps.budgetMarks.take(token);
+    const live = guardian ? entries.take(token) : undefined;
     if (!outcome.ok && outcome.code === "RESULT_INVALID" && limit !== undefined) {
       return { ok: false, code: "AGENT_FAILED", message: `turn_budget:${String(limit)}` };
     }
-    return outcome;
+    return guardian && outcome.ok ? withContext(e, live, k, outcome) : outcome;
   }
 
   async function checkpoint(e: Extract<Effect, { kind: "checkpoint" }>): Promise<EffectResult> {

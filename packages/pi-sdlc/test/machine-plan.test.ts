@@ -31,15 +31,18 @@ const DESIGN: Design = {
   title: "A --context flag",
   summary: "Copy each file into the launch dir and name it in the call.",
   design: "Parse the flags, stat the files, copy them, list them in args.startContext.",
-  acceptance: ["--context a.md b.md copies both", "no context is a [] startContext"],
+  requirements: [{ id: "AC-1", kind: "ac", text: "--context a.md b.md copies both" }, { id: "AC-2", kind: "ac", text: "no context is a [] startContext" }],
+  assumptions: [],
+  alternatives: [],
+  riskSignals: [],
   tier: "standard",
   tierRationale: "The task names no tier.",
 };
 const LAUNCH_DIR = "/agent/pi-sdlc/launch/n-1";
-const OVERVIEW = { path: `${LAUNCH_DIR}/overview.md`, text: "# A --context flag\n" };
+const OVERVIEW = { path: `${LAUNCH_DIR}/overview.md`, text: "# A --context flag\n\nAC-1 and AC-2.\n" };
 
 const slice = (id: string, over: Partial<Slice> = {}): Slice => ({
-  id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, ...over,
+  id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, covers: ["AC-1", "AC-2"], ...over,
 });
 const PLAN: TddPlan = { slices: [slice("alpha"), slice("beta")], suiteCheck: "npm test" };
 const PLAN_B: TddPlan = { slices: [slice("gamma")], suiteCheck: null };
@@ -240,7 +243,7 @@ describe("the plan step", () => {
       assert.deepEqual(
         { ...plan, prompt: "" },
         { kind: "agent", label: "plan:-:0", step: "plan", model: `plan-${{ low: "low", standard: "std", critical: "crit" }[tier]}`,
-          prompt: "", schema: "plan", worktree: null, session: null, retries: 0 },
+          prompt: "", schema: "plan", worktree: null, session: null, retries: 0, guides: [] },
       );
     }
   });
@@ -259,7 +262,7 @@ describe("the plan review step", () => {
   test("the prompt is planReviewPrompt: the checks and the size warnings, no context files", () => {
     const cfg = defaultConfig();
     const big: TddPlan = { slices: [slice("alpha", { estImplLines: 900 }), slice("beta")], suiteCheck: "npm test" };
-    const warnings = validatePlan(big, cfg, "standard").warnings;
+    const warnings = validatePlan(big, cfg, "standard", DESIGN.requirements.map((q) => q.id)).warnings;
     assert.equal(warnings.length, 1);
     const { effects } = handedOver({ ...happy(), plan: () => ok(structuredClone(big)) }, cfg, withContext);
     const review = agentOf(effects, "plan_review");
@@ -277,21 +280,23 @@ describe("the plan review step", () => {
     assert.deepEqual(
       { ...agentOf(effects, "plan_review"), prompt: "" },
       { kind: "agent", label: "plan_review:-:0", step: "plan_review", model: "planReview-crit", prompt: "",
-        schema: "review", worktree: null, session: null, retries: 0 },
+        schema: "review", worktree: null, session: null, retries: 0, guides: [] },
     );
   });
 
   test("the plan and the review both read the effective tier: startAtCloud is valid at critical only", () => {
     const cloud: TddPlan = { slices: [slice("alpha", { startAtCloud: true })], suiteCheck: null };
     const answers = { ...happy(), plan: () => ok(structuredClone(cloud)) };
-    const crit = handedOver(answers, defaultConfig(), INPUT, approved("critical"));
-    assert.equal(agentOf(crit.effects, "plan").prompt, planPrompt(INPUT, DESIGN, defaultConfig(), "critical"));
+    const on = defaultConfig();
+    on.workflows.hybrid.startAtCloud = true;
+    const crit = handedOver(answers, on, INPUT, approved("critical"));
+    assert.equal(agentOf(crit.effects, "plan").prompt, planPrompt(INPUT, DESIGN, on, "critical"));
     assert.deepEqual(crit.trace.slice(0, 3), ["phase plan", "agent plan:-:0", "agent plan_review:-:0"]);
 
-    const std = drive(answers);
-    const errors = validatePlan(cloud, defaultConfig(), "standard").errors;
+    const std = drive(answers, on);
+    const errors = validatePlan(cloud, on, "standard", DESIGN.requirements.map((q) => q.id)).errors;
     assert.equal(errors.length, 1);
-    assert.equal(agentOf(std.effects, "plan", 1).prompt, planPrompt(INPUT, DESIGN, defaultConfig(), "standard", { plan: cloud, findings: errors }));
+    assert.equal(agentOf(std.effects, "plan", 1).prompt, planPrompt(INPUT, DESIGN, on, "standard", { plan: cloud, findings: errors }));
     assert.ok(!std.trace.includes("agent plan_review:-:0"), "an invalid plan is not reviewed");
   });
 
@@ -321,7 +326,7 @@ describe("the plan review step", () => {
     const [first, second] = reviews.map((e) => JSON.parse(e.content));
     assert.deepEqual(first.plan, PLAN);
     assert.deepEqual(second.plan, big);
-    assert.deepEqual(second.sizeWarnings, validatePlan(big, cfg, "standard").warnings);
+    assert.deepEqual(second.sizeWarnings, validatePlan(big, cfg, "standard", DESIGN.requirements.map((q) => q.id)).warnings);
     assert.equal(second.sizeWarnings.length, 1);
   });
 
@@ -332,6 +337,58 @@ describe("the plan review step", () => {
       assert.match(result.message, /^plan review: unexpected result \(a Review\)/);
       assert.deepEqual(trace, ["phase plan", "agent plan:-:0", "agent plan_review:-:0", "usage"]);
     }
+  });
+});
+
+describe("language guides (spec §6, M6.19)", () => {
+  const MIXED = { ...approved(), languages: ["rust", "nix", "typescript"] };
+  const guidesOf = (effects: readonly Effect[]): Record<string, string[]> =>
+    Object.fromEntries(effects.flatMap((e) => (e.kind === "agent" ? [[e.label, e.guides]] : [])));
+
+  test("the plan and its review carry the run's languages' guides for their own step", () => {
+    const { effects } = handedOver(happy(), defaultConfig(), INPUT, MIXED);
+    assert.deepEqual(guidesOf(effects), { "plan:-:0": ["rust", "nix", "typescript"], "plan_review:-:0": ["rust", "nix", "typescript"] });
+  });
+
+  test("filtered by each guide's steps, in config order, at most languages.max", () => {
+    const cfg = defaultConfig();
+    cfg.languages.guides[0].steps = ["plan"];
+    cfg.languages.guides[1].steps = ["plan_review"];
+    cfg.languages.guides[2].steps = ["design", "implement"];
+    assert.deepEqual(guidesOf(handedOver(happy(), cfg, INPUT, MIXED).effects), { "plan:-:0": ["rust"], "plan_review:-:0": ["nix"] });
+    const one = defaultConfig();
+    one.languages.max = 2;
+    assert.deepEqual(guidesOf(handedOver(happy(), one, INPUT, MIXED).effects), { "plan:-:0": ["rust", "nix"], "plan_review:-:0": ["rust", "nix"] });
+    one.languages.max = 0;
+    assert.deepEqual(guidesOf(handedOver(happy(), one, INPUT, MIXED).effects), { "plan:-:0": [], "plan_review:-:0": [] });
+  });
+
+  test("the cut to languages.max is guidesFor's, after the step filter: a language whose guide skips the step takes no place", () => {
+    const skipPlan = defaultConfig();
+    skipPlan.languages.max = 1;
+    skipPlan.languages.guides[0].steps = ["design", "plan_review"];
+    assert.deepEqual(guidesOf(handedOver(happy(), skipPlan, INPUT, MIXED).effects), { "plan:-:0": ["nix"], "plan_review:-:0": ["rust"] });
+    const skipReview = defaultConfig();
+    skipReview.languages.max = 1;
+    skipReview.languages.guides[0].steps = ["design", "plan"];
+    assert.deepEqual(guidesOf(handedOver(happy(), skipReview, INPUT, MIXED).effects), { "plan:-:0": ["rust"], "plan_review:-:0": ["nix"] });
+  });
+
+  test("a language the run lacks gives no guide: a repository of one language gets that one", () => {
+    const { effects } = handedOver(happy(), defaultConfig(), INPUT, { ...approved(), languages: ["nix"] });
+    assert.deepEqual(guidesOf(effects), { "plan:-:0": ["nix"], "plan_review:-:0": ["nix"] });
+    assert.deepEqual(guidesOf(handedOver(happy(), defaultConfig()).effects), { "plan:-:0": [], "plan_review:-:0": [] });
+  });
+
+  test("every round's plan and review carry them, not the first only", () => {
+    const answers = { ...happy(), review: (round: number) => ok(structuredClone(round === 0 ? FAIL : PASS)) };
+    const { effects } = handedOver(answers, defaultConfig(), INPUT, MIXED);
+    const all = ["rust", "nix", "typescript"];
+    assert.deepEqual(guidesOf(effects), { "plan:-:0": all, "plan_review:-:0": all, "plan:-:1": all, "plan_review:-:1": all });
+  });
+
+  test("the languages the run has are not changed by the phase", () => {
+    assert.deepEqual(handedOver(happy(), defaultConfig(), INPUT, MIXED).run.languages, ["rust", "nix", "typescript"]);
   });
 });
 
@@ -448,7 +505,7 @@ describe("an invalid plan is a failed round (spec §3 R2, §5.3)", () => {
 
   test("it is not reviewed; the next round's prompt carries the plan and every validatePlan error", () => {
     const cfg = defaultConfig();
-    const errors = validatePlan(invalid, cfg, "standard").errors;
+    const errors = validatePlan(invalid, cfg, "standard", DESIGN.requirements.map((q) => q.id)).errors;
     assert.ok(errors.length >= 2);
     const a = { ...happy(), plan: (n: number) => ok(structuredClone(n === 0 ? invalid : PLAN)) };
     const { effects, trace, run } = handedOver(a, cfg);
@@ -469,7 +526,7 @@ describe("an invalid plan is a failed round (spec §3 R2, §5.3)", () => {
 
   test("an invalid plan is kept as evidence with its round and every error, and the round's number names it", () => {
     const cfg = defaultConfig();
-    const errors = validatePlan(invalid, cfg, "standard").errors;
+    const errors = validatePlan(invalid, cfg, "standard", DESIGN.requirements.map((q) => q.id)).errors;
     const a = { ...happy(), plan: (n: number) => ok(structuredClone(n === 0 ? invalid : PLAN)) };
     const { effects, run } = handedOver(a, cfg);
     const e = effects.find((x) => x.kind === "evidence" && x.label === "plan-invalid-1");
@@ -513,7 +570,7 @@ describe("an invalid plan is a failed round (spec §3 R2, §5.3)", () => {
     const warn = defaultConfig();
     const { run, trace } = handedOver(a, warn);
     assert.ok(trace.includes("agent plan_review:-:0"));
-    assert.deepEqual(run.warnings, validatePlan(big, warn, "standard").warnings);
+    assert.deepEqual(run.warnings, validatePlan(big, warn, "standard", DESIGN.requirements.map((q) => q.id)).warnings);
     assert.equal(run.warnings.length, 1);
   });
 
@@ -568,7 +625,7 @@ describe("what the approved plan leaves for the next phase", () => {
         { id: "beta", name: "slice-beta", path: "/runs/r1/slice-beta", branch: "pi-extensible-workflows/r1/slice-beta" },
       ],
     });
-    assert.equal(openedPlan(initialFacts(INPUT)), null);
+    assert.equal(openedPlan(initialFacts(INPUT, true)), null);
     assert.equal(openedPlan({ ...run, plan: null }), null);
     assert.equal(openedPlan({ ...run, baseline: null }), null);
     assert.equal(openedPlan({ ...run, design: null }), null);
@@ -867,7 +924,7 @@ describe("the real design phase into the plan phase (PHASES)", () => {
     assert.deepEqual(trace.slice(trace.indexOf("phase plan")), HAPPY_TRACE);
     assert.equal(seen[0].launchHead, HEAD);
     assert.equal(seen[0].tier, "standard");
-    assert.deepEqual(seen[0].evidence.map((e) => e.label), ["design", "overview", "plan-review-1", "plan"]);
+    assert.deepEqual(seen[0].evidence.map((e) => e.label), ["design", "overview-gate:0", "overview", "plan-review-1", "plan"]);
     assert.equal(openedPlan(seen[0])?.baseline, "green");
   });
 });
@@ -904,7 +961,7 @@ describe("determinism", () => {
 describe("a malformed sub-state fails the run instead of throwing (the state is plain data an adapter may copy)", () => {
   const cfg = defaultConfig();
   const m = createMachine({ design: stubDesign(), plan: phasePlan, slices: recordingSlices([]) });
-  const facts: RunFacts = { ...initialFacts(INPUT), ...approved() } as RunFacts;
+  const facts: RunFacts = { ...initialFacts(INPUT, true), ...approved() } as RunFacts;
   const settle = (state: RunState, r: EffectResult = ok(null)): SdlcResult => {
     let adv = m.advance(state, r, cfg);
     for (let i = 0; i < 3 && adv.effect !== null; i++) {
@@ -992,7 +1049,7 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
   });
 
   test("a state without the approved design fails at the first step that needs it", () => {
-    const result = settle({ phase: "plan", run: initialFacts(INPUT), sub: { step: "phase" } });
+    const result = settle({ phase: "plan", run: initialFacts(INPUT, true), sub: { step: "phase" } });
     assert.equal(result.status, "failed");
     assert.match(result.message, /^plan phase: the state has no approved design/);
   });
@@ -1015,7 +1072,7 @@ describe("decoders of the plan phase (spec §14.3)", () => {
     const plan = planValue(raw);
     assert.deepEqual(plan, { slices: [slice("alpha")], suiteCheck: null });
     assert.ok(plan !== null);
-    assert.deepEqual(Object.keys(plan.slices[0]), ["id", "goal", "files", "tests", "check", "estImplLines"]);
+    assert.deepEqual(Object.keys(plan.slices[0]), ["id", "goal", "files", "tests", "check", "estImplLines", "covers"]);
     plan.slices[0].files.push("x");
     assert.deepEqual(raw.slices[0].files, ["src/alpha.ts"], "a copy");
     assert.deepEqual(planValue({ slices: [slice("a", { mechanical: true, startAtCloud: false })], suiteCheck: "t" }),
@@ -1037,8 +1094,9 @@ describe("decoders of the plan phase (spec §14.3)", () => {
   });
 
   test("reviewValue and findingValue", () => {
-    assert.deepEqual(reviewValue({ verdict: "fail", findings: [{ ...BLOCKER, extra: 1 }] }), { verdict: "fail", findings: [BLOCKER] });
-    assert.deepEqual(reviewValue(PASS), PASS);
+    // v0.2.0 (M6.3): absent questions decode as [] (spec §5.6, §14.3)
+    assert.deepEqual(reviewValue({ verdict: "fail", findings: [{ ...BLOCKER, extra: 1 }] }), { verdict: "fail", findings: [BLOCKER], questions: [] });
+    assert.deepEqual(reviewValue(PASS), { ...PASS, questions: [] });
     for (const v of [null, {}, { verdict: "pass" }, { verdict: "x", findings: [] }, { verdict: "pass", findings: [{}] }, { verdict: "pass", findings: "none" }]) {
       assert.equal(reviewValue(v), null, JSON.stringify(v));
     }
@@ -1052,5 +1110,17 @@ describe("decoders of the plan phase (spec §14.3)", () => {
     for (const v of [null, {}, { path: "/x" }, { path: "x", branch: "b" }, { path: "/x", branch: "" }, { path: 1, branch: "b" }, { path: "/x", branch: 2 }]) {
       assert.equal(worktreeValue(v), null, JSON.stringify(v));
     }
+  });
+});
+
+describe("requirement coverage is part of the plan's validity (X2)", () => {
+  test("a plan that leaves an id uncovered is a failed round whose errors name it", () => {
+    const partial: TddPlan = { slices: [slice("alpha", { covers: ["AC-1"] })], suiteCheck: null };
+    const cfg = defaultConfig();
+    const errors = validatePlan(partial, cfg, "standard", ["AC-1", "AC-2"]).errors;
+    assert.deepEqual(errors, ['slices: requirement "AC-2" is covered by no slice']);
+    const { trace, effects } = drive({ ...happy(), plan: (n: number) => ok(structuredClone(n === 0 ? partial : PLAN)) });
+    assert.deepEqual(trace.slice(0, 4), ["phase plan", "agent plan:-:0", "evidence plan-invalid-1", "agent plan:-:1"]);
+    assert.ok(agentOf(effects, "plan", 1).prompt.includes('slices: requirement "AC-2" is covered by no slice'), "the next round is told");
   });
 });

@@ -7,19 +7,21 @@
 // alone: the machine holds no clock, randomness or run id.
 // Pure: no node, pi or pew imports.
 import type { SdlcConfig } from "./config.ts";
-import { usageRead } from "./decode.ts";
+import { LEDGER_WRITE_EXPECTED, clip, ledgerWritten, usageRead } from "./decode.ts";
+import { ledgerWrite } from "./ledger.ts";
+import { phaseAdjust } from "./phase-adjust.ts";
 import { phaseDesign } from "./phase-design.ts";
 import { phaseFinalize } from "./phase-finalize.ts";
 import { phasePlan } from "./phase-plan.ts";
 import { phaseSlices } from "./phase-slices.ts";
-import { PHASE_NAMES, finish, initialFacts, proceed } from "./state.ts";
-import type { Advance, Ended, Finished, Handover, PhaseAdvance, PhaseName, Phase, RunState } from "./state.ts";
+import { PHASE_NAMES, capWarnings, finish, initialFacts, ledgerUnwritten, proceed } from "./state.ts";
+import type { Advance, Continue, Ended, Finished, Handover, PhaseAdvance, PhaseName, Phase, RunFacts, RunState } from "./state.ts";
 import type { EffectResult, RunInput } from "./types.ts";
 
 /** The phases a machine runs. */
 export type PhaseTable = Partial<Record<PhaseName, Phase>>;
 
-export const PHASES: PhaseTable = { design: phaseDesign, plan: phasePlan, slices: phaseSlices, finalize: phaseFinalize };
+export const PHASES: PhaseTable = { design: phaseDesign, plan: phasePlan, slices: phaseSlices, adjust: phaseAdjust, finalize: phaseFinalize };
 
 const FIRST_PHASE: PhaseName = "design";
 
@@ -30,15 +32,36 @@ export interface Machine {
 
 const isHandover = (a: PhaseAdvance): a is Handover => a.effect === null && a.result === null;
 
+/** The end flush (spec §5.6 Ledger, rev 6.1 M7): a `usage` effect, the machine's or a phase's (finalize (5)), of a run that
+ * keeps ledger entries not yet written is preceded by one more write of `ledger.json` and `ledger.md` (outside every scope;
+ * after a partial-branch effect, which comes before the run ends). The state waits for its answer with `flush` set; any other
+ * effect passes. */
+function beforeUsage(c: Continue): Continue {
+  if (c.effect.kind !== "usage" || !ledgerUnwritten(c.state.run)) return c;
+  return proceed({ ...c.state, flush: true }, ledgerWrite(c.state.run));
+}
+
+/** The final write answered: the path of `ledger.md`, or one warning (the status unchanged, the ledger file stays null);
+ * then the usage the write preceded. An ended run's result takes both: its warnings are the run's, the final write's
+ * among them, within `WARNINGS_MAX_BYTES` again (M6.24 review M1). */
+function flushed(state: RunState, r: EffectResult): Continue {
+  const { flush: _flush, ...rest } = state;
+  const path = r.ok ? ledgerWritten(r.value) : null;
+  const warning = path !== null ? [] : [r.ok ? `final ledger write: unexpected result (${LEDGER_WRITE_EXPECTED})` : clip(`final ledger write: ${r.code}: ${r.message}`)];
+  const run: RunFacts = { ...state.run, ledgerFile: path, warnings: [...state.run.warnings, ...warning] };
+  const end = rest.end === undefined ? {} : { end: { ...rest.end, result: { ...rest.end.result, ledger: path, warnings: capWarnings(run.warnings) } } };
+  return proceed({ ...rest, run, ...end }, { kind: "usage" });
+}
+
 /** The run is over with `done.result`. A result that carries neither a usage report nor a usageError
  * has not read its usage: the machine asks for it first, outside every scope (spec §9), and the
- * answer completes the result. A phase that read it itself (finalize) is not read twice. */
+ * answer completes the result (the end flush before it). A phase that read it itself (finalize) is not read twice. */
 function ending(done: Finished): Advance {
   const { state, result } = done;
   if (result.usage !== null || result.usageError !== null) {
     return { ...done, state: { ...state, end: { result, usagePending: false } } };
   }
-  return proceed({ ...state, end: { result, usagePending: true } }, { kind: "usage" });
+  return beforeUsage(proceed({ ...state, end: { result, usagePending: true } }, { kind: "usage" }));
 }
 
 const failRun = (state: RunState, message: string): Advance => ending(finish(state, "failed", message));
@@ -58,7 +81,7 @@ export function createMachine(phases: PhaseTable): Machine {
   function settle(first: PhaseAdvance, cfg: SdlcConfig): Advance {
     let current = first;
     for (let hops = 0; hops <= PHASE_NAMES.length; hops++) {
-      if (!isHandover(current)) return current.effect === null ? ending(current) : current;
+      if (!isHandover(current)) return current.effect === null ? ending(current) : beforeUsage(current);
       const from = current.state.phase;
       const next = phases[from]?.next ?? null;
       if (next === null) return failRun(current.state, `phase ${from} ended with no result and names no successor`);
@@ -71,7 +94,7 @@ export function createMachine(phases: PhaseTable): Machine {
 
   return {
     start(input, cfg) {
-      const run = initialFacts(input);
+      const run = initialFacts(input, cfg.workflows.hybrid.guardian.enable);
       const first = phases[FIRST_PHASE];
       if (first === undefined) {
         return failRun({ phase: FIRST_PHASE, run, sub: null }, `phase ${FIRST_PHASE} is not part of this machine`);
@@ -79,6 +102,7 @@ export function createMachine(phases: PhaseTable): Machine {
       return settle(first.start(run, cfg), cfg);
     },
     advance(state, result, cfg) {
+      if (state.flush === true) return flushed(state, result);
       if (state.end !== undefined) return advanceEnded(state, state.end, result);
       const phase = phases[state.phase];
       if (phase === undefined) return failRun(state, `phase ${state.phase} is not part of this machine`);

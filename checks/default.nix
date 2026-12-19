@@ -169,7 +169,7 @@ in {
       module-eval-option-dir-any-string = optionMutant "dir-any-string" [(edit "type = relative;" "type = types.str;")];
       # M3.3 review: M1 (the table ignores the user's ladder), L1 (surviving mutants), M3, L2
       module-eval-option-ladder-ignored = optionMutant "ladder-ignored" [(edit "inherit (hybrid) models ladder;" "inherit (hybrid) models;\n      ladder = [\"localDeep:xhigh\" \"cloudMid:medium\" \"cloudTop:high\" \"cloudTop:xhigh\"];")];
-      module-eval-option-instructions-str = optionMutant "instructions-str" [(edit "type = types.path;" "type = types.str;")];
+      module-eval-option-instructions-str = optionMutant "instructions-str" [(edit "type = types.path;\n            default = \"\${cfg.package}/steps/\${s}.md\";" "type = types.str;\n            default = \"\${cfg.package}/steps/\${s}.md\";")];
       module-eval-option-gate-name-camel = optionMutant "gate-name-camel" [(edit "types.strMatching \"[a-z][a-z0-9_]*\"" "types.strMatching \"[a-z][A-Za-z0-9_]*\"")];
       module-eval-option-provider-greedy = optionMutant "provider-greedy" [(edit "builtins.match \"([^/]+)/.*\" v" "builtins.match \"(.*)/.*\" v")];
       module-eval-option-cell-anything = optionMutant "cell-anything" [(edit "cellType = types.either types.str (types.attrsOf types.str);" "cellType = types.either types.str (types.attrsOf types.anything);")];
@@ -177,6 +177,22 @@ in {
       module-eval-option-health-url-any = optionMutant "health-url-any" [(edit "types.nullOr (types.strMatching \"https?://[^[:space:]/:][^[:space:]/]*/[^[:space:]]*\")" "types.nullOr types.str")];
       module-eval-option-install-name-any = optionMutant "install-name-any" [(edit "installName = types.strMatching installNameRe;" "installName = types.nonEmptyStr;")];
       module-eval-option-link-dir-any = optionMutant "link-dir-any" [(edit "type = linkDirType;" "type = types.str;")];
+      # M6.35 option mutants (v0.2.0): each breaks one default, bound or declaration
+      module-eval-option-v2-guardian-cell = optionMutant "v2-guardian-cell" [(edit "guardian = role \"cloudTop:high\"" "guardian = role \"cloudMid:high\"")];
+      module-eval-option-v2-guardian-step = optionMutant "v2-guardian-step" [(edit "\"audit\" \"cleanup\" \"guardian\"];" "\"audit\" \"cleanup\"];")];
+      module-eval-option-v2-rotate-tokens = optionMutant "v2-rotate-tokens" [(edit "types.nullOr (intAtLeast 10000)" "types.nullOr (intAtLeast 1000)")];
+      module-eval-option-v2-human-at-never = optionMutant "v2-human-at-never" [(edit "humanAtValues = tiers ++ [\"never\"];" "humanAtValues = tiers;")];
+      module-eval-option-v2-queue-max = optionMutant "v2-queue-max" [(edit "guardianInt 0 50 20" "guardianInt 0 51 20")];
+      module-eval-option-v2-risk-floor-tier = optionMutant "v2-risk-floor-tier" [(edit "(rule [\"public_or_wire_contract\"] \"standard\")" "(rule [\"public_or_wire_contract\"] \"critical\")")];
+      module-eval-option-v2-start-at-cloud = optionMutant "v2-start-at-cloud" [(edit "default = false;\n        description = \"Let the plan start" "default = true;\n        description = \"Let the plan start")];
+      module-eval-option-v2-tamper-fail = optionMutant "v2-tamper-fail" [(edit "default = \"flag\";" "default = \"fail\";")];
+      module-eval-option-v2-guardian-turns = optionMutant "v2-guardian-turns" [(edit "type = types.ints.between 1 100;" "type = types.ints.positive;")];
+      module-eval-option-v2-extension-any = optionMutant "v2-extension-any" [(edit "types.strMatching \"\\\\.[^./]+\"" "types.strMatching \"\\\\..+\"")];
+      module-eval-option-v2-manifest-any = optionMutant "v2-manifest-any" [(edit "types.listOf (types.strMatching \"[^/]+\")" "types.listOf types.nonEmptyStr")];
+      module-eval-option-v2-guide-step-any = optionMutant "v2-guide-step-any" [(edit "type = types.listOf (types.enum stepNames);" "type = types.listOf types.str;")];
+      module-eval-option-v2-lang-steps-recon = optionMutant "v2-lang-steps-recon" [(edit "langSteps = [\"design\"" "langSteps = [\"recon\" \"design\"")];
+      module-eval-option-v2-guide-path-str = optionMutant "v2-guide-path-str" [(edit "type = types.path;\n        description = \"The guide's file" "type = types.str;\n        description = \"The guide's file")];
+      module-eval-option-v2-guides-default-two = optionMutant "v2-guides-default-two" [(edit "          (langGuide \"typescript\" [\"tsconfig.json\"] [\".ts\" \".tsx\" \".mts\" \".cts\"])\n" "")];
       # M3.4 render mutants: each breaks one rule of the rendering or one assertion
       module-eval-render-retention = optionMutant "render-retention" [(edit "concurrency = 1;" "concurrency = 1;\n          retention.olderThanDays = 30;")];
       module-eval-render-pi-sdlc-dir = optionMutant "render-pi-sdlc-dir" [(edit "\${pewLink}.source = cfg.pew.package;" "\${pewLink}.source = cfg.pew.package;\n        \"\${agentDir}/pi-sdlc\".source = cfg.package;")];
@@ -187,13 +203,14 @@ in {
       # (mkIf on the list would give its empty value [], an equivalent mutant)
       module-eval-render-entry-only-on = optionMutant "render-entry-only-on" [(edit "pewPackageEntry = {\n          source" "pewPackageEntry = lib.mkIf cfg.enable {\n          source")];
       module-eval-render-selector-fixed-dir = optionMutant "render-selector-fixed-dir" [(edit "/\${cfg.extensionLinkDir}/\${name}/**" "/extensions/\${name}/**")];
-      module-eval-render-resolver-unasserted = optionMutant "render-resolver-unasserted" [(edit "problems = map resolverProblem table.errors ++ " "problems = ")];
+      module-eval-render-resolver-unasserted = optionMutant "render-resolver-unasserted" [(edit "piProblems ++ map resolverProblem table.errors ++ " "piProblems ++ ")];
       module-eval-render-unnamed-slot-unasserted = optionMutant "render-unnamed-slot-unasserted" [(edit " ++ unnamedSlotProblems" "")];
       module-eval-render-provider-rule-off = optionMutant "render-provider-rule-off" [(edit "lib.optional (routed != [] && !(builtins.elem name cfg.childExtensions.base))" "lib.optional false")];
       module-eval-render-provider-research = optionMutant "render-provider-research" [(edit "!(builtins.elem name cfg.childExtensions.base))" "!(builtins.elem name (cfg.childExtensions.base ++ cfg.childExtensions.research)))")];
       module-eval-render-gate-role-unasserted = optionMutant "render-gate-role-unasserted" [(edit "lib.optional (!(hybrid.models ? \${g.role}))" "lib.optional false")];
       module-eval-render-gate-count-nine = optionMutant "render-gate-count-nine" [(edit "lib.optional (count > maxGates)" "lib.optional (count > 9)")];
-      module-eval-render-gate-repeat-twice = optionMutant "render-gate-repeat-twice" [(edit "(y: y == x) names) > 1)" "(y: y == x) names) > 2)")];
+      # `repeatedIn` is a helper shared by the gates, the guides and the risk floor: this plant breaks all three
+      module-eval-render-gate-repeat-twice = optionMutant "render-gate-repeat-twice" [(edit "(y: y == x) xs) > 1)" "(y: y == x) xs) > 2)")];
       module-eval-render-gate-other-step-off = optionMutant "render-gate-other-step-off" [(edit "g.name != g.step)" "g.name != g.step && false)")];
       module-eval-render-local-providers-unasserted = optionMutant "render-local-providers-unasserted" [(edit "lib.optional (cfg.localProviders == [])" "lib.optional false")];
       # M3.4 review: M1 (an unset slot that no cell names is no problem), M2 (pi on), L1 (the provider is
@@ -202,9 +219,22 @@ in {
       module-eval-render-provider-last-slash = optionMutant "render-provider-last-slash" [(edit "providerOfRef ref == provider" "lib.concatStringsSep \"/\" (lib.init (lib.splitString \"/\" ref)) == provider")];
       module-eval-render-pi-unasserted = optionMutant "render-pi-unasserted" [(edit "lib.optional (!config.programs.pi.enable)" "lib.optional false")];
       module-eval-render-problems-repeat = optionMutant "render-problems-repeat" [(edit "problems = lib.unique (" "problems = (")];
+      # M6.36 render mutants (v0.2.0): each drops one key of config.json or weakens one assertion
+      module-eval-render-v2-version-1 = optionMutant "render-v2-version-1" [(edit "    version = 2;" "    version = 1;")];
+      module-eval-render-v2-no-languages = optionMutant "render-v2-no-languages" [(edit "slices review budget languages timeouts;" "slices review budget timeouts;")];
+      module-eval-render-v2-no-guardian = optionMutant "render-v2-no-guardian" [(edit "finalizeCleanup startAtCloud riskFloor guardian;" "finalizeCleanup startAtCloud riskFloor;")];
+      module-eval-render-v2-rules-17 = optionMutant "render-v2-rules-17" [(edit "lib.optional (count > maxRules)" "lib.optional (count > 17)")];
+      module-eval-render-v2-when-empty-off = optionMutant "render-v2-when-empty-off" [(edit "lib.optional (r.when == [])" "lib.optional false")];
+      module-eval-render-v2-when-repeat-off = optionMutant "render-v2-when-repeat-off" [(edit "(repeatedIn r.when)" "[]")];
+      module-eval-render-v2-markers-hygiene-only = optionMutant "render-v2-markers-hygiene-only" [(edit "[\"hygieneMarkers\" \"skipMarkers\"];" "[\"hygieneMarkers\"];")];
+      module-eval-render-v2-markers-65 = optionMutant "render-v2-markers-65" [(edit "lib.optional (count > maxMarkers)" "lib.optional (count > 65)")];
+      module-eval-render-v2-guide-unique-off = optionMutant "render-v2-guide-unique-off" [(edit "(repeatedIn (map (g: g.name) cfg.languages.guides))" "[]")];
+      module-eval-render-v2-guide-or = optionMutant "render-v2-guide-or" [(edit "(g.manifests == [] && g.extensions == [])" "(g.manifests == [] || g.extensions == [])")];
+      module-eval-render-v2-gate-guardian = optionMutant "render-v2-gate-guardian" [(edit "lib.optional (builtins.elem g.name stepNames && g.name != g.step)" "lib.optional (builtins.elem g.name (lib.remove \"guardian\" stepNames) && g.name != g.step)")];
+      module-eval-render-v2-problems-unlisted = optionMutant "render-v2-problems-unlisted" [(edit " ++ riskFloorProblems ++ markerProblems ++ guideProblems" "")];
       # config-parse mutants: a rendering parseConfig rejects, an HM verdict that parts from it
       config-parse-ladder-physical = parseMutant "ladder-physical" [(edit "ladder = table.ladderAliases;" "ladder = lib.mapAttrs (_: map (a: table.aliases.\${a})) table.ladderAliases;")];
-      config-parse-no-version = parseMutant "no-version" [(edit "    version = 1;\n" "")];
+      config-parse-no-version = parseMutant "no-version" [(edit "    version = 2;\n" "")];
       config-parse-gate-role-unasserted = parseMutant "gate-role-unasserted" [(edit "lib.optional (!(hybrid.models ? \${g.role}))" "lib.optional false")];
       config-parse-agree-prefix = parseMutant "agree-prefix" [(edit "types.strMatching \"[a-z0-9][a-z0-9_-]*(/[a-z0-9_-]+)*/\"" "types.strMatching \"[a-z0-9][a-z0-9/_-]*/\"")];
       config-parse-agree-health-url = parseMutant "agree-health-url" [(edit "types.nullOr (types.strMatching \"https?://[^[:space:]/:][^[:space:]/]*/[^[:space:]]*\")" "types.nullOr types.str")];
@@ -214,6 +244,18 @@ in {
       config-parse-agree-retry-cap = parseMutant "agree-retry-cap" [(edit "type = types.ints.between 1 8;" "type = types.ints.between 1 9;")];
       config-parse-agree-check-ms = parseMutant "agree-check-ms" [(edit "types.ints.between 1 (maxTimerMs - checkGraceMs)" "types.ints.between 1 maxTimerMs")];
       config-parse-agree-chunk-lines = parseMutant "agree-chunk-lines" [(edit "type = intAtLeast 20;" "type = intAtLeast 19;")];
+      # M6.36 config-parse mutants (v0.2.0; version 1 forced: plan, "the rendered default with version = 1")
+      config-parse-version-1 = parseMutant "version-1" [(edit "    version = 2;" "    version = 1;")];
+      config-parse-v2-no-risk-floor = parseMutant "v2-no-risk-floor" [(edit "finalizeCleanup startAtCloud riskFloor guardian;" "finalizeCleanup startAtCloud guardian;")];
+      config-parse-v2-agree-manifest = parseMutant "v2-agree-manifest" [(edit "types.listOf (types.strMatching \"[^/]+\")" "types.listOf (types.strMatching \"[^/]*\")")];
+      config-parse-v2-agree-extension = parseMutant "v2-agree-extension" [(edit "types.strMatching \"\\\\.[^./]+\"" "types.strMatching \"\\\\.[^/]+\"")];
+      config-parse-v2-agree-in-force = parseMutant "v2-agree-in-force" [(edit "guardianInt 0 32768 8192" "guardianInt 0 32769 8192")];
+      config-parse-v2-agree-guide-name = parseMutant "v2-agree-guide-name" [(edit "types.strMatching \"[a-z][a-z0-9-]*\"" "types.strMatching \"[a-z][a-z0-9_-]*\"")];
+      config-parse-v2-agree-tamper = parseMutant "v2-agree-tamper" [(edit "types.enum [\"flag\" \"fail\"]" "types.enum [\"flag\" \"fail\" \"warn\"]")];
+      config-parse-v2-when-unasserted = parseMutant "v2-when-unasserted" [(edit "lib.optional (r.when == [])" "lib.optional false")];
+      config-parse-v2-guide-dup-unasserted = parseMutant "v2-guide-dup-unasserted" [(edit "(repeatedIn (map (g: g.name) cfg.languages.guides))" "[]")];
+      config-parse-v2-markers-unasserted = parseMutant "v2-markers-unasserted" [(edit "lib.optional (count > maxMarkers)" "lib.optional false")];
+      config-parse-v2-gate-guardian = parseMutant "v2-gate-guardian" [(edit "lib.optional (builtins.elem g.name stepNames && g.name != g.step)" "lib.optional (builtins.elem g.name (lib.remove \"guardian\" stepNames) && g.name != g.step)")];
       config-parse-refs-levels = parseResolverMutant "refs-levels" "[\"off\" \"minimal\" \"low\"" "[\"low\"";
       control-config-parse-description = parseMutant "control-description" [(edit "description = \"The most slices a plan may have.\";" "description = \"At most this many slices.\";")];
       # The type check reads pi's, pew's and the package's types: each plant is

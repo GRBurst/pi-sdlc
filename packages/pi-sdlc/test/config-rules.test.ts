@@ -32,6 +32,9 @@ const CASES: [string, (c: Json) => void, string[]][] = [
   ["a provider no alias routes to", (c) => { c.providerRequirements = { remote: OTHER }; }, []],
   ["the provider is the ref up to the first /", (c) => { c.aliases.extra = "vendor/org/m:high"; c.providerRequirements = { "vendor/org": OTHER }; }, []],
   ["an unused alias routes too", (c) => { c.aliases.extra = "vendor/org/m:high"; c.providerRequirements = { vendor: OTHER }; }, ["providerRequirements.vendor"]],
+  // v0.2.0, rule (f): models.guardian is a fixed role, so rule (a) covers its alias
+  ["the guardian's provider alone: its requirement not in base", (c) => { c.aliases["sdlc-hybrid-guardian"] = "vendor/m:high"; c.providerRequirements = { vendor: OTHER }; }, ["providerRequirements.vendor"]],
+  ["the guardian's provider alone: its requirement in base", (c) => { c.aliases["sdlc-hybrid-guardian"] = "vendor/m:high"; c.providerRequirements = { vendor: c.childExtensions.base[1] }; }, []],
   // (b) review gates
   ["duplicate name in a tier", (c) => { hy(c).reviews.standard.push({ ...hy(c).reviews.standard[1] }); }, [`${R}.standard.2.name`]],
   ["gate role not in models", (c) => { hy(c).reviews.low[1].role = "reviewer"; }, [`${R}.low.1.role`]],
@@ -41,6 +44,7 @@ const CASES: [string, (c: Json) => void, string[]][] = [
   ["[5.1] an extra role no gate names", (c) => { hy(c).models.spare = allTiers(c); }, []],
   ["gate named plan", (c) => { hy(c).reviews.low[1].name = "plan"; }, [`${R}.low.1.name`]],
   ["gate named design", (c) => { hy(c).reviews.critical[0].name = "design"; }, [`${R}.critical.0.name`]],
+  ["gate named guardian (v0.2.0: a step)", (c) => { hy(c).reviews.low[1].name = "guardian"; }, [`${R}.low.1.name`]],
   ["gate named audit with step final_review", (c) => { hy(c).reviews.standard[1].name = "audit"; }, [`${R}.standard.1.name`]],
   ["gate named final_review with step final_review", (c) => { hy(c).reviews.critical = [{ ...final2("finalReview"), name: "final_review" }]; }, []],
   // role names ^[a-z][A-Za-z0-9]*$
@@ -100,4 +104,46 @@ test("documents broken above the rules' parts never throw", () => {
     { aliases: { a: "cloud/m:high" }, providerRequirements: { cloud: "s" }, childExtensions: { base: "s" } },
   ];
   for (const raw of broken) assert.ok(paths(raw).length > 0);
+});
+
+// v0.2.0 rules (d) and (e): every error pinned in full; an unnamed duplicate must not hide behind a field error.
+const RFP = "workflows.hybrid.riskFloor";
+const G = (i: number) => `languages.guides.${i}`;
+const RULES: [string, (c: Json) => void, { path: string; message: string }[]][] = [
+  ["(e) when repeats a kind", (c) => { hy(c).riskFloor[3].when = ["high_fan_in", "high_fan_in"]; },
+    [{ path: `${RFP}.3.when`, message: "must not repeat a kind" }]],
+  ["(e) when repeats a kind, later position", (c) => { hy(c).riskFloor[0].when = ["auth_security_trust", "high_fan_in", "auth_security_trust"]; },
+    [{ path: `${RFP}.0.when`, message: "must not repeat a kind" }]],
+  ["(e) when empty", (c) => { hy(c).riskFloor[4].when = []; },
+    [{ path: `${RFP}.4.when`, message: "must have 1..6 entries" }]],
+  ["(e) the same when in two rules is allowed", (c) => { hy(c).riskFloor.push({ ...hy(c).riskFloor[0], tier: "standard" }); }, []],
+  ["(d) duplicate guide name", (c) => { c.languages.guides[2].name = "rust"; },
+    [{ path: `${G(2)}.name`, message: "duplicate guide name" }]],
+  ["(d) no manifest and no extension", (c) => { c.languages.guides[1].manifests = []; c.languages.guides[1].extensions = []; },
+    [{ path: `${G(1)}.manifests`, message: "needs at least one manifest or extension" }]],
+  ["(d) a duplicate name shows beside an unrelated field error", (c) => { c.languages.guides[0].guide = "rel"; c.languages.guides[1].name = "rust"; },
+    [{ path: `${G(0)}.guide`, message: "must be an absolute path" }, { path: `${G(1)}.name`, message: "duplicate guide name" }]],
+  ["(d) a broken guide named like an earlier one is a duplicate too", (c) => { c.languages.guides[1].guide = "rel"; c.languages.guides[1].name = "rust"; },
+    [{ path: `${G(1)}.guide`, message: "must be an absolute path" }, { path: `${G(1)}.name`, message: "duplicate guide name" }]],
+  ["(d) a bad name does not also read as a duplicate", (c) => { c.languages.guides[0].name = "Nix"; c.languages.guides[1].name = "Nix"; },
+    [{ path: `${G(0)}.name`, message: "must be a guide name ^[a-z][a-z0-9-]*$" }, { path: `${G(1)}.name`, message: "must be a guide name ^[a-z][a-z0-9-]*$" }]],
+  ["(d) a malformed guide entry skips the rule", (c) => { c.languages.guides[0] = 7; },
+    [{ path: G(0), message: "must be an object" }]],
+];
+for (const [name, mutate, expected] of RULES) {
+  test(`languages/riskFloor rules: ${name}`, () => {
+    const c = defaultConfig();
+    mutate(c);
+    const r = parseConfig(c);
+    assert.deepEqual(r.ok ? [] : r.errors, expected);
+  });
+}
+
+test("riskFloor when with 7 entries: the size error, and the unavoidable repeat", () => {
+  const c: Json = defaultConfig();
+  hy(c).riskFloor[0].when = [
+    "high_fan_in", "public_or_wire_contract", "auth_security_trust", "schema_serialization_migration",
+    "concurrency_unsafe_ffi", "thin_or_missing_tests", "high_fan_in",
+  ];
+  assert.deepEqual(paths(c), [`${RFP}.0.when`, `${RFP}.0.when`]);
 });

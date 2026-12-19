@@ -10,10 +10,12 @@ import { gitCmd, readCmd } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { createMachine } from "../src/core/machine.ts";
 import { phaseSlices } from "../src/core/phase-slices.ts";
+import { phaseAdjust } from "../src/core/phase-adjust.ts";
 import { fixPrompt, implementPrompt } from "../src/core/prompts.ts";
+import type { PromptExtras } from "../src/core/prompts.ts";
 import { finish, handOver, initialFacts } from "../src/core/state.ts";
 import type { Advance, Phase, RunFacts, RunState } from "../src/core/state.ts";
-import type { Design, Effect, EffectResult, Finding, Review, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
+import type { Design, Effect, EffectResult, Finding, Flag, Review, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { USAGE } from "./support/usage-fixture.ts";
 
@@ -23,7 +25,10 @@ const DESIGN: Design = {
   title: "A --context flag",
   summary: "Copy each file into the launch dir and name it in the call.",
   design: "Parse the flags, stat the files, copy them, list them in args.startContext.",
-  acceptance: ["--context a.md b.md copies both"],
+  requirements: [{ id: "AC-1", kind: "ac", text: "--context a.md b.md copies both" }],
+  assumptions: [],
+  alternatives: [],
+  riskSignals: [],
   tier: "standard",
   tierRationale: "The task names no tier.",
 };
@@ -31,7 +36,7 @@ const LAUNCH_DIR = "/agent/pi-sdlc/launch/n-1";
 const OVERVIEW = { path: `${LAUNCH_DIR}/overview.md`, text: "# A --context flag\n" };
 
 const slice = (id: string, over: Partial<Slice> = {}): Slice => ({
-  id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, ...over,
+  id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, covers: ["AC-1"], ...over,
 });
 const ALPHA = slice("alpha");
 const BETA = slice("beta");
@@ -147,6 +152,8 @@ interface Options {
   cfg?: SdlcConfig;
   plan?: TddPlan;
   tier?: Tier;
+  /** Facts the stand-in plan phase hands over besides the opened plan. */
+  facts?: Partial<RunFacts>;
 }
 
 interface Driven {
@@ -161,7 +168,7 @@ interface Driven {
 function drive(script: Script = {}, o: Options = {}): Driven {
   const cfg = o.cfg ?? defaultConfig();
   const seen: RunFacts[] = [];
-  const m = createMachine({ design: stubPlan(opened(o.plan ?? ONE, o.tier)), slices: phaseSlices, finalize: recordingFinalize(seen) });
+  const m = createMachine({ design: stubPlan({ ...opened(o.plan ?? ONE, o.tier), ...o.facts }), slices: phaseSlices, adjust: phaseAdjust, finalize: recordingFinalize(seen) });
   const used = new Map<string, number>();
   const answer = (e: Effect): EffectResult => {
     const label = labelOf(e);
@@ -224,8 +231,11 @@ const fixTo = (id: string, a: number, last: "check" | "status" | "head"): string
   return [sh(`fix-diff:${id}:${a}`, id), ag(`fix:${id}:${a}`, id), ...gates.slice(0, gates.findIndex((g) => g.startsWith(last)) + 1).map((l) => sh(l, id))];
 };
 
-const DIFF_CMD = "git add -A && git diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
+const DIFF_CMD = "git add -A && git -c diff.suppressBlankEmpty=false -c diff.renames=true -c diff.orderFile=/dev/null diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
 const FIX = (n: number): string => `sdlc-hybrid-fix${n}`;
+/** The extras of alpha's prompts here, from the fixtures: the standard tier, AC-1, nothing in force, no flag, the guardian on. */
+const extras = (over: Partial<PromptExtras> = {}): PromptExtras => ({ tier: "standard", covers: DESIGN.requirements, inForce: [], flags: [], guardian: true, ...over });
+const EX = extras();
 /** A failing check's output per attempt, so that no two attempts have one signature. */
 const WORDS = ["zero", "one", "two", "three", "four", "five"];
 const failing = (upTo: number, id = "alpha", step = "check"): Script =>
@@ -241,13 +251,56 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
     assert.deepEqual(run.slices, [{ id: "alpha", commit: shaOf("alpha"), implLines: 3, audited: false, attempts: 2, finalModel: "local/deep:xhigh" }]);
   });
 
-  test("the fix agent: the §5.2 prompt (kind, check tail, diff as read), the rung's model, a fresh session, the slice's scope", () => {
+  test("the fix agent: the §5.2 prompt (kind, check tail, diff as read), the rung's model, the handle <id>-f<attempt>, the slice's scope", () => {
     const { effects } = finalized({ "check:alpha:0": shell(1, "boom\n") });
     assert.deepEqual(agentOf(effects, "fix:alpha:1"), {
       kind: "agent", label: "fix:alpha:1", step: "fix", model: FIX(1),
-      prompt: fixPrompt(INPUT, ALPHA, { kind: "check_failed", detail: "boom\n" }, [], diffOf("alpha"), "npm test"),
-      schema: "impl", worktree: "slice-alpha", session: null, retries: 0,
+      prompt: fixPrompt(INPUT, ALPHA, { kind: "check_failed", detail: "boom\n" }, [], diffOf("alpha"), "npm test", EX),
+      schema: "impl", worktree: "slice-alpha", session: "alpha-f1", retries: 0, guides: ["typescript"],
     });
+  });
+
+  test("the fix agent carries the guides of the slice's languages for the step fix, whatever languages the run has (spec §6, M6.20)", () => {
+    const { effects } = finalized({ "check:alpha:0": shell(1, "boom\n") }, { facts: { languages: ["rust", "nix"] } });
+    assert.deepEqual(agentOf(effects, "fix:alpha:1").guides, ["typescript"]);
+    const cfg = defaultConfig();
+    cfg.languages.guides[2].steps = ["implement"]; // typescript: not for fix
+    cfg.languages.guides[1].steps = ["fix"]; // nix: for fix, but not the slice's language
+    const other = finalized({ "check:alpha:0": shell(1, "boom\n") }, { cfg });
+    assert.deepEqual(agentOf(other.effects, "fix:alpha:1").guides, []);
+    assert.deepEqual(agentOf(other.effects, "implement:alpha:0", 0).guides, ["typescript"]);
+  });
+
+  test("the fix handle is <sliceId>-f<attempt>, one per fix, none shared with an implement handle", () => {
+    const { effects } = finalized({ ...failing(1) });
+    const fixes = effects.filter((e) => e.kind === "agent" && e.step === "fix");
+    assert.deepEqual(fixes.map((e) => e.kind === "agent" && [e.label, e.session]), [["fix:alpha:1", "alpha-f1"], ["fix:alpha:2", "alpha-f2"]]);
+    const handles = effects.flatMap((e) => (e.kind === "agent" && e.session !== null ? [e.session] : []));
+    assert.deepEqual([...new Set(handles)].sort(), ["alpha-a0", "alpha-f1", "alpha-f2"]);
+  });
+
+  test("the fix prompt lists the slice's covered requirements and the decisions in force, as the implement prompts do", () => {
+    const entry = {
+      qid: "q1", ref: "w1", sources: [{ step: "implement" as const, sliceId: "alpha", attempt: 0, turn: "green" as const, gate: null, chunk: null }],
+      question: { id: "w1", blocking: true, kind: "gap" as const, question: "Which unit?", evidence: "", proposedDefault: "seconds" },
+      ruling: {
+        id: "q1", shiftTier: 2 as const,
+        flags: { changesAcceptance: false, contradictsOverview: false, raisesRisk: false, changesDesign: false, needsScope: false },
+        addPaths: [], baseline: "ms", decision: "seconds", answer: "use seconds", assessment: "fine", escalate: false, escalateReason: "",
+        reversibility: "easy" as const, impactedIds: [], options: [], wouldChange: "",
+      },
+      shift: 2 as const, route: "guardian" as const, decision: "answered" as const, decidedBy: "guardian" as const, scopeDelta: [], consult: 1, generation: 1,
+    };
+    const { effects } = finalized({ "check:alpha:0": shell(1, "boom\n") }, { facts: { ledger: [entry] } });
+    const ex = extras({ inForce: ["q1 S2 guardian answered: ms → seconds"] });
+    const fix = agentOf(effects, "fix:alpha:1");
+    assert.equal(fix.prompt, fixPrompt(INPUT, ALPHA, { kind: "check_failed", detail: "boom\n" }, [], diffOf("alpha"), "npm test", ex));
+    assert.ok(fix.prompt.includes("- AC-1 (ac): --context a.md b.md copies both\n"));
+    assert.ok(fix.prompt.includes("- q1 S2 guardian answered: ms → seconds"));
+    const off = defaultConfig();
+    off.workflows.hybrid.guardian.enable = false;
+    const quiet = finalized({ "check:alpha:0": shell(1, "boom\n") }, { cfg: off });
+    assert.equal(agentOf(quiet.effects, "fix:alpha:1").prompt, fixPrompt(INPUT, ALPHA, { kind: "check_failed", detail: "boom\n" }, [], diffOf("alpha"), "npm test", extras({ guardian: false })));
   });
 
   test("the staged diff is read in the slice's scope, as the gate reads it", () => {
@@ -280,20 +333,20 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
     const found = [finding("b second"), finding("a first", "src/alpha2.ts")];
     assert.equal(
       agentOf(effects, "fix:alpha:1").prompt,
-      fixPrompt(INPUT, wide, { kind: "pre_review_blocked", detail: "pre_review: a first\nb second" }, found, wideDiff, "npm test"),
+      fixPrompt(INPUT, wide, { kind: "pre_review_blocked", detail: "pre_review: a first\nb second" }, found, wideDiff, "npm test", EX),
     );
   });
 
   test("a diff too large to read (the read answers 125) is told to the fix as not available, the fix still runs", () => {
     const { effects } = finalized({ "check:alpha:0": shell(1, "boom\n"), "fix-diff:alpha:1": shell(125) });
-    assert.equal(agentOf(effects, "fix:alpha:1").prompt, fixPrompt(INPUT, ALPHA, { kind: "check_failed", detail: "boom\n" }, [], null, "npm test"));
+    assert.equal(agentOf(effects, "fix:alpha:1").prompt, fixPrompt(INPUT, ALPHA, { kind: "check_failed", detail: "boom\n" }, [], null, "npm test", EX));
   });
 
   test("an empty tree is told to the fix as empty", () => {
     const { effects } = finalized({ "status:alpha:0": shell(0, ""), "fix-diff:alpha:1": shell(0, "") });
     assert.equal(
       agentOf(effects, "fix:alpha:1").prompt,
-      fixPrompt(INPUT, ALPHA, { kind: "empty_diff", detail: "the attempt left no change in the tree" }, [], "", "npm test"),
+      fixPrompt(INPUT, ALPHA, { kind: "empty_diff", detail: "the attempt left no change in the tree" }, [], "", "npm test", EX),
     );
   });
 
@@ -322,7 +375,7 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
     test(`${k.name}: a fix on rung ${k.model ?? 1} with the kind, the detail and the findings`, () => {
       const { effects, trace } = finalized(k.script);
       const fix = agentOf(effects, "fix:alpha:1");
-      assert.equal(fix.prompt, fixPrompt(INPUT, ALPHA, { kind: k.kind, detail: k.detail }, k.findings ?? [], diffOf("alpha"), "npm test"));
+      assert.equal(fix.prompt, fixPrompt(INPUT, ALPHA, { kind: k.kind, detail: k.detail }, k.findings ?? [], diffOf("alpha"), "npm test", EX));
       assert.equal(fix.model, FIX(k.model ?? 1));
       assert.equal(trace.at(trace.indexOf(ag("fix:alpha:1")) - 1), sh("fix-diff:alpha:1"));
       assert.equal(trace.includes(sh("verify:alpha:1")), k.verified === true, "the checkout is read first only after the failures that come before its read");
@@ -356,7 +409,7 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
     const { effects, run } = finalized({ "audit:alpha:0:1": ok(blocker("audit says no")) }, { cfg });
     assert.equal(
       agentOf(effects, "fix:alpha:1").prompt,
-      fixPrompt(INPUT, ALPHA, { kind: "audit_blocked", detail: "audit: audit says no" }, [finding("audit says no")], diffOf("alpha"), "npm test"),
+      fixPrompt(INPUT, ALPHA, { kind: "audit_blocked", detail: "audit: audit says no" }, [finding("audit says no")], diffOf("alpha"), "npm test", EX),
     );
     assert.equal(run.slices[0].audited, true);
   });
@@ -399,7 +452,7 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
     const unrelated = shell(0, headOut(`refs/heads/${branchOf("alpha")}`, MOVED, false));
     for (const [head, detail] of [[left, `the checkout left branch ${branchOf("alpha")}`], [unrelated, `HEAD is not a descendant of ${HEAD}`]] as const) {
       const { effects, trace } = finalized({ "check:alpha:0": shell(1, "boom\n"), "head:alpha:1": head });
-      assert.equal(agentOf(effects, "fix:alpha:2").prompt, fixPrompt(INPUT, ALPHA, { kind: "out_of_scope", detail }, [], diffOf("alpha"), "npm test"), detail);
+      assert.equal(agentOf(effects, "fix:alpha:2").prompt, fixPrompt(INPUT, ALPHA, { kind: "out_of_scope", detail }, [], diffOf("alpha"), "npm test", EX), detail);
       assert.ok(trace.indexOf(sh("fix-diff:alpha:2")) === trace.indexOf(sh("head:alpha:1")) + 1, detail);
     }
   });
@@ -422,7 +475,7 @@ describe("not_red: the next attempt is red-first, on a tree reset to the slice's
     ]);
     assert.equal(agentOf(effects, "implement:alpha:1", 0).model, FIX(1));
     assert.equal(agentOf(effects, "implement:alpha:1", 0).session, "alpha-a1");
-    assert.equal(agentOf(effects, "implement:alpha:1", 0).prompt, implementPrompt(INPUT, DESIGN, ALPHA, "red", "npm test"));
+    assert.equal(agentOf(effects, "implement:alpha:1", 0).prompt, implementPrompt(INPUT, DESIGN, ALPHA, "red", "npm test", undefined, EX));
     assert.equal(run.slices[0].attempts, 2);
   });
 
@@ -541,7 +594,7 @@ describe("a failure of the turn itself: the checkout is verified before the fix 
     assert.deepEqual(trace.slice(0, 7), ["phase slices", ...redGreen("alpha", 0), sh("verify:alpha:1"), sh("fix-diff:alpha:1"), ag("fix:alpha:1")]);
     assert.equal(
       agentOf(effects, "fix:alpha:1").prompt,
-      fixPrompt(INPUT, ALPHA, { kind: "agent_failed", detail: "AGENT_TIMEOUT: slow" }, [], diffOf("alpha"), "npm test"),
+      fixPrompt(INPUT, ALPHA, { kind: "agent_failed", detail: "AGENT_TIMEOUT: slow" }, [], diffOf("alpha"), "npm test", EX),
     );
     assert.equal(agentOf(effects, "fix:alpha:1").model, FIX(1));
   });
@@ -549,7 +602,7 @@ describe("a failure of the turn itself: the checkout is verified before the fix 
   test("each of the three agent failure codes, and the turn budget, is the implementer's: next rung", () => {
     for (const [code, message] of [["AGENT_FAILED", "gave up"], ["AGENT_TIMEOUT", "slow"], ["RESULT_INVALID", "no schema"], ["AGENT_FAILED", "turn_budget:40"]]) {
       const { effects } = finalized({ "implement:alpha:0": [null, err(code, message)] });
-      assert.equal(agentOf(effects, "fix:alpha:1").prompt, fixPrompt(INPUT, ALPHA, { kind: "agent_failed", detail: `${code}: ${message}` }, [], diffOf("alpha"), "npm test"), message);
+      assert.equal(agentOf(effects, "fix:alpha:1").prompt, fixPrompt(INPUT, ALPHA, { kind: "agent_failed", detail: `${code}: ${message}` }, [], diffOf("alpha"), "npm test", EX), message);
     }
   });
 
@@ -580,7 +633,7 @@ describe("a failure of the turn itself: the checkout is verified before the fix 
     const { trace, effects } = finalized({ "check:alpha:0": shell(1, "boom\n"), "fix:alpha:1": err("AGENT_FAILED", "turn_budget:40") });
     const i = trace.indexOf(ag("fix:alpha:1"));
     assert.deepEqual(trace.slice(i, i + 4), [ag("fix:alpha:1"), sh("verify:alpha:2"), sh("fix-diff:alpha:2"), ag("fix:alpha:2")]);
-    assert.equal(agentOf(effects, "fix:alpha:2").prompt, fixPrompt(INPUT, ALPHA, { kind: "agent_failed", detail: "AGENT_FAILED: turn_budget:40" }, [], diffOf("alpha"), "npm test"));
+    assert.equal(agentOf(effects, "fix:alpha:2").prompt, fixPrompt(INPUT, ALPHA, { kind: "agent_failed", detail: "AGENT_FAILED: turn_budget:40" }, [], diffOf("alpha"), "npm test", EX));
     assert.equal(agentOf(effects, "fix:alpha:2").model, FIX(2));
   });
 
@@ -641,6 +694,13 @@ describe("the ladder (spec §5.2): rungs, triggers, the stuck environment, exhau
     assert.equal(agentOf(effects, "fix:alpha:1").model, FIX(2));
   });
 
+  test("the fix handle is <sliceId>-f<attempt> whatever the rung: a trigger skips a rung, attempt 1 runs on rung 2 and still on alpha-f1 (M6.20 review L2)", () => {
+    const { effects } = drive({ "implement:alpha:0": [null, report(true)], "check:alpha:0": shell(1, "nope\n") });
+    const fix = agentOf(effects, "fix:alpha:1");
+    assert.equal(fix.model, FIX(2));
+    assert.equal(fix.session, "alpha-f1");
+  });
+
   test("a failure at attempt 0 that is not a trigger runs the next attempt on D (local), the one after on a cloud rung (localRetryCap 2)", () => {
     const { effects } = drive(failing(1));
     assert.deepEqual(effects.filter((e) => e.kind === "agent" && e.step === "fix").map((e) => e.kind === "agent" && e.model), [FIX(1), FIX(2)]);
@@ -697,13 +757,15 @@ describe("the ladder (spec §5.2): rungs, triggers, the stuck environment, exhau
 
   test("the first commit_failed is a fix: the index is kept, the fix sees the hook's output", () => {
     const { effects, trace } = finalized({ "commit:alpha:0": shell(1, "hook: lint failed\n") });
-    assert.equal(agentOf(effects, "fix:alpha:1").prompt, fixPrompt(INPUT, ALPHA, { kind: "commit_failed", detail: "hook: lint failed\n" }, [], diffOf("alpha"), "npm test"));
+    assert.equal(agentOf(effects, "fix:alpha:1").prompt, fixPrompt(INPUT, ALPHA, { kind: "commit_failed", detail: "hook: lint failed\n" }, [], diffOf("alpha"), "npm test", EX));
     assert.equal(trace.some((t) => t.includes("reset")), false);
   });
 
   test("at critical with startAtCloud rung 0 is cloud: the next attempt is the first cloud rung after it (M, the fix rung 2)", () => {
     const plan: TddPlan = { slices: [slice("alpha", { startAtCloud: true })], suiteCheck: "npm test" };
-    const { effects, run } = finalized({ "check:alpha:0": shell(1, "boom\n") }, { plan, tier: "critical" });
+    const cfg = defaultConfig();
+    cfg.workflows.hybrid.startAtCloud = true;
+    const { effects, run } = finalized({ "check:alpha:0": shell(1, "boom\n") }, { plan, tier: "critical", cfg });
     assert.equal(agentOf(effects, "implement:alpha:0").model, "sdlc-hybrid-implementCloud");
     assert.equal(agentOf(effects, "fix:alpha:1").model, FIX(2));
     assert.equal(run.slices[0].finalModel, "cloud/mid:medium");
@@ -846,7 +908,7 @@ describe("the state across attempts (R kept, red recorded per attempt)", () => {
 
   test("a change of the config between two steps does not change the rungs the slice runs on", () => {
     const cfg = defaultConfig();
-    const m = createMachine({ design: stubPlan(opened(ONE)), slices: phaseSlices, finalize: recordingFinalize([]) });
+    const m = createMachine({ design: stubPlan(opened(ONE)), slices: phaseSlices, adjust: phaseAdjust, finalize: recordingFinalize([]) });
     let adv: Advance = m.start(INPUT, cfg);
     const effects: Effect[] = [];
     while (adv.effect !== null) {
@@ -877,8 +939,8 @@ describe("the state across attempts (R kept, red recorded per attempt)", () => {
   test("a failed attempt without an established red is followed by a red-first attempt, whatever its kind (R4)", () => {
     // A state that this phase never builds: a green-stage step whose attempt has no red. The record, not the kind, decides.
     const cfg = defaultConfig();
-    const m = createMachine({ design: stubPlan(opened(ONE)), slices: phaseSlices, finalize: recordingFinalize([]) });
-    const facts: RunFacts = { ...initialFacts(INPUT), ...opened(ONE) } as RunFacts;
+    const m = createMachine({ design: stubPlan(opened(ONE)), slices: phaseSlices, adjust: phaseAdjust, finalize: recordingFinalize([]) });
+    const facts: RunFacts = { ...initialFacts(INPUT, true), ...opened(ONE) } as RunFacts;
     const w = { index: 0, a: 0, rung: 0, red: false, rungs: ["sdlc-hybrid-implement", FIX(1)], history: [] };
     const adv = m.advance({ phase: "slices", run: facts, sub: { step: "check", w, report: { claimedPassed: false, summary: "s" } } }, shell(1, "boom\n"), cfg);
     assert.equal(adv.effect !== null && adv.effect.kind === "shell" && adv.effect.label, "verify:alpha:1");
@@ -899,8 +961,8 @@ describe("the state across attempts (R kept, red recorded per attempt)", () => {
 
 describe("a malformed sub-state of the escalation fails the run instead of throwing", () => {
   const cfg = defaultConfig();
-  const m = createMachine({ design: stubPlan(opened(ONE)), slices: phaseSlices, finalize: recordingFinalize([]) });
-  const facts: RunFacts = { ...initialFacts(INPUT), ...opened(ONE) } as RunFacts;
+  const m = createMachine({ design: stubPlan(opened(ONE)), slices: phaseSlices, adjust: phaseAdjust, finalize: recordingFinalize([]) });
+  const facts: RunFacts = { ...initialFacts(INPUT, true), ...opened(ONE) } as RunFacts;
   const rungs = ["sdlc-hybrid-implement", FIX(1), FIX(2)];
   const failed = { rung: 0, red: true, failure: { kind: "check_failed", sig: "check_failed:00000000" } };
   const w1 = { index: 0, a: 1, rung: 1, red: true, rungs, history: [failed] };
@@ -946,5 +1008,90 @@ describe("a malformed sub-state of the escalation fails the run instead of throw
   test("a step of the escalation past the plan's slices fails", () => {
     const result = settle({ step: "reset", w: { ...w1, index: 4 } });
     assert.match(result.message, /^slices phase: the state has no slice #5/);
+  });
+});
+
+describe('test_tamper: review.tamper = "fail" and a tamper flag in the staged diff (spec §3 R3 (c′), §5.2; M6.20)', () => {
+  const modified = (path: string, header: string, body: string[]): string =>
+    [`diff --git a/${path} b/${path}`, "index 1111111..2222222 100644", `--- a/${path}`, `+++ b/${path}`, header, ...body].join("\n") + "\n";
+  const REMOVED_DIFF = modified("test/alpha.test.ts", "@@ -1,3 +1,2 @@", [' import x from "x";', "-assert.equal(a, 1);", " assert.equal(b, 2);"]);
+  const REMOVED: Flag = { file: "test/alpha.test.ts", line: 2, kind: "removed_assertion", marker: null, text: "assert.equal(a, 1);" };
+  const DETAIL = "test tamper: test/alpha.test.ts:2: removed_assertion";
+  const failMode = (): SdlcConfig => {
+    const cfg = defaultConfig();
+    cfg.review.tamper = "fail";
+    return cfg;
+  };
+  const tampered = (a: number): Script => ({ [`diff:alpha:${a}`]: shell(0, REMOVED_DIFF), [`fix-diff:alpha:${a + 1}`]: shell(0, REMOVED_DIFF) });
+  const TAMPER_BLOCK = "- test/alpha.test.ts:2: removed_assertion: assert.equal(a, 1);";
+
+  test("it is a failure like any other: no checkout read, no reset, the staged diff is read and a fix runs on the next rung, no red turn", () => {
+    const { trace, effects, run } = finalized({ ...tampered(0), "diff:alpha:1": shell(0, diffOf("alpha")) }, { cfg: failMode() });
+    assert.deepEqual(trace, [
+      "phase slices", ...redGreen("alpha", 0), sh("head:alpha:0"), sh("status:alpha:0"), sh("check:alpha:0"), sh("suite:alpha:0"), sh("diff:alpha:0"),
+      sh("fix-diff:alpha:1"), ag("fix:alpha:1"), ...accepted("alpha", 1),
+    ]);
+    assert.equal(effects.some((e) => e.kind === "shell" && /reset|clean/.test(e.cmd)), false);
+    assert.equal(run.slices[0].attempts, 2);
+    assert.equal(run.slices[0].finalModel, "local/deep:xhigh");
+  });
+
+  test("the fix prompt carries the failure's detail and the tamper flags of the diff, with the covered requirements", () => {
+    const { effects } = finalized({ ...tampered(0), "diff:alpha:1": shell(0, diffOf("alpha")) }, { cfg: failMode() });
+    const fix = agentOf(effects, "fix:alpha:1");
+    assert.equal(fix.prompt, fixPrompt(INPUT, ALPHA, { kind: "test_tamper", detail: DETAIL }, [], REMOVED_DIFF, "npm test", extras({ flags: [REMOVED] })));
+    assert.ok(fix.prompt.split("\n").includes(TAMPER_BLOCK));
+    assert.ok(fix.prompt.includes("Failure kind: test_tamper"));
+    assert.equal(fix.session, "alpha-f1");
+    assert.equal(fix.model, FIX(1));
+  });
+
+  test("the flags of a fix prompt are those of the diff it carries, not of any other failure: a check failure's fix has no block", () => {
+    const { effects } = finalized({ "check:alpha:0": shell(1, "boom\n"), "fix-diff:alpha:1": shell(0, REMOVED_DIFF) }, { cfg: failMode() });
+    assert.equal(agentOf(effects, "fix:alpha:1").prompt.includes("Flags of the staged diff"), false);
+  });
+
+  test("the fix's own diff is read again: a tamper at attempt 1 gives attempt 2 a fix with that attempt's flags", () => {
+    const { effects, trace, result } = drive({
+      "check:alpha:0": shell(1, "boom\n"), ...tampered(1), "diff:alpha:2": shell(0, diffOf("alpha")),
+    }, { cfg: failMode() });
+    assert.equal(result.message, "finalize stub", result.message);
+    assert.ok(trace.includes(ag("fix:alpha:2")));
+    const fix = agentOf(effects, "fix:alpha:2");
+    assert.equal(fix.prompt, fixPrompt(INPUT, ALPHA, { kind: "test_tamper", detail: DETAIL }, [], REMOVED_DIFF, "npm test", extras({ flags: [REMOVED] })));
+    assert.equal(fix.session, "alpha-f2");
+  });
+
+  test('with "flag" the same diff is no failure, and with the ladder spent "fail" ends the slice with the detail', () => {
+    const flag = finalized({ "diff:alpha:0": shell(0, REMOVED_DIFF) });
+    assert.equal(flag.trace.includes(ag("fix:alpha:1")), false);
+    const stop = drive({ "diff:alpha:0": shell(0, REMOVED_DIFF), "diff:alpha:1": shell(0, REMOVED_DIFF), "fix-diff:alpha:1": shell(0, REMOVED_DIFF) }, {
+      cfg: (() => { const c = failMode(); c.workflows.hybrid.ladder.standard = ["sdlc-hybrid-fix1"]; return c; })(),
+    });
+    assert.equal(stop.result.status, "human_stop");
+    assert.equal(stop.result.message, `slice alpha: attempt 1 failed with test_tamper; the ladder ends here\n${DETAIL}`);
+  });
+
+  test("a tamper flag is no trigger: it does not skip the local rungs (§5.2)", () => {
+    const cfg = failMode();
+    const { effects } = finalized({ ...tampered(0), "diff:alpha:1": shell(0, diffOf("alpha")) }, { cfg });
+    assert.equal(agentOf(effects, "fix:alpha:1").model, FIX(1));
+  });
+
+  test("the same tamper twice is a repeated signature: the local rungs left are skipped, attempt 2 runs on the first cloud rung (M6.20 review L3)", () => {
+    const cfg = failMode();
+    cfg.workflows.hybrid.ladder.standard = [FIX(1), FIX(1), FIX(1), FIX(2)];
+    cfg.workflows.hybrid.localRetryCap = 4;
+    const { effects } = finalized({ ...tampered(0), ...tampered(1), "diff:alpha:2": shell(0, diffOf("alpha")) }, { cfg });
+    const models = effects.flatMap((e) => (e.kind === "agent" && e.step === "fix" ? [e.model] : []));
+    assert.deepEqual(models, [FIX(1), FIX(2)]);
+  });
+
+  test("the fix's gates carry the flags of the fix's diff (attempt 1), in every gate prompt", () => {
+    const cfg = defaultConfig(); // "flag": the fix after a failed check is gated with its own flags
+    const { effects } = finalized({ "check:alpha:0": shell(1, "boom\n"), "diff:alpha:1": shell(0, REMOVED_DIFF) }, { cfg });
+    const prompt = agentOf(effects, "final_review:alpha:1:1").prompt;
+    assert.ok(prompt.split("\n").includes(TAMPER_BLOCK));
+    assert.ok(prompt.includes("Risk tier: standard"));
   });
 });

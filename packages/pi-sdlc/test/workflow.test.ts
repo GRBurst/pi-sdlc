@@ -1,10 +1,16 @@
 // M2.5: the workflow function `sdlcHybrid` (spec §7 G2, §9 scope grouping, §15) over an in-memory pew context: the
 // launch checks before any agent, the run loop's scopes, the per-run directories and probes, the strict JSON result.
+// M6.29 (spec §5.6 Handle, Blocking; §9 scope grouping; rev 6.20): the consults of the slices phase over the real core machine,
+// the real interpreter and a fake pew context that refuses what pew refuses: the guardian, the launch writes (ledger, proposals)
+// and the owner's checkpoints run outside every scope between the slice-scope effects; the answer re-enters the asker's scope at
+// the recorded path and goes to the same handle; a handle lives only inside its function invocation (a second invocation, a cold
+// resume, creates it again by name). The expected windows of effects and handle calls are written from the spec.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { makeContextTokenEntries } from "../src/adapter/context-tokens.ts";
 import { makeInterpreter } from "../src/adapter/interpreter.ts";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
 import type { ConsumeResult } from "../src/adapter/launch-store.ts";
@@ -22,7 +28,11 @@ import { makeFakeCtx, workflowError } from "./support/fake-ctx.ts";
 import type { FakeCall, FakeCtx, FakeCtxOptions, WorktreeRef } from "./support/fake-ctx.ts";
 import { jsonValue } from "./support/pew-validation.ts";
 import { schemaErrors } from "./support/schema-validate.ts";
-import { baseInput, designOf, happyWorld, slice } from "./support/sim.ts";
+import { Killed, handleId, pewDisk, pewProcess } from "./support/fake-pew.ts";
+import { baseInput, askedIds, designOf, happyWorld, s1Ruling, slice } from "./support/sim.ts";
+import type { Policy } from "./support/sim.ts";
+import { asking, makeWorld } from "./support/slice-world.ts";
+import type { World } from "./support/slice-world.ts";
 
 type Cfg = ReturnType<typeof defaultConfig>;
 
@@ -34,7 +44,7 @@ const AGENT_NO_COST = {
   accounting: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0 },
 };
 const ATTACHED = { agents: [AGENT_NO_COST], delivery: { mode: "foreground", state: "attached" } };
-const END: SdlcResult = { ...resultOf(initialFacts(INPUT), "failed", "the scripted end"), usageError: "scripted" };
+const END: SdlcResult = { ...resultOf(initialFacts(INPUT, true), "failed", "the scripted end"), usageError: "scripted" };
 
 /** A RunStore class over one status; it records its constructor arguments, and a read inside a scope is a programming error. */
 function runStore(status: unknown, scopeOf: () => string | null) {
@@ -58,7 +68,7 @@ function scripted(effects: readonly Effect[], end: SdlcResult = END, fault?: { a
   const seen: { effect: Effect; result: EffectResult }[] = [];
   let starts = 0;
   const at = (i: number): Advance => {
-    const state = { phase: "design" as const, run: initialFacts(INPUT), sub: i };
+    const state = { phase: "design" as const, run: initialFacts(INPUT, true), sub: i };
     return i < effects.length ? { state, effect: effects[i], result: null } : { state, effect: null, result: end };
   };
   const machine: Machine = {
@@ -109,6 +119,7 @@ function setup(o: SetupOptions = {}) {
     },
     runs,
     budgetMarks: { take: () => undefined },
+    contextTokens: makeContextTokenEntries(),
     RunStore: store.Fake,
     sleep: async () => {},
     ...o.deps,
@@ -116,6 +127,12 @@ function setup(o: SetupOptions = {}) {
   const fn = makeSdlcHybrid(deps);
   return { ctx, deps, runs, consumed, store, fn, run: () => fn.run(structuredClone(input), ctx) };
 }
+
+// M6.28 review L4: the setup hook's guardian-context store is required where the run's interpreter is built, so that a wiring slip
+// (a store the hook and the run do not share, or none) is a compile error, not a RESUME_STATE at the first guardian send.
+type ContextTokensRequired = undefined extends SdlcHybridDeps["contextTokens"] ? false : true;
+const contextTokensRequired: ContextTokensRequired = true;
+void contextTokensRequired;
 
 /** The result is strict JSON (pew's `jsonValue`, spec §15) and passes the function's output schema. */
 function assertStrict(r: SdlcResult): void {
@@ -165,7 +182,7 @@ describe("G2: the launch is checked before any agent (spec §7, §15)", () => {
     assert.deepEqual([...s.runs], ["r1"]);
   });
 
-  for (const status of ["altered", "reused", "unknown"] as const) {
+  for (const status of ["altered", "reused", "unknown", "unpersisted"] as const) {
     test(`consume ${status} → failed before any agent`, async () => {
       const m = scripted([]);
       const s = setup({ consume: { status }, deps: { machine: m.machine } });
@@ -193,14 +210,26 @@ describe("G2: the launch is checked before any agent (spec §7, §15)", () => {
     assert.notEqual(launches.pending("n-2"), undefined, "the nonce stays pending: nothing was bound");
   });
 
-  test("a bind-write warning reaches the result's warnings", async () => {
+  test("a binding that could not be written (unpersisted) fails before any agent and names its reason (M6.28b: fail closed)", async () => {
     const m = scripted([]);
-    const s = setup({ consume: { status: "ok", warning: "cannot write /l/call.json: EROFS" }, deps: { machine: m.machine } });
+    const s = setup({ consume: { status: "unpersisted", reason: "cannot write /l/call.json: EROFS" }, deps: { machine: m.machine } });
     const r = await s.run();
-    assert.equal(m.starts(), 1);
-    assert.deepEqual(r.warnings, ["cannot write /l/call.json: EROFS"]);
-    assert.equal(r.message, END.message);
-    assertStrict(r);
+    refusedBeforeAnyAgent(r, s.ctx, m.starts());
+    assert.ok(r.message.includes("cannot write /l/call.json: EROFS"), r.message);
+    assert.ok(r.message.includes("call.json"), r.message);
+    assert.deepEqual(r.warnings, []);
+  });
+
+  test("a refusal's reason is part of the message; the unknown message no longer claims that a restart ends every launch", async () => {
+    const m = scripted([]);
+    const s = setup({ consume: { status: "unknown", reason: "/a/call.json is not bound to a run" }, deps: { machine: m.machine } });
+    const r = await s.run();
+    refusedBeforeAnyAgent(r, s.ctx, m.starts());
+    assert.ok(r.message.includes("/a/call.json is not bound to a run"), r.message);
+    assert.ok(!r.message.includes("a pi restart ends every pending launch"), r.message);
+    const plain = setup({ consume: { status: "unknown" }, deps: { machine: scripted([]).machine } });
+    const msg = (await plain.run()).message;
+    assert.ok(!/: ;|\(\)|: $/.test(msg), `no empty reason: ${msg}`);
   });
 
   // pew names a worktree's branch with `safePart(runId)` (paths.ts:10, store.ts:416) and the loop compares the raw runId: the
@@ -497,7 +526,7 @@ describe("per-run bindings: write directories and the overview's delivery probe"
     const m = scripted([
       { kind: "writeFiles", target: "worktree", worktree: B, files: { "x.md": "x" } },
       sh("x", B),
-      { kind: "agent", label: "a", step: "recon", model: "m", prompt: "p", schema: null, worktree: B, session: null, retries: 0 },
+      { kind: "agent", label: "a", step: "recon", model: "m", prompt: "p", schema: null, worktree: B, session: null, retries: 0, guides: [] },
     ]);
     const s = setup({ deps: { machine: m.machine } });
     await s.run();
@@ -540,7 +569,7 @@ describe("two runs on one instance", () => {
         { kind: "writeFiles", target: "worktree", worktree: A, files: { "x.md": "x\n" } },
         { kind: "writeFiles", target: "launch", worktree: null, files: { "o.md": "o\n" } },
         { kind: "writeFiles", target: "archive", worktree: null, files: { "r.md": "r\n" } },
-        { kind: "agent", label: "impl:alpha:0", step: "implement", model: "m", prompt: "p", schema: null, worktree: A, session: "s-a0", retries: 0 },
+        { kind: "agent", label: "impl:alpha:0", step: "implement", model: "m", prompt: "p", schema: null, worktree: A, session: "s-a0", retries: 0, guides: [] },
       ];
       const m = scripted(effects);
       const s = setup({ home: tmp, cfg, ctx: { worktreeRoot: join(tmp, "wt1") }, deps: { machine: m.machine, budgetMarks: { take: (t) => (taken.push(t), undefined) } } });
@@ -620,5 +649,359 @@ describe("a whole run on the real machine (spec §9, §15)", () => {
     assert.equal(r.usage.total.cost, 0);
     assert.equal(r.usageError, null);
     assertStrict(r);
+  });
+});
+
+// ---- M6.29: the consults of the slices phase (spec §5.6 Blocking, §9) ----
+
+/** The scratch directory of one run: the launch dir, the worktrees and the config below it. */
+async function scratch<T>(use: (tmp: string) => Promise<T>): Promise<T> {
+  const tmp = await mkdtemp(join(tmpdir(), "sdlc-wf29-"));
+  try {
+    return await use(tmp);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+}
+/** What the guardian answers for the first consult: an owner-routed ruling (escalate), else the happy world's S1 ruling. */
+const escalating: Policy = (e) =>
+  e.kind === "agent" && e.step === "guardian"
+    ? { ok: true, value: { rulings: askedIds(e.prompt).map((id) => s1Ruling(id, { escalate: true, escalateReason: "the owner named this file" })) }, contextTokens: 1000 }
+    : undefined;
+const both = (...ps: Policy[]): Policy => (e, key, nth) => ps.reduce<ReturnType<Policy>>((got, p) => got ?? p(e, key, nth), undefined);
+/** The effects from the first that starts with `from` to the first `to` after it, both included. */
+function window(effects: string[], from: string, to: string): string[] {
+  const i = effects.findIndex((x) => x.startsWith(from));
+  assert.ok(i >= 0, `no effect ${from}:\n${effects.join("\n")}`);
+  const j = effects.findIndex((x, k) => k > i && x.startsWith(to));
+  assert.ok(j > i, `no effect ${to} after ${from}:\n${effects.join("\n")}`);
+  return effects.slice(i, j + 1);
+}
+/** Every interpreted effect answered ok: nothing was refused, least of all by the fake ctx's rules (a send from another scope). */
+const noRefusal = (w: World): void => assert.deepEqual(w.interpreted.filter((x) => !x.result.ok).map((x) => [x.effect.kind, x.result]), []);
+const IMPL_ALPHA = "implement:alpha:0";
+const IMPL_BETA = "implement:beta:0";
+
+describe("M6.29: a blocking consult in a slice leaves the scope and comes back (spec §5.6 Blocking (2), (3); §9)", () => {
+  test("alpha's red turn asks: the guardian, the ledger write and its evidence run outside every scope, the answer re-enters alpha and goes to the same handle", async () => {
+    await scratch(async (tmp) => {
+      const entries: string[] = [];
+      const w = makeWorld({ tmp, policy: asking({ [IMPL_ALPHA]: [0] }), ref: (name, n) => (entries.push(`${name}#${String(n)}`), undefined) });
+      const r = await w.run();
+      assert.equal(r.status, "completed", r.message);
+      noRefusal(w);
+      assertStrict(r);
+      assert.deepEqual(window(w.effects(), `agent ${IMPL_ALPHA}`, "shell red-check:alpha"), [
+        `agent ${IMPL_ALPHA} @${A}`,
+        "agent guardian:-:1 @-",
+        "writeFiles launch ledger.json,ledger.md @-",
+        "evidence guardian:1 @-",
+        `agent ${IMPL_ALPHA} @${A}`,
+        `shell red-check:alpha:0 @${A}`,
+      ]);
+      // pew's view: alpha's handle is created once, in alpha, and sent red, answer, green (R7: one handle per attempt); the guardian's outside every scope
+      assert.deepEqual(w.ctx.handleTrace, [
+        `create alpha-a0 @${A}`, `send alpha-a0 @${A}`,
+        "create guardian-g1 @-", "send guardian-g1 @-",
+        `send alpha-a0 @${A}`, `send alpha-a0 @${A}`,
+        `create beta-a0 @${B}`, `send beta-a0 @${B}`, `send beta-a0 @${B}`,
+      ]);
+      const leave = w.ctx.trace.findIndex((t) => t === "create @-");
+      assert.equal(w.ctx.trace[leave - 1], `send @${A}`, "the guardian's handle is created right after the asking send, outside");
+      assert.deepEqual(w.ctx.trace.slice(leave + 1, leave + 5), ["send @-", "evidence @-", `withWorktree ${A} @-`, `send @${A}`], "the guardian's send, its evidence, then the scope is entered again for the answer and the send");
+      assert.ok(entries.filter((e) => e.startsWith(A)).length >= 3, entries.join(","));
+      // the launch writes landed in the launch dir
+      const ledger = JSON.parse(await readFile(join(w.launchDir, "ledger.json"), "utf8")) as { entries: { qid: string }[] };
+      assert.deepEqual(ledger.entries.map((x) => x.qid), ["q1"]);
+      assert.ok((await readFile(join(w.launchDir, "ledger.md"), "utf8")).includes("q1"));
+    });
+  });
+
+  test("a second consult in beta's green turn sends on the guardian's one handle from outside: it was created outside every scope", async () => {
+    await scratch(async (tmp) => {
+      const w = makeWorld({ tmp, policy: asking({ [IMPL_ALPHA]: [0], [IMPL_BETA]: [1] }) });
+      const r = await w.run();
+      assert.equal(r.status, "completed", r.message);
+      noRefusal(w);
+      assert.deepEqual(window(w.effects(), `agent ${IMPL_BETA}`, "shell head:beta").slice(0, 7), [
+        `agent ${IMPL_BETA} @${B}`,
+        `shell red-check:beta:0 @${B}`,
+        `agent ${IMPL_BETA} @${B}`,
+        "agent guardian:-:1 @-",
+        "writeFiles launch ledger.json,ledger.md @-",
+        "evidence guardian:2 @-",
+        `agent ${IMPL_BETA} @${B}`,
+      ]);
+      assert.deepEqual(w.ctx.handleTrace.filter((t) => t.includes("guardian")), ["create guardian-g1 @-", "send guardian-g1 @-", "send guardian-g1 @-"]);
+      assert.deepEqual(w.ctx.handleTrace.filter((t) => t.includes("beta")), [`create beta-a0 @${B}`, `send beta-a0 @${B}`, `send beta-a0 @${B}`, `send beta-a0 @${B}`]);
+    });
+  });
+
+  test("an owner-routed ruling: the proposal write, the shift checkpoint and the ledger write run outside every scope, between the asker's two sends", async () => {
+    await scratch(async (tmp) => {
+      const w = makeWorld({ tmp, policy: both(asking({ [IMPL_ALPHA]: [0] }), escalating) });
+      const r = await w.run();
+      assert.equal(r.status, "completed", r.message);
+      noRefusal(w);
+      const between = window(w.effects(), `agent ${IMPL_ALPHA}`, `agent ${IMPL_ALPHA}`).slice(1);
+      const outside = between.slice(0, -1);
+      assert.ok(outside.length >= 4 && outside.every((x) => x.endsWith(" @-")), outside.join("\n"));
+      assert.equal(between[between.length - 1], `agent ${IMPL_ALPHA} @${A}`);
+      const order = ["agent guardian:-:1 @-", "writeFiles launch proposals/q1.md @-", "checkpoint sdlc-shift-q1 @-", "writeFiles launch ledger.json,ledger.md @-"].map((x) => outside.indexOf(x));
+      assert.ok(order.every((i) => i >= 0) && order.every((i, k) => k === 0 || i > order[k - 1]), `${order.join(",")}: ${outside.join("\n")}`);
+      assert.ok((await readFile(join(w.launchDir, "proposals/q1.md"), "utf8")).length > 0);
+      assert.deepEqual(w.ctx.trace.filter((t) => t.startsWith("checkpoint") && !t.endsWith("@-")), [], "no checkpoint inside a scope");
+    });
+  });
+
+  test("the answer's re-entry must find alpha where it was opened (U6): at another path the answer effect fails unsent, and the failure is the attempt's", async () => {
+    await scratch(async (tmp) => {
+      let w!: World;
+      const consulted = (): boolean => w.interpreted.some((x) => x.effect.kind === "agent" && x.effect.step === "guardian");
+      const moved = { path: join(tmp, "elsewhere"), branch: "pi-extensible-workflows/r1/a1a1a1a1a1a1a1a1" };
+      w = makeWorld({ tmp, policy: asking({ [IMPL_ALPHA]: [0] }), ref: (name) => (name === A && consulted() ? moved : undefined) });
+      const r = await w.run();
+      assert.equal(r.status, "failed");
+      assertStrict(r);
+      assert.ok(r.message.startsWith("answer to the red turn of slice alpha (attempt 0): WORKTREE_FAILED: "), r.message);
+      assert.ok(r.message.includes(w.refs[A].path) && r.message.includes(moved.path), r.message);
+      const effects = w.effects();
+      assert.deepEqual(effects.slice(effects.indexOf("evidence guardian:1 @-")), ["evidence guardian:1 @-", "usage @-"], "the answer was never interpreted: nothing ran in the moved worktree");
+      assert.deepEqual(w.ctx.handleTrace.filter((t) => t.startsWith("send alpha-a0")), [`send alpha-a0 @${A}`], "the red send only: the answer never reached the handle");
+    });
+  });
+});
+
+describe("M6.29: effects of the consult that follow an effect of a slice scope directly (spec §9; scripted, the loop alone)", () => {
+  const agent = (label: string, step: "implement" | "guardian", worktree: string | null, session: string): Effect => ({
+    kind: "agent", label, step, model: "m", prompt: "p", schema: null, worktree, session, retries: 0, guides: [],
+  });
+  const launch = (files: Record<string, string>): Effect => ({ kind: "writeFiles", target: "launch", worktree: null, files });
+  const shift: Effect = { kind: "checkpoint", name: "sdlc-shift-q1", prompt: "Approve shift proposal q1?", context: [], view: null };
+  const alpha = agent("implement:alpha:0", "implement", A, "alpha-a0");
+  const beta = agent("implement:beta:0", "implement", B, "beta-a0");
+  const guardian = agent("guardian:-:1", "guardian", null, "guardian-g1");
+
+  test("a checkpoint, a launch write and a guardian send asked right after alpha's or beta's effect run outside; the slice's next effect enters its scope again, and the guardian's one handle is sent to from outside each time", async () => {
+    await scratch(async (tmp) => {
+      const m = scripted([
+        launch({ "overview.md": "# O\n" }), { kind: "openWorktree", worktree: A }, { kind: "openWorktree", worktree: B },
+        alpha, shift, guardian, launch({ "ledger.json": "{}\n" }), alpha,
+        beta, launch({ "proposals/q2.md": "# q2\n" }), guardian, beta,
+        { kind: "usage" },
+      ]);
+      const w = makeWorld({ tmp, machine: m.machine });
+      await w.run();
+      assert.deepEqual(m.seen.filter((x) => !x.result.ok), [], "every effect answered ok");
+      assert.deepEqual(w.effects(), [
+        "writeFiles launch overview.md @-", // the launch dir exists before the first record of a guardian send
+        `agent implement:alpha:0 @${A}`,
+        "checkpoint sdlc-shift-q1 @-",
+        "agent guardian:-:1 @-",
+        "writeFiles launch ledger.json @-",
+        `agent implement:alpha:0 @${A}`,
+        `agent implement:beta:0 @${B}`,
+        "writeFiles launch proposals/q2.md @-",
+        "agent guardian:-:1 @-",
+        `agent implement:beta:0 @${B}`,
+        "usage @-",
+      ]);
+      assert.deepEqual(w.ctx.handleTrace, [
+        `create alpha-a0 @${A}`, `send alpha-a0 @${A}`,
+        "create guardian-g1 @-", "send guardian-g1 @-",
+        `send alpha-a0 @${A}`,
+        `create beta-a0 @${B}`, `send beta-a0 @${B}`,
+        "send guardian-g1 @-",
+        `send beta-a0 @${B}`,
+      ]);
+      assert.deepEqual(await readFile(join(w.launchDir, "proposals/q2.md"), "utf8"), "# q2\n");
+    });
+  });
+});
+
+describe("M6.29: a consult that is not sent still leaves the scope (spec §5.6 Consult count and limit)", () => {
+  test("the limit stops the run at beta's question: the ledger write follows the asking send directly and runs outside, then the partial branch and the usage", async () => {
+    await scratch(async (tmp) => {
+      const cfg = defaultConfig();
+      cfg.workflows.hybrid.guardian.maxConsults = 1;
+      const w = makeWorld({ tmp, cfg, policy: asking({ [IMPL_ALPHA]: [0], [IMPL_BETA]: [0] }) });
+      const r = await w.run();
+      assert.equal(r.status, "human_stop", r.message);
+      assert.equal(r.partialBranch, "sdlc/context-flag-partial");
+      assert.ok(r.message.startsWith("guardian consult limit 1 reached"), r.message);
+      assertStrict(r);
+      noRefusal(w);
+      const effects = w.effects();
+      assert.deepEqual(effects.slice(effects.indexOf(`agent ${IMPL_BETA} @${B}`)), [
+        `agent ${IMPL_BETA} @${B}`,
+        "writeFiles launch ledger.json,ledger.md @-",
+        "shell partial:beta:0 @-",
+        "usage @-",
+      ]);
+      assert.deepEqual(w.ctx.handleTrace.filter((t) => t.includes("guardian")), ["create guardian-g1 @-", "send guardian-g1 @-"], "one consult was sent");
+    });
+  });
+});
+
+describe("M6.29: the fake ctx refuses a send from another scope as pew does (host-runtime.ts:389) and a send after the invocation (:384)", () => {
+  const SCOPE = (name: string) => ({ code: "INVALID_METADATA", message: `Agent handle sends must run in the scope that created the handle: ${name}` });
+
+  test("a handle made in scope a is sent to in a again, not outside and not in b", async () => {
+    const ctx = makeFakeCtx();
+    let h!: ReturnType<FakeCtx["agent"]["create"]>;
+    await ctx.withWorktree("a", async () => {
+      h = ctx.agent.create({ name: "h" });
+      await h.send("p");
+      return null;
+    });
+    await assert.rejects(h.send("p"), SCOPE("h"));
+    await ctx.withWorktree("b", async () => {
+      await assert.rejects(h.send("p"), SCOPE("h"));
+      return null;
+    });
+    await ctx.withWorktree("a", async () => {
+      assert.equal(await h.send("p"), "answer");
+      return null;
+    });
+  });
+
+  test("a handle made outside every scope is not sent to inside one", async () => {
+    const ctx = makeFakeCtx();
+    const h = ctx.agent.create({ name: "g" });
+    await h.send("p");
+    await ctx.withWorktree("a", async () => {
+      await assert.rejects(h.send("p"), SCOPE("g"));
+      return null;
+    });
+    await h.send("p");
+  });
+
+  test("a handle outlives its invocation never: after close() every send is refused, before the scope rule, and the name is free in a new invocation's ctx", async () => {
+    const ctx = makeFakeCtx();
+    const h = ctx.agent.create({ name: "g" });
+    await h.send("p");
+    ctx.close();
+    const outlived = { code: "INVALID_METADATA", message: "Agent handle outlived the function invocation that created it: g" };
+    await assert.rejects(h.send("p"), outlived);
+    await ctx.withWorktree("a", async () => {
+      await assert.rejects(h.send("p"), outlived);
+      return null;
+    });
+    const next = makeFakeCtx();
+    await next.agent.create({ name: "g" }).send("p");
+  });
+
+  test("the handle trace names every create and send with the scope it ran in", async () => {
+    const ctx = makeFakeCtx();
+    const g = ctx.agent.create({ name: "g" });
+    await ctx.withWorktree("a", async () => {
+      await ctx.agent.create({ name: "h" }).send("p");
+      return null;
+    });
+    await g.send("p");
+    assert.deepEqual(ctx.handleTrace, ["create g @-", "create h @a", "send h @a", "send g @-"]);
+  });
+
+  test("a refused send is not in the handle trace: only a send that reached pew is", async () => {
+    const ctx = makeFakeCtx();
+    const g = ctx.agent.create({ name: "g" });
+    await g.send("p");
+    await ctx.withWorktree("a", async () => {
+      await assert.rejects(g.send("p"), SCOPE("g"));
+      return null;
+    });
+    ctx.close();
+    await assert.rejects(g.send("p"), { code: "INVALID_METADATA" });
+    assert.deepEqual(ctx.handleTrace, ["create g @-", "send g @-"]);
+  });
+
+  test("pew's handle id has the scope: one name in two scopes is two journal keys, and nothing replays across them", async () => {
+    const disk = pewDisk();
+    const { ctx, log } = pewProcess({ disk, hook: { setup: async () => undefined } as never, child: () => ({ events: [], value: "live" }), name: "p" });
+    await ctx.agent.create({ name: "h" }).send("p");
+    await ctx.withWorktree("a", async () => {
+      await ctx.agent.create({ name: "h" }).send("p");
+      return null;
+    });
+    assert.deepEqual([...disk.journal.keys()], [`${handleId(null, "h")}/turn:1`, `${handleId("a", "h")}/turn:1`]);
+    assert.deepEqual(log.replayed, []);
+  });
+});
+
+describe("M6.29: a handle lives only inside the function invocation (spec §13 adapter, rev 6.4; P6b)", () => {
+  test("a second invocation of the function creates the guardian's handle again, by name, on its own ctx; nothing is sent on the first one's", async () => {
+    await scratch(async (tmp) => {
+      const w = makeWorld({ tmp, policy: asking({ [IMPL_ALPHA]: [0] }) });
+      assert.equal((await w.run()).status, "completed");
+      const first = [...w.ctx.handleTrace];
+      assert.ok(first.includes("create guardian-g1 @-"), first.join("\n"));
+      const second = w.newCtx();
+      const r = await w.run(second);
+      assert.equal(r.status, "completed", r.message);
+      noRefusal(w);
+      assert.deepEqual(second.handleTrace, first, "the same creates and sends, each handle created again by name in its scope");
+      assert.deepEqual(w.ctx.handleTrace, first, "the first invocation's handles saw nothing more");
+      // World.run closes the ctx it used when the function returns, as pew does (M6.29 spot L2): a send on its handle is refused as outlived
+      const outlived = { code: "INVALID_METADATA", message: "Agent handle outlived the function invocation that created it: late" };
+      await assert.rejects(w.ctx.agent.create({ name: "late" }).send("p"), outlived);
+      assert.deepEqual(w.ctx.handleTrace.slice(first.length), ["create late @-"], "the refused send is not a trace entry");
+    });
+  });
+});
+
+describe("M6.29: KILL and cold resume in the middle of a consult (P6b): the handles are made again by name, the journal answers the replayed sends", () => {
+  const consultPolicy = asking({ [IMPL_ALPHA]: [0] });
+  const sendKeys = (xs: string[]): string[] => xs.filter((k) => k.startsWith("function-handle/"));
+  const ledgerOf = (w: World): Promise<string> => readFile(join(w.launchDir, "ledger.json"), "utf8");
+
+  test("pi is KILLed after the guardian's send; the resumed run replays alpha's red and the guardian, sends the answer live as turn 2 and ends as the uninterrupted run", async () => {
+    await scratch(async (tmp0) => {
+      const ref = makeWorld({ tmp: tmp0, policy: consultPolicy, pew: { disk: pewDisk(), name: "p0" } });
+      const done = await ref.run();
+      assert.equal(done.status, "completed", done.message);
+      const refLedger = await ledgerOf(ref);
+      await scratch(async (tmp) => {
+        const disk = pewDisk();
+        const p1 = makeWorld({ tmp, policy: consultPolicy, pew: { disk, name: "p1" }, killAfter: (e) => e.kind === "agent" && e.step === "guardian" });
+        await assert.rejects(p1.run(), Killed);
+        assert.deepEqual(sendKeys([...disk.journal.keys()]), [`${handleId(A, "alpha-a0")}/turn:1`, `${handleId(null, "guardian-g1")}/turn:1`]);
+        const p2 = makeWorld({ tmp, policy: consultPolicy, pew: { disk, name: "p2" } });
+        const r = await p2.run();
+        assert.equal(r.status, "completed", r.message);
+        noRefusal(p2);
+        const plain = (x: SdlcResult): string => JSON.stringify(x).replaceAll(tmp0, "<tmp>").replaceAll(tmp, "<tmp>"); // the result names the launch dir
+        assert.equal(plain(r), plain(done), "the same result");
+        assert.equal(await ledgerOf(p2), refLedger, "the same ledger");
+        assert.deepEqual(sendKeys(p2.log!.replayed), [`${handleId(A, "alpha-a0")}/turn:1`, `${handleId(null, "guardian-g1")}/turn:1`]);
+        const live = p2.log!.setups.filter((s) => s.handle !== null);
+        assert.deepEqual(live[0], { handle: handleId(A, "alpha-a0"), turn: 2, token: "r1:alpha-a0" }, "the answer is the handle's live send 2, with its own token");
+        assert.ok(!p2.log!.prepared.includes(handleId(A, "alpha-a0")) && !p2.log!.prepared.includes(handleId(null, "guardian-g1")), "no preparation for a handle that is known");
+        assert.deepEqual(p2.ctx.handleTrace, ref.ctx.handleTrace, "every handle made again by name in the scope it was made in");
+        const guardian = (x: World) => x.interpreted.filter((i) => i.effect.kind === "agent" && i.effect.step === "guardian").map((i) => i.result);
+        assert.deepEqual(guardian(p2), guardian(ref), "the replayed send carries the recorded contextTokens");
+      });
+    });
+  });
+
+  test("a policy that asks after the kill point sees the same nth in the resumed process (a replayed send counts): KILL after beta's red, the policy asks at beta's green", async () => {
+    const policy = asking({ [IMPL_BETA]: [1] });
+    const betaImpl = (e: Effect): boolean => e.kind === "agent" && e.step === "implement" && e.label === IMPL_BETA;
+    await scratch(async (tmp0) => {
+      const ref = makeWorld({ tmp: tmp0, policy, pew: { disk: pewDisk(), name: "p0" } });
+      const done = await ref.run();
+      assert.equal(done.status, "completed", done.message);
+      const consults = (x: World): number => x.interpreted.filter((i) => i.effect.kind === "agent" && i.effect.step === "guardian").length;
+      assert.ok(consults(ref) >= 1, "the uninterrupted run consults the guardian once the policy asks");
+      await scratch(async (tmp) => {
+        const disk = pewDisk();
+        const p1 = makeWorld({ tmp, policy, pew: { disk, name: "p1" }, killAfter: betaImpl });
+        await assert.rejects(p1.run(), Killed);
+        const p2 = makeWorld({ tmp, policy, pew: { disk, name: "p2" } });
+        const r = await p2.run();
+        assert.equal(r.status, "completed", r.message);
+        noRefusal(p2);
+        assert.equal(consults(p2), consults(ref), "the resumed process runs the same script: the same consults");
+      });
+    });
   });
 });

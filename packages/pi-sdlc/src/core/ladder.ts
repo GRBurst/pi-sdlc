@@ -18,12 +18,12 @@ export interface Attempt {
 export type NextRung = { rung: number } | { stop: "human_stop"; why: "exhausted" | "stuck" };
 
 /**
- * `R = [m0] ++ ladder[t]` as aliases (spec §5.2): `m0` is `implementCloud[t]` iff `t = critical`
- * and the slice has `startAtCloud`, else `implement[t]`. A fresh array. Throws a TypeError when
+ * `R = [m0] ++ ladder[t]` as aliases (spec §5.2): `m0` is `implementCloud[t]` iff the switch
+ * `workflows.hybrid.startAtCloud` is on, `t = critical` and the slice has `startAtCloud`, else `implement[t]`. A fresh array. Throws a TypeError when
  * `models` has no role for `m0` (a broken config, never a silent fallback).
  */
 export function rungs(cfg: SdlcConfig, tier: Tier, startAtCloud: boolean | undefined): string[] {
-  const role = rung0Role(tier, startAtCloud);
+  const role = rung0Role(tier, startAtCloud, cfg.workflows.hybrid.startAtCloud);
   const m0 = roleAlias(cfg, role, tier);
   if (m0 === undefined) throw new TypeError(`config.workflows.hybrid.models has no role ${JSON.stringify(role)}`);
   return [m0, ...cfg.workflows.hybrid.ladder[tier]];

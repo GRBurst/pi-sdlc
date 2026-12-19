@@ -31,6 +31,8 @@ export interface AgentCall {
   cwd: string;
   /** The number of the `withWorktree` entry it runs in (1-based), 0 outside every scope. */
   entry: number;
+  /** The call's options as pew sees them (a send: the handle's options merged with the send's), e.g. `sdlcTurnToken`. */
+  options: Record<string, unknown>;
 }
 
 /** A shell call before it runs; the hook may change the command or the timer (a hung read, a lock planted). */
@@ -160,7 +162,7 @@ export function makeGitCtx(o: GitCtxOptions): GitCtx {
     log.push({ op: "agent", entry: at.entry, scope: at.scope, step, label, handle });
     const schema = options.outputSchema ?? null;
     const answer = await o.agent(
-      { step, label, prompt: call.prompt, model: String(options.model), schema, handle, scope: at.scope, cwd: at.cwd, entry: at.entry },
+      { step, label, prompt: call.prompt, model: String(options.model), schema, handle, scope: at.scope, cwd: at.cwd, entry: at.entry, options },
       g,
     );
     if (schema !== null) {

@@ -2,6 +2,7 @@
 import { sampled } from "./audit.ts";
 import { norm } from "./signature.ts";
 import type { FailureDetail } from "./signature.ts";
+import { SEVERITIES } from "./types.ts";
 import type { Finding, Review, ReviewGate } from "./types.ts";
 
 /** The gates of `reviews[t]` that run at attempt `a`, in list order:
@@ -16,6 +17,14 @@ export function activeGates(gates: readonly ReviewGate[], a: number, seed: strin
 export function reviewBlocks(r: Review): boolean {
   return r.verdict === "fail" || r.findings.some((f) => f.severity === "blocker");
 }
+
+/** The finding of a failing plan review that gave none: the re-plan prompt always says why (the adjust phase's rejection too). */
+export const NO_FINDINGS = "the plan review failed the plan without giving findings";
+
+/** The findings blockers first, then major, then minor, each group in the given order (a validatePlan
+ * error counts as a blocker): a message that is clipped from its end loses the least important (the adjust phase's too). */
+export const worstFirst = (findings: readonly (Finding | string)[]): (Finding | string)[] =>
+  [...findings].sort((a, b) => (typeof a === "string" ? 0 : SEVERITIES.indexOf(a.severity)) - (typeof b === "string" ? 0 : SEVERITIES.indexOf(b.severity)));
 
 /** The findings of the blocking reviews: their blockers; a failing review without a blocker
  * contributes all its findings, so that its reasons reach the detail. */

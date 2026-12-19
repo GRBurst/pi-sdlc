@@ -36,6 +36,7 @@
     finalReview = tm "localDeep:xhigh" "cloudMid:medium" "cloudTop:high";
     audit = all "cloudMid:medium";
     cleanup = all "localFast:low";
+    guardian = all "cloudTop:high";
   };
   defaultLadder = all ["localDeep:xhigh" "cloudMid:medium" "cloudTop:high" "cloudTop:xhigh"];
   # the defaults over the fixture slots
@@ -57,6 +58,7 @@
     "sdlc-hybrid-finalReview-critical" = "cloud/top:high";
     "sdlc-hybrid-audit" = "cloud/mid:medium";
     "sdlc-hybrid-cleanup" = "local/fast:low";
+    "sdlc-hybrid-guardian" = "cloud/top:high";
     "sdlc-hybrid-fix1" = "local/deep:xhigh";
     "sdlc-hybrid-fix2" = "cloud/mid:medium";
     "sdlc-hybrid-fix3" = "cloud/top:high";
@@ -179,13 +181,13 @@
         expected = good "p/m:v2:high";
         actual = slotCell "p/m:v2";
       };
-      "defaults: the 21 aliases" = {
+      "defaults: the 22 aliases" = {
         expected = defaultAliases;
         actual = defaults.aliases;
       };
-      "defaults: 21 aliases, no errors" = {
+      "defaults: 22 aliases, no errors" = {
         expected = {
-          count = 21;
+          count = 22;
           errors = [];
         };
         actual = {
@@ -214,11 +216,11 @@
         actual = defaults.ladderAliases;
       };
       "defaults: every role has alias names" = {
-        expected = ["audit" "brief" "cleanup" "design" "finalReview" "implement" "implementCloud" "plan" "planReview" "preReview" "recon"];
+        expected = ["audit" "brief" "cleanup" "design" "finalReview" "guardian" "implement" "implementCloud" "plan" "planReview" "preReview" "recon"];
         actual = builtins.attrNames defaults.roleAliases;
       };
       "extra role adds 3" = {
-        expected = 24;
+        expected = 25;
         actual = builtins.length (builtins.attrNames extra.aliases);
       };
       "slot cell equals physical cell (collapse on resolved refs)" = {

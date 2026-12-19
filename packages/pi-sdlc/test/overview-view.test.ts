@@ -87,7 +87,7 @@ test("the renderer builds Box ⊃ Text(title) + Markdown(text, 0, 0, theme)", ()
   };
   assert.equal(box.cls, "Box");
   assert.deepEqual(box.children.map((c) => c.cls), ["Text", "Markdown"]);
-  assert.match(String(box.children[0].args[0]), /\/a\/overview\.md/);
+  assert.equal(box.children[0].args[0], "overview.md"); // the title is the file's name (spec §8), not the path
   assert.deepEqual(box.children[1].args, [TEXT, 0, 0, mdTheme]);
 });
 
@@ -119,4 +119,26 @@ test("the renderer without a theme background builds a Box without one", () => {
   const render = makeOverviewRenderer({ Box: Rec as never, Text: Rec as never, Markdown: Rec as never, getMarkdownTheme: () => ({}) });
   const box = render({}, { expanded: false }, {}) as unknown as Rec;
   assert.equal(box.args[2], undefined);
+});
+
+test("the title is the file's name for an overview, a proposal and an adjustment, whatever the directory", () => {
+  const titles: unknown[] = [];
+  class Box {
+    addChild(c: unknown) {
+      if (c instanceof Text) titles.push(c.args[0]);
+    }
+  }
+  class Text {
+    args: unknown[];
+    constructor(...args: unknown[]) {
+      this.args = args;
+    }
+  }
+  class Md {}
+  const render = makeOverviewRenderer({ Box: Box as never, Text: Text as never, Markdown: Md as never, getMarkdownTheme: () => ({}) });
+  for (const path of ["/l/n/overview.md", "/l/n/proposals/q3.md", "/l/n/proposals/adjust.md", "q12.md"]) {
+    render({ data: { path, text: "t" } }, { expanded: false }, {});
+  }
+  render({}, { expanded: false }, {});
+  assert.deepEqual(titles, ["overview.md", "q3.md", "adjust.md", "q12.md", ""]);
 });

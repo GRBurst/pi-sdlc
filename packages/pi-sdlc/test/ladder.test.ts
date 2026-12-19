@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { nextRung, redRequired, rungs } from "../src/core/ladder.ts";
 import type { Attempt, NextRung } from "../src/core/ladder.ts";
 import { physical } from "../src/core/routing.ts";
-import { FAILURE_KINDS } from "../src/core/types.ts";
+import { FAILURE_KINDS, TIERS } from "../src/core/types.ts";
 import type { FailureKind } from "../src/core/types.ts";
 import type { FailureSig } from "../src/core/signature.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
@@ -72,8 +72,12 @@ describe("rungs: R = [m0] ++ ladder[t]", () => {
     }
   });
 
-  test("m0 is implementCloud iff critical ∧ startAtCloud", () => {
+  test("m0 is implementCloud iff switch ∧ critical ∧ startAtCloud", () => {
     const cfg = defaultConfig();
+    for (const tier of TIERS) for (const f of [true, false, undefined]) {
+      assert.deepEqual(refs(cfg, rungs(cfg, tier, f)), [F, D, M, T_HIGH, T_XHIGH], `switch off ${tier} ${String(f)}`);
+    }
+    cfg.workflows.hybrid.startAtCloud = true;
     assert.deepEqual(refs(cfg, rungs(cfg, "critical", true)), [M, D, M, T_HIGH, T_XHIGH]);
     assert.deepEqual(refs(cfg, rungs(cfg, "critical", false)), [F, D, M, T_HIGH, T_XHIGH]);
     for (const tier of ["low", "standard"] as const) {
@@ -83,6 +87,7 @@ describe("rungs: R = [m0] ++ ladder[t]", () => {
 
   test("rungs are aliases, in order: m0 then the tier's ladder", () => {
     const cfg = defaultConfig();
+    cfg.workflows.hybrid.startAtCloud = true;
     const R = rungs(cfg, "critical", true);
     assert.equal(R[0], cfg.workflows.hybrid.models.implementCloud.critical);
     assert.deepEqual(R.slice(1), cfg.workflows.hybrid.ladder.critical);
@@ -91,6 +96,7 @@ describe("rungs: R = [m0] ++ ladder[t]", () => {
 
   test("each tier picks its own ladder and its own implement/implementCloud alias", () => {
     const cfg = defaultConfig();
+    cfg.workflows.hybrid.startAtCloud = true;
     const { models, ladder } = cfg.workflows.hybrid;
     const names = ["i-low", "i-std", "i-crit", "ic-low", "ic-std", "ic-crit", "l1", "s1", "s2", "c1", "c2", "c3"];
     for (const n of names) cfg.aliases[n] = `cloud/${n}:high`;
@@ -119,6 +125,7 @@ describe("rungs: R = [m0] ++ ladder[t]", () => {
 
   test("a config without the m0 role is a broken config: TypeError, never a silent fallback", () => {
     const cfg = defaultConfig();
+    cfg.workflows.hybrid.startAtCloud = true;
     delete cfg.workflows.hybrid.models.implementCloud;
     assert.throws(() => rungs(cfg, "critical", true), TypeError);
     assert.doesNotThrow(() => rungs(cfg, "critical", false));
@@ -265,6 +272,7 @@ describe("nextRung: localRetryCap", () => {
 
 describe("nextRung: critical ∧ startAtCloud", () => {
   const cfg = defaultConfig();
+  cfg.workflows.hybrid.startAtCloud = true;
   const R = rungs(cfg, "critical", true);
 
   test("M:medium twice, accepted: M → M → T:high → T:xhigh → human_stop (D:xhigh is local after cloud)", () => {
@@ -286,6 +294,7 @@ describe("nextRung: critical ∧ startAtCloud", () => {
 
   test("cap 8 does not bring D:xhigh back after the cloud rung", () => {
     const wide = defaultConfig();
+    wide.workflows.hybrid.startAtCloud = true;
     wide.workflows.hybrid.localRetryCap = 8;
     assert.deepEqual(walk(wide, rungs(wide, "critical", true), distinct).rungs, [0, 2, 3, 4]);
   });
@@ -327,6 +336,14 @@ describe("nextRung: stuck environment (commit_failed repeated)", () => {
     assert.deepEqual(nextRung(cfg, R, h), { rung: 3 });
   });
 
+  test("test_tamper is no trigger: once it keeps the walk (F → D), repeated it escalates (§5.2)", () => {
+    assert.ok((FAILURE_KINDS as readonly string[]).includes("test_tamper"));
+    const w = walk(cfg, R, (a) => fail("test_tamper", `s${a}`));
+    assert.deepEqual(w.rungs, [0, 1, 2, 3, 4]);
+    const one: Attempt[] = [{ rung: 0, failure: fail("test_tamper", "x") }];
+    assert.deepEqual(nextRung(cfg, R, one), { rung: 1 });
+  });
+
   test("a commit_failed after another kind's failure is not stuck", () => {
     const h: Attempt[] = [
       { rung: 0, failure: fail("check_failed", "x") },
@@ -349,7 +366,9 @@ describe("nextRung: stuck environment (commit_failed repeated)", () => {
   test("the walk: the repeat ends it before the ladder does", () => {
     const w = walk(cfg, R, () => commit("x"));
     assert.deepEqual(w, { rungs: [0, 1], last: STUCK });
-    const cloud = rungs(cfg, "critical", true);
+    const on = defaultConfig();
+    on.workflows.hybrid.startAtCloud = true;
+    const cloud = rungs(on, "critical", true);
     assert.deepEqual(walk(cfg, cloud, () => commit("x")).rungs, [0, 2]);
   });
 });

@@ -1,8 +1,12 @@
 // The run report (spec §11, §9): the usage summary over pew's agent records and the markdown rendering of a
 // result. Pure and deterministic: no clock, no node, pi or pew imports.
 import type { SdlcConfig } from "./config.ts";
+import { sliceLanguages } from "./languages.ts";
+import { driftRate, isShift } from "./ledger.ts";
+import type { AttemptFlags, RunFacts } from "./state.ts";
 import { STEP_REGISTRY } from "./steps.ts";
-import type { SdlcResult, StartContextItem, UsageReport, UsageRow, UsageTotals } from "./types.ts";
+import { cell, code, fenceLines, firstLine, inline, oneLine } from "./text.ts";
+import type { LedgerEntry, LedgerEvent, Requirement, SdlcResult, StartContextItem, UsageReport, UsageRow, UsageTotals } from "./types.ts";
 
 /** One AGENT record as the usage reader hands it over (spec §11): label, physical model, accounting. The reader
  * passes agent records only: shell labels (`check:…`, `cleanup-head:…`) are not aggregated (spec §11). A missing
@@ -110,18 +114,6 @@ export function isUsageReport(v: unknown): v is UsageReport {
     isRows(v.keys) && isRows(v.models) && isTotals(v.local) && isTotals(v.cloud) && isTotals(v.total);
 }
 
-/** Text on one line: every line end (`\r`, `\n`, U+0085, U+2028/9) and control becomes one blank, runs collapse. */
-const oneLine = (s: string): string => s.replace(/[\p{Cc}\u2028\u2029]+/gu, " ");
-/** A table cell: one line, `\` and `|` escaped (so a trailing backslash cannot escape the closing pipe). */
-const cell = (s: string): string => oneLine(s).replaceAll("\\", "\\\\").replaceAll("|", "\\|");
-/** An inline code span: one line, fenced by a backtick run longer than any inside, padded when it starts or ends
- * with a backtick. */
-function code(s: string): string {
-  const t = oneLine(s);
-  const longest = Math.max(0, ...(t.match(/`+/g) ?? []).map((r) => r.length));
-  const fence = "`".repeat(longest + 1);
-  return t.startsWith("`") || t.endsWith("`") ? `${fence} ${t} ${fence}` : `${fence}${t}${fence}`;
-}
 const list = (items: readonly string[]): string[] => (items.length === 0 ? ["none"] : items.map((i) => `- ${oneLine(i)}`));
 const money = (n: number): string => `$${n.toFixed(4)}`;
 
@@ -143,9 +135,126 @@ function usageLines(result: SdlcResult): string[] {
   ];
 }
 
-/** The run's report as markdown (spec §9, §11): the same result and context give the same text. `archive` and
- * the launch directory appear only when set. */
-export function renderReport(result: SdlcResult, startContext: readonly StartContextItem[]): string {
+// ---- v0.2.0 (spec §11): the facts the result does not carry, and their sections ----
+
+/** A slice of the plan as the report shows it: the requirement ids it covers, its languages (by its paths), and whether it is
+ * the adjustment slice. */
+export interface ReportSlice {
+  readonly id: string;
+  readonly covers: readonly string[];
+  readonly languages: readonly string[];
+  readonly adjustment: boolean;
+}
+
+/** What the v0.2.0 sections read besides the result (spec §11: ledger, requirements, flags and languages taken from the state):
+ * `slices` in plan order; `guardian` null with the guardian off. */
+export interface ReportFacts {
+  readonly requirements: readonly Requirement[];
+  readonly slices: readonly ReportSlice[];
+  readonly ledger: readonly LedgerEntry[];
+  readonly events: readonly LedgerEvent[];
+  readonly guardian: { readonly consults: number; readonly generation: number } | null;
+  readonly flags: readonly AttemptFlags[];
+  readonly languages: readonly string[];
+}
+
+/** The report's facts of a run: the design's requirements, the plan's slices (the last one the adjustment slice once one was
+ * opened, `run.adjust`), the ledger and its events, the guardian's counters, the kept flags and the run's languages. */
+export function reportFacts(run: RunFacts, cfg: SdlcConfig): ReportFacts {
+  const slices = run.plan?.slices ?? [];
+  return {
+    requirements: run.design?.requirements ?? [],
+    slices: slices.map((s, i) => ({
+      id: s.id, covers: s.covers, languages: sliceLanguages(s, cfg), adjustment: run.adjust !== null && i === slices.length - 1,
+    })),
+    ledger: run.ledger,
+    events: run.ledgerEvents,
+    guardian: run.guardianOn ? { consults: run.guardian.consults, generation: run.guardian.generation } : null,
+    flags: run.flags,
+    languages: run.languages,
+  };
+}
+
+/** `n word` with the plural `s` unless n is 1. */
+const count = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
+const table = (head: readonly string[], rows: readonly (readonly string[])[]): string[] => [
+  `| ${head.join(" | ")} |`, `| ${head.map(() => "---").join(" | ")} |`, ...rows.map((r) => `| ${r.map(cell).join(" | ")} |`),
+];
+const askedIn = (e: LedgerEntry): string => e.sources[0]?.sliceId ?? "";
+
+/** (1) Requirements (X2): one row per id; `accepted` iff a slice covers it and every covering slice was accepted. */
+function requirementLines(result: SdlcResult, f: ReportFacts): string[] {
+  if (f.requirements.length === 0) return ["none"];
+  const accepted = new Set(result.slices.map((s) => s.id));
+  return table(["id", "kind", "requirement", "slices", "accepted"], f.requirements.map((r) => {
+    const covering = f.slices.filter((s) => s.covers.includes(r.id)).map((s) => s.id);
+    const ok = covering.length > 0 && covering.every((id) => accepted.has(id));
+    return [r.id, r.kind, r.text, covering.length === 0 ? "-" : covering.join(", "), ok ? "yes" : "no"];
+  }));
+}
+
+/** (3) The Conceptual Shift Overview (D22, GD §8). */
+function shiftLines(result: SdlcResult, f: ReportFacts): string[] {
+  if (f.ledger.length === 0) return ["No questions were asked."];
+  const shifted = f.ledger.filter(isShift);
+  const baseline = shifted.length === 0 ? ["No shift (S ≥ 2) was applied."] : table(
+    ["q", "slice", "S", "decided by", "baseline", "shipped"],
+    shifted.map((e) => [e.qid, askedIn(e), `S${e.shift}`, e.decidedBy, e.ruling?.baseline ?? "-", e.ruling?.decision ?? "-"]),
+  );
+  const impact = f.slices.map((s) => {
+    const mine = f.ledger.filter((e) => askedIn(e) === s.id);
+    const blocking = mine.filter((e) => e.question.blocking);
+    const tier = (n: 1 | 2 | 3): number => mine.filter((e) => e.shift === n).length;
+    const added = mine.reduce((n, e) => n + e.scopeDelta.length, 0);
+    const rounds = new Set(blocking.flatMap((e) => (e.consult === null ? [] : [e.consult]))).size;
+    return `- ${code(s.id)}${s.adjustment ? " (adjustment slice)" : ""}: ${count(mine.length, "question")} (${blocking.length} blocking), ` +
+      `S1/S2/S3 ${tier(1)}/${tier(2)}/${tier(3)}, ${count(added, "added path")}, ${count(rounds, "round")}`;
+  });
+  const backlog = f.ledger.filter((e) => e.decision === "backlog" || e.decision === "unassessed").map((e) =>
+    `- ${e.qid}: ${inline(firstLine(e.question.question))} (${e.ruling === null ? "not assessed" : `assessed: ${inline(e.ruling.assessment)}`})`);
+  const rejected = f.ledger.filter((e) => e.decision === "rejected").map((e) => `- ${e.qid}: ${inline(firstLine(e.question.question))}`);
+  const accepted = result.slices.map((s) => s.id);
+  const calm = accepted.filter((id) => !shifted.some((e) => e.sources.some((x) => x.sliceId === id))).length;
+  const g = f.guardian;
+  const rotations = f.events.filter((v) => v.event === "rotation").length;
+  return [
+    ...baseline, "",
+    `S1 entries: ${f.ledger.filter((e) => e.shift === 1).length}`, "",
+    "### Slice impact", "", ...(impact.length === 0 ? ["none"] : impact), "",
+    "### Deferred backlog", "", ...(backlog.length === 0 ? ["none"] : backlog), "",
+    ...(rejected.length === 0 ? [] : ["### Rejected by the owner", "", ...rejected, ""]),
+    "### Drift", "",
+    `- drift rate: ${driftRate(f.ledger, accepted.length)} (${count(shifted.length, "shift")} over ${count(accepted.length, "accepted slice")})`,
+    `- slices without a shift: ${calm} of ${accepted.length}`,
+    ...(g === null ? [] : [`- guardian: ${count(g.consults, "consult")}, ${count(g.generation, "generation")}, ${count(rotations, "rotation")}`]),
+  ];
+}
+
+/** One attempt's flags: its counts, then its listed flags in a code block under the item. */
+const flagItem = (head: string, a: Pick<AttemptFlags, "hygiene" | "tamper" | "lines">): string[] =>
+  [`- ${head}: ${a.hygiene} hygiene, ${a.tamper} tamper`, ...(a.lines.length === 0 ? [] : fenceLines(a.lines.map(oneLine), "  "))];
+
+/** (2) Flags (X10): per slice of the plan, its attempts that failed as test_tamper, then the accepted attempt's counts. */
+function flagSection(result: SdlcResult, f: ReportFacts): string[] {
+  const out = f.slices.flatMap((s) => {
+    const mine = f.flags.filter((a) => a.sliceId === s.id).sort((x, y) => x.attempt - y.attempt);
+    const tampered = mine.filter((a) => a.failed).flatMap((a) => flagItem(`${code(s.id)}, attempt ${a.attempt}, failed as test_tamper`, a));
+    const ok = result.slices.find((x) => x.id === s.id);
+    const last = ok === undefined ? undefined : mine.find((a) => a.attempt === ok.attempts - 1);
+    return [...tampered, ...(ok === undefined ? [] : flagItem(code(s.id), last ?? { hygiene: 0, tamper: 0, lines: [] }))];
+  });
+  return out.length === 0 ? ["none"] : out;
+}
+
+/** (4) Languages (X7): the run's, then each slice's. */
+function languageLines(f: ReportFacts): string[] {
+  const names = (l: readonly string[]): string => (l.length === 0 ? "none" : l.map(code).join(", "));
+  return [`- run: ${names(f.languages)}`, ...f.slices.map((s) => `- ${code(s.id)}: ${names(s.languages)}`)];
+}
+
+/** The run's report as markdown (spec §9, §11): the same result, context and facts give the same text. `archive`, the launch
+ * directory, the ledger and the rejected proposal appear only when set. */
+export function renderReport(result: SdlcResult, startContext: readonly StartContextItem[], facts: ReportFacts): string {
   const lines: string[] = [
     "# sdlc-hybrid report", "",
     `- status: ${result.status}`,
@@ -153,14 +262,20 @@ export function renderReport(result: SdlcResult, startContext: readonly StartCon
     ...(result.archive === null ? [] : [`- archive: ${code(result.archive)}`]),
     ...(result.launchDir === null ? [] : [`- launch dir: ${code(result.launchDir)}`]),
     `- overview: ${result.overview === null ? "none" : code(result.overview)}`,
+    ...(result.ledger === null ? [] : [`- ledger: ${code(result.ledger)}`]),
+    ...(result.proposal === null ? [] : [`- proposal: ${code(result.proposal)}`]),
     "", "## Message", "", ...result.message.split(/\r\n|\r|\n/).map((l) => `> ${oneLine(l)}`).map((l) => l.trimEnd()),
     "", "## Branches", "",
     `- feature branch: ${result.featureBranch === null ? "none" : code(result.featureBranch)}`,
     `- partial branch: ${result.partialBranch === null ? "none" : code(result.partialBranch)}`,
     ...result.worktrees.map((w) => `- kept worktree ${code(w.name)}: ${code(w.path)} (branch ${code(w.branch)})`),
+    "", "## Requirements", "", ...requirementLines(result, facts),
     "", "## Slices", "",
     ...list(result.slices.map((s) =>
       `${code(s.id)}: ${s.attempts} attempt${s.attempts === 1 ? "" : "s"}, ${code(s.finalModel)}, ${s.audited ? "audited" : "not audited"}, ${s.implLines} impl lines`)),
+    "", "## Conceptual Shift Overview", "", ...shiftLines(result, facts),
+    "", "## Flags", "", ...flagSection(result, facts),
+    "", "## Languages", "", ...languageLines(facts),
     "", "## Checks", "", ...list(result.checks.map(code)),
     "", "## Warnings", "", ...list(result.warnings),
     "", "## Cleanup", "", result.cleanup ?? "none",

@@ -37,6 +37,8 @@ const EXPECTED: Record<Step, ExpectedEntry> = {
   final_review: { toolClass: "read", extClass: "research", retries: 1, schema: "review" },
   audit: { toolClass: "read", extClass: "research", retries: 1, schema: "review" },
   cleanup: { toolClass: "all", extClass: "base", retries: 0, schema: null },
+  // v0.2.0 (spec §6): read-only, base extensions, no retry, answers with the ruling schema
+  guardian: { toolClass: "read", extClass: "base", retries: 0, schema: "ruling" },
 };
 
 /** Spec §6: the class-`all` list (no nested agents) and the class-`read` list. */
@@ -50,9 +52,17 @@ const RETRY_STEPS: Step[] = ["brief", "pre_review", "final_review", "audit"];
 const expectedTools = (e: ExpectedEntry): string[] =>
   e.toolClass === "all" ? ALL_TOOLS : [...READ_TOOLS, ...(e.extClass === "research" ? ["web_search", "web_fetch"] : [])];
 
-test("STEP_REGISTRY covers exactly the 11 STEPS", () => {
+test("STEP_REGISTRY covers exactly the 12 STEPS", () => {
   assert.deepEqual(Object.keys(STEP_REGISTRY).sort(), [...STEPS].sort());
-  assert.equal(Object.keys(STEP_REGISTRY).length, 11);
+  assert.deepEqual(Object.keys(EXPECTED).sort(), [...STEPS].sort());
+  assert.equal(Object.keys(STEP_REGISTRY).length, 12);
+});
+
+test("guardian (v0.2.0) is read/base, no retry, the ruling schema; its tools have no web and no write", () => {
+  assert.deepEqual(STEP_REGISTRY.guardian, { toolClass: "read", extClass: "base", retries: 0, schema: "ruling" });
+  assert.deepEqual(stepTools("guardian"), ["!*", "read", "grep", "find", "ls", "context_*"]);
+  const cfg = defaultConfig();
+  assert.deepEqual(stepExtensions("guardian", cfg), ["!*", ...cfg.childExtensions.base]);
 });
 
 test("every registry entry matches the expected table and the allowed values", () => {

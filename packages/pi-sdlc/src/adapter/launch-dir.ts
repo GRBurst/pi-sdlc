@@ -2,8 +2,8 @@
 // step (1b), D20). IO boundary on the real file system; failures are results, programming errors
 // (an unsafe nonce, a relative context path) throw before anything is written.
 import { constants } from "node:fs";
-import { mkdir, open, rm, stat, writeFile } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { chmod, lstat, mkdir, open, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { snapshotName } from "../core/launch-args.ts";
 import { CONTEXT_MAX_BYTES } from "../core/precheck.ts";
 import type { ContextFileFact } from "../core/precheck.ts";
@@ -20,7 +20,8 @@ const NONCE_RE = /^[A-Za-z0-9_-]{1,64}$/;
 /** Open for reading without blocking on a FIFO that replaced a checked file, and without a tty that
  * replaced it becoming the controlling terminal. */
 const READ_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOCTTY;
-/** The launch dir and context/ (owner only: handover files can be private). */
+/** The launch dir, its parent and context/ (owner only: handover files can be private, and G2 trusts a call.json only in a
+ * launch dir and a parent of mode 0700, M6.28b). */
 const DIR_MODE = 0o700;
 /** A snapshot, whatever the source's mode. */
 const FILE_MODE = 0o600;
@@ -96,10 +97,20 @@ async function readBounded(path: string, limit: number): Promise<Buffer> {
   }
 }
 
+/** The parent `<agentDir>/pi-sdlc/launch`: created 0700 (with its missing ancestors), a real directory (no symbolic link), and
+ * without group or other bits (an existing one made by an older version, 0755, loses them; its owner bits are kept). */
+async function privateParent(parent: string): Promise<void> {
+  await mkdir(parent, { recursive: true, mode: DIR_MODE });
+  const st = await lstat(parent);
+  if (st.isSymbolicLink()) throw new Error(`${parent} is a symbolic link`);
+  if (!st.isDirectory()) throw new Error(`${parent} is not a directory`);
+  if ((st.mode & 0o077) !== 0) await chmod(parent, st.mode & 0o700);
+}
+
 /** Step (1b): create `launch/<nonce>/context/` and copy the `i`-th file (absolute paths, argument order)
  * to `context/snapshotName(i, path)`. `startContext` names the copies with the bytes actually copied;
  * the 256 KiB total is checked again on them. Any failure → `{ok: false, reason}` and the dir removed
- * (only when this call created it). */
+ * (only when this call created it). The parent `launch/` is made private first (`privateParent`). */
 export async function createLaunchDir(agentDir: string, nonce: string, paths: readonly string[]): Promise<LaunchDirResult> {
   const dir = launchDirPath(agentDir, nonce);
   for (const p of paths) {
@@ -108,7 +119,7 @@ export async function createLaunchDir(agentDir: string, nonce: string, paths: re
   const names = paths.map((p, i) => snapshotName(i + 1, p));
 
   try {
-    await mkdir(join(dir, ".."), { recursive: true });
+    await privateParent(dirname(dir));
     await mkdir(dir, { mode: DIR_MODE });
   } catch (e) {
     return { ok: false, reason: `cannot create the launch dir ${dir}: ${message(e)}` };

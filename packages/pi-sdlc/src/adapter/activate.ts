@@ -1,7 +1,9 @@
 // `activate(pi, deps)` (spec §13): the extension's one wiring point, called by `index.ts` at load. It makes the shared
 // state once: one `io` and, by config-io's rule, one agent dir, which the one launch store holds (the command and the
 // workflow take their launch dirs from it: M2.5 review L5, M2.7 review L4); one `runs` set (the workflow fills it, G3
-// reads it); one budget-marks store (the setup hook writes it, the run's interpreter takes from it). Then it registers
+// reads it); one budget-marks store and one contextTokens store (the setup hook writes them, the run's interpreter takes
+// from them; M6.28). Every call makes its own: pi activates again in each runtime instance (a `/resume` or a session switch
+// reloads the extensions in the same process, P6b), so there is no process-global guard and no module-level state. Then it registers
 // with pew (the function `sdlcHybrid`, the preparation hook `sdlcStep`, the setup hook `sdlcTurns`) and with pi (one
 // `tool_call` handler for G1–G3, the command `/sdlc-hybrid`, and at load the overview's entry renderer, U15).
 // The production I/O (fs, child_process, crypto, fetch, timers) is made here from defaults that a test replaces.
@@ -9,7 +11,7 @@
 // constructors and pi's markdown theme. `ActivatePi` is the structural part of pi's `ExtensionAPI` it touches.
 import { execFile as nodeExecFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { readFile, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { env as processEnv } from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
@@ -17,11 +19,13 @@ import { COMMAND_NAME, makeCommand } from "./command.ts";
 import type { CommandContext, CommandPi, ExecResult, FactDeps, LaunchDeps } from "./command.ts";
 import { agentDir, loadConfig, message } from "./config-io.ts";
 import type { IoDeps } from "./config-io.ts";
+import { makeContextTokenEntries } from "./context-tokens.ts";
 import { makeToolCallGuard } from "./guards.ts";
 import type { ToolCallEvent, ToolCallVerdict } from "./guards.ts";
 import { makeSdlcStepHook } from "./hook.ts";
 import type { SdlcStepHook } from "./hook.ts";
 import { contextFacts, createLaunchDir } from "./launch-dir.ts";
+import { writeCallFile } from "./launch-record.ts";
 import { createLaunchStore } from "./launch-store.ts";
 import { OVERVIEW_ENTRY, makeOverviewRenderer } from "./overview-view.ts";
 import type { TuiConstructors } from "./overview-view.ts";
@@ -31,7 +35,7 @@ import type { RunStoreClass } from "./usage.ts";
 import { makeSdlcHybrid } from "./workflow.ts";
 
 /** The registration's version: package.json's (`test/activate.test.ts` pins the two together). */
-export const VERSION = "0.1.1";
+export const VERSION = "0.2.0";
 export const HEADLINE = "pi-sdlc: the sdlc-hybrid workflow (design, owner approval, a reviewed TDD plan, test-first slices)";
 /** A git call's output bound, stdout and stderr each: more kills the process, and its fact fails closed (code null). */
 export const EXEC_MAX_BUFFER = 16 * 1024 * 1024;
@@ -84,6 +88,7 @@ export interface ActivateSystem {
   env: Readonly<Record<string, string | undefined>>;
   home: string;
   readFile(path: string): Promise<string>;
+  /** The launch store's writer of call.json: the whole file, mode 0600, by temp file and rename (`writeCallFile`). */
   writeFile(path: string, data: string): Promise<void>;
   realpath(path: string): Promise<string>;
   rm(path: string, options: { recursive: true; force: true }): Promise<void>;
@@ -97,6 +102,7 @@ export interface ActivateSystem {
 export interface ActivateFactories {
   createLaunchStore: typeof createLaunchStore;
   makeBudgetMarks: typeof makeBudgetMarks;
+  makeContextTokenEntries: typeof makeContextTokenEntries;
   makeCommand: typeof makeCommand;
   makeSdlcHybrid: typeof makeSdlcHybrid;
   makeToolCallGuard: typeof makeToolCallGuard;
@@ -122,6 +128,7 @@ export interface ActivateDeps {
 const FACTORIES: ActivateFactories = {
   createLaunchStore,
   makeBudgetMarks,
+  makeContextTokenEntries,
   makeCommand,
   makeSdlcHybrid,
   makeToolCallGuard,
@@ -135,7 +142,7 @@ export function defaultSystem(): ActivateSystem {
     env: processEnv,
     home: homedir(),
     readFile: (path) => readFile(path, "utf8"),
-    writeFile: (path, data) => writeFile(path, data, "utf8"),
+    writeFile: writeCallFile,
     realpath: (path) => realpath(path),
     rm: (path, options) => rm(path, options),
     execFile: nodeExecFile,
@@ -177,6 +184,7 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
   const launches = make.createLaunchStore({ agentDir: agentDir(io.env, io.home), writeFile: sys.writeFile });
   const runs = new Set<string>();
   const budgetMarks = make.makeBudgetMarks();
+  const contextTokens = make.makeContextTokenEntries();
 
   deps.register({
     version: VERSION,
@@ -188,13 +196,14 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
         launches,
         runs,
         budgetMarks,
+        contextTokens,
         RunStore: deps.RunStore,
         sleep: sys.sleep,
         overview: { pi, readText: sys.readFile },
       }),
     },
     agentPreparationHooks: { sdlcStep: make.makeSdlcStepHook(io) },
-    agentSetupHooks: { sdlcTurns: make.makeTurnBudgetHook({ budgetMarks, cfg: () => loadConfig(io) }) },
+    agentSetupHooks: { sdlcTurns: make.makeTurnBudgetHook({ budgetMarks, contextTokens, cfg: () => loadConfig(io) }) },
   });
 
   pi.on("tool_call", make.makeToolCallGuard({ store: launches, runs }));

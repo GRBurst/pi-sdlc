@@ -28,5 +28,57 @@ export function utf8Bytes(text: string): number {
 }
 
 /** Free text (a goal, a claim, hunk context, a tool's stderr) as one line: whitespace runs and every unsafe
- * character (C0/C1 controls, U+2028/U+2029, the bidi embeddings, overrides and isolates) become one blank; trimmed. */
-export const oneLine = (s: string): string => s.replace(/[\s\p{Cc}\u2028\u2029\u202a-\u202e\u2066-\u2069]+/gu, " ").trim();
+ * character (C0/C1 controls, U+2028/U+2029, zero-width U+200B–U+200D, the bidi marks LRM/RLM/ALM, embeddings, overrides and isolates) become one blank; trimmed. */
+export const oneLine = (s: string): string => s.replace(/[\s\p{Cc}\u2028\u2029\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069]+/gu, " ").trim();
+
+/** One line of prose with every markdown-significant ASCII character escaped: `oneLine`, then a backslash before each of
+ * `` \ ` * _ { } [ ] ( ) # + - . ! | < > & ~ : ``. The core's one escape for model text it prints into markdown (the guardian's
+ * proposals, the overview's appended sections): nothing in the result can open a heading, list, quote, table, link or tag. */
+export const inline = (s: string): string => oneLine(s).replace(/[\\`*_{}[\]()#+\-.!|<>&~:]/g, "\\$&");
+
+/** An inline code span: one line, fenced by a backtick run longer than any inside. */
+export function code(s: string): string {
+  const t = oneLine(s);
+  const longest = Math.max(0, ...(t.match(/`+/g) ?? []).map((r) => r.length));
+  const fence = "`".repeat(longest + 1);
+  return t.startsWith("`") || t.endsWith("`") ? `${fence} ${t} ${fence}` : `${fence}${t}${fence}`;
+}
+
+/** A markdown table cell: one line (`oneLine`), then `\` and `|` escaped (so a trailing backslash cannot escape the closing pipe).
+ * The core's one table cell (`ledger.md`, `report.md`). */
+export const cell = (s: string): string => oneLine(s).replaceAll("\\", "\\\\").replaceAll("|", "\\|");
+
+/** A code span; an empty text is `-` (an empty span is no span). The core's one rendering of identifiers and paths. */
+export const span = (s: string): string => (oneLine(s) === "" ? "-" : code(s));
+
+/** The line ends of model text: CRLF, CR, LF, NEL, LS, PS. */
+export const LINE_END = /\r\n|[\r\n\u0085\u2028\u2029]/;
+
+/** The first non-blank line of model text, one-lined (a proposal's title; the stop message of a rejected proposal; the report's backlog). */
+export const firstLine = (s: string): string => s.split(LINE_END).map(oneLine).find((l) => l !== "") ?? "";
+
+/** The lines of model text, each `oneLine`d, without the blank lines at its ends. */
+export const textLines = (s: string): string[] => {
+  const l = s.split(LINE_END).map(oneLine);
+  while (l.length > 0 && l[0] === "") l.shift();
+  while (l.length > 0 && l[l.length - 1] === "") l.pop();
+  return l;
+};
+
+/** Lines as a fenced code block: a backtick fence one longer than the longest backtick run in them (at least three, no
+ * info string), so the text cannot close it early; `prefix` indents it under a list item (an empty line stays empty). */
+export const fenceLines = (l: readonly string[], prefix = ""): string[] => {
+  const longest = Math.max(0, ...l.flatMap((x) => x.match(/`+/g) ?? []).map((x) => x.length));
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return [`${prefix}${fence}`, ...l.map((x) => (x === "" ? "" : `${prefix}${x}`)), `${prefix}${fence}`];
+};
+
+/** The lines of model text for a code block, whitespace kept (indentation, runs of blanks, tabs): only what cannot be shown
+ * safely is removed per line (C0/C1 controls other than a tab, zero-width characters, the bidi marks, embeddings, overrides and
+ * isolates; the line ends split the lines first, so no CR is left). Blank lines at both ends are dropped. */
+export const rawLines = (s: string): string[] => {
+  const l = s.split(LINE_END).map((x) => x.replace(/[\p{Cc}\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069]/gu, (c) => (c === "\t" ? c : "")));
+  while (l.length > 0 && l[0].trim() === "") l.shift();
+  while (l.length > 0 && l[l.length - 1].trim() === "") l.pop();
+  return l;
+};

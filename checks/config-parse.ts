@@ -5,7 +5,7 @@
 //   rejected:  an HM assertion fails, and parseConfig rejects the rendered document too; each fixture names its
 //              cause on both sides (a prefix of an HM message, the path of a parseConfig error), and both must occur;
 //   agreement: an option type that mirrors a parseConfig rule gives parseConfig's verdict at that path, value by
-//              value, each set into `base` (a valid rendered document);
+//              value, each set into `base` (a valid rendered document); a number in the path is a list index;
 //   refs:      the resolver's verdict on a physical ref is model-ref.ts's PHYSICAL_REF.
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -16,7 +16,7 @@ const { parseConfig } = await import(pathToFileURL(`${CORE}/config.ts`).href);
 const { PHYSICAL_REF } = await import(pathToFileURL(`${CORE}/model-ref.ts`).href);
 
 type Rendered = { name: string; failed: string[]; config: unknown };
-type Agreement = { path: string[]; values: { value: unknown; nix: boolean }[] };
+type Agreement = { path: (string | number)[]; values: { value: unknown; nix: boolean }[] };
 type Rejected = Rendered & { hmPrefix: string; tsPath: string };
 type Cases = {
   accepted: Rendered[];
@@ -59,10 +59,14 @@ for (const a of isObject(cases.base) ? cases.agreement : []) {
   const key = a.path.join(".");
   for (const { value, nix } of a.values) {
     values++;
-    const doc = structuredClone(cases.base) as Record<string, unknown>;
-    let parent = doc;
-    for (const k of a.path.slice(0, -1)) parent = parent[k] as Record<string, unknown>;
-    parent[a.path[a.path.length - 1]] = value;
+    const doc = structuredClone(cases.base) as Record<string | number, unknown>;
+    let parent: unknown = doc;
+    for (const k of a.path.slice(0, -1)) parent = typeof parent === "object" && parent !== null ? (parent as Record<string | number, unknown>)[k] : undefined;
+    if (typeof parent !== "object" || parent === null) {
+      problems.push(`agreement ${key}: the base document has no ${key}`);
+      break;
+    }
+    (parent as Record<string | number, unknown>)[a.path[a.path.length - 1]] = value;
     const ts = !errorsOf(doc).some((e) => e.path === key);
     if (ts !== nix) problems.push(`agreement ${key} = ${JSON.stringify(value)}: the option type says ${nix}, parseConfig ${ts}`);
   }

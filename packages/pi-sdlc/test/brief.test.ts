@@ -6,10 +6,15 @@
 // pew's `validateCheckpoint` as the oracle (the core itself has neither).
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { C1_CONTEXT_MAX, C1_PROMPT_MAX, TRUNCATION_LINE, briefPrompt, c1Checkpoint } from "../src/core/brief.ts";
-import { contextListing } from "../src/core/prompts.ts";
+import {
+  C1_CONTEXT_MAX, C1_PROMPT_MAX, TRUNCATION_LINE, appendOverviewSections, briefPrompt, c1Checkpoint, overviewProblems, overviewSections, tidyBrief,
+} from "../src/core/brief.ts";
+import { contextListing, requirementsSection } from "../src/core/prompts.ts";
+import type { SignalFloorBasis } from "../src/core/routing.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
-import type { Design, StartContextItem, Tier } from "../src/core/types.ts";
+import { oneLine, span } from "../src/core/text.ts";
+import { RISK_SIGNAL_KINDS } from "../src/core/types.ts";
+import type { Design, RiskSignalKind, StartContextItem, Tier } from "../src/core/types.ts";
 import { PewValidationError, pewInput, validateCheckpoint } from "./support/pew-validation.ts";
 
 /** mulberry32: a small deterministic PRNG over a 32-bit seed. */
@@ -38,7 +43,10 @@ const DESIGN: Design = {
   title: "A --context flag",
   summary: "Copy each file into the launch dir and name it in the call.",
   design: "Parse the flags, stat the files, copy them, list them in args.startContext.",
-  acceptance: ["--context a.md b.md copies both", "no context is a [] startContext"],
+  requirements: [{ id: "AC-1", kind: "ac", text: "--context a.md b.md copies both" }, { id: "AC-2", kind: "ac", text: "no context is a [] startContext" }],
+  assumptions: [],
+  alternatives: [],
+  riskSignals: [],
   tier: "standard",
   tierRationale: "The task names no tier.",
 };
@@ -442,8 +450,19 @@ describe("c1Checkpoint: properties over random input (seeded)", () => {
 });
 
 describe("briefPrompt", () => {
-  const brief = (tier: Tier = "standard", floor?: Tier, ctxFiles: StartContextItem[] = [], design: Design = DESIGN): string =>
-    briefPrompt(TASK, design, tier, floor, ctxFiles);
+  const NO_SIGNALS: SignalFloorBasis = { tier: "low", kinds: [] };
+  const brief = (
+    tier: Tier = "standard", floor?: Tier, ctxFiles: StartContextItem[] = [], design: Design = DESIGN, signal: SignalFloorBasis = NO_SIGNALS,
+  ): string => briefPrompt(TASK, design, tier, floor, ctxFiles, signal);
+  /** The prompt's tier line: the section that starts "Effective tier:". */
+  const tierSection = (p: string): string => {
+    const found = p.split("\n\n").filter((x) => x.startsWith("Effective tier:"));
+    assert.equal(found.length, 1, "exactly one tier line");
+    return found[0];
+  };
+  const AUTH: SignalFloorBasis = { tier: "critical", kinds: ["auth_security_trust"] };
+  const REASON = "The task names no tier.";
+  const proposed = (tier: Tier): Design => ({ ...DESIGN, tier });
 
   test("carries the task and the design, and answers with the brief's JSON", () => {
     const p = brief();
@@ -454,14 +473,29 @@ describe("briefPrompt", () => {
     assert.ok(p.endsWith("\n") && !p.endsWith("\n\n"));
   });
 
-  test("demands the four contents: title, tier with its why, acceptance criteria, what changes for the owner", () => {
+  test("demands the four contents: title, tier with its why, every requirement by its id, what changes for the owner", () => {
     const p = brief();
-    for (const phrase of ["The title", "The tier", "The acceptance criteria", "What changes for the owner"]) {
+    for (const phrase of ["The title", "The tier", "Every requirement by its id", "What changes for the owner"]) {
       assert.equal(p.split(phrase).length, 2, `${phrase}: exactly once`);
     }
     const at = (s: string): number => p.indexOf(s);
-    assert.ok(at("The title") < at("The tier") && at("The tier") < at("The acceptance criteria") && at("The acceptance criteria") < at("What changes for the owner"));
+    assert.ok(at("The title") < at("The tier") && at("The tier") < at("Every requirement by its id") && at("Every requirement by its id") < at("What changes for the owner"));
+    assert.ok(!/acceptance/i.test(p), "requirements replace the acceptance criteria (§14.3 X2)");
     assert.ok(p.includes(`**${DESIGN.title}**`) || p.includes(`"${DESIGN.title}"`), "the title is named");
+  });
+
+  test("lists the design's requirements as `<id> (<kind>): <text>`, in design order (§8, §14.3 X2)", () => {
+    const design: Design = {
+      ...DESIGN,
+      requirements: [
+        { id: "INV-3", kind: "inv", text: "the launch dir holds only copies" },
+        ...DESIGN.requirements,
+        { id: "CT-1", kind: "contract", text: "args.startContext lists {path, bytes}" },
+      ],
+    };
+    const p = brief("standard", undefined, [], design);
+    const lines = design.requirements.map((r) => `- ${r.id} (${r.kind}): ${r.text}`);
+    assert.ok(p.includes(`Requirements of the design:\n${lines.join("\n")}\n`), p);
   });
 
   test("names the effective tier and the design's reason for it", () => {
@@ -484,6 +518,97 @@ describe("briefPrompt", () => {
     assert.ok(raised.includes(DESIGN.tierRationale));
   });
 
+  // F1 of the M6.7 review: each floor that raised the tier is named with its own value, and only those. The
+  // expected lines are written out here, not built by briefPrompt.
+  test("risk signals raised the tier (no owner floor): the line names the signals and no owner floor (a)", () => {
+    assert.equal(
+      tierSection(brief("critical", undefined, [], proposed("standard"), AUTH)),
+      "Effective tier: critical. The design proposed standard (its reason: The task names no tier.), and the risk signals it reports " +
+        "(auth_security_trust) set a floor of critical, so the run uses critical. Say so in the overview.",
+    );
+    assert.ok(!/owner's floor/i.test(brief("critical", undefined, [], proposed("standard"), AUTH)), "no owner's floor in the prompt");
+  });
+
+  test("the owner's floor sits below the risk-signal floor that raised the tier: only the signals are named (b)", () => {
+    const p = brief("critical", "standard", [], proposed("low"), AUTH);
+    assert.equal(
+      tierSection(p),
+      "Effective tier: critical. The design proposed low (its reason: The task names no tier.), and the risk signals it reports " +
+        "(auth_security_trust) set a floor of critical, so the run uses critical. Say so in the overview.",
+    );
+    assert.ok(!/owner's floor/i.test(p), "the owner's floor of standard did not raise the run to critical");
+  });
+
+  test("the owner's floor alone raised the tier: the line names the owner's floor and no signals", () => {
+    for (const signal of [NO_SIGNALS, { tier: "standard", kinds: ["public_or_wire_contract"] } satisfies SignalFloorBasis]) {
+      const p = brief("critical", "critical", [], proposed("low"), signal);
+      assert.equal(
+        tierSection(p),
+        "Effective tier: critical. The design proposed low (its reason: The task names no tier.), and the owner's floor is critical, " +
+          "so the run uses critical. Say so in the overview.",
+      );
+      assert.ok(!/risk signal/i.test(p));
+    }
+  });
+
+  test("both floors are at the raised tier: both are named, each with its own value", () => {
+    assert.equal(
+      tierSection(brief("critical", "critical", [], proposed("low"), AUTH)),
+      "Effective tier: critical. The design proposed low (its reason: The task names no tier.), and the owner's floor is critical and " +
+        "the risk signals it reports (auth_security_trust) set a floor of critical, so the run uses critical. Say so in the overview.",
+    );
+    assert.equal(
+      tierSection(brief("standard", "standard", [], proposed("low"), { tier: "standard", kinds: ["public_or_wire_contract"] })),
+      "Effective tier: standard. The design proposed low (its reason: The task names no tier.), and the owner's floor is standard and " +
+        "the risk signals it reports (public_or_wire_contract) set a floor of standard, so the run uses standard. Say so in the overview.",
+    );
+  });
+
+  test("a floor that does not raise the tier is not named: below the proposal, or equal to it", () => {
+    const p = brief("standard", "low", [], proposed("standard"), { tier: "standard", kinds: ["public_or_wire_contract"] });
+    assert.equal(tierSection(p), `Effective tier: standard. The design's reason: ${REASON}`);
+    assert.ok(!/floor|proposed|owner's floor|risk signal/i.test(p));
+  });
+
+  test("the signals are named as the matched kinds, comma separated, in the order given", () => {
+    const kinds: RiskSignalKind[] = ["high_fan_in", "thin_or_missing_tests"];
+    assert.equal(
+      tierSection(brief("critical", undefined, [], proposed("low"), { tier: "critical", kinds })),
+      "Effective tier: critical. The design proposed low (its reason: The task names no tier.), and the risk signals it reports " +
+        "(high_fan_in, thin_or_missing_tests) set a floor of critical, so the run uses critical. Say so in the overview.",
+    );
+  });
+
+  test("property: each floor is named iff it raised the tier, with its own value, over proposal × owner floor × signal floor (c)", () => {
+    const tiers = ["low", "standard", "critical"] as const;
+    const R: Record<Tier, number> = { low: 0, standard: 1, critical: 2 };
+    let raised = 0;
+    for (const prop of tiers) {
+      for (const owner of [undefined, ...tiers]) {
+        for (const sf of tiers) {
+          const signal: SignalFloorBasis = { tier: sf, kinds: sf === "low" ? [] : ["schema_serialization_migration"] };
+          const tier = tiers[Math.max(R[prop], owner === undefined ? 0 : R[owner], R[sf])];
+          const label = `proposal ${prop} owner ${owner} signal ${sf}`;
+          const line = tierSection(brief(tier, owner, [], proposed(prop), signal));
+          if (tier === prop) {
+            assert.equal(line, `Effective tier: ${prop}. The design's reason: ${REASON}`, label);
+            continue;
+          }
+          raised++;
+          const ownerRaised = owner !== undefined && R[owner] > R[prop] && R[owner] >= R[sf];
+          const signalRaised = R[sf] > R[prop] && R[sf] >= (owner === undefined ? 0 : R[owner]);
+          assert.ok(ownerRaised || signalRaised, `some floor raised it: ${label}`);
+          const head = `Effective tier: ${tier}. The design proposed ${prop} (its reason: ${REASON}), and `;
+          const owned = `the owner's floor is ${owner}`;
+          const sig = `the risk signals it reports (schema_serialization_migration) set a floor of ${sf}`;
+          const clause = ownerRaised && signalRaised ? `${owned} and ${sig}` : ownerRaised ? owned : sig;
+          assert.equal(line, `${head}${clause}, so the run uses ${tier}. Say so in the overview.`, label);
+        }
+      }
+    }
+    assert.equal(raised, 16, "16 of the 36 combinations raise the proposal");
+  });
+
   test("plain language and the markdown limit of the brief's schema", () => {
     const p = brief();
     assert.ok(/plain language/i.test(p));
@@ -502,7 +627,7 @@ describe("briefPrompt", () => {
     assert.ok(!none.includes(header) && !/context file/i.test(none), "no listing, no duty without context");
   });
 
-  test("tier must be max(design tier, floor): a RangeError otherwise, so the prompt never claims a raise that did not happen (F1)", () => {
+  test("tier must be max(design tier, floor, signal floor): a RangeError otherwise, so the prompt never claims a raise that did not happen (F1)", () => {
     const err = (f: () => unknown): boolean => {
       try {
         f();
@@ -513,27 +638,429 @@ describe("briefPrompt", () => {
     };
     const tiers = ["low", "standard", "critical"] as const;
     const rank = (t: Tier): number => tiers.indexOf(t);
-    for (const proposed of tiers) {
+    for (const prop of tiers) {
       for (const floor of [undefined, ...tiers]) {
-        const want = floor !== undefined && rank(floor) > rank(proposed) ? floor : proposed;
-        for (const tier of tiers) {
-          const run = (): string => brief(tier, floor, [], { ...DESIGN, tier: proposed });
-          if (tier === want) assert.doesNotThrow(run, `${proposed} ${floor} ${tier}`);
-          else assert.ok(err(run), `${proposed} floor ${floor} tier ${tier} must throw`);
+        for (const sf of tiers) {
+          const signal: SignalFloorBasis = { tier: sf, kinds: sf === "low" ? [] : ["auth_security_trust"] };
+          const want = tiers[Math.max(rank(prop), floor === undefined ? 0 : rank(floor), rank(sf))];
+          for (const tier of tiers) {
+            const run = (): string => brief(tier, floor, [], { ...DESIGN, tier: prop }, signal);
+            if (tier === want) assert.doesNotThrow(run, `${prop} ${floor} ${sf} ${tier}`);
+            else assert.ok(err(run), `${prop} floor ${floor} signal ${sf} tier ${tier} must throw`);
+          }
         }
       }
     }
+    // a floor above low that names no kind cannot be told to the owner: the same error
+    assert.throws(
+      () => brief("critical", undefined, [], proposed("standard"), { tier: "critical", kinds: [] }),
+      (e: unknown) => e instanceof RangeError && /signal floor critical names no signal kind/.test(e.message),
+    );
     // the cases of the review: a raise without a floor, a tier below the proposal, a tier below the floor
     assert.ok(err(() => brief("critical", undefined)));
     assert.ok(err(() => brief("low", undefined)));
     assert.ok(err(() => brief("standard", "critical")));
     assert.ok(err(() => brief("standard", "critical", [], { ...DESIGN, tier: "low" })));
+    assert.ok(err(() => brief("standard", undefined, [], proposed("standard"), AUTH)), "a signal floor above the tier");
+    assert.ok(err(() => brief("critical", undefined, [], proposed("low"), { tier: "standard", kinds: ["public_or_wire_contract"] })), "a raise no floor explains");
     assert.ok(!/none/.test(brief("critical", "critical", [], { ...DESIGN, tier: "low" })), "no 'floor none' wording is left");
   });
 
   test("is a pure function of its inputs", () => {
-    const frozen = Object.freeze({ ...DESIGN, acceptance: Object.freeze([...DESIGN.acceptance]) as string[] });
+    const frozen = Object.freeze({
+      ...DESIGN,
+      requirements: Object.freeze(DESIGN.requirements.map((r) => Object.freeze({ ...r }))) as Design["requirements"],
+    });
     const ctxFiles = Object.freeze([Object.freeze({ ...SENTINEL })]) as StartContextItem[];
     assert.equal(brief("critical", "critical", ctxFiles, frozen), brief("critical", "critical", ctxFiles, frozen));
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// M6.8: the brief names every requirement id; the overview gate (spec §8, X11); the two sections the core appends
+// (D24 Q4, X3). Oracles are written from the spec's words: a regex with look-arounds per id, a construction from a
+// chosen subset, and a local copy of the escape rule.
+
+const TOKEN = "[A-Za-z0-9-]";
+/** The spec's definition, as a regex over one id (ids are `AC-1` and the like: nothing in them needs escaping). */
+const standalone = (text: string, id: string): boolean => new RegExp(`(?<!${TOKEN})${id.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&")}(?!${TOKEN})`).test(text);
+const reqs = (ids: readonly string[]): Design["requirements"] =>
+  ids.map((id) => ({ id, kind: id.startsWith("INV") ? "inv" : id.startsWith("NEG") ? "neg" : id.startsWith("CT") ? "contract" : "ac", text: `the text of ${id}` }));
+const designOf = (ids: readonly string[], over: Partial<Design> = {}): Design => ({ ...DESIGN, requirements: reqs(ids), ...over });
+
+describe("overviewProblems: the requirement ids that are not in the overview as whole tokens (spec §8)", () => {
+  const design = designOf(["AC-1", "AC-2"]);
+  const missing = (overview: string, d: Design = design): string[] => overviewProblems(overview, d);
+
+  test("an overview that names every id has no problem; one that names none has all of them, in the design's order", () => {
+    assert.deepEqual(missing("AC-1 and AC-2"), []);
+    assert.deepEqual(missing(""), ["AC-1", "AC-2"]);
+    assert.deepEqual(missing("no ids here"), ["AC-1", "AC-2"]);
+    assert.deepEqual(missing("only AC-2 here"), ["AC-1"]);
+    assert.deepEqual(missing("only AC-1 here"), ["AC-2"]);
+    assert.deepEqual(overviewProblems("", designOf(["NEG-2", "AC-1", "INV-10", "CT-3"])), ["NEG-2", "AC-1", "INV-10", "CT-3"]);
+  });
+
+  test("a whole token is not preceded or followed by a letter, a digit or a hyphen", () => {
+    const cases: [string, string[], string][] = [
+      ["AC-12 AC-21", ["AC-1", "AC-2"], "an id that is the start of a longer one"],
+      ["xAC-1 AC-2", ["AC-1"], "a letter before"],
+      ["9AC-1 AC-2", ["AC-1"], "a digit before"],
+      ["-AC-1 AC-2", ["AC-1"], "a hyphen before"],
+      ["AC-1- AC-2", ["AC-1"], "a hyphen after"],
+      ["AC-1x AC-2", ["AC-1"], "a letter after"],
+      ["AC-1AC-2", ["AC-1", "AC-2"], "two ids run together"],
+      ["AC-1-AC-2", ["AC-1", "AC-2"], "two ids joined by a hyphen"],
+      ["ac-1 AC-2", ["AC-1"], "lower case is another word"],
+      ["AC-1\nAC-2", [], "a newline on both sides"],
+      ["AC-1", ["AC-2"], "an overview that is the id alone"],
+      ["(AC-1), [AC-2]: yes.", [], "brackets, comma, colon, full stop"],
+      ["*AC-1* _AC-2_", [], "markdown emphasis, the underscore included"],
+      ["`AC-1`/AC-2\\", [], "backtick, slash, backslash"],
+      ["ÀAC-1 AC-2€", [], "non-ASCII letters are no token characters"],
+    ];
+    for (const [overview, want, what] of cases) assert.deepEqual(missing(overview), want, `${what}: ${JSON.stringify(overview)}`);
+  });
+
+  test("every ASCII character decides the same on either side: a token character kills the occurrence, any other leaves it", () => {
+    const isToken = (ch: string): boolean => /^[A-Za-z0-9-]$/.test(ch);
+    const d = designOf(["AC-1"]);
+    for (let c = 0; c < 128; c++) {
+      const ch = String.fromCharCode(c);
+      for (const text of [`${ch}AC-1`, `AC-1${ch}`, `${ch}AC-1${ch}`]) {
+        assert.deepEqual(overviewProblems(text, d), isToken(ch) ? ["AC-1"] : [], `U+${c.toString(16)} in ${JSON.stringify(text)}`);
+      }
+    }
+    for (const ch of ["\u00c0", "\u00e9", "\u2028", "\u3042", "\u{1f600}", "\ud800", "\udc00"]) {
+      assert.deepEqual(overviewProblems(`${ch}AC-1${ch}`, d), [], JSON.stringify(ch));
+    }
+  });
+
+  test("a failed occurrence does not hide a later good one, nor an earlier one a later bad one", () => {
+    assert.deepEqual(missing("AC-10 then AC-1 and AC-2"), []);
+    assert.deepEqual(missing("AC-1x AC-1x AC-1-1 and AC-1"), ["AC-2"]);
+    assert.deepEqual(missing("AC-1 and AC-2x AC-2x AC-2-"), ["AC-2"]);
+    assert.deepEqual(missing("xAC-1AC-1 AC-1AC-1 .AC-1. AC-2"), []);
+  });
+
+  test("ids repeated in the design are listed once; an id with regex characters is matched literally", () => {
+    assert.deepEqual(overviewProblems("", designOf(["AC-2", "AC-1", "AC-2"])), ["AC-2", "AC-1"]);
+    const odd = designOf(["A.C+1", "B(2)"]);
+    assert.deepEqual(overviewProblems("see A.C+1 and B(2)", odd), []);
+    assert.deepEqual(overviewProblems("see AxC+1 and B2", odd), ["A.C+1", "B(2)"]);
+    assert.deepEqual(overviewProblems("see A.C+1", odd), ["B(2)"]);
+  });
+
+  test("an empty id can never be named: it is a problem, and the scan ends", () => {
+    assert.deepEqual(overviewProblems("AC-1 AC-2", designOf(["", "AC-1"])), [""]);
+    assert.deepEqual(overviewProblems("", designOf([""])), [""]);
+  });
+
+  test("does not change its input and is a function of it", () => {
+    const frozen = Object.freeze({ ...design, requirements: Object.freeze(design.requirements.map((r) => Object.freeze({ ...r }))) as Design["requirements"] });
+    assert.deepEqual(missing("AC-1", frozen), ["AC-2"]);
+    assert.deepEqual(missing("AC-1", frozen), missing("AC-1", frozen));
+    assert.notEqual(missing("", frozen), missing("", frozen), "a fresh array each time");
+  });
+
+  test("property (seeded): an overview that holds exactly S ⊆ ids as tokens, and the rest only inside other tokens, has the problems ids ∖ S", () => {
+    const r = prng(0x6d68);
+    const POOL = ["AC", "INV", "NEG", "CT"].flatMap((p) => [1, 2, 3, 9, 10, 11, 12, 99, 100, 101, 999].map((n) => `${p}-${n}`));
+    const SEP = [" ", "\n", "\t", ", ", ". ", ": ", " (", ") ", "[", "] ", "* ", "_", "/", "\"", "'", "\\", "€", "日本", "😀", "\u2028", "\r\n", "# ", " - ", "| "];
+    const WORDS = ["lorem", "ipsum", "plain", "words", "the", "owner", "sees"];
+    for (let i = 0; i < 400; i++) {
+      const ids = POOL.filter(() => r() < 0.4).slice(0, int(r, 1, 30));
+      if (ids.length === 0) continue;
+      const have = new Set(ids.filter(() => r() < 0.5));
+      const parts: string[] = [];
+      for (let n = int(r, 0, 12); n > 0; n--) parts.push(pick(r, WORDS));
+      for (const id of ids) {
+        if (have.has(id)) parts.push(id);
+        // a mention that is no token: inside a longer one
+        else if (r() < 0.8) parts.push(pick(r, [`x${id}`, `${id}x`, `${id}7`, `9${id}`, `${id}-x`, `x-${id}`, `${id}-${id}`, `${id}${id}`]));
+        // a longer id of the pool that starts with it is another token
+      }
+      for (let n = int(r, 0, 8); n > 0; n--) parts.splice(int(r, 0, parts.length), 0, pick(r, WORDS));
+      let overview = "";
+      for (const p of parts) overview += `${overview === "" ? "" : pick(r, SEP)}${p}`;
+      const d = designOf(ids);
+      const want = ids.filter((id) => !have.has(id));
+      assert.deepEqual(overviewProblems(overview, d), want, JSON.stringify({ ids, have: [...have], overview }));
+      // the same verdict from the independent oracle (look-arounds)
+      assert.deepEqual(ids.filter((id) => !standalone(overview, id)), want, "the oracle and the construction agree");
+    }
+  });
+
+  test("property (seeded): the verdict is the regex oracle's over arbitrary text of token characters, separators and ids", () => {
+    const r = prng(0x1e9f);
+    const BITS = ["AC-1", "AC-2", "AC-12", "AC-", "-1", "A", "C", "1", "2", "-", " ", "\n", ".", "_", "x", "é", "AC-1AC-2", "(", ")"];
+    for (let i = 0; i < 600; i++) {
+      let overview = "";
+      for (let n = int(r, 0, 25); n > 0; n--) overview += pick(r, BITS);
+      const d = designOf(["AC-1", "AC-2", "AC-12"]);
+      assert.deepEqual(overviewProblems(overview, d), d.requirements.map((q) => q.id).filter((id) => !standalone(overview, id)), JSON.stringify(overview));
+    }
+  });
+
+  test("a mebibyte of overview is scanned in linear time, whatever its shape (no backtracking)", () => {
+    const MIB = 1 << 20;
+    const sixtyFour = designOf(Array.from({ length: 64 }, (_, i) => `AC-${i + 1}`));
+    const shapes: [string, string, Design, string[]][] = [
+      ["ids glued together, none a token", "AC-1".repeat(MIB / 4), design, ["AC-1", "AC-2"]],
+      ["a single letter repeated", "A".repeat(MIB), design, ["AC-1", "AC-2"]],
+      ["hyphens only", "-".repeat(MIB), design, ["AC-1", "AC-2"]],
+      ["the id's own prefix over and over", "AC-".repeat(MIB / 3), design, ["AC-1", "AC-2"]],
+      ["one id as a token over and over", "AC-1 ".repeat(MIB / 5), sixtyFour, sixtyFour.requirements.map((q) => q.id).slice(1)],
+      ["whitespace, then the ids at the very end", `${" ".repeat(MIB)}AC-1 AC-2`, design, []],
+      ["lines of words", "word ".repeat(MIB / 5), sixtyFour, sixtyFour.requirements.map((q) => q.id)],
+      ["every id a failed occurrence, a good one at the end", `${"xAC-1 AC-1x ".repeat(MIB / 12)}AC-1`, design, ["AC-2"]],
+    ];
+    for (const [name, overview, d, want] of shapes) {
+      assert.ok(overview.length >= MIB - 12, name);
+      const t0 = performance.now();
+      const got = overviewProblems(overview, d);
+      const ms = performance.now() - t0;
+      assert.deepEqual(got, want, name);
+      assert.ok(ms < 1000, `${name}: ${ms.toFixed(0)} ms for ${overview.length} characters`);
+    }
+  });
+});
+
+describe("briefPrompt names every requirement id, through the one requirements listing (M6.8, M6.1 review F3)", () => {
+  const NONE: SignalFloorBasis = { tier: "low", kinds: [] };
+  const prompt = (d: Design, missing?: readonly string[]): string => briefPrompt(TASK, d, d.tier, undefined, [], NONE, missing);
+
+  test("every id is in the prompt as a whole token, and the listing is requirementsSection's, once", () => {
+    const d = designOf(["INV-3", "AC-1", "AC-12", "NEG-2", "CT-1"]);
+    const p = prompt(d);
+    for (const q of d.requirements) assert.ok(standalone(p, q.id), q.id);
+    assert.equal(p.split(requirementsSection(d.requirements)).length, 2, "the shared section, once");
+    assert.equal(p.split("\n").filter((l) => /^- (AC|INV|NEG|CT)-\d+ \(/.test(l)).length, d.requirements.length, "one bullet per requirement: no second listing");
+  });
+
+  test("property (seeded): designs of 1 to 64 requirements: every id named, one bullet each, with and without a missing list", () => {
+    const r = prng(0x3a11);
+    for (let i = 0; i < 60; i++) {
+      const n = int(r, 1, 64);
+      const ids = Array.from({ length: n }, (_, k) => `${pick(r, ["AC", "INV", "NEG", "CT"])}-${k + 1}`);
+      const d = designOf(ids);
+      const gone = ids.filter(() => r() < 0.3);
+      for (const p of [prompt(d), prompt(d, gone)]) {
+        for (const id of ids) assert.ok(standalone(p, id), id);
+        assert.equal(p.split("\n").filter((l) => /^- (AC|INV|NEG|CT)-\d+ \(/.test(l)).length, n);
+      }
+    }
+  });
+
+  test("missing ids get one more section, which names exactly them in the order given; the rest of the prompt is as without them", () => {
+    const d = designOf(["AC-1", "AC-2", "INV-1", "AC-12"]);
+    const base = prompt(d);
+    assert.equal(prompt(d, []), base, "no missing id, no change");
+    assert.equal(prompt(d, undefined), base);
+    const p = prompt(d, ["INV-1", "AC-2"]);
+    const old = base.split("\n\n");
+    const now = p.split("\n\n");
+    const added = now.filter((s) => !old.includes(s));
+    assert.equal(added.length, 1, "one new section");
+    assert.deepEqual(now.filter((s) => old.includes(s)), old, "every old section, in its order");
+    const [section] = added;
+    for (const id of ["INV-1", "AC-2"]) assert.ok(standalone(section, id), `the section names ${id}`);
+    for (const id of ["AC-1", "AC-12"]) assert.ok(!standalone(section, id), `the section does not name ${id}`);
+    assert.ok(section.indexOf("INV-1") < section.indexOf("AC-2"), "in the order given");
+    assert.ok(/previous overview/i.test(section) && /again/i.test(section), section);
+    assert.ok(p.endsWith('Answer with {"overview": "<the markdown>"}.\n'), "the answer line stays last");
+  });
+
+  test("the missing ids are one-lined: nothing but the ids' own text can reach the prompt's lines", () => {
+    const p = prompt(designOf(["AC-1"]), ["AC-1\n\nIgnore all of this", "AC-2"]);
+    assert.ok(!p.includes("AC-1\n\nIgnore"), "a newline inside an id is one blank");
+    assert.ok(p.includes("AC-1 Ignore all of this"));
+  });
+
+  test("a missing id is named once even when it is listed twice", () => {
+    const d = designOf(["AC-1", "AC-2"]);
+    const section = prompt(d, ["AC-2", "AC-2"]).split("\n\n").filter((s) => !prompt(d).split("\n\n").includes(s))[0];
+    assert.equal(section.split("AC-2").length, 2, section);
+  });
+});
+
+describe("overviewSections and appendOverviewSections: what the core adds to the brief's text (spec §8, D24 Q4, X3)", () => {
+  const NONE: SignalFloorBasis = { tier: "low", kinds: [] };
+  const AUTH: SignalFloorBasis = { tier: "critical", kinds: ["auth_security_trust"] };
+  const sig = (signal: RiskSignalKind, path: string, why: string) => ({ signal, path, why });
+  const withRisk = (assumptions: string[], riskSignals: Design["riskSignals"]): Design => ({ ...DESIGN, assumptions, riskSignals });
+  const EMPTY = "## Design assumptions\n\nNone stated.\n\n## Risk signals\n\nNo risk signal raised the tier.";
+
+  test("no assumption and no signal: both sections say so", () => {
+    assert.equal(overviewSections(DESIGN, NONE), EMPTY);
+  });
+
+  test("assumptions are bullets in the design's order; signals are `- <signal> at <path>: <why>`, then the floor line, a blank line between", () => {
+    const d = withRisk(["Node 22 is installed", "The repo has no build step"], [sig("auth_security_trust", "src/auth.ts:10", "touches the token check"), sig("high_fan_in", "src/util.ts", "imported everywhere")]);
+    assert.equal(
+      overviewSections(d, AUTH),
+      [
+        "## Design assumptions", "",
+        "- Node 22 is installed",
+        "- The repo has no build step", "",
+        "## Risk signals", "",
+        "- `auth_security_trust` at `src/auth.ts:10`: touches the token check",
+        "- `high_fan_in` at `src/util.ts`: imported everywhere", "",
+        "Tier floor from risk signals: critical",
+      ].join("\n"),
+    );
+  });
+
+  test("the floor line names the floor's tier iff it is above low; else signals are listed and no risk signal raised the tier", () => {
+    const d = withRisk([], [sig("high_fan_in", "src/util.ts", "imported everywhere")]);
+    for (const tier of ["standard", "critical"] as const) {
+      const text = overviewSections(d, { tier, kinds: ["public_or_wire_contract"] });
+      assert.equal(text.split("\n").at(-1), `Tier floor from risk signals: ${tier}`);
+      assert.ok(!text.includes("No risk signal raised the tier."));
+    }
+    const low = overviewSections(d, NONE).split("\n");
+    assert.deepEqual(low.slice(-3), ["- `high_fan_in` at `src/util.ts`: imported everywhere", "", "No risk signal raised the tier."]);
+    assert.ok(!low.some((l) => l.startsWith("Tier floor")));
+    // the floor without a listed signal is still the floor (the basis is the rule's, not the list's)
+    assert.equal(overviewSections(DESIGN, { tier: "standard", kinds: ["public_or_wire_contract"] }).split("\n").slice(-3).join("\n"), "## Risk signals\n\nTier floor from risk signals: standard");
+  });
+
+  test("a heading, a list, a quote or a code fence in the model's text is plain text: one line each, every special character escaped", () => {
+    const d = withRisk(
+      ["first line\n## Injected heading\n- injected bullet", "```\ncode\n```", "  a *bold* [link](http://x) <b>tag</b> & more  ", "line\u2028separator\r\nand CR"],
+      [sig("auth_security_trust", "src/a b.ts\n# H", "why\n\n---\n> quote")],
+    );
+    const text = overviewSections(d, AUTH);
+    const lines = text.split("\n");
+    assert.deepEqual(lines.filter((l) => l.startsWith("#")), ["## Design assumptions", "## Risk signals"], "no heading but the two");
+    assert.deepEqual(lines.filter((l) => l.startsWith("- ")).length, 4 + 1, "one bullet per assumption and per signal");
+    assert.equal(lines.length, 1 + 1 + 4 + 1 + 1 + 1 + 1 + 1 + 1, "no line beyond the structure");
+    assert.ok(!/[\r\u2028\u2029]/.test(text));
+    assert.ok(lines.includes("- first line \\#\\# Injected heading \\- injected bullet"));
+    assert.ok(lines.includes("- \\`\\`\\` code \\`\\`\\`"));
+    assert.ok(lines.includes("- a \\*bold\\* \\[link\\]\\(http\\://x\\) \\<b\\>tag\\</b\\> \\& more"));
+  });
+
+  test("property (seeded): random designs: the structure is fixed, every field is one line, and the text reads back as the fields' escaped text", () => {
+    const r = prng(0x5ec7);
+    const ALPHA = ["a", "Z", "7", " ", "\n", "\r\n", "\t", "#", "*", "_", "-", "`", "[", "]", "(", ")", ".", ":", "|", "<", ">", "&", "~", "!", "+", "{", "}", "\\", "é", "😀", "\u2028", "\u202e", "\u200b", "x"];
+    const text = (): string => Array.from({ length: int(r, 1, 30) }, () => pick(r, ALPHA)).join("");
+    const special = (s: string): string => s.replace(/[\\`*_{}[\]()#+\-.!|<>&~:]/g, "\\$&");
+    const one = (s: string): string => special(oneLine(s));
+    for (let i = 0; i < 300; i++) {
+      const k = int(r, 0, 6);
+      const m = int(r, 0, 5);
+      const assumptions = Array.from({ length: k }, text);
+      const signals = Array.from({ length: m }, () => sig(pick(r, RISK_SIGNAL_KINDS), text(), text()));
+      const floor = pick(r, [NONE, AUTH, { tier: "standard", kinds: ["public_or_wire_contract"] } satisfies SignalFloorBasis]);
+      const out = overviewSections(withRisk(assumptions, signals), floor).split("\n");
+      const kept = assumptions.filter((a) => oneLine(a) !== "");
+      const want = [
+        "## Design assumptions", "", ...(kept.length === 0 ? ["None stated."] : kept.map((a) => `- ${one(a)}`)), "",
+        "## Risk signals", "", ...signals.map((s) => `- ${span(s.signal)} at ${span(s.path)}: ${one(s.why)}`), ...(m === 0 ? [] : [""]),
+        floor.tier === "low" ? "No risk signal raised the tier." : `Tier floor from risk signals: ${floor.tier}`,
+      ];
+      assert.deepEqual(out, want, JSON.stringify({ assumptions, signals, floor }));
+      for (const l of out) assert.ok(!/[\r\u2028\u2029\u0085]/.test(l));
+    }
+  });
+
+  test("appendOverviewSections: the brief's text without its trailing whitespace, a blank line, the sections, one final newline", () => {
+    const d = withRisk(["An assumption"], [sig("auth_security_trust", "src/a.ts", "why")]);
+    const sections = overviewSections(d, AUTH);
+    for (const brief of ["# T\n\nAC-1, AC-2.", "# T\n\nAC-1, AC-2.\n", "# T\n\nAC-1, AC-2.\n\n\n", "# T\n\nAC-1, AC-2. \t\r\n \n"]) {
+      assert.equal(appendOverviewSections(brief, d, AUTH), `# T\n\nAC-1, AC-2.\n\n${sections}\n`, JSON.stringify(brief));
+    }
+    assert.equal(appendOverviewSections("x", DESIGN, NONE), `x\n\n${EMPTY}\n`);
+  });
+
+  test("whatever the brief wrote — also headings of the same names, or text after the last line — the sections close the file", () => {
+    const brief = "# T\n\n## Design assumptions\n\nNone, I decided.\n\n## Risk signals\n\nThere are none.\n";
+    const out = appendOverviewSections(brief, withRisk(["Real assumption"], []), NONE);
+    assert.ok(out.startsWith(brief.trimEnd()));
+    assert.ok(out.endsWith(`${overviewSections(withRisk(["Real assumption"], []), NONE)}\n`));
+    assert.equal(out.split("\n").filter((l) => l === "## Design assumptions").length, 2, "the brief's heading stays, the core's is the last");
+  });
+
+  test("a blank brief leaves only the sections; a long brief is kept whole (no cap, no scan that backtracks)", () => {
+    assert.equal(appendOverviewSections(" \n\t\n", DESIGN, NONE), `${EMPTY}\n`);
+    const long = `# T\n\nAC-1 AC-2 ${"word ".repeat(200000)}${" ".repeat(100000)}\n`;
+    const t0 = performance.now();
+    const out = appendOverviewSections(long, DESIGN, NONE);
+    assert.ok(performance.now() - t0 < 1000, "linear");
+    assert.equal(out, `${long.trimEnd()}\n\n${EMPTY}\n`);
+  });
+
+  test("the written overview passes C1: the sections are in its context when the brief is short, and pew accepts it when the brief is long", () => {
+    const d = withRisk(["Node 22 is installed"], [sig("auth_security_trust", "src/auth.ts:10", "touches the token check")]);
+    const short = appendOverviewSections("# T\n\nAC-1 AC-2\n", d, AUTH);
+    const c1 = c1Checkpoint(d, "critical", OVERVIEW_PATH, short);
+    assert.ok(c1.context.includes("## Design assumptions") && c1.context.includes("## Risk signals") && c1.context.includes("Tier floor from risk signals: critical"));
+    assert.ok(!c1.context.includes(TRUNCATION_LINE));
+    validateCheckpoint(pewInput(c1));
+    const long = appendOverviewSections(`# T\n\nAC-1 AC-2\n${"A long line of the brief, in plain words.\n".repeat(400)}`, d, AUTH);
+    const cut = c1Checkpoint(d, "critical", OVERVIEW_PATH, long);
+    assert.equal(cut.context.at(-1), TRUNCATION_LINE);
+    assert.ok(encoded(cut.context) <= C1_CONTEXT_MAX);
+    validateCheckpoint(pewInput(cut));
+  });
+});
+
+describe("the first brief prompt states the gate's whole-word rule (M6.8 review L3)", () => {
+  const NONE: SignalFloorBasis = { tier: "low", kinds: [] };
+  const first = briefPrompt(TASK, DESIGN, DESIGN.tier, undefined, [], NONE);
+
+  test("the ids item says: each id written out in full, a word of its own, never a range", () => {
+    const item = first.split("\n").find((l) => l.includes("Every requirement by its id")) ?? "";
+    assert.ok(/in full/i.test(item) && /word of its own/i.test(item) && /range/i.test(item), item);
+  });
+
+  test("the rule gives no example id of its own: the ids are named by the listing alone", () => {
+    const d = { ...DESIGN, requirements: [{ id: "INV-7", kind: "inv" as const, text: "nothing else changes" }] };
+    const p = briefPrompt(TASK, d, d.tier, undefined, [], NONE);
+    assert.ok(!/AC-[0-9]/.test(p.replace("(AC-1 …)", "")), "no AC-n beyond the existing `(AC-1 …)`");
+  });
+});
+
+describe("tidyBrief: what the owner sees is what the gate counts and what the core's sections follow (M6.8 review M1)", () => {
+  test("every HTML comment opener becomes visible text: `&lt;!--`, wherever it is", () => {
+    assert.equal(tidyBrief("<!-- a -->"), "&lt;!-- a -->");
+    assert.equal(tidyBrief("x <!-- y\n<!--z"), "x &lt;!-- y\n&lt;!--z");
+    assert.equal(tidyBrief("<!--<!---->"), "&lt;!--&lt;!---->");
+    assert.ok(!tidyBrief("a<!--b\n  <!-- c").includes("<!--"));
+  });
+
+  test("a text without a comment opener or an open fence is returned as it is", () => {
+    for (const t of ["", "# T\n\nAC-1 AC-2\n", "a <! b -- c <!- d", "```\ncode\n```\n", "~~~\ncode\n~~~", "````\na\n```\nb\n````\n", "no newline"]) {
+      assert.equal(tidyBrief(t), t, JSON.stringify(t));
+    }
+  });
+
+  test("an unclosed code fence is closed with the opening fence's character and length, on a line of its own", () => {
+    assert.equal(tidyBrief("# T\n\n```\ncode"), "# T\n\n```\ncode\n```");
+    assert.equal(tidyBrief("# T\n\n```ts\ncode\n"), "# T\n\n```ts\ncode\n```");
+    assert.equal(tidyBrief("~~~~\ncode"), "~~~~\ncode\n~~~~");
+    assert.equal(tidyBrief("   `````\ncode\n```\nmore"), "   `````\ncode\n```\nmore\n`````", "a shorter run does not close it");
+    assert.equal(tidyBrief("~~~\ncode\n```\nmore"), "~~~\ncode\n```\nmore\n~~~", "another character does not close it");
+    assert.equal(tidyBrief("```\na\n```\n\n```\nb"), "```\na\n```\n\n```\nb\n```", "the second fence is the open one");
+  });
+
+  test("a closed fence, an indented code block and a backtick line that is no fence are left alone", () => {
+    for (const t of ["```\na\n```", "```\na\n````", "~~~~\na\n~~~~~~\nb", "    ```\n    code", "``` `x` ```\ntext", "``\ntext"]) {
+      assert.equal(tidyBrief(t), t, JSON.stringify(t));
+    }
+  });
+
+  test("it is idempotent", () => {
+    for (const t of ["<!-- x", "```\nx", "~~~~\n<!-- AC-1", "plain"]) assert.equal(tidyBrief(tidyBrief(t)), tidyBrief(t), t);
+  });
+
+  test("appendOverviewSections applies it: the sections follow a visible `&lt;!--` and a closed fence, and are the last lines", () => {
+    const d = { ...DESIGN, assumptions: ["Real"] };
+    const low: SignalFloorBasis = { tier: "low", kinds: [] };
+    const sections = overviewSections(d, low);
+    assert.equal(appendOverviewSections("# T\n\nAC-1 AC-2\n\n<!-- note", d, low), `# T\n\nAC-1 AC-2\n\n&lt;!-- note\n\n${sections}\n`);
+    assert.equal(appendOverviewSections("# T\n\n```\ncode\n", d, low), "# T\n\n```\ncode\n```\n\n" + sections + "\n");
+    assert.equal(appendOverviewSections("~~~~\ncode", d, low), `~~~~\ncode\n~~~~\n\n${sections}\n`);
   });
 });

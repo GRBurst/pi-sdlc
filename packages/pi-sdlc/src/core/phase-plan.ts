@@ -6,17 +6,18 @@
 // checkout or a red baseline (§15). Every step is one effect and one `advance`; the sub-state names the
 // effect that is being awaited. The phase never reads usage and never seals its end: the machine does
 // both for every phase. Pure: no node, pi or pew imports.
-import { classifyCheck, gitCmd, userCheckCmd } from "./commands.ts";
+import { classifyCheck, userCheckCmd } from "./commands.ts";
 import type { CheckVerdict } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
-import { CLIP_BYTES, COMMIT_ID, clip, findingValue, isObj, planValue, reviewValue, shellValue, worktreeValue } from "./decode.ts";
-import { reviewBlocks } from "./gates.ts";
+import { CLIP_BYTES, clip, findingValue, isObj, planValue, reviewValue, shellValue } from "./decode.ts";
+import { NO_FINDINGS, reviewBlocks, worstFirst } from "./gates.ts";
+import { guidesFor } from "./languages.ts";
+import { openEffect, openedWorktree, readHead } from "./open-slice.ts";
 import { validatePlan } from "./plan.ts";
 import { findingLine, planPrompt, planReviewPrompt } from "./prompts.ts";
 import { approvedDesign, failedEffect, finish, freshAgent, handOver, proceed, sliceWorktreeName, withEvidence } from "./state.ts";
 import type { Finished, Phase, PhaseAdvance, RunFacts, RunState } from "./state.ts";
 import { checkTail } from "./signature.ts";
-import { SEVERITIES } from "./types.ts";
 import type { EffectResult, Finding, Review, TddPlan, Tier } from "./types.ts";
 
 /** What a re-plan is told about the plan that failed: the plan and the findings that rejected it (a
@@ -41,9 +42,6 @@ type Sub =
   | { step: "head"; index: number }
   | { step: "baseline" }
   | { step: "opened" };
-
-/** The finding of a failing review that gave none: the re-plan prompt always says why. */
-const NO_FINDINGS = "the plan review failed the plan without giving findings";
 
 /** The evidence labels carry the round's own number (1-based): a round whose plan was invalid has
  * `plan-invalid-<n>` and no `plan-review-<n>`. */
@@ -113,15 +111,12 @@ function isSub(x: unknown): x is Sub {
   }
 }
 
-/** The plan and the review agents: the round is the attempt of §11's label. */
-const planAgent = (cfg: SdlcConfig, tier: Tier, round: number, prompt: string) => freshAgent(cfg, "plan", "plan", tier, round, prompt);
-const reviewAgent = (cfg: SdlcConfig, tier: Tier, round: number, prompt: string) =>
-  freshAgent(cfg, "planReview", "plan_review", tier, round, prompt);
-
-/** The findings blockers first, then major, then minor, each group in the given order (a validatePlan
- * error counts as a blocker): a message that is clipped from its end loses the least important. */
-const worstFirst = (findings: readonly (Finding | string)[]): (Finding | string)[] =>
-  [...findings].sort((a, b) => (typeof a === "string" ? 0 : SEVERITIES.indexOf(a.severity)) - (typeof b === "string" ? 0 : SEVERITIES.indexOf(b.severity)));
+/** The plan and the review agents: the round is the attempt of §11's label; each carries the run's languages' guides for
+ * its own step (spec §6). */
+const planAgent = (run: RunFacts, cfg: SdlcConfig, tier: Tier, round: number, prompt: string) =>
+  freshAgent(cfg, "plan", "plan", tier, round, prompt, guidesFor("plan", run.languages, cfg));
+const reviewAgent = (run: RunFacts, cfg: SdlcConfig, tier: Tier, round: number, prompt: string) =>
+  freshAgent(cfg, "planReview", "plan_review", tier, round, prompt, guidesFor("plan_review", run.languages, cfg));
 
 /** The approved plan as the run's evidence keeps it: the plan, every check command (the reviewer's
  * prompt lists them too, and the report), and the size warnings (§5.3). */
@@ -153,7 +148,7 @@ function askPlan(run: RunFacts, cfg: SdlcConfig, round: number, rejected: Reject
   const approved = approvedDesign(run);
   if (approved === null) return lost(state, "approved design");
   const prompt = planPrompt(run.input, approved.design, cfg, approved.tier, rejected ?? undefined);
-  return proceed(state, planAgent(cfg, approved.tier, round, prompt));
+  return proceed(state, planAgent(run, cfg, approved.tier, round, prompt));
 }
 
 /** Round `round` failed with `findings`: another round, or the plan is rejected (R2). */
@@ -174,7 +169,7 @@ function nextRound(state: RunState<Sub>, cfg: SdlcConfig, round: number, plan: T
 function openSlice(run: RunFacts, index: number): PhaseAdvance {
   const slice = run.plan?.slices[index];
   if (slice === undefined) return lost(at(run, { step: "open", index }), `slice #${index + 1}`);
-  return proceed(at(run, { step: "open", index }), { kind: "openWorktree", worktree: sliceWorktreeName(slice.id) });
+  return proceed(at(run, { step: "open", index }), openEffect(slice.id));
 }
 
 /** Every slice is open at the launch HEAD: the baseline, or the hand-over. */
@@ -214,7 +209,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       if (approved === null) return lost(state, "approved design");
       const plan = planValue(r.value);
       if (plan === null) return unexpected(state, "a TddPlan");
-      const verdict = validatePlan(plan, cfg, approved.tier);
+      const verdict = validatePlan(plan, cfg, approved.tier, approved.design.requirements.map((q) => q.id));
       if (!verdict.ok) {
         const content = JSON.stringify({ round: sub.round + 1, plan, errors: verdict.errors }, null, 2);
         return proceed(
@@ -225,7 +220,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const prompt = planReviewPrompt(run.input, approved.design, plan, verdict.warnings, cfg);
       return proceed(
         at(run, { step: "review", round: sub.round, plan, warnings: verdict.warnings }),
-        reviewAgent(cfg, approved.tier, sub.round, prompt),
+        reviewAgent(run, cfg, approved.tier, sub.round, prompt),
       );
     }
     case "invalid_evidence": {
@@ -237,8 +232,10 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       if (review === null) return unexpected(state, "a Review");
       const blocked = reviewBlocks(review);
       const findings = !blocked ? [] : review.findings.length > 0 ? review.findings : [NO_FINDINGS];
-      // The review with the plan it judged: a rejected plan is kept nowhere else.
-      const content = JSON.stringify({ round: sub.round + 1, plan: sub.plan, sizeWarnings: sub.warnings, review }, null, 2);
+      // The review with the plan it judged: a rejected plan is kept nowhere else. A plan reviewer's questions are
+      // ignored (R7, spec §14.3), so the evidence keeps the verdict and the findings only.
+      const judged = { verdict: review.verdict, findings: review.findings };
+      const content = JSON.stringify({ round: sub.round + 1, plan: sub.plan, sizeWarnings: sub.warnings, review: judged }, null, 2);
       const next = at(run, { step: "review_evidence", round: sub.round, plan: sub.plan, warnings: sub.warnings, blocked, findings, content });
       return proceed(next, { kind: "evidence", label: reviewLabel(sub.round), content });
     }
@@ -255,14 +252,9 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const slice = run.plan?.slices[sub.index];
       if (run.plan === null) return lost(state, "plan");
       if (slice === undefined) return lost(state, `slice #${sub.index + 1}`);
-      const opened = worktreeValue(r.value);
+      const opened = openedWorktree(run, slice.id, r.value);
       if (opened === null) return unexpected(state, "a worktree {path, branch}");
-      const name = sliceWorktreeName(slice.id);
-      const next: RunFacts = { ...run, worktrees: [...run.worktrees, { id: slice.id, name, path: opened.path, branch: opened.branch }] };
-      const cmd = gitCmd("git rev-parse HEAD");
-      return proceed(at(next, { step: "head", index: sub.index }), {
-        kind: "shell", label: `slice-head:${slice.id}:0`, worktree: name, ...cmd,
-      });
+      return proceed(at(opened.run, { step: "head", index: sub.index }), opened.effect);
     }
     case "head": {
       const slice = run.plan?.slices[sub.index];
@@ -271,19 +263,10 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const opened = run.worktrees[sub.index];
       if (opened === undefined || opened.id !== slice.id) return lost(state, `worktree for slice ${slice.id}`);
       if (approved === null) return lost(state, "approved design");
-      const out = shellValue(r.value);
-      if (out === null) return unexpected(state, "a shell result");
-      const label = what(run, sub);
-      if (out.exitCode !== 0) {
-        const why = out.stderr.trim();
-        return finish(state, "failed", `${label}: git rev-parse HEAD ${exited(out.exitCode)}${why === "" ? "" : `: ${clip(why)}`}`);
-      }
-      const head = out.stdout.trim();
-      if (!COMMIT_ID.test(head)) return unexpected(state, "a commit id");
-      if (head !== approved.launchHead) {
-        return finish(state, "failed",
-          `the checkout changed during the run: ${opened.name} opened at ${head}, the run started at ${approved.launchHead}`);
-      }
+      // A moved HEAD fails the run here (§9); the adjust phase's open of the adjustment slice runs no slice instead (H2).
+      const read = readHead(opened.name, r.value, approved.launchHead);
+      if (read.kind === "failed") return finish(state, "failed", read.message);
+      if (read.kind === "moved") return finish(state, "failed", read.reason);
       return sub.index + 1 < run.plan.slices.length ? openSlice(run, sub.index + 1) : afterOpening(run, cfg);
     }
     case "baseline": {

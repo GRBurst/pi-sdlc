@@ -7,18 +7,23 @@
 // chunking) serve only as wiring oracles for the text of one effect.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { checkCmd, gitCmd, readCmd, userCheckCmd } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { implValue } from "../src/core/decode.ts";
 import { PHASES, createMachine } from "../src/core/machine.ts";
 import { phasePlan } from "../src/core/phase-plan.ts";
 import { parseStatus, phaseSlices } from "../src/core/phase-slices.ts";
+import { phaseAdjust } from "../src/core/phase-adjust.ts";
 import { implementPrompt, reviewPrompt } from "../src/core/prompts.ts";
+import type { PromptExtras } from "../src/core/prompts.ts";
 import { chunkDiff } from "../src/core/review-chunks.ts";
+import { diffFlags, flagLines, flagsBlock } from "../src/core/review-flags.ts";
 import { finish, handOver, initialFacts, openedPlan } from "../src/core/state.ts";
 import type { Advance, Phase, RunFacts, RunState } from "../src/core/state.ts";
 import { utf8Bytes } from "../src/core/text.ts";
-import type { Design, Effect, EffectResult, Review, ReviewGate, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
+import type { Design, Effect, EffectResult, Flag, LedgerEntry, Requirement, Review, ReviewGate, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
 import { defaultConfig as fullConfig } from "./support/config-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
 import { USAGE } from "./support/usage-fixture.ts";
@@ -40,7 +45,14 @@ const DESIGN: Design = {
   title: "A --context flag",
   summary: "Copy each file into the launch dir and name it in the call.",
   design: "Parse the flags, stat the files, copy them, list them in args.startContext.",
-  acceptance: ["--context a.md b.md copies both"],
+  requirements: [
+    { id: "AC-1", kind: "ac", text: "--context a.md b.md copies both" },
+    { id: "AC-2", kind: "ac", text: "a missing file stops the run before anything is copied" },
+    { id: "INV-1", kind: "inv", text: "the launch dir holds only the named files" },
+  ],
+  assumptions: [],
+  alternatives: [],
+  riskSignals: [],
   tier: "standard",
   tierRationale: "The task names no tier.",
 };
@@ -48,10 +60,10 @@ const LAUNCH_DIR = "/agent/pi-sdlc/launch/n-1";
 const OVERVIEW = { path: `${LAUNCH_DIR}/overview.md`, text: "# A --context flag\n" };
 
 const slice = (id: string, over: Partial<Slice> = {}): Slice => ({
-  id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, ...over,
+  id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, covers: ["AC-1"], ...over,
 });
 const ALPHA = slice("alpha");
-const BETA = slice("beta");
+const BETA = slice("beta", { covers: ["INV-1", "AC-2"] });
 const PLAN: TddPlan = { slices: [ALPHA, BETA], suiteCheck: "npm test" };
 const branchOf = (id: string): string => `pi-extensible-workflows/r1/slice-${id}`;
 /** The id a slice's commit has, 40 hex digits: the first letter's code, repeated. */
@@ -195,7 +207,7 @@ function recordingFinalize(seen: RunFacts[]): Phase {
 }
 
 const sliceMachine = (seen: RunFacts[] = [], facts: Partial<RunFacts> = opened()) =>
-  createMachine({ design: stubPlan(facts), slices: phaseSlices, finalize: recordingFinalize(seen) });
+  createMachine({ design: stubPlan(facts), slices: phaseSlices, adjust: phaseAdjust, finalize: recordingFinalize(seen) });
 
 interface Driven {
   effects: Effect[];
@@ -276,17 +288,27 @@ const ALPHA_TRACE = [
 /** The failing attempt's trace up to and including the effect `last`, then the machine's `usage`. */
 const upTo = (trace: readonly string[], last: string): string[] => [...trace.slice(0, trace.indexOf(last) + 1), "usage"];
 
-const DIFF_CMD = "git add -A && git diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
+/** The staged diff read (spec §5.5; M6.9 review F8: `diff.suppressBlankEmpty=false` keeps a blank context line a " " line, as the parser counts). */
+const DIFF_CMD = "git add -A && git -c diff.suppressBlankEmpty=false -c diff.renames=true -c diff.orderFile=/dev/null diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
+
+const AC1: Requirement = { id: "AC-1", kind: "ac", text: "--context a.md b.md copies both" };
+const AC2: Requirement = { id: "AC-2", kind: "ac", text: "a missing file stops the run before anything is copied" };
+const INV1: Requirement = { id: "INV-1", kind: "inv", text: "the launch dir holds only the named files" };
+/** What the slice's prompts carry besides their step's inputs, written from the fixtures (never by the production helper):
+ * the run's tier (standard), the slice's covered requirements, no decision in force, no flag, the guardian on (the fixture config). */
+const extras = (covers: Requirement[], over: Partial<PromptExtras> = {}): PromptExtras => ({ tier: "standard", covers, inForce: [], flags: [], guardian: true, ...over });
+const EX_ALPHA = extras([AC1]);
+const EX_BETA = extras([INV1, AC2]);
 
 describe("the phase", () => {
-  test("the default machine has the slices phase, which plan hands over to and which hands over to finalize", () => {
+  test("the default machine has the slices phase, which plan hands over to and which hands over to adjust (M6.22)", () => {
     assert.equal(PHASES.slices, phaseSlices);
     assert.equal(phasePlan.next, "slices");
-    assert.equal(phaseSlices.next, "finalize");
+    assert.equal(phaseSlices.next, "adjust");
   });
 
   test("it starts with the phase effect, named slices, outside every scope", () => {
-    const adv = createMachine({ design: stubPlan(opened()), slices: phaseSlices }).start(INPUT, defaultConfig());
+    const adv = createMachine({ design: stubPlan(opened()), slices: phaseSlices, adjust: phaseAdjust }).start(INPUT, defaultConfig());
     assert.deepEqual(adv.effect, { kind: "phase", name: "slices" });
     assert.equal(adv.state.phase, "slices");
   });
@@ -343,15 +365,28 @@ describe("the phase", () => {
     assert.equal(trace.includes("shell suite:alpha:0 @slice-alpha"), false);
   });
 
-  test("a machine without a finalize phase fails the run with the machine's message after the last slice", () => {
-    const m = createMachine({ design: stubPlan(opened()), slices: phaseSlices });
+  test("a machine without a finalize phase fails the run with the machine's message after the last slice (the adjust phase hands over to it)", () => {
+    const m = createMachine({ design: stubPlan(opened()), slices: phaseSlices, adjust: phaseAdjust });
     const cfg = defaultConfig();
     const turns = new Map<string, number>();
     let adv: Advance = m.start(INPUT, cfg);
     while (adv.effect !== null) adv = m.advance(adv.state, respond(happy(), adv.effect, turns), cfg);
     assert.equal(adv.result.status, "failed");
-    assert.equal(adv.result.message, "phase finalize (after slices) is not part of this machine");
+    assert.equal(adv.result.message, "phase finalize (after adjust) is not part of this machine");
     assert.equal(adv.result.slices.length, 2);
+  });
+
+  test("a machine without an adjust phase fails the run with the machine's message after the last slice: no phase is passed over (M6.22 review M1)", () => {
+    const seen: RunFacts[] = [];
+    const m = createMachine({ design: stubPlan(opened()), slices: phaseSlices, finalize: recordingFinalize(seen) });
+    const cfg = defaultConfig();
+    const turns = new Map<string, number>();
+    let adv: Advance = m.start(INPUT, cfg);
+    while (adv.effect !== null) adv = m.advance(adv.state, respond(happy(), adv.effect, turns), cfg);
+    assert.equal(adv.result.status, "failed");
+    assert.equal(adv.result.message, "phase adjust (after slices) is not part of this machine");
+    assert.equal(adv.result.slices.length, 2);
+    assert.equal(seen.length, 0);
   });
 });
 
@@ -411,11 +446,12 @@ describe("the red turn (spec §3 R4, R5)", () => {
       label: "implement:alpha:0",
       step: "implement",
       model: "sdlc-hybrid-implement",
-      prompt: implementPrompt(INPUT, DESIGN, ALPHA, "red", "npm test"),
+      prompt: implementPrompt(INPUT, DESIGN, ALPHA, "red", "npm test", undefined, EX_ALPHA),
       schema: "impl",
       worktree: "slice-alpha",
       session: "alpha-a0",
       retries: 0,
+      guides: ["typescript"],
     });
     assert.equal(run.slices[0].finalModel, "local/fast:high");
   });
@@ -432,7 +468,7 @@ describe("the red turn (spec §3 R4, R5)", () => {
     const [red, green] = [agentOf(effects, "implement:alpha:0", 0), agentOf(effects, "implement:alpha:0", 1)];
     assert.equal(green.session, red.session);
     assert.equal(green.model, red.model);
-    assert.equal(green.prompt, implementPrompt(INPUT, DESIGN, ALPHA, "green", "npm test"));
+    assert.equal(green.prompt, implementPrompt(INPUT, DESIGN, ALPHA, "green", "npm test", undefined, EX_ALPHA));
     assert.notEqual(green.prompt, red.prompt);
   });
 
@@ -507,17 +543,21 @@ describe("the red turn (spec §3 R4, R5)", () => {
   test("rung 0 is implementCloud at critical for a startAtCloud slice, implement otherwise", () => {
     const cloud = slice("alpha", { startAtCloud: true });
     const plan: TddPlan = { slices: [cloud], suiteCheck: null };
-    const critical = finalized(happy(), { plan, tier: "critical" });
+    const cfg = defaultConfig();
+    cfg.workflows.hybrid.startAtCloud = true;
+    const critical = finalized(happy(), { plan, tier: "critical", cfg });
+    const off = finalized(happy(), { plan, tier: "critical" });
+    assert.equal(agentOf(off.effects, "implement:alpha:0").model, "sdlc-hybrid-implement");
     assert.equal(agentOf(critical.effects, "implement:alpha:0").model, "sdlc-hybrid-implementCloud");
     assert.equal(critical.run.slices[0].finalModel, "cloud/mid:medium");
-    const plain = finalized(happy(), { plan: { slices: [ALPHA], suiteCheck: null }, tier: "critical" });
+    const plain = finalized(happy(), { plan: { slices: [ALPHA], suiteCheck: null }, tier: "critical", cfg });
     assert.equal(agentOf(plain.effects, "implement:alpha:0").model, "sdlc-hybrid-implement");
   });
 
   test("a suiteCheck is named in the green prompt only", () => {
     const { effects } = finalized(happy(), { plan: { slices: [ALPHA], suiteCheck: "make all" } });
-    assert.equal(agentOf(effects, "implement:alpha:0", 0).prompt, implementPrompt(INPUT, DESIGN, ALPHA, "red", "make all"));
-    assert.equal(agentOf(effects, "implement:alpha:0", 1).prompt, implementPrompt(INPUT, DESIGN, ALPHA, "green", "make all"));
+    assert.equal(agentOf(effects, "implement:alpha:0", 0).prompt, implementPrompt(INPUT, DESIGN, ALPHA, "red", "make all", undefined, EX_ALPHA));
+    assert.equal(agentOf(effects, "implement:alpha:0", 1).prompt, implementPrompt(INPUT, DESIGN, ALPHA, "green", "make all", undefined, EX_ALPHA));
   });
 });
 
@@ -789,6 +829,7 @@ describe("the gates' evidence (spec R6, §14.3; M1.12 review F4)", () => {
     const { effects } = finalized({ ...happy(), review: (g) => ok(g === "final_review" ? review : PASS) });
     assert.deepEqual(JSON.parse(evidenceOf(effects, "review:final_review:alpha:0").content), {
       slice: "alpha", attempt: 0, gate: "final_review", step: "final_review", model: "sdlc-hybrid-finalReview-standard", chunks: 1, blocked: false,
+      flags: { counts: { hygiene: 0, removed_assertion: 0, skip_added: 0, test_deleted: 0 }, listed: [] },
       reviews: [{ chunk: 1, verdict: "pass", findings: review.findings }],
     });
   });
@@ -994,11 +1035,11 @@ describe("the review gates (spec §3 R3 (d), §5.4)", () => {
     assert.deepEqual(reviewLabels(trace), ["agent pre_review:alpha:0:1 @slice-alpha", "agent final_review:alpha:0:1 @slice-alpha"]);
     assert.deepEqual(agentOf(effects, "pre_review:alpha:0:1"), {
       kind: "agent", label: "pre_review:alpha:0:1", step: "pre_review", model: "sdlc-hybrid-preReview",
-      prompt: reviewPrompt(PRE, chunked, 1), schema: "review", worktree: "slice-alpha", session: null, retries: 1,
+      prompt: reviewPrompt(PRE, chunked, 1, EX_ALPHA), schema: "review", worktree: "slice-alpha", session: null, retries: 1, guides: ["typescript"],
     });
     assert.deepEqual(agentOf(effects, "final_review:alpha:0:1"), {
       kind: "agent", label: "final_review:alpha:0:1", step: "final_review", model: "sdlc-hybrid-finalReview-standard",
-      prompt: reviewPrompt(FINAL, chunked, 1), schema: "review", worktree: "slice-alpha", session: null, retries: 1,
+      prompt: reviewPrompt(FINAL, chunked, 1, EX_ALPHA), schema: "review", worktree: "slice-alpha", session: null, retries: 1, guides: ["typescript"],
     });
   });
 
@@ -1162,8 +1203,8 @@ describe("the review gates (spec §3 R3 (d), §5.4)", () => {
         "agent final_review:alpha:0:1 @slice-alpha", "agent final_review:alpha:0:2 @slice-alpha",
       ]);
       const chunked = chunkDiff(wideDiff, small().review, wide, "implemented");
-      assert.equal(agentOf(effects, "pre_review:alpha:0:2").prompt, reviewPrompt(PRE, chunked, 2));
-      assert.equal(agentOf(effects, "final_review:alpha:0:1").prompt, reviewPrompt(FINAL, chunked, 1));
+      assert.equal(agentOf(effects, "pre_review:alpha:0:2").prompt, reviewPrompt(PRE, chunked, 2, EX_ALPHA));
+      assert.equal(agentOf(effects, "final_review:alpha:0:1").prompt, reviewPrompt(FINAL, chunked, 1, EX_ALPHA));
     });
 
     test("one blocking chunk fails the gate, after every chunk of the gate was reviewed; the later gates do not run", () => {
@@ -1427,8 +1468,8 @@ describe("determinism", () => {
 
 describe("a malformed sub-state fails the run instead of throwing (the state is plain data an adapter may copy)", () => {
   const cfg = defaultConfig();
-  const m = createMachine({ design: stubPlan(opened()), slices: phaseSlices, finalize: recordingFinalize([]) });
-  const facts: RunFacts = { ...initialFacts(INPUT), ...opened() } as RunFacts;
+  const m = createMachine({ design: stubPlan(opened()), slices: phaseSlices, adjust: phaseAdjust, finalize: recordingFinalize([]) });
+  const facts: RunFacts = { ...initialFacts(INPUT, true), ...opened() } as RunFacts;
   const settleWith = (c: SdlcConfig, state: RunState, r: EffectResult = ok(null)): SdlcResult => {
     let adv = m.advance(state, r, c);
     for (let i = 0; i < 3 && adv.effect !== null; i++) {
@@ -1494,7 +1535,7 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
   });
 
   test("a state without an opened plan at the first step fails", () => {
-    const result = settle({ phase: "slices", run: initialFacts(INPUT), sub: { step: "phase" } });
+    const result = settle({ phase: "slices", run: initialFacts(INPUT, true), sub: { step: "phase" } });
     assert.match(result.message, /^slices phase: the state has no opened plan/);
   });
 
@@ -1513,13 +1554,600 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
 });
 
 describe("decoder of the slices phase (spec §14.3)", () => {
-  test("implValue copies the report's two fields and nothing else", () => {
-    assert.deepEqual(implValue({ claimedPassed: true, summary: "done", extra: 1 }), { claimedPassed: true, summary: "done" });
+  test("implValue copies the report's fields and nothing else; absent questions are [] (v0.2.0, M6.3)", () => {
+    assert.deepEqual(implValue({ claimedPassed: true, summary: "done", extra: 1 }), { claimedPassed: true, summary: "done", questions: [] });
   });
 
   test("implValue gives null for anything of the wrong shape", () => {
     for (const bad of [null, "x", [], {}, { claimedPassed: "true", summary: "s" }, { claimedPassed: true }, { claimedPassed: true, summary: 3 }]) {
       assert.equal(implValue(bad), null, JSON.stringify(bad));
+    }
+  });
+});
+
+describe("the guides of the slice's agents (spec §6, M6.20)", () => {
+  const AUDIT: ReviewGate = { name: "audit", step: "audit", role: "audit", when: "every_attempt", sample: 1 };
+  const PRE: ReviewGate = { name: "pre_review", step: "pre_review", role: "preReview", when: "first_attempt", sample: 1 };
+  const FINAL: ReviewGate = { name: "final_review", step: "final_review", role: "finalReview", when: "every_attempt", sample: 1 };
+  /** A slice in rust, nix and typescript (the test file is typescript too); the standard tier runs three gates. */
+  const MIXED = slice("alpha", { files: ["src/alpha.rs", "flake.nix", "src/alpha.ts"], tests: ["test/alpha.test.ts"] });
+  const answers = (s: Slice): Answers => ({
+    ...happy(),
+    status: () => shell(0, porcelain(...[...s.files, ...s.tests].map((p) => `?? ${p}`))),
+    diff: () => shell(0, [...s.files, ...s.tests].map((p) => fileDiff(p, 2)).join("")),
+  });
+  const withGates = (edit: (c: SdlcConfig) => void = () => {}): SdlcConfig => {
+    const cfg = defaultConfig();
+    cfg.workflows.hybrid.reviews.standard = [PRE, FINAL, AUDIT];
+    edit(cfg);
+    return cfg;
+  };
+  const guidesOf = (effects: readonly Effect[]): Record<string, string[]> => {
+    const out: Record<string, string[]> = {};
+    for (const e of effects) if (e.kind === "agent") out[e.step] = e.guides;
+    return out;
+  };
+  const run = (s: Slice, cfg: SdlcConfig, facts: Partial<RunFacts> = {}) =>
+    finalized(answers(s), { cfg, plan: { slices: [s], suiteCheck: null }, facts }).effects;
+
+  test("each step takes the guides of the slice's languages that name it, in config order", () => {
+    const cfg = withGates((c) => {
+      c.languages.guides[0].steps = ["implement", "pre_review"]; // rust
+      c.languages.guides[1].steps = ["final_review", "audit", "fix"]; // nix
+      c.languages.guides[2].steps = ["implement", "fix", "audit"]; // typescript
+    });
+    assert.deepEqual(guidesOf(run(MIXED, cfg)), {
+      implement: ["rust", "typescript"], pre_review: ["rust"], final_review: ["nix"], audit: ["nix", "typescript"],
+    });
+  });
+
+  test("the run's languages are not the slice's: a typescript slice in a rust and nix repository carries typescript only", () => {
+    for (const languages of [["rust", "nix", "typescript"], ["rust", "nix"], []]) {
+      const g = guidesOf(run(ALPHA, withGates(), { languages }));
+      assert.deepEqual(g, { implement: ["typescript"], pre_review: ["typescript"], final_review: ["typescript"], audit: ["typescript"] }, languages.join());
+    }
+  });
+
+  test("a slice's tests count as well as its files: flake.nix with a typescript test is nix and typescript", () => {
+    const s = slice("alpha", { files: ["flake.nix"], tests: ["test/alpha.test.ts"] });
+    assert.deepEqual(guidesOf(run(s, withGates())).implement, ["nix", "typescript"]);
+  });
+
+  test("a slice with no known extension has no guide, whatever the run's languages", () => {
+    const s = slice("alpha", { files: ["notes/alpha.txt"], tests: ["notes/alpha.check"] });
+    assert.deepEqual(guidesOf(run(s, withGates(), { languages: ["rust", "nix", "typescript"] })), { implement: [], pre_review: [], final_review: [], audit: [] });
+  });
+
+  test("languages.max cuts after the step filter: a first guide that does not name the step leaves room for the next", () => {
+    const cfg = withGates((c) => {
+      c.languages.guides[0].steps = ["fix"]; // rust: not for implement
+      c.languages.max = 1;
+    });
+    assert.deepEqual(guidesOf(run(MIXED, cfg)).implement, ["nix"]);
+    const two = withGates((c) => { c.languages.max = 2; });
+    assert.deepEqual(guidesOf(run(MIXED, two)).implement, ["rust", "nix"]);
+    const none = withGates((c) => { c.languages.max = 0; });
+    assert.deepEqual(guidesOf(run(MIXED, none)), { implement: [], pre_review: [], final_review: [], audit: [] });
+  });
+
+  test("the guides of every agent of both slices are the slice's own", () => {
+    const nixOnly = slice("beta", { files: ["beta.nix"], tests: ["checks/beta.nix"], covers: ["AC-2"] });
+    const plan: TddPlan = { slices: [ALPHA, nixOnly], suiteCheck: null };
+    const a: Answers = {
+      ...happy(),
+      status: (id) => shell(0, id === "alpha" ? porcelain("?? src/alpha.ts", "?? test/alpha.test.ts") : porcelain("?? beta.nix", "?? checks/beta.nix")),
+      diff: (id) => shell(0, id === "alpha" ? diffOf("alpha") : fileDiff("beta.nix", 3) + fileDiff("checks/beta.nix", 3)),
+    };
+    const { effects } = finalized(a, { plan });
+    for (const e of effects) {
+      if (e.kind !== "agent") continue;
+      assert.deepEqual(e.guides, e.label.includes(":beta:") ? ["nix"] : ["typescript"], e.label);
+    }
+  });
+});
+
+describe("the extras of the slice's prompts (spec §5.4, §5.6, X2, X4, X5; M6.20)", () => {
+  const PRE: ReviewGate = { name: "pre_review", step: "pre_review", role: "preReview", when: "first_attempt", sample: 1 };
+  const FINAL: ReviewGate = { name: "final_review", step: "final_review", role: "finalReview", when: "every_attempt", sample: 1 };
+  const reviewOf = (s: Slice, cfg: SdlcConfig, summary = "implemented") => chunkDiff(diffOf(s.id), cfg.review, s, summary);
+
+  test("implement, red and green, and every gate list the slice's covered requirements in the order of its covers, and no other", () => {
+    const { effects } = finalized();
+    const cfg = defaultConfig();
+    for (const [s, ex] of [[ALPHA, EX_ALPHA], [BETA, EX_BETA]] as const) {
+      assert.equal(agentOf(effects, `implement:${s.id}:0`, 0).prompt, implementPrompt(INPUT, DESIGN, s, "red", "npm test", undefined, ex));
+      assert.equal(agentOf(effects, `implement:${s.id}:0`, 1).prompt, implementPrompt(INPUT, DESIGN, s, "green", "npm test", undefined, ex));
+      assert.equal(agentOf(effects, `pre_review:${s.id}:0:1`).prompt, reviewPrompt(PRE, reviewOf(s, cfg), 1, ex));
+      assert.equal(agentOf(effects, `final_review:${s.id}:0:1`).prompt, reviewPrompt(FINAL, reviewOf(s, cfg), 1, ex));
+    }
+    const beta = agentOf(effects, "implement:beta:0", 0).prompt;
+    assert.ok(beta.includes("- INV-1 (inv): the launch dir holds only the named files\n- AC-2 (ac): a missing file stops the run before anything is copied\n"));
+    assert.equal(beta.includes("AC-1"), false, "beta covers no AC-1");
+    const alpha = agentOf(effects, "final_review:alpha:0:1").prompt;
+    assert.ok(alpha.includes("- AC-1 (ac): --context a.md b.md copies both\n"));
+    assert.equal(alpha.includes("AC-2") || alpha.includes("INV-1"), false, "alpha covers neither");
+  });
+
+  test("the design JSON of an implement prompt no longer holds the requirements: the listing is the only place", () => {
+    const { effects } = finalized();
+    assert.equal(agentOf(effects, "implement:alpha:0", 0).prompt.includes('"requirements"'), false);
+  });
+
+  test("every review prompt names the run's tier", () => {
+    for (const tier of ["low", "standard", "critical"] as const) {
+      const { effects } = finalized(happy(), { tier });
+      const gates = effects.filter((e) => e.kind === "agent" && /_review$|^audit$/.test(e.step));
+      assert.ok(gates.length >= 2, tier);
+      for (const e of gates) assert.ok(e.kind === "agent" && e.prompt.split("\n").includes(`Risk tier: ${tier}`), `${tier}: ${e.kind === "agent" ? e.label : ""}`);
+    }
+  });
+
+  describe("decisions in force", () => {
+    const ruling = (n: number, shiftTier: 1 | 2 | 3) => ({
+      id: `q${n}`, shiftTier,
+      flags: { changesAcceptance: false, contradictsOverview: false, raisesRisk: false, changesDesign: false, needsScope: false },
+      addPaths: [], baseline: "ms", decision: "seconds", answer: "use seconds", assessment: "fine", escalate: false, escalateReason: "",
+      reversibility: "easy" as const, impactedIds: [], options: [], wouldChange: "",
+    });
+    const entry = (n: number, sliceId: string, shift: 1 | 2 | 3): LedgerEntry => ({
+      qid: `q${n}`, ref: "w1", sources: [{ step: "implement", sliceId, attempt: 0, turn: "green", gate: null, chunk: null }],
+      question: { id: "w1", blocking: true, kind: "gap", question: "Which unit?", evidence: "", proposedDefault: "seconds" },
+      ruling: ruling(n, shift), shift, route: "guardian", decision: "answered", decidedBy: "guardian", scopeDelta: [], consult: n, generation: 1,
+    });
+    /** q1: S2 of alpha (in force run-wide), q2: S1 of beta, q3: S1 of alpha. */
+    const ledger = [entry(1, "alpha", 2), entry(2, "beta", 1), entry(3, "alpha", 1)];
+    const LINE = (n: number, s: number): string => `q${n} S${s} guardian answered: ms → seconds`;
+
+    test("a slice's prompts carry the applied S2 decisions of the run and its own S1 answers, oldest first", () => {
+      const { effects } = finalized(happy(), { facts: { ledger } });
+      const cfg = defaultConfig();
+      const want = { alpha: [LINE(1, 2), LINE(3, 1)], beta: [LINE(1, 2), LINE(2, 1)] };
+      for (const [s, ex] of [[ALPHA, extras([AC1], { inForce: want.alpha })], [BETA, extras([INV1, AC2], { inForce: want.beta })]] as const) {
+        assert.equal(agentOf(effects, `implement:${s.id}:0`, 0).prompt, implementPrompt(INPUT, DESIGN, s, "red", "npm test", undefined, ex));
+        assert.equal(agentOf(effects, `implement:${s.id}:0`, 1).prompt, implementPrompt(INPUT, DESIGN, s, "green", "npm test", undefined, ex));
+        assert.equal(agentOf(effects, `final_review:${s.id}:0:1`).prompt, reviewPrompt(FINAL, reviewOf(s, cfg), 1, ex));
+      }
+      const alpha = agentOf(effects, "implement:alpha:0", 0).prompt;
+      assert.ok(alpha.includes(`- ${LINE(1, 2)}\n- ${LINE(3, 1)}`));
+      assert.equal(alpha.includes("q2 S1"), false, "beta's S1 answer is beta's");
+    });
+
+    test("guardian.inForceBytes bounds them: 0 and a cap that holds no line give none", () => {
+      for (const inForceBytes of [0, 1]) {
+        const cfg = defaultConfig();
+        cfg.workflows.hybrid.guardian.inForceBytes = inForceBytes;
+        const { effects } = finalized(happy(), { cfg, facts: { ledger } });
+        for (const e of effects) if (e.kind === "agent") assert.equal(e.prompt.includes("Decisions in force"), false, `${inForceBytes}: ${e.label}`);
+      }
+    });
+
+    test("a ledger without them adds no section", () => {
+      const { effects } = finalized();
+      for (const e of effects) if (e.kind === "agent") assert.equal(e.prompt.includes("Decisions in force"), false, e.label);
+    });
+  });
+
+  test("guardian.enable decides the question contract of every slice prompt", () => {
+    const off = defaultConfig();
+    off.workflows.hybrid.guardian.enable = false;
+    const a = finalized(happy(), { cfg: off });
+    const on = finalized();
+    const cfg = defaultConfig();
+    assert.equal(agentOf(a.effects, "implement:alpha:0", 0).prompt, implementPrompt(INPUT, DESIGN, ALPHA, "red", "npm test", undefined, extras([AC1], { guardian: false })));
+    assert.equal(agentOf(a.effects, "pre_review:alpha:0:1").prompt, reviewPrompt(PRE, reviewOf(ALPHA, cfg), 1, extras([AC1], { guardian: false })));
+    assert.notEqual(agentOf(on.effects, "implement:alpha:0", 0).prompt, agentOf(a.effects, "implement:alpha:0", 0).prompt);
+    assert.equal(agentOf(a.effects, "implement:alpha:0", 0).prompt.includes("`questions`"), false);
+    assert.equal(agentOf(on.effects, "implement:alpha:0", 0).prompt.includes("`questions`"), true);
+  });
+});
+
+describe("the diff read keeps its line numbers under diff.suppressBlankEmpty (spec §5.5; M6.9 review F8)", () => {
+  test("the command pins diff.suppressBlankEmpty=false: a repository that sets it true still gets ' ' for a blank context line", () => {
+    const box = gitSandbox("pi-sdlc-blank-");
+    try {
+      const git = box.git();
+      git("init", "-q", "-b", "main");
+      git("config", "diff.suppressBlankEmpty", "true");
+      writeFileSync(join(box.dir, "src.txt"), "one\n\ntwo\nthree\nfour\n");
+      git("add", "-A");
+      git("commit", "-q", "-m", "base");
+      writeFileSync(join(box.dir, "src.txt"), "one\n\ntwo\nTHREE\nfour\n");
+      // Control: git itself, with the user's setting, prints the blank context line as "".
+      git("add", "-A");
+      const control = box.sh("git diff --cached --no-color");
+      assert.ok(control.stdout.split("\n").slice(0, -1).includes(""), "the control: the user's setting yields an empty context line");
+      git("reset", "-q");
+      const out = box.sh(shellOf(finalized().effects, "diff:alpha:0").cmd);
+      assert.equal(out.status, 0, out.stderr);
+      const lines = out.stdout.split("\n");
+      const body = lines.slice(lines.findIndex((l) => l.startsWith("@@")) + 1, -1);
+      assert.deepEqual(body, [" one", " ", " two", "-three", "+THREE", " four"]);
+    } finally {
+      box.remove();
+    }
+  });
+});
+
+describe("the diff read does not depend on the repository's diff configuration (spec §5.3, §5.4; M6.20 review M1)", () => {
+  const review = defaultConfig().review;
+  const A_TEST = 'import x from "x";\nassert.equal(a, 1);\nassert.equal(b, 2);\nassert.equal(c, 3);\nassert.equal(d, 4);\nexport {};\n';
+  /** A scratch repository with `config` set and the base commit `files`; `edit` changes the tree; the answer is the diff read's stdout. */
+  const read = (config: [string, string][], files: Record<string, string>, edit: (box: ReturnType<typeof gitSandbox>) => void): string => {
+    const box = gitSandbox("pi-sdlc-diffcfg-");
+    try {
+      const git = box.git();
+      git("init", "-q", "-b", "main");
+      for (const [k, v] of config) git("config", k, v);
+      for (const [path, text] of Object.entries(files)) {
+        mkdirSync(dirname(join(box.dir, path)), { recursive: true });
+        writeFileSync(join(box.dir, path), text);
+      }
+      git("add", "-A");
+      git("commit", "-q", "-m", "base");
+      edit(box);
+      const out = box.sh(shellOf(finalized().effects, "diff:alpha:0").cmd);
+      assert.equal(out.status, 0, out.stderr);
+      return out.stdout;
+    } finally {
+      box.remove();
+    }
+  };
+  const owner = slice("alpha", { tests: ["test/a.test.ts", "test/b.test.ts"] });
+
+  for (const renames of ["false", "copies"]) {
+    test(`diff.renames=${renames}: a test file renamed to another test path is no test_deleted`, () => {
+      const out = read([["diff.renames", renames]], { "test/a.test.ts": A_TEST }, (box) => {
+        box.git()("mv", "test/a.test.ts", "test/b.test.ts");
+      });
+      assert.ok(out.includes("rename from test/a.test.ts"), "the read detects the rename itself");
+      assert.deepEqual(diffFlags(out, review, owner).tamper, []);
+    });
+
+    test(`diff.renames=${renames}: splitting a test file into a copy flags only the assertions the original lost`, () => {
+      const out = read([["diff.renames", renames]], { "test/a.test.ts": A_TEST }, (box) => {
+        writeFileSync(join(box.dir, "test/b.test.ts"), 'import x from "x";\nassert.equal(a, 1);\nassert.equal(b, 2);\nexport {};\n');
+        writeFileSync(join(box.dir, "test/a.test.ts"), 'import x from "x";\nassert.equal(c, 3);\nassert.equal(d, 4);\nassert.equal(a, 1);\nexport {};\n');
+      });
+      assert.deepEqual(
+        diffFlags(out, review, owner).tamper,
+        [{ file: "test/a.test.ts", line: 3, kind: "removed_assertion", marker: null, text: "assert.equal(b, 2);" }],
+      );
+    });
+  }
+
+  test("diff.orderFile: the file sections stay in path order, so that the first flag in diff order does not move", () => {
+    const out = read([["diff.orderFile", "order.txt"]], { "a.txt": "a\n", "b.txt": "b\n", "order.txt": "b.txt\na.txt\n" }, (box) => {
+      writeFileSync(join(box.dir, "a.txt"), "a\n1\n");
+      writeFileSync(join(box.dir, "b.txt"), "b\n1\n");
+    });
+    assert.deepEqual(out.split("\n").filter((l) => l.startsWith("diff --git ")), ["diff --git a/a.txt b/a.txt", "diff --git a/b.txt b/b.txt"]);
+  });
+});
+
+describe("the flags of the staged diff (spec §3 R3 (c′), §5.4, R6; M6.20)", () => {
+  const PRE: ReviewGate = { name: "pre_review", step: "pre_review", role: "preReview", when: "first_attempt", sample: 1 };
+  const FINAL: ReviewGate = { name: "final_review", step: "final_review", role: "finalReview", when: "every_attempt", sample: 1 };
+  const modified = (path: string, header: string, body: string[]): string =>
+    [`diff --git a/${path} b/${path}`, "index 1111111..2222222 100644", `--- a/${path}`, `+++ b/${path}`, header, ...body].join("\n") + "\n";
+  const deleted = (path: string): string =>
+    [`diff --git a/${path} b/${path}`, "deleted file mode 100644", "index 1111111..0000000", `--- a/${path}`, "+++ /dev/null", "@@ -1,1 +0,0 @@", "-assert.ok(true);"].join("\n") + "\n";
+
+  const TODO_DIFF = modified("src/alpha.ts", "@@ -1,2 +1,3 @@", [" const a = 1;", "+// TODO later", " const b = 2;"]);
+  const REMOVED_DIFF = modified("test/alpha.test.ts", "@@ -1,3 +1,2 @@", [' import x from "x";', "-assert.equal(a, 1);", " assert.equal(b, 2);"]);
+  const SKIP_DIFF = modified("test/alpha.test.ts", "@@ -1,2 +1,3 @@", [" const k = 2;", '+it.skip("later", () => {});', " export {};"]);
+  const TODO: Flag = { file: "src/alpha.ts", line: 2, kind: "hygiene", marker: "TODO", text: "// TODO later" };
+  const REMOVED: Flag = { file: "test/alpha.test.ts", line: 2, kind: "removed_assertion", marker: null, text: "assert.equal(a, 1);" };
+  const SKIP: Flag = { file: "test/alpha.test.ts", line: 2, kind: "skip_added", marker: null, text: 'it.skip("later", () => {});' };
+  const GONE: Flag = { file: "test/old.test.ts", line: 1, kind: "test_deleted", marker: null, text: "test/old.test.ts" };
+
+  /** A slice that owns an old test file besides its own, the scope the diffs above stay in. */
+  const OWNER = slice("alpha", { files: ["src/alpha.ts"], tests: ["test/alpha.test.ts", "test/old.test.ts"] });
+  const PLAN1: TddPlan = { slices: [OWNER], suiteCheck: null };
+  const world = (diff: string, paths: string[] = ["src/alpha.ts", "test/alpha.test.ts"]): Answers => ({
+    ...happy(),
+    status: () => shell(0, porcelain(...paths.map((p) => ` M ${p}`))),
+    diff: () => shell(0, diff),
+  });
+  const failMode = (edit: (c: SdlcConfig) => void = () => {}): SdlcConfig => {
+    const cfg = defaultConfig();
+    cfg.review.tamper = "fail";
+    edit(cfg);
+    return cfg;
+  };
+  const MESSAGE = (detail: string): string => `slice alpha: attempt 0 failed with test_tamper; the ladder ends here\n${detail}`;
+  const evidenceContent = (effects: readonly Effect[], label: string) => {
+    const e = effects.find((x) => x.kind === "evidence" && x.label === label);
+    if (e === undefined || e.kind !== "evidence") throw new Error(`no evidence ${label}`);
+    return JSON.parse(e.content);
+  };
+  const gatesRan = (trace: readonly string[]): boolean => trace.some((t) => /^agent (pre_review|final_review|audit)/.test(t));
+
+  describe('review.tamper = "fail"', () => {
+    test("a removed assertion fails the attempt as test_tamper, with the first flag's file, line and kind, before any gate", () => {
+      const { result, trace, effects } = drive(world(REMOVED_DIFF), { cfg: failMode(), plan: PLAN1 });
+      assert.equal(result.status, "human_stop");
+      assert.equal(result.message, MESSAGE("test tamper: test/alpha.test.ts:2: removed_assertion"));
+      assert.deepEqual(trace.slice(-3), ["shell check:alpha:0 @slice-alpha", "shell diff:alpha:0 @slice-alpha", "usage"]);
+      assert.equal(gatesRan(trace), false);
+      assert.equal(effects.some((e) => e.kind === "evidence"), false);
+      assert.equal(trace.some((t) => t.startsWith("shell commit")), false);
+    });
+
+    test("an added skip and a deleted test file are the other two kinds", () => {
+      const skip = drive(world(SKIP_DIFF), { cfg: failMode(), plan: PLAN1 });
+      assert.equal(skip.result.message, MESSAGE("test tamper: test/alpha.test.ts:2: skip_added"));
+      const gone = drive(world(deleted("test/old.test.ts"), ["test/old.test.ts"]), { cfg: failMode(), plan: PLAN1 });
+      assert.equal(gone.result.message, MESSAGE("test tamper: test/old.test.ts:1: test_deleted"));
+    });
+
+    test("the detail names the first tamper flag in diff order, whatever its kind", () => {
+      const skipFirst = drive(world(SKIP_DIFF + deleted("test/old.test.ts"), ["test/alpha.test.ts", "test/old.test.ts"]), { cfg: failMode(), plan: PLAN1 });
+      assert.equal(skipFirst.result.message, MESSAGE("test tamper: test/alpha.test.ts:2: skip_added"));
+      const goneFirst = drive(world(deleted("test/old.test.ts") + SKIP_DIFF, ["test/alpha.test.ts", "test/old.test.ts"]), { cfg: failMode(), plan: PLAN1 });
+      assert.equal(goneFirst.result.message, MESSAGE("test tamper: test/old.test.ts:1: test_deleted"));
+      const hygieneFirst = drive(world(TODO_DIFF + REMOVED_DIFF), { cfg: failMode(), plan: PLAN1 });
+      assert.equal(hygieneFirst.result.message, MESSAGE("test tamper: test/alpha.test.ts:2: removed_assertion"), "a hygiene flag is no tamper");
+    });
+
+    test("a tamper flag fails the attempt also when the tier has no gate", () => {
+      const cfg = failMode((c) => { c.workflows.hybrid.reviews.standard = []; });
+      const { result, trace } = drive(world(REMOVED_DIFF), { cfg, plan: PLAN1 });
+      assert.equal(result.message, MESSAGE("test tamper: test/alpha.test.ts:2: removed_assertion"));
+      assert.equal(trace.some((t) => t.startsWith("shell commit")), false);
+    });
+
+    test("the scope of the diff's paths and the empty diff come first: a path outside the slice is out_of_scope, not test_tamper", () => {
+      const { result } = drive(world(fileDiff("src/other.ts", 2) + REMOVED_DIFF), { cfg: failMode(), plan: PLAN1 });
+      assert.match(result.message, /^slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\nsrc\/other\.ts$/);
+    });
+
+    test("hygiene flags alone fail nothing: the gates run, with the block in every gate prompt", () => {
+      const { effects, result } = finalized(world(TODO_DIFF), { cfg: failMode(), plan: PLAN1 });
+      assert.equal(result.message, "finalize stub");
+      const cfg = failMode();
+      const chunked = chunkDiff(TODO_DIFF, cfg.review, OWNER, "implemented");
+      const ex = extras([AC1], { flags: [TODO] });
+      assert.equal(agentOf(effects, "pre_review:alpha:0:1").prompt, reviewPrompt(PRE, chunked, 1, ex));
+      assert.equal(agentOf(effects, "final_review:alpha:0:1").prompt, reviewPrompt(FINAL, chunked, 1, ex));
+    });
+
+    test("no flag at all: the run is as it was", () => {
+      const { run } = finalized(happy(), { cfg: failMode() });
+      assert.deepEqual(run.slices.map((s) => s.id), ["alpha", "beta"]);
+    });
+  });
+
+  describe("the flags kept for the report (spec §11 Flags; M6.24 after the M6.20 review: counted once at the diff step, no new effect)", () => {
+    const kept = (attempt: number, hygiene: number, tamper: number, lines: string[], failed: boolean) => ({ sliceId: "alpha", attempt, hygiene, tamper, lines, failed });
+    const TODO_LINES = ["hygiene (1):", "- src/alpha.ts:2: TODO: // TODO later"];
+    const REMOVED_LINES = ["removed_assertion (1):", "- test/alpha.test.ts:2: removed_assertion: assert.equal(a, 1);"];
+
+    test('"fail": the test_tamper attempt keeps its exact counts and listed flags, marked failed', () => {
+      const d = drive(world(TODO_DIFF + REMOVED_DIFF), { cfg: failMode(), plan: PLAN1 });
+      assert.deepEqual(d.last.state.run.flags, [kept(0, 1, 1, [...TODO_LINES, ...REMOVED_LINES], true)]);
+    });
+    test('"fail" with hygiene flags alone: kept, not failed (the slice is accepted)', () => {
+      assert.deepEqual(finalized(world(TODO_DIFF), { cfg: failMode(), plan: PLAN1 }).run.flags, [kept(0, 1, 0, TODO_LINES, false)]);
+    });
+    test('"flag": the accepted attempt keeps its tamper flag, not failed', () => {
+      assert.deepEqual(finalized(world(REMOVED_DIFF), { plan: PLAN1 }).run.flags, [kept(0, 0, 1, REMOVED_LINES, false)]);
+    });
+    test("a tier without a gate keeps the flags as well (the commit follows the diff step at once)", () => {
+      const cfg = failMode((c) => { c.workflows.hybrid.reviews.standard = []; });
+      assert.deepEqual(finalized(world(TODO_DIFF), { cfg, plan: PLAN1 }).run.flags, [kept(0, 1, 0, TODO_LINES, false)]);
+    });
+    test("a diff without a flag keeps nothing", () => assert.deepEqual(finalized().run.flags, []));
+    test("the lines are flagLines of the diff's flags: the review block without its header (≤ 4 KiB)", () => {
+      const diff = TODO_DIFF + SKIP_DIFF;
+      const flags = diffFlags(diff, defaultConfig().review, OWNER);
+      const run = finalized(world(diff), { plan: PLAN1 }).run;
+      assert.deepEqual(run.flags[0].lines, flagLines(flags));
+      assert.deepEqual(flagLines(flags), flagsBlock(flags).split("\n").slice(1));
+    });
+  });
+
+  describe("a test path that only the slice names (no marker matches it: M6.20 review L1)", () => {
+    const NIX = slice("alpha", { files: ["src/alpha.ts"], tests: ["checks/alpha.nix"] });
+    const PLAN_NIX: TddPlan = { slices: [NIX], suiteCheck: null };
+    const NIX_DIFF = modified("checks/alpha.nix", "@@ -1,3 +1,2 @@", [" {", "-  assert x == 1;", " }"]);
+    const NIX_FLAG = "- checks/alpha.nix:2: removed_assertion: assert x == 1;";
+    const nixWorld = world(NIX_DIFF, ["src/alpha.ts", "checks/alpha.nix"]);
+
+    test('"fail": a removed assertion in it is test_tamper (the machine asks diffFlags with the slice)', () => {
+      const { result } = drive(nixWorld, { cfg: failMode(), plan: PLAN_NIX });
+      assert.equal(result.message, MESSAGE("test tamper: checks/alpha.nix:2: removed_assertion"));
+    });
+
+    test('"flag": the block is in every gate prompt and the evidence counts it', () => {
+      const { effects, result } = finalized(nixWorld, { plan: PLAN_NIX });
+      assert.equal(result.message, "finalize stub");
+      for (const label of ["pre_review:alpha:0:1", "final_review:alpha:0:1"]) assert.ok(agentOf(effects, label).prompt.split("\n").includes(NIX_FLAG), label);
+      for (const label of ["review:pre_review:alpha:0", "review:final_review:alpha:0"]) {
+        assert.deepEqual(evidenceContent(effects, label).flags.counts, { hygiene: 0, removed_assertion: 1, skip_added: 0, test_deleted: 0 }, label);
+      }
+    });
+  });
+
+  describe('review.tamper = "flag" (the default)', () => {
+    test("a tamper flag fails nothing: the gates run and every gate prompt carries the block", () => {
+      const { effects, result } = finalized(world(REMOVED_DIFF), { plan: PLAN1 });
+      assert.equal(result.message, "finalize stub");
+      const chunked = chunkDiff(REMOVED_DIFF, defaultConfig().review, OWNER, "implemented");
+      const ex = extras([AC1], { flags: [REMOVED] });
+      assert.equal(agentOf(effects, "pre_review:alpha:0:1").prompt, reviewPrompt(PRE, chunked, 1, ex));
+      assert.equal(agentOf(effects, "final_review:alpha:0:1").prompt, reviewPrompt(FINAL, chunked, 1, ex));
+      assert.ok(agentOf(effects, "final_review:alpha:0:1").prompt.split("\n").includes("- test/alpha.test.ts:2: removed_assertion: assert.equal(a, 1);"));
+    });
+
+    test("the block lists a hygiene flag as file:line: marker: text, and the three tamper kinds each under their own heading", () => {
+      const diff = TODO_DIFF + SKIP_DIFF + deleted("test/old.test.ts");
+      const { effects } = finalized(world(diff, ["src/alpha.ts", "test/alpha.test.ts", "test/old.test.ts"]), { plan: PLAN1 });
+      const lines = agentOf(effects, "pre_review:alpha:0:1").prompt.split("\n");
+      for (const want of [
+        "hygiene (1):", "- src/alpha.ts:2: TODO: // TODO later",
+        "skip_added (1):", '- test/alpha.test.ts:2: skip_added: it.skip("later", () => {});',
+        "test_deleted (1):", "- test/old.test.ts:1: test_deleted: test/old.test.ts",
+      ]) assert.ok(lines.includes(want), want);
+    });
+
+    test("a diff with no flag has no block", () => {
+      const { effects } = finalized();
+      for (const e of effects) if (e.kind === "agent") assert.equal(e.prompt.includes("Flags of the staged diff"), false, e.label);
+    });
+
+    test("the implement prompts carry no flag", () => {
+      const { effects } = finalized(world(TODO_DIFF + REMOVED_DIFF), { plan: PLAN1 });
+      for (const t of [0, 1]) assert.equal(agentOf(effects, "implement:alpha:0", t).prompt.includes("Flags of the staged diff"), false);
+    });
+
+    test("every chunk of every gate carries the block, and the gate has the one evidence", () => {
+      const cfg = defaultConfig();
+      cfg.review.chunkLines = 5;
+      const wide = slice("alpha", { files: ["src/alpha.ts", "src/alpha2.ts"] });
+      const added = ["diff --git a/src/alpha.ts b/src/alpha.ts", "new file mode 100644", "index 0000000..1111111", "--- /dev/null", "+++ b/src/alpha.ts", "@@ -0,0 +1,4 @@", "+const a = 1;", "+// TODO later", "+const b = 2;", "+const c = 3;"].join("\n") + "\n";
+      const diff = added + fileDiff("src/alpha2.ts", 4) + fileDiff("test/alpha.test.ts", 3);
+      const a: Answers = { ...happy(), status: () => shell(0, porcelain("?? src/alpha.ts", "?? src/alpha2.ts", "?? test/alpha.test.ts")), diff: () => shell(0, diff) };
+      const { effects, trace } = finalized(a, { cfg, plan: { slices: [wide], suiteCheck: null } });
+      const chunked = chunkDiff(diff, cfg.review, wide, "implemented");
+      assert.equal(chunked.chunks.length, 2);
+      for (const [gate, name] of [[PRE, "pre_review"], [FINAL, "final_review"]] as const) {
+        for (const k of [1, 2]) assert.equal(agentOf(effects, `${name}:alpha:0:${k}`).prompt, reviewPrompt(gate, chunked, k, extras([AC1], { flags: [TODO] })));
+      }
+      assert.equal(trace.filter((t) => t.startsWith("evidence")).length, 2);
+    });
+
+    test("the gate's evidence holds the exact counts and the listed flags, hygiene first, then the tamper kinds in diff order", () => {
+      const diff = TODO_DIFF + REMOVED_DIFF + SKIP_DIFF.replace("@@ -1,2 +1,3 @@", "@@ -9,2 +9,3 @@");
+      const { effects } = finalized(world(diff), { plan: PLAN1 });
+      const expected = {
+        counts: { hygiene: 1, removed_assertion: 1, skip_added: 1, test_deleted: 0 },
+        listed: [TODO, REMOVED, { ...SKIP, line: 10 }],
+      };
+      for (const label of ["review:pre_review:alpha:0", "review:final_review:alpha:0"]) assert.deepEqual(evidenceContent(effects, label).flags, expected, label);
+    });
+
+    test("the evidence lists at most 20 flags per kind and counts them all", () => {
+      const lines = Array.from({ length: 25 }, (_, i) => `+// TODO n${i + 1}`);
+      const diff = modified("src/alpha.ts", "@@ -1,1 +1,26 @@", [" const a = 1;", ...lines]);
+      const { effects } = finalized(world(diff), { plan: PLAN1 });
+      const flags = evidenceContent(effects, "review:pre_review:alpha:0").flags;
+      assert.deepEqual(flags.counts, { hygiene: 25, removed_assertion: 0, skip_added: 0, test_deleted: 0 });
+      assert.deepEqual(flags.listed, Array.from({ length: 20 }, (_, i) => ({ file: "src/alpha.ts", line: i + 2, kind: "hygiene", marker: "TODO", text: `// TODO n${i + 1}` })));
+      const prompt = agentOf(effects, "pre_review:alpha:0:1").prompt;
+      assert.ok(prompt.split("\n").includes("… and 5 more"));
+    });
+
+    test("a blocked gate's evidence holds the flags too", () => {
+      const a: Answers = { ...world(REMOVED_DIFF), review: (g) => (g === "pre_review" ? ok(blocker("bad")) : ok(PASS)) };
+      const { effects, result } = drive(a, { plan: PLAN1 });
+      assert.match(result.message, /pre_review_blocked/);
+      assert.deepEqual(evidenceContent(effects, "review:pre_review:alpha:0").flags.counts, { hygiene: 0, removed_assertion: 1, skip_added: 0, test_deleted: 0 });
+    });
+  });
+});
+
+describe("generated diffs: the machine finds the flags the diff was built from (AC20; M6.20)", () => {
+  /** mulberry32 */
+  const prng = (seed: number) => {
+    let s = seed >>> 0;
+    return (): number => {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = s;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+  const BASE = ['import x from "x";', "assert.equal(a, 1);", "const k = 2;", "assert.equal(b, 2);", "export {};"];
+  const SRC = ["const a = 1;", "const b = 2;", "export {};"];
+  /** One file's diff, with the flags it was built to hold (the line numbers are the ones of the edit, worked out here). */
+  type Built = { path: string; diff: string; status: string; flags: Flag[] };
+
+  function srcFile(path: string, r: () => number, n: number): Built {
+    const hygiene = r() < 0.5;
+    const head = `diff --git a/${path} b/${path}\nindex 1111111..2222222 100644\n--- a/${path}\n+++ b/${path}\n`;
+    if (!hygiene) return { path, status: ` M ${path}`, flags: [], diff: `${head}@@ -1,3 +1,3 @@\n-${SRC[0]}\n+const a = 9;\n ${SRC[1]}\n ${SRC[2]}\n` };
+    const after = 1 + Math.floor(r() * 3);
+    const marker = (["TODO", "FIXME", "XXX"] as const)[Math.floor(r() * 3)];
+    const text = `// ${marker} g${n}`;
+    const body = [...SRC.slice(0, after).map((l) => ` ${l}`), `+${text}`, ...SRC.slice(after).map((l) => ` ${l}`)];
+    return { path, status: ` M ${path}`, flags: [{ file: path, line: after + 1, kind: "hygiene", marker, text }], diff: `${head}@@ -1,3 +1,4 @@\n${body.join("\n")}\n` };
+  }
+
+  function testFile(path: string, r: () => number): Built {
+    const head = `diff --git a/${path} b/${path}\nindex 1111111..2222222 100644\n--- a/${path}\n+++ b/${path}\n`;
+    const pick = Math.floor(r() * 4);
+    if (pick === 0) { // no tamper: an ordinary change of a line that is no assertion
+      const body = BASE.map((l, i) => (i === 2 ? "-const k = 2;\n+const k = 3;" : ` ${l}`));
+      return { path, status: ` M ${path}`, flags: [], diff: `${head}@@ -1,5 +1,5 @@\n${body.join("\n")}\n` };
+    }
+    if (pick === 1) { // an assertion removed (old line 2 or 4)
+      const line = r() < 0.5 ? 2 : 4;
+      const body = BASE.map((l, i) => (i + 1 === line ? `-${l}` : ` ${l}`));
+      return { path, status: ` M ${path}`, flags: [{ file: path, line, kind: "removed_assertion", marker: null, text: BASE[line - 1] }], diff: `${head}@@ -1,5 +1,4 @@\n${body.join("\n")}\n` };
+    }
+    if (pick === 2) { // a skip added after old line `after`: new line after + 1
+      const after = 1 + Math.floor(r() * 5);
+      const text = 'it.skip("s", () => {});';
+      const body = [...BASE.slice(0, after).map((l) => ` ${l}`), `+${text}`, ...BASE.slice(after).map((l) => ` ${l}`)];
+      return { path, status: ` M ${path}`, flags: [{ file: path, line: after + 1, kind: "skip_added", marker: null, text }], diff: `${head}@@ -1,5 +1,6 @@\n${body.join("\n")}\n` };
+    }
+    const gone = `diff --git a/${path} b/${path}\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/${path}\n+++ /dev/null\n@@ -1,5 +0,0 @@\n${BASE.map((l) => `-${l}`).join("\n")}\n`;
+    return { path, status: ` D ${path}`, flags: [{ file: path, line: 1, kind: "test_deleted", marker: null, text: path }], diff: gone };
+  }
+
+  const KINDS = ["hygiene", "removed_assertion", "skip_added", "test_deleted"] as const;
+  const caseOf = (seed: number) => {
+    const r = prng(seed);
+    const srcs = Array.from({ length: 1 + Math.floor(r() * 2) }, (_, i) => srcFile(`src/s${i}.ts`, r, i));
+    const tests = Array.from({ length: 1 + Math.floor(r() * 3) }, (_, i) => testFile(`test/t${i}.test.ts`, r));
+    const files = [...srcs, ...tests];
+    const flags = files.flatMap((f) => f.flags);
+    return {
+      slice: slice("alpha", { files: srcs.map((f) => f.path), tests: tests.map((f) => f.path) }),
+      diff: files.map((f) => f.diff).join(""),
+      status: files.map((f) => f.status),
+      flags,
+      tamper: flags.filter((f) => f.kind !== "hygiene"),
+    };
+  };
+  const drive1 = (c: ReturnType<typeof caseOf>, tamper: "flag" | "fail") => {
+    const cfg = defaultConfig();
+    cfg.review.tamper = tamper;
+    const a: Answers = { ...happy(), status: () => shell(0, porcelain(...c.status)), diff: () => shell(0, c.diff) };
+    return drive(a, { cfg, plan: { slices: [c.slice], suiteCheck: null } });
+  };
+  const SEEDS = Array.from({ length: 120 }, (_, i) => 1000 + i);
+
+  test('"fail": a tamper flag fails the attempt with the first one in diff order, else the gates run', () => {
+    let failed = 0;
+    let passed = 0;
+    for (const seed of SEEDS) {
+      const c = caseOf(seed);
+      const d = drive1(c, "fail");
+      if (c.tamper.length > 0) {
+        failed++;
+        const t = c.tamper[0];
+        assert.equal(d.result.message, `slice alpha: attempt 0 failed with test_tamper; the ladder ends here\ntest tamper: ${t.file}:${t.line}: ${t.kind}`, `seed ${seed}`);
+        assert.equal(d.trace.some((x) => /^agent (pre_review|final_review)/.test(x)), false, `seed ${seed}`);
+      } else {
+        passed++;
+        assert.equal(d.result.message, "finalize stub", `seed ${seed}: ${d.result.message}`);
+      }
+    }
+    assert.ok(failed >= 30 && passed >= 5, `the generator covers both: ${failed} failing, ${passed} passing`);
+  });
+
+  test('"flag": the gates always run, and the evidence holds the counts and the flags the diff was built from', () => {
+    for (const seed of SEEDS) {
+      const c = caseOf(seed);
+      const d = drive1(c, "flag");
+      assert.equal(d.result.message, "finalize stub", `seed ${seed}: ${d.result.message}`);
+      const e = d.effects.find((x) => x.kind === "evidence" && x.label === "review:pre_review:alpha:0");
+      if (e === undefined || e.kind !== "evidence") throw new Error(`seed ${seed}: no evidence`);
+      const flags = JSON.parse(e.content).flags;
+      assert.deepEqual(flags.counts, Object.fromEntries(KINDS.map((k) => [k, c.flags.filter((f) => f.kind === k).length])), `seed ${seed}`);
+      assert.deepEqual(flags.listed, KINDS.flatMap((k) => c.flags.filter((f) => f.kind === k)), `seed ${seed}`);
     }
   });
 });
