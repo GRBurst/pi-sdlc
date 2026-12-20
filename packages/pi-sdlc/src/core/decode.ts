@@ -14,7 +14,6 @@ import type {
   Tier, UsageReport,
 } from "./types.ts";
 import { isUsageReport } from "./report.ts";
-import type { SignalFloorBasis } from "./routing.ts";
 
 type Obj = Record<string, unknown>;
 
@@ -22,13 +21,6 @@ export const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== nu
 export const isStr = (v: unknown): v is string => typeof v === "string";
 export const isStrs = (v: unknown): v is string[] => Array.isArray(v) && v.every(isStr);
 const isTier = (v: unknown): v is Tier => TIERS.some((t) => t === v);
-
-/** A risk-signal floor `{tier, kinds}` of a state an adapter copied (the design phase carries one); copies only its fields. */
-export function signalFloorValue(v: unknown): SignalFloorBasis | null {
-  if (!isObj(v) || !isTier(v.tier) || !Array.isArray(v.kinds)) return null;
-  const kinds = v.kinds.map((k) => RISK_SIGNAL_KINDS.find((known) => known === k));
-  return kinds.every((k) => k !== undefined) ? { tier: v.tier, kinds } : null;
-}
 
 /** A full SHA-1 or SHA-256 commit id, as `git rev-parse HEAD` prints it (after `trim`). */
 export const COMMIT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;

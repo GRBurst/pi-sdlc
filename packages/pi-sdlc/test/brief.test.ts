@@ -10,7 +10,6 @@ import {
   C1_CONTEXT_MAX, C1_PROMPT_MAX, TRUNCATION_LINE, appendOverviewSections, briefPrompt, c1Checkpoint, overviewProblems, overviewSections, tidyBrief,
 } from "../src/core/brief.ts";
 import { contextListing, requirementsSection } from "../src/core/prompts.ts";
-import type { SignalFloorBasis } from "../src/core/routing.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import { oneLine, span } from "../src/core/text.ts";
 import { RISK_SIGNAL_KINDS } from "../src/core/types.ts";
@@ -450,17 +449,15 @@ describe("c1Checkpoint: properties over random input (seeded)", () => {
 });
 
 describe("briefPrompt", () => {
-  const NO_SIGNALS: SignalFloorBasis = { tier: "low", kinds: [] };
-  const brief = (
-    tier: Tier = "standard", floor?: Tier, ctxFiles: StartContextItem[] = [], design: Design = DESIGN, signal: SignalFloorBasis = NO_SIGNALS,
-  ): string => briefPrompt(TASK, design, tier, floor, ctxFiles, signal);
+  const SCORED = "After the plan, the machine scores the planned files; when its tier and this one fall on different sides of the standard/critical line, the owner is asked once.";
+  const brief = (tier: Tier = "standard", floor?: Tier, ctxFiles: StartContextItem[] = [], design: Design = DESIGN): string =>
+    briefPrompt(TASK, design, tier, floor, ctxFiles);
   /** The prompt's tier line: the section that starts "Effective tier:". */
   const tierSection = (p: string): string => {
     const found = p.split("\n\n").filter((x) => x.startsWith("Effective tier:"));
     assert.equal(found.length, 1, "exactly one tier line");
     return found[0];
   };
-  const AUTH: SignalFloorBasis = { tier: "critical", kinds: ["auth_security_trust"] };
   const REASON = "The task names no tier.";
   const proposed = (tier: Tier): Design => ({ ...DESIGN, tier });
 
@@ -518,95 +515,41 @@ describe("briefPrompt", () => {
     assert.ok(raised.includes(DESIGN.tierRationale));
   });
 
-  // F1 of the M6.7 review: each floor that raised the tier is named with its own value, and only those. The
-  // expected lines are written out here, not built by briefPrompt.
-  test("risk signals raised the tier (no owner floor): the line names the signals and no owner floor (a)", () => {
+  test("the owner's floor alone raised the tier: the line names the owner's floor", () => {
     assert.equal(
-      tierSection(brief("critical", undefined, [], proposed("standard"), AUTH)),
-      "Effective tier: critical. The design proposed standard (its reason: The task names no tier.), and the risk signals it reports " +
-        "(auth_security_trust) set a floor of critical, so the run uses critical. Say so in the overview.",
-    );
-    assert.ok(!/owner's floor/i.test(brief("critical", undefined, [], proposed("standard"), AUTH)), "no owner's floor in the prompt");
-  });
-
-  test("the owner's floor sits below the risk-signal floor that raised the tier: only the signals are named (b)", () => {
-    const p = brief("critical", "standard", [], proposed("low"), AUTH);
-    assert.equal(
-      tierSection(p),
-      "Effective tier: critical. The design proposed low (its reason: The task names no tier.), and the risk signals it reports " +
-        "(auth_security_trust) set a floor of critical, so the run uses critical. Say so in the overview.",
-    );
-    assert.ok(!/owner's floor/i.test(p), "the owner's floor of standard did not raise the run to critical");
-  });
-
-  test("the owner's floor alone raised the tier: the line names the owner's floor and no signals", () => {
-    for (const signal of [NO_SIGNALS, { tier: "standard", kinds: ["public_or_wire_contract"] } satisfies SignalFloorBasis]) {
-      const p = brief("critical", "critical", [], proposed("low"), signal);
-      assert.equal(
-        tierSection(p),
-        "Effective tier: critical. The design proposed low (its reason: The task names no tier.), and the owner's floor is critical, " +
-          "so the run uses critical. Say so in the overview.",
-      );
-      assert.ok(!/risk signal/i.test(p));
-    }
-  });
-
-  test("both floors are at the raised tier: both are named, each with its own value", () => {
-    assert.equal(
-      tierSection(brief("critical", "critical", [], proposed("low"), AUTH)),
-      "Effective tier: critical. The design proposed low (its reason: The task names no tier.), and the owner's floor is critical and " +
-        "the risk signals it reports (auth_security_trust) set a floor of critical, so the run uses critical. Say so in the overview.",
-    );
-    assert.equal(
-      tierSection(brief("standard", "standard", [], proposed("low"), { tier: "standard", kinds: ["public_or_wire_contract"] })),
-      "Effective tier: standard. The design proposed low (its reason: The task names no tier.), and the owner's floor is standard and " +
-        "the risk signals it reports (public_or_wire_contract) set a floor of standard, so the run uses standard. Say so in the overview.",
+      tierSection(brief("critical", "critical", [], proposed("low"))),
+      `Effective tier: critical. The design proposed low (its reason: The task names no tier.), and the owner's floor is critical, so the run uses critical. Say so in the overview. ${SCORED}`,
     );
   });
 
   test("a floor that does not raise the tier is not named: below the proposal, or equal to it", () => {
-    const p = brief("standard", "low", [], proposed("standard"), { tier: "standard", kinds: ["public_or_wire_contract"] });
-    assert.equal(tierSection(p), `Effective tier: standard. The design's reason: ${REASON}`);
-    assert.ok(!/floor|proposed|owner's floor|risk signal/i.test(p));
+    const p = brief("standard", "low", [], proposed("standard"));
+    assert.equal(tierSection(p), `Effective tier: standard. The design's reason: ${REASON} ${SCORED}`);
+    assert.ok(!/floor|proposed/i.test(p));
   });
 
-  test("the signals are named as the matched kinds, comma separated, in the order given", () => {
-    const kinds: RiskSignalKind[] = ["high_fan_in", "thin_or_missing_tests"];
-    assert.equal(
-      tierSection(brief("critical", undefined, [], proposed("low"), { tier: "critical", kinds })),
-      "Effective tier: critical. The design proposed low (its reason: The task names no tier.), and the risk signals it reports " +
-        "(high_fan_in, thin_or_missing_tests) set a floor of critical, so the run uses critical. Say so in the overview.",
-    );
-  });
-
-  test("property: each floor is named iff it raised the tier, with its own value, over proposal × owner floor × signal floor (c)", () => {
+  test("property: the owner's floor is named iff it raised the tier, over proposal × owner floor; the scoring sentence is always there", () => {
     const tiers = ["low", "standard", "critical"] as const;
     const R: Record<Tier, number> = { low: 0, standard: 1, critical: 2 };
     let raised = 0;
     for (const prop of tiers) {
       for (const owner of [undefined, ...tiers]) {
-        for (const sf of tiers) {
-          const signal: SignalFloorBasis = { tier: sf, kinds: sf === "low" ? [] : ["schema_serialization_migration"] };
-          const tier = tiers[Math.max(R[prop], owner === undefined ? 0 : R[owner], R[sf])];
-          const label = `proposal ${prop} owner ${owner} signal ${sf}`;
-          const line = tierSection(brief(tier, owner, [], proposed(prop), signal));
-          if (tier === prop) {
-            assert.equal(line, `Effective tier: ${prop}. The design's reason: ${REASON}`, label);
-            continue;
-          }
-          raised++;
-          const ownerRaised = owner !== undefined && R[owner] > R[prop] && R[owner] >= R[sf];
-          const signalRaised = R[sf] > R[prop] && R[sf] >= (owner === undefined ? 0 : R[owner]);
-          assert.ok(ownerRaised || signalRaised, `some floor raised it: ${label}`);
-          const head = `Effective tier: ${tier}. The design proposed ${prop} (its reason: ${REASON}), and `;
-          const owned = `the owner's floor is ${owner}`;
-          const sig = `the risk signals it reports (schema_serialization_migration) set a floor of ${sf}`;
-          const clause = ownerRaised && signalRaised ? `${owned} and ${sig}` : ownerRaised ? owned : sig;
-          assert.equal(line, `${head}${clause}, so the run uses ${tier}. Say so in the overview.`, label);
+        const tier = tiers[Math.max(R[prop], owner === undefined ? 0 : R[owner])];
+        const line = tierSection(brief(tier, owner, [], proposed(prop)));
+        const label = `proposal ${prop} owner ${owner}`;
+        if (tier === prop) {
+          assert.equal(line, `Effective tier: ${prop}. The design's reason: ${REASON} ${SCORED}`, label);
+          continue;
         }
+        raised++;
+        assert.equal(
+          line,
+          `Effective tier: ${tier}. The design proposed ${prop} (its reason: ${REASON}), and the owner's floor is ${owner}, so the run uses ${tier}. Say so in the overview. ${SCORED}`,
+          label,
+        );
       }
     }
-    assert.equal(raised, 16, "16 of the 36 combinations raise the proposal");
+    assert.equal(raised, 3, "3 of the 12 combinations raise the proposal");
   });
 
   test("plain language and the markdown limit of the brief's schema", () => {
@@ -627,42 +570,19 @@ describe("briefPrompt", () => {
     assert.ok(!none.includes(header) && !/context file/i.test(none), "no listing, no duty without context");
   });
 
-  test("tier must be max(design tier, floor, signal floor): a RangeError otherwise, so the prompt never claims a raise that did not happen (F1)", () => {
-    const err = (f: () => unknown): boolean => {
-      try {
-        f();
-      } catch (e) {
-        return e instanceof RangeError && /max\(/.test(e.message);
-      }
-      return false;
-    };
+  test("tier must be max(design tier, floor): a RangeError with the exact message otherwise (F1)", () => {
     const tiers = ["low", "standard", "critical"] as const;
     const rank = (t: Tier): number => tiers.indexOf(t);
     for (const prop of tiers) {
       for (const floor of [undefined, ...tiers]) {
-        for (const sf of tiers) {
-          const signal: SignalFloorBasis = { tier: sf, kinds: sf === "low" ? [] : ["auth_security_trust"] };
-          const want = tiers[Math.max(rank(prop), floor === undefined ? 0 : rank(floor), rank(sf))];
-          for (const tier of tiers) {
-            const run = (): string => brief(tier, floor, [], { ...DESIGN, tier: prop }, signal);
-            if (tier === want) assert.doesNotThrow(run, `${prop} ${floor} ${sf} ${tier}`);
-            else assert.ok(err(run), `${prop} floor ${floor} signal ${sf} tier ${tier} must throw`);
-          }
+        const want = tiers[Math.max(rank(prop), floor === undefined ? 0 : rank(floor))];
+        for (const tier of tiers) {
+          const run = (): string => brief(tier, floor, [], { ...DESIGN, tier: prop });
+          if (tier === want) assert.doesNotThrow(run, `${prop} ${floor} ${tier}`);
+          else assert.throws(run, new RangeError(`brief prompt: tier ${tier} is not max(design tier ${prop}, floor ${floor ?? "none"}) = ${want}`));
         }
       }
     }
-    // a floor above low that names no kind cannot be told to the owner: the same error
-    assert.throws(
-      () => brief("critical", undefined, [], proposed("standard"), { tier: "critical", kinds: [] }),
-      (e: unknown) => e instanceof RangeError && /signal floor critical names no signal kind/.test(e.message),
-    );
-    // the cases of the review: a raise without a floor, a tier below the proposal, a tier below the floor
-    assert.ok(err(() => brief("critical", undefined)));
-    assert.ok(err(() => brief("low", undefined)));
-    assert.ok(err(() => brief("standard", "critical")));
-    assert.ok(err(() => brief("standard", "critical", [], { ...DESIGN, tier: "low" })));
-    assert.ok(err(() => brief("standard", undefined, [], proposed("standard"), AUTH)), "a signal floor above the tier");
-    assert.ok(err(() => brief("critical", undefined, [], proposed("low"), { tier: "standard", kinds: ["public_or_wire_contract"] })), "a raise no floor explains");
     assert.ok(!/none/.test(brief("critical", "critical", [], { ...DESIGN, tier: "low" })), "no 'floor none' wording is left");
   });
 
@@ -827,8 +747,7 @@ describe("overviewProblems: the requirement ids that are not in the overview as 
 });
 
 describe("briefPrompt names every requirement id, through the one requirements listing (M6.8, M6.1 review F3)", () => {
-  const NONE: SignalFloorBasis = { tier: "low", kinds: [] };
-  const prompt = (d: Design, missing?: readonly string[]): string => briefPrompt(TASK, d, d.tier, undefined, [], NONE, missing);
+  const prompt = (d: Design, missing?: readonly string[]): string => briefPrompt(TASK, d, d.tier, undefined, [], missing);
 
   test("every id is in the prompt as a whole token, and the listing is requirementsSection's, once", () => {
     const d = designOf(["INV-3", "AC-1", "AC-12", "NEG-2", "CT-1"]);
@@ -884,21 +803,44 @@ describe("briefPrompt names every requirement id, through the one requirements l
   });
 });
 
+describe("decoupled from risk signals (AC-12, AC-13)", () => {
+  const SENTENCE = "After the plan, the machine scores the planned files; when its tier and this one fall on different sides of the standard/critical line, the owner is asked once.";
+  const NOTE = "The design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.";
+  test("briefPrompt takes no signal, adds the scoring sentence and checks the two-argument tier", () => {
+    assert.ok(briefPrompt(TASK, DESIGN, "standard", undefined, []).includes(SENTENCE));
+    assert.throws(
+      () => briefPrompt(TASK, DESIGN, "critical", undefined, []),
+      new RangeError("brief prompt: tier critical is not max(design tier standard, floor none) = standard"),
+    );
+  });
+  test("the tier line names the owner's floor iff it raised the tier", () => {
+    assert.ok(briefPrompt(TASK, DESIGN, "critical", "critical", []).includes("the owner's floor is critical"));
+    assert.ok(!briefPrompt(TASK, DESIGN, "standard", "low", []).includes("floor is"));
+  });
+  test("the overview ends with the fixed note after one bullet per signal", () => {
+    const d: Design = { ...DESIGN, riskSignals: [{ signal: "high_fan_in", path: "src/util.ts", why: "imported everywhere" }] };
+    assert.equal(
+      overviewSections(d),
+      `## Design assumptions\n\nNone stated.\n\n## Risk signals\n\n- \`high_fan_in\` at \`src/util.ts\`: imported everywhere\n\n${NOTE}`,
+    );
+    assert.ok(appendOverviewSections("Overview", DESIGN).endsWith(`## Risk signals\n\n${NOTE}\n`));
+  });
+});
+
 describe("overviewSections and appendOverviewSections: what the core adds to the brief's text (spec §8, D24 Q4, X3)", () => {
-  const NONE: SignalFloorBasis = { tier: "low", kinds: [] };
-  const AUTH: SignalFloorBasis = { tier: "critical", kinds: ["auth_security_trust"] };
+  const NOTE = "The design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.";
   const sig = (signal: RiskSignalKind, path: string, why: string) => ({ signal, path, why });
   const withRisk = (assumptions: string[], riskSignals: Design["riskSignals"]): Design => ({ ...DESIGN, assumptions, riskSignals });
-  const EMPTY = "## Design assumptions\n\nNone stated.\n\n## Risk signals\n\nNo risk signal raised the tier.";
+  const EMPTY = `## Design assumptions\n\nNone stated.\n\n## Risk signals\n\n${NOTE}`;
 
   test("no assumption and no signal: both sections say so", () => {
-    assert.equal(overviewSections(DESIGN, NONE), EMPTY);
+    assert.equal(overviewSections(DESIGN), EMPTY);
   });
 
-  test("assumptions are bullets in the design's order; signals are `- <signal> at <path>: <why>`, then the floor line, a blank line between", () => {
+  test("assumptions are bullets in the design's order; signals are `- <signal> at <path>: <why>`, then the note line, a blank line between", () => {
     const d = withRisk(["Node 22 is installed", "The repo has no build step"], [sig("auth_security_trust", "src/auth.ts:10", "touches the token check"), sig("high_fan_in", "src/util.ts", "imported everywhere")]);
     assert.equal(
-      overviewSections(d, AUTH),
+      overviewSections(d),
       [
         "## Design assumptions", "",
         "- Node 22 is installed",
@@ -906,23 +848,19 @@ describe("overviewSections and appendOverviewSections: what the core adds to the
         "## Risk signals", "",
         "- `auth_security_trust` at `src/auth.ts:10`: touches the token check",
         "- `high_fan_in` at `src/util.ts`: imported everywhere", "",
-        "Tier floor from risk signals: critical",
+        NOTE,
       ].join("\n"),
     );
   });
 
-  test("the floor line names the floor's tier iff it is above low; else signals are listed and no risk signal raised the tier", () => {
-    const d = withRisk([], [sig("high_fan_in", "src/util.ts", "imported everywhere")]);
-    for (const tier of ["standard", "critical"] as const) {
-      const text = overviewSections(d, { tier, kinds: ["public_or_wire_contract"] });
-      assert.equal(text.split("\n").at(-1), `Tier floor from risk signals: ${tier}`);
-      assert.ok(!text.includes("No risk signal raised the tier."));
+  test("the section ends with the fixed note whatever the signals; no floor line is left", () => {
+    for (const kind of RISK_SIGNAL_KINDS) {
+      const lines = overviewSections(withRisk([], [sig(kind, "src/util.ts", "imported everywhere")])).split("\n");
+      assert.deepEqual(lines.slice(-3), [`- \`${kind}\` at \`src/util.ts\`: imported everywhere`, "", NOTE], kind);
+      assert.ok(!lines.some((l) => l.startsWith("Tier floor") || l === "No risk signal raised the tier."), kind);
     }
-    const low = overviewSections(d, NONE).split("\n");
-    assert.deepEqual(low.slice(-3), ["- `high_fan_in` at `src/util.ts`: imported everywhere", "", "No risk signal raised the tier."]);
-    assert.ok(!low.some((l) => l.startsWith("Tier floor")));
-    // the floor without a listed signal is still the floor (the basis is the rule's, not the list's)
-    assert.equal(overviewSections(DESIGN, { tier: "standard", kinds: ["public_or_wire_contract"] }).split("\n").slice(-3).join("\n"), "## Risk signals\n\nTier floor from risk signals: standard");
+    // no signal: the note follows the heading's blank line
+    assert.equal(overviewSections(DESIGN).split("\n").slice(-3).join("\n"), `## Risk signals\n\n${NOTE}`);
   });
 
   test("a heading, a list, a quote or a code fence in the model's text is plain text: one line each, every special character escaped", () => {
@@ -930,7 +868,7 @@ describe("overviewSections and appendOverviewSections: what the core adds to the
       ["first line\n## Injected heading\n- injected bullet", "```\ncode\n```", "  a *bold* [link](http://x) <b>tag</b> & more  ", "line\u2028separator\r\nand CR"],
       [sig("auth_security_trust", "src/a b.ts\n# H", "why\n\n---\n> quote")],
     );
-    const text = overviewSections(d, AUTH);
+    const text = overviewSections(d);
     const lines = text.split("\n");
     assert.deepEqual(lines.filter((l) => l.startsWith("#")), ["## Design assumptions", "## Risk signals"], "no heading but the two");
     assert.deepEqual(lines.filter((l) => l.startsWith("- ")).length, 4 + 1, "one bullet per assumption and per signal");
@@ -952,53 +890,52 @@ describe("overviewSections and appendOverviewSections: what the core adds to the
       const m = int(r, 0, 5);
       const assumptions = Array.from({ length: k }, text);
       const signals = Array.from({ length: m }, () => sig(pick(r, RISK_SIGNAL_KINDS), text(), text()));
-      const floor = pick(r, [NONE, AUTH, { tier: "standard", kinds: ["public_or_wire_contract"] } satisfies SignalFloorBasis]);
-      const out = overviewSections(withRisk(assumptions, signals), floor).split("\n");
+      const out = overviewSections(withRisk(assumptions, signals)).split("\n");
       const kept = assumptions.filter((a) => oneLine(a) !== "");
       const want = [
         "## Design assumptions", "", ...(kept.length === 0 ? ["None stated."] : kept.map((a) => `- ${one(a)}`)), "",
         "## Risk signals", "", ...signals.map((s) => `- ${span(s.signal)} at ${span(s.path)}: ${one(s.why)}`), ...(m === 0 ? [] : [""]),
-        floor.tier === "low" ? "No risk signal raised the tier." : `Tier floor from risk signals: ${floor.tier}`,
+        NOTE,
       ];
-      assert.deepEqual(out, want, JSON.stringify({ assumptions, signals, floor }));
+      assert.deepEqual(out, want, JSON.stringify({ assumptions, signals }));
       for (const l of out) assert.ok(!/[\r\u2028\u2029\u0085]/.test(l));
     }
   });
 
   test("appendOverviewSections: the brief's text without its trailing whitespace, a blank line, the sections, one final newline", () => {
     const d = withRisk(["An assumption"], [sig("auth_security_trust", "src/a.ts", "why")]);
-    const sections = overviewSections(d, AUTH);
+    const sections = overviewSections(d);
     for (const brief of ["# T\n\nAC-1, AC-2.", "# T\n\nAC-1, AC-2.\n", "# T\n\nAC-1, AC-2.\n\n\n", "# T\n\nAC-1, AC-2. \t\r\n \n"]) {
-      assert.equal(appendOverviewSections(brief, d, AUTH), `# T\n\nAC-1, AC-2.\n\n${sections}\n`, JSON.stringify(brief));
+      assert.equal(appendOverviewSections(brief, d), `# T\n\nAC-1, AC-2.\n\n${sections}\n`, JSON.stringify(brief));
     }
-    assert.equal(appendOverviewSections("x", DESIGN, NONE), `x\n\n${EMPTY}\n`);
+    assert.equal(appendOverviewSections("x", DESIGN), `x\n\n${EMPTY}\n`);
   });
 
   test("whatever the brief wrote — also headings of the same names, or text after the last line — the sections close the file", () => {
     const brief = "# T\n\n## Design assumptions\n\nNone, I decided.\n\n## Risk signals\n\nThere are none.\n";
-    const out = appendOverviewSections(brief, withRisk(["Real assumption"], []), NONE);
+    const out = appendOverviewSections(brief, withRisk(["Real assumption"], []));
     assert.ok(out.startsWith(brief.trimEnd()));
-    assert.ok(out.endsWith(`${overviewSections(withRisk(["Real assumption"], []), NONE)}\n`));
+    assert.ok(out.endsWith(`${overviewSections(withRisk(["Real assumption"], []))}\n`));
     assert.equal(out.split("\n").filter((l) => l === "## Design assumptions").length, 2, "the brief's heading stays, the core's is the last");
   });
 
   test("a blank brief leaves only the sections; a long brief is kept whole (no cap, no scan that backtracks)", () => {
-    assert.equal(appendOverviewSections(" \n\t\n", DESIGN, NONE), `${EMPTY}\n`);
+    assert.equal(appendOverviewSections(" \n\t\n", DESIGN), `${EMPTY}\n`);
     const long = `# T\n\nAC-1 AC-2 ${"word ".repeat(200000)}${" ".repeat(100000)}\n`;
     const t0 = performance.now();
-    const out = appendOverviewSections(long, DESIGN, NONE);
+    const out = appendOverviewSections(long, DESIGN);
     assert.ok(performance.now() - t0 < 1000, "linear");
     assert.equal(out, `${long.trimEnd()}\n\n${EMPTY}\n`);
   });
 
   test("the written overview passes C1: the sections are in its context when the brief is short, and pew accepts it when the brief is long", () => {
     const d = withRisk(["Node 22 is installed"], [sig("auth_security_trust", "src/auth.ts:10", "touches the token check")]);
-    const short = appendOverviewSections("# T\n\nAC-1 AC-2\n", d, AUTH);
+    const short = appendOverviewSections("# T\n\nAC-1 AC-2\n", d);
     const c1 = c1Checkpoint(d, "critical", OVERVIEW_PATH, short);
-    assert.ok(c1.context.includes("## Design assumptions") && c1.context.includes("## Risk signals") && c1.context.includes("Tier floor from risk signals: critical"));
+    assert.ok(c1.context.includes("## Design assumptions") && c1.context.includes("## Risk signals") && c1.context.includes(NOTE));
     assert.ok(!c1.context.includes(TRUNCATION_LINE));
     validateCheckpoint(pewInput(c1));
-    const long = appendOverviewSections(`# T\n\nAC-1 AC-2\n${"A long line of the brief, in plain words.\n".repeat(400)}`, d, AUTH);
+    const long = appendOverviewSections(`# T\n\nAC-1 AC-2\n${"A long line of the brief, in plain words.\n".repeat(400)}`, d);
     const cut = c1Checkpoint(d, "critical", OVERVIEW_PATH, long);
     assert.equal(cut.context.at(-1), TRUNCATION_LINE);
     assert.ok(encoded(cut.context) <= C1_CONTEXT_MAX);
@@ -1007,8 +944,7 @@ describe("overviewSections and appendOverviewSections: what the core adds to the
 });
 
 describe("the first brief prompt states the gate's whole-word rule (M6.8 review L3)", () => {
-  const NONE: SignalFloorBasis = { tier: "low", kinds: [] };
-  const first = briefPrompt(TASK, DESIGN, DESIGN.tier, undefined, [], NONE);
+  const first = briefPrompt(TASK, DESIGN, DESIGN.tier, undefined, []);
 
   test("the ids item says: each id written out in full, a word of its own, never a range", () => {
     const item = first.split("\n").find((l) => l.includes("Every requirement by its id")) ?? "";
@@ -1017,7 +953,7 @@ describe("the first brief prompt states the gate's whole-word rule (M6.8 review 
 
   test("the rule gives no example id of its own: the ids are named by the listing alone", () => {
     const d = { ...DESIGN, requirements: [{ id: "INV-7", kind: "inv" as const, text: "nothing else changes" }] };
-    const p = briefPrompt(TASK, d, d.tier, undefined, [], NONE);
+    const p = briefPrompt(TASK, d, d.tier, undefined, []);
     assert.ok(!/AC-[0-9]/.test(p.replace("(AC-1 …)", "")), "no AC-n beyond the existing `(AC-1 …)`");
   });
 });
@@ -1057,10 +993,9 @@ describe("tidyBrief: what the owner sees is what the gate counts and what the co
 
   test("appendOverviewSections applies it: the sections follow a visible `&lt;!--` and a closed fence, and are the last lines", () => {
     const d = { ...DESIGN, assumptions: ["Real"] };
-    const low: SignalFloorBasis = { tier: "low", kinds: [] };
-    const sections = overviewSections(d, low);
-    assert.equal(appendOverviewSections("# T\n\nAC-1 AC-2\n\n<!-- note", d, low), `# T\n\nAC-1 AC-2\n\n&lt;!-- note\n\n${sections}\n`);
-    assert.equal(appendOverviewSections("# T\n\n```\ncode\n", d, low), "# T\n\n```\ncode\n```\n\n" + sections + "\n");
-    assert.equal(appendOverviewSections("~~~~\ncode", d, low), `~~~~\ncode\n~~~~\n\n${sections}\n`);
+    const sections = overviewSections(d);
+    assert.equal(appendOverviewSections("# T\n\nAC-1 AC-2\n\n<!-- note", d), `# T\n\nAC-1 AC-2\n\n&lt;!-- note\n\n${sections}\n`);
+    assert.equal(appendOverviewSections("# T\n\n```\ncode\n", d), "# T\n\n```\ncode\n```\n\n" + sections + "\n");
+    assert.equal(appendOverviewSections("~~~~\ncode", d), `~~~~\ncode\n~~~~\n\n${sections}\n`);
   });
 });

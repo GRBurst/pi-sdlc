@@ -37,7 +37,8 @@ const TASK = "Add a context flag";
 const SUITE = 'for t in test/*.sh; do [ -e "$t" ] || continue; sh "$t" || exit 1; done';
 const OVERVIEW = '# A context flag\n\nAC-1 and AC-2: start a run from notes: "quoted" and \'single\'.\n';
 /** What the core appends to the brief for the sim's design (no assumption, no risk signal): overview.md is the brief and this (spec §8). */
-const SECTIONS = "## Design assumptions\n\nNone stated.\n\n## Risk signals\n\nNo risk signal raised the tier.\n";
+const SECTIONS = "## Design assumptions\n\nNone stated.\n\n## Risk signals\n\n" +
+  "The design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.\n";
 const written = (brief: string): string => `${brief.trimEnd()}\n\n${SECTIONS}`;
 const DESIGN: Design = {
   ...designOf("standard"),

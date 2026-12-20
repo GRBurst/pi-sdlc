@@ -9,10 +9,9 @@ import { READ_CAP, classifyRead, gitCmd, readCmd } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
 import { guidesFor, lsFiles, repoLanguages } from "./languages.ts";
 import { designPrompt, reconPrompt } from "./prompts.ts";
-import { COMMIT_ID, briefValue, checkpointValue, clip, designValue, isStrs, shellValue, signalFloorValue, textValue, writeValue } from "./decode.ts";
+import { COMMIT_ID, briefValue, checkpointValue, clip, designValue, isStrs, shellValue, textValue, writeValue } from "./decode.ts";
 import { oneLine } from "./text.ts";
-import { effectiveTier, raiseOffered, signalFloorBasis } from "./routing.ts";
-import type { SignalFloorBasis } from "./routing.ts";
+import { effectiveTier, raiseOffered } from "./routing.ts";
 import { failedEffect, finish, freshAgent, handOver, proceed, withEvidence } from "./state.ts";
 import type { Finished, Phase, PhaseAdvance, RunFacts, RunState } from "./state.ts";
 import type { Design, Effect, EffectResult, Tier } from "./types.ts";
@@ -42,9 +41,9 @@ type Sub =
   | { step: "phase" }
   | { step: "recon" }
   | { step: "design" }
-  | { step: "design_evidence"; content: string; signal: SignalFloorBasis }
-  | { step: "brief"; attempt: Attempt; signal: SignalFloorBasis }
-  | { step: "overview_gate"; attempt: Attempt; signal: SignalFloorBasis; overview: string; missing: string[]; content: string }
+  | { step: "design_evidence"; content: string }
+  | { step: "brief"; attempt: Attempt }
+  | { step: "overview_gate"; attempt: Attempt; overview: string; missing: string[]; content: string }
   | { step: "write"; overview: string }
   | { step: "overview_evidence" }
   | { step: "c1" }
@@ -88,9 +87,9 @@ const gateEvidence = (attempt: Attempt, design: Design, missing: readonly string
 const isAttempt = (v: unknown): v is Attempt => v === 0 || v === 1;
 
 /** The design as the evidence keeps it, with how its tier came about (spec §5.1): the proposal, the
- * owner's floor (null: none), the risk-signal floor and the signals it was computed from. */
-const designEvidence = (design: Design, ownerFloor: Tier | undefined, signalTier: Tier): string =>
-  JSON.stringify({ design, proposed: design.tier, floor: ownerFloor ?? null, signalFloor: signalTier, signals: design.riskSignals }, null, 2);
+ * owner's floor (null: none); the risk signals do not set the tier (AC-11). */
+const designEvidence = (design: Design, ownerFloor: Tier | undefined): string =>
+  JSON.stringify({ design, proposed: design.tier, floor: ownerFloor ?? null }, null, 2);
 
 /** The design and the tier, which every step after the design reads; null in a state that lost them
  * (the state is plain data an adapter may copy). */
@@ -105,10 +104,10 @@ const lost = (state: RunState<Sub>, what: string): Finished =>
 function isSub(x: unknown): x is Sub {
   if (typeof x !== "object" || x === null || !("step" in x) || typeof x.step !== "string") return false;
   if (!Object.hasOwn(WHAT, x.step)) return false;
-  if (x.step === "design_evidence") return "content" in x && typeof x.content === "string" && "signal" in x && signalFloorValue(x.signal) !== null;
-  if (x.step === "brief") return "attempt" in x && isAttempt(x.attempt) && "signal" in x && signalFloorValue(x.signal) !== null;
+  if (x.step === "design_evidence") return "content" in x && typeof x.content === "string";
+  if (x.step === "brief") return "attempt" in x && isAttempt(x.attempt);
   if (x.step === "overview_gate") {
-    return "attempt" in x && isAttempt(x.attempt) && "signal" in x && signalFloorValue(x.signal) !== null &&
+    return "attempt" in x && isAttempt(x.attempt) &&
       "overview" in x && typeof x.overview === "string" && "content" in x && typeof x.content === "string" &&
       "missing" in x && isStrs(x.missing);
   }
@@ -186,10 +185,9 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
     case "design": {
       const design = designValue(r.value);
       if (design === null) return unexpected(state, "a Design");
-      const signal = signalFloorBasis(cfg, design.riskSignals);
-      const next = { ...run, design, tier: effectiveTier(design.tier, run.input.tierFloor, signal.tier) };
-      const content = designEvidence(design, run.input.tierFloor, signal.tier);
-      return proceed(at(next, { step: "design_evidence", content, signal }), { kind: "evidence", label: "design", content });
+      const next = { ...run, design, tier: effectiveTier(design.tier, run.input.tierFloor) };
+      const content = designEvidence(design, run.input.tierFloor);
+      return proceed(at(next, { step: "design_evidence", content }), { kind: "evidence", label: "design", content });
     }
     case "design_evidence": {
       const known = decided(run);
@@ -197,12 +195,12 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const { design, tier } = known;
       const next = withEvidence(run, "design", sub.content);
       try {
-        const prompt = briefPrompt(next.input.task, design, tier, next.input.tierFloor, next.input.startContext, sub.signal);
-        return proceed(at(next, { step: "brief", attempt: 0, signal: sub.signal }), agent(cfg, "brief", tier, prompt, next.languages));
+        const prompt = briefPrompt(next.input.task, design, tier, next.input.tierFloor, next.input.startContext);
+        return proceed(at(next, { step: "brief", attempt: 0 }), agent(cfg, "brief", tier, prompt, next.languages));
       } catch (e) {
-        // A state whose tier and signal floor no longer agree (an adapter bug): a failed run, as for C1 below.
+        // A state whose tier is not max(design tier, floor) (an adapter bug): a failed run, as for C1 below.
         if (!(e instanceof RangeError)) throw e;
-        return finish(at(next, { step: "brief", attempt: 0, signal: sub.signal }), "failed", clip(e.message));
+        return finish(at(next, { step: "brief", attempt: 0 }), "failed", clip(e.message));
       }
     }
     case "brief": {
@@ -215,7 +213,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const overview = tidyBrief(brief.overview);
       const missing = overviewProblems(overview, known.design);
       const content = gateEvidence(sub.attempt, known.design, missing);
-      const gate = { step: "overview_gate" as const, attempt: sub.attempt, signal: sub.signal, overview, missing, content };
+      const gate = { step: "overview_gate" as const, attempt: sub.attempt, overview, missing, content };
       return proceed(at(run, gate), { kind: "evidence", label: gateLabel(sub.attempt), content });
     }
     case "overview_gate": {
@@ -225,15 +223,15 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const next = withEvidence(run, gateLabel(sub.attempt), sub.content);
       if (sub.missing.length === 0) {
         // The owner sees the design's assumptions and risk signals at C1 whatever the brief wrote: the core adds them.
-        const overview = appendOverviewSections(sub.overview, design, sub.signal);
+        const overview = appendOverviewSections(sub.overview, design);
         return proceed(at(next, { step: "write", overview }), {
           kind: "writeFiles", target: "launch", worktree: null, files: { [OVERVIEW_FILE]: overview },
         });
       }
       if (sub.attempt === 1) return finish(at(next, sub), "failed", `overview: requirement ids missing: ${clip(sub.missing.map(oneLine).join(", "))}`);
       try {
-        const prompt = briefPrompt(next.input.task, design, tier, next.input.tierFloor, next.input.startContext, sub.signal, sub.missing);
-        return proceed(at(next, { step: "brief", attempt: 1, signal: sub.signal }), agent(cfg, "brief", tier, prompt, next.languages, 1));
+        const prompt = briefPrompt(next.input.task, design, tier, next.input.tierFloor, next.input.startContext, sub.missing);
+        return proceed(at(next, { step: "brief", attempt: 1 }), agent(cfg, "brief", tier, prompt, next.languages, 1));
       } catch (e) {
         if (!(e instanceof RangeError)) throw e;
         return finish(at(next, sub), "failed", clip(e.message));

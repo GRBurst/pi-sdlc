@@ -12,7 +12,6 @@ import { GIT_TIMEOUT_MS, readCmd } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { PHASES, advance, createMachine, start } from "../src/core/machine.ts";
 import { phaseDesign } from "../src/core/phase-design.ts";
-import type { SignalFloorBasis } from "../src/core/routing.ts";
 import { contextListing, designPrompt, reconPrompt } from "../src/core/prompts.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import { approvedDesign, finish, handOver, initialFacts, proceed } from "../src/core/state.ts";
@@ -44,13 +43,12 @@ const DESIGN: Design = {
   tierRationale: "The task names no tier.",
 };
 /** The design evidence of the happy path (spec §5.1): the design and how its tier came about. */
-const DESIGN_EVIDENCE = JSON.stringify({ design: DESIGN, proposed: "standard", floor: null, signalFloor: "low", signals: [] }, null, 2);
-/** No risk-signal floor: what a design without matching signals gives the brief prompt. */
-const NO_SIGNALS: SignalFloorBasis = { tier: "low", kinds: [] };
+const DESIGN_EVIDENCE = JSON.stringify({ design: DESIGN, proposed: "standard", floor: null }, null, 2);
 /** What the brief agent writes: it names both requirement ids (the overview gate, spec §8). */
 const OVERVIEW = "# A --context flag\n\nTier: standard.\n\n- AC-1: both files are copied.\n- AC-2: no context changes nothing.\n";
 /** The sections the core appends for DESIGN (no assumption, no signal) and what `overview.md` then holds. */
-const NO_SECTIONS = "## Design assumptions\n\nNone stated.\n\n## Risk signals\n\nNo risk signal raised the tier.\n";
+const NO_SECTIONS = "## Design assumptions\n\nNone stated.\n\n## Risk signals\n\n" +
+  "The design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.\n";
 const WRITTEN = `${OVERVIEW}\n${NO_SECTIONS}`;
 /** The overview gate's evidence (spec §8): the check's number, the ids that must be named and the ones that were not. */
 const gateEvidence = (attempt: number, missing: string[], required = ["AC-1", "AC-2"]): string =>
@@ -255,7 +253,7 @@ describe("the happy path", () => {
       { kind: "evidence", label: "design", content: DESIGN_EVIDENCE },
       {
         kind: "agent", label: "brief:-:0", step: "brief", model: "sdlc-hybrid-brief",
-        prompt: briefPrompt(TASK, DESIGN, "standard", undefined, [], NO_SIGNALS), schema: "brief", worktree: null,
+        prompt: briefPrompt(TASK, DESIGN, "standard", undefined, []), schema: "brief", worktree: null,
         session: null, retries: 1, guides: [],
       },
       { kind: "evidence", label: "overview-gate:0", content: GATE0 },
@@ -312,7 +310,7 @@ describe("the happy path", () => {
     }
     assert.equal(agentOf(effects, "recon").prompt, reconPrompt(withContext));
     assert.equal(agentOf(effects, "design").prompt, designPrompt(withContext, RECON));
-    assert.equal(agentOf(effects, "brief").prompt, briefPrompt(TASK, DESIGN, "standard", undefined, withContext.startContext, NO_SIGNALS));
+    assert.equal(agentOf(effects, "brief").prompt, briefPrompt(TASK, DESIGN, "standard", undefined, withContext.startContext));
   });
 
   test("C1 names the path the writeFiles result gave, and its dir is kept as the launch dir", () => {
@@ -377,7 +375,7 @@ describe("tier", () => {
     const input: RunInput = { ...INPUT, tierFloor: "standard" };
     const { effects, run } = handedOver(input, defaultConfig(), a);
     const design = { ...DESIGN, tier: "low" as Tier };
-    assert.equal(agentOf(effects, "brief").prompt, briefPrompt(TASK, design, "standard", "standard", [], NO_SIGNALS));
+    assert.equal(agentOf(effects, "brief").prompt, briefPrompt(TASK, design, "standard", "standard", []));
     const [c1] = checkpoints(effects);
     assert.deepEqual(c1, { kind: "checkpoint", ...c1Checkpoint(design, "standard", OVERVIEW_PATH, WRITTEN) });
     assert.ok(c1.prompt.includes("at tier standard?"));
@@ -438,10 +436,8 @@ describe("tier", () => {
   });
 });
 
-describe("risk-signal floor (spec §5.1, AC18)", () => {
+describe("risk signals do not set the tier (AC-11, AC-12, AC-13)", () => {
   const AUTH: Design["riskSignals"] = [{ signal: "auth_security_trust", path: "src/auth.ts:10", why: "touches the token check" }];
-  const FAN: Design["riskSignals"] = [{ signal: "high_fan_in", path: "src/util.ts", why: "imported everywhere" }];
-  const WIRE: Design["riskSignals"] = [{ signal: "public_or_wire_contract", path: "src/api.ts", why: "the wire format" }];
   const names = (effects: readonly Effect[]): string[] => checkpoints(effects).map((c) => c.name);
   const designEvidence = (effects: readonly Effect[]): string => {
     const ev = effects.find((e) => e.kind === "evidence" && e.label === "design");
@@ -449,107 +445,62 @@ describe("risk-signal floor (spec §5.1, AC18)", () => {
     return ev.content;
   };
 
-  test("auth_security_trust raises a standard proposal to critical without asking: brief, C1 and the run use critical, no C2", () => {
+  test("auth_security_trust signals change nothing: the run stays standard, C2 is offered, the brief prompt is the signal-free one", () => {
     const design: Design = { ...DESIGN, riskSignals: AUTH };
     const a = happy();
     a.design = ok(design);
     const { effects, run } = handedOver(INPUT, tieredConfig(), a);
-    assert.equal(agentOf(effects, "brief").model, "brief-crit");
-    assert.equal(agentOf(effects, "brief").prompt, briefPrompt(TASK, design, "critical", undefined, [], { tier: "critical", kinds: ["auth_security_trust"] }));
+    assert.equal(agentOf(effects, "brief").prompt, briefPrompt(TASK, design, "standard", undefined, []));
+    const sections = "## Design assumptions\n\nNone stated.\n\n## Risk signals\n\n- `auth_security_trust` at `src/auth.ts:10`: touches the token check\n\nThe design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.\n";
     const [c1] = checkpoints(effects);
-    const sections = "## Design assumptions\n\nNone stated.\n\n## Risk signals\n\n- `auth_security_trust` at `src/auth.ts:10`: touches the token check\n\nTier floor from risk signals: critical\n";
-    assert.deepEqual(c1, { kind: "checkpoint", ...c1Checkpoint(design, "critical", OVERVIEW_PATH, `${OVERVIEW}\n${sections}`) });
-    assert.ok(c1.prompt.includes("at tier critical?"));
-    assert.deepEqual(names(effects), ["sdlc-approve-design"], "C2 is not offered at critical");
-    assert.equal(run.tier, "critical");
-    assert.equal(run.design?.tier, "standard", "the proposal is kept as it was");
-  });
-
-  test("high_fan_in alone changes nothing: standard, C2 offered", () => {
-    const a = happy();
-    a.design = ok({ ...DESIGN, riskSignals: FAN });
-    const { effects, run } = handedOver(INPUT, defaultConfig(), a);
-    assert.equal(run.tier, "standard");
+    assert.deepEqual(c1, { kind: "checkpoint", ...c1Checkpoint(design, "standard", OVERVIEW_PATH, `${OVERVIEW}\n${sections}`) });
     assert.deepEqual(names(effects), ["sdlc-approve-design", "sdlc-raise-critical"]);
-  });
-
-  test("a standard signal floor lifts a low proposal to standard and still offers C2", () => {
-    const a = happy();
-    a.design = ok({ ...DESIGN, tier: "low", riskSignals: WIRE });
-    const { effects, run } = handedOver(INPUT, defaultConfig(), a);
     assert.equal(run.tier, "standard");
-    assert.equal(checkpoints(effects)[1].prompt, "Raise this run to tier critical? It is at tier standard.");
   });
 
-  test("the config's rules decide: no rules, no raise; a custom rule raises", () => {
+  test("the run's tier is max(design tier, owner's floor)", () => {
     const a = happy();
-    a.design = ok({ ...DESIGN, riskSignals: AUTH });
-    const none = defaultConfig();
-    none.workflows.hybrid.riskFloor = [];
-    assert.equal(handedOver(INPUT, none, a).run.tier, "standard");
-    const custom = defaultConfig();
-    custom.workflows.hybrid.riskFloor = [{ when: ["auth_security_trust"], tier: "standard" }];
-    const low = happy();
-    low.design = ok({ ...DESIGN, tier: "low", riskSignals: AUTH });
-    assert.equal(handedOver(INPUT, custom, low).run.tier, "standard");
+    a.design = ok({ ...DESIGN, tier: "low", riskSignals: AUTH });
+    assert.equal(handedOver(INPUT, defaultConfig(), a).run.tier, "low");
+    assert.equal(handedOver({ ...INPUT, tierFloor: "critical" }, defaultConfig(), a).run.tier, "critical");
   });
 
-  test("the design evidence records {proposed, floor, signalFloor, signals} beside the design", () => {
+  test("the design evidence is {design, proposed, floor} beside the design", () => {
     const design: Design = { ...DESIGN, riskSignals: AUTH };
     const a = happy();
     a.design = ok(design);
     const { effects, run } = handedOver({ ...INPUT, tierFloor: "low" }, defaultConfig(), a);
     const content = designEvidence(effects);
-    assert.deepEqual(JSON.parse(content), { design, proposed: "standard", floor: "low", signalFloor: "critical", signals: AUTH });
+    assert.equal(content, JSON.stringify({ design, proposed: design.tier, floor: "low" }, null, 2));
     assert.equal(run.evidence[0].content, content, "the kept evidence is what was sent");
   });
 
-  test("the evidence floor is null when the owner gave none, and the signals are [] when there are none", () => {
+  test("the evidence floor is null when the owner gave none", () => {
     const { effects } = handedOver(INPUT, defaultConfig(), happy());
-    assert.deepEqual(JSON.parse(designEvidence(effects)), { design: DESIGN, proposed: "standard", floor: null, signalFloor: "low", signals: [] });
+    assert.equal(designEvidence(effects), JSON.stringify({ design: DESIGN, proposed: "standard", floor: null }, null, 2));
   });
 
-  // F1 of the M6.7 review: the brief agent is told which floor raised the tier. The expected lines are written out.
   const briefTierLine = (effects: readonly Effect[]): string => {
     const lines = agentOf(effects, "brief").prompt.split("\n\n").filter((x) => x.startsWith("Effective tier:"));
     assert.equal(lines.length, 1);
     return lines[0];
   };
-  const SIGNAL_ONLY =
-    "Effective tier: critical. The design proposed standard (its reason: The task names no tier.), and the risk signals it reports " +
-    "(auth_security_trust) set a floor of critical, so the run uses critical. Say so in the overview.";
+  const SCORED = "After the plan, the machine scores the planned files; when its tier and this one fall on different sides of the standard/critical line, the owner is asked once.";
 
-  test("the brief prompt of a signal-raised run names the signals and not the owner's floor (no --tier, --tier below, --tier equal to the proposal)", () => {
-    const design: Design = { ...DESIGN, riskSignals: AUTH };
+  test("the brief tier line names the owner's floor iff it raised the tier, and always the scoring sentence", () => {
+    const a = happy();
+    a.design = ok({ ...DESIGN, riskSignals: AUTH });
+    const raised = handedOver({ ...INPUT, tierFloor: "critical" }, defaultConfig(), a);
+    assert.equal(
+      briefTierLine(raised.effects),
+      `Effective tier: critical. The design proposed standard (its reason: The task names no tier.), and the owner's floor is critical, so the run uses critical. Say so in the overview. ${SCORED}`,
+    );
     for (const tierFloor of [undefined, "low", "standard"] as const) {
-      const a = happy();
-      a.design = ok(design);
       const { effects } = handedOver({ ...INPUT, tierFloor }, defaultConfig(), a);
-      assert.equal(briefTierLine(effects), SIGNAL_ONLY, `floor ${tierFloor}`);
-      assert.ok(!/owner's floor/i.test(agentOf(effects, "brief").prompt), `no owner's floor in the prompt (floor ${tierFloor})`);
+      assert.equal(briefTierLine(effects), `Effective tier: standard. The design's reason: The task names no tier. ${SCORED}`, `floor ${tierFloor}`);
     }
   });
 
-  test("the brief prompt names both floors when both are at the raised tier, and only the owner's when no signal matched", () => {
-    const a = happy();
-    a.design = ok({ ...DESIGN, riskSignals: AUTH });
-    const both = handedOver({ ...INPUT, tierFloor: "critical" }, defaultConfig(), a);
-    assert.equal(
-      briefTierLine(both.effects),
-      "Effective tier: critical. The design proposed standard (its reason: The task names no tier.), and the owner's floor is critical and " +
-        "the risk signals it reports (auth_security_trust) set a floor of critical, so the run uses critical. Say so in the overview.",
-    );
-    const b = happy();
-    b.design = ok({ ...DESIGN, riskSignals: FAN });
-    const owner = handedOver({ ...INPUT, tierFloor: "critical" }, defaultConfig(), b);
-    assert.equal(
-      briefTierLine(owner.effects),
-      "Effective tier: critical. The design proposed standard (its reason: The task names no tier.), and the owner's floor is critical, " +
-        "so the run uses critical. Say so in the overview.",
-    );
-  });
-
-  // F3: the design step hands the evidence it sent and the signal floor to the design_evidence step.
   const toDesignEvidence = (input: RunInput, cfg: SdlcConfig, design: Design): { m: Machine; adv: Advance } => {
     const m = createMachine(PHASES);
     const a = happy();
@@ -562,55 +513,22 @@ describe("risk-signal floor (spec §5.1, AC18)", () => {
     return { m, adv };
   };
 
-  test("the design step hands the evidence it sent and the signal floor with its kinds to the next step", () => {
+  test("the design step hands only the evidence it sent to the next step: no signal field", () => {
     const { adv } = toDesignEvidence(INPUT, defaultConfig(), { ...DESIGN, riskSignals: AUTH });
     assert.ok(adv.effect?.kind === "evidence");
-    assert.deepEqual(adv.state.sub, {
-      step: "design_evidence", content: adv.effect.content, signal: { tier: "critical", kinds: ["auth_security_trust"] },
-    });
-    const none = toDesignEvidence(INPUT, defaultConfig(), DESIGN).adv;
-    assert.ok(none.effect?.kind === "evidence");
-    assert.deepEqual(none.state.sub, { step: "design_evidence", content: none.effect.content, signal: { tier: "low", kinds: [] } });
-  });
-
-  test("the brief step uses what the design step carried, not the config it is advanced with", () => {
-    const { m, adv } = toDesignEvidence(INPUT, tieredConfig(), { ...DESIGN, riskSignals: AUTH });
-    assert.ok(adv.effect?.kind === "evidence");
-    const sent = adv.effect.content;
-    const other = tieredConfig();
-    other.workflows.hybrid.riskFloor = [];
-    const next = m.advance(adv.state, ok(null), other);
-    assert.ok(next.effect?.kind === "agent");
-    assert.equal(next.effect.step, "brief");
-    assert.equal(next.effect.model, "brief-crit", "the run's tier is the one decided at the design step");
-    assert.equal(briefTierLine([next.effect]), SIGNAL_ONLY);
-    assert.deepEqual(next.state.run.evidence, [{ label: "design", content: sent }], "the kept evidence is what was sent");
+    assert.deepEqual(adv.state.sub, { step: "design_evidence", content: adv.effect.content });
   });
 
   test("a state whose carried tier no longer matches fails the run with the prompt's message instead of throwing", () => {
-    const { m, adv } = toDesignEvidence(INPUT, defaultConfig(), { ...DESIGN, riskSignals: AUTH });
+    const { m, adv } = toDesignEvidence(INPUT, defaultConfig(), DESIGN);
     const cfg = defaultConfig();
-    const cases: [string, RunState, RegExp][] = [
-      [
-        "a run tier below the signal floor",
-        { ...adv.state, run: { ...adv.state.run, tier: "standard" } },
-        /^brief prompt: tier standard is not max\(design tier standard, floor none, signal floor critical\) = critical/,
-      ],
-      [
-        "a signal floor that names no kind",
-        { ...adv.state, sub: { step: "design_evidence", content: "{}", signal: { tier: "critical", kinds: [] } } },
-        /^brief prompt: /,
-      ],
-    ];
-    for (const [name, state, message] of cases) {
-      let out: Advance | undefined;
-      assert.doesNotThrow(() => { out = m.advance(state, ok(null), cfg); }, name);
-      const result = finishFrom(out as Advance, cfg, m);
-      assert.equal(result.status, "failed", name);
-      assert.match(result.message, message, name);
-      assert.deepEqual(result.evidence, ["design"], `${name}: the evidence the run sent is kept`);
-      assert.equal(result.tier, state.run.tier, name);
-    }
+    const state: RunState = { ...adv.state, run: { ...adv.state.run, tier: "critical" } };
+    let out: Advance | undefined;
+    assert.doesNotThrow(() => { out = m.advance(state, ok(null), cfg); });
+    const result = finishFrom(out as Advance, cfg, m);
+    assert.equal(result.status, "failed");
+    assert.match(result.message, /^brief prompt: tier critical is not max\(design tier standard, floor none\) = standard/);
+    assert.deepEqual(result.evidence, ["design"], "the evidence the run sent is kept");
   });
 });
 
@@ -906,12 +824,11 @@ describe("the overview gate (spec §8, X11): every requirement id named, one mor
   const NAMES_AC1 = "# A --context flag\n\nAC-1: both files are copied.\n";
   const SECOND = "# A --context flag\n\nSecond try. AC-1: both files are copied. AC-2: no context changes nothing.\n";
   const AUTH: Design["riskSignals"] = [{ signal: "auth_security_trust", path: "src/auth.ts:10", why: "touches the token check" }];
-  const AUTH_BASIS: SignalFloorBasis = { tier: "critical", kinds: ["auth_security_trust"] };
   const briefsOf = (effects: readonly Effect[]): Extract<Effect, { kind: "agent" }>[] =>
     effects.filter((e): e is Extract<Effect, { kind: "agent" }> => e.kind === "agent" && e.step === "brief");
   const labelsOf = (effects: readonly Effect[]): string[] => effects.flatMap((e) => (e.kind === "evidence" ? [e.label] : []));
-  const secondBrief = (design: Design, tier: Tier, signal: SignalFloorBasis, missing: string[], model = "sdlc-hybrid-brief"): Effect => ({
-    kind: "agent", label: "brief:-:1", step: "brief", model, prompt: briefPrompt(TASK, design, tier, undefined, [], signal, missing),
+  const secondBrief = (design: Design, tier: Tier, floor: Tier | undefined, missing: string[], model = "sdlc-hybrid-brief"): Effect => ({
+    kind: "agent", label: "brief:-:1", step: "brief", model, prompt: briefPrompt(TASK, design, tier, floor, [], missing),
     schema: "brief", worktree: null, session: null, retries: 1, guides: [],
   });
 
@@ -929,9 +846,9 @@ describe("the overview gate (spec §8, X11): every requirement id named, one mor
     a.brief1 = ok({ overview: SECOND });
     const { effects, run } = handedOver(INPUT, defaultConfig(), a);
     assert.deepEqual(effects.slice(6, 12), [
-      { kind: "agent", label: "brief:-:0", step: "brief", model: "sdlc-hybrid-brief", prompt: briefPrompt(TASK, DESIGN, "standard", undefined, [], NO_SIGNALS), schema: "brief", worktree: null, session: null, retries: 1, guides: [] },
+      { kind: "agent", label: "brief:-:0", step: "brief", model: "sdlc-hybrid-brief", prompt: briefPrompt(TASK, DESIGN, "standard", undefined, []), schema: "brief", worktree: null, session: null, retries: 1, guides: [] },
       { kind: "evidence", label: "overview-gate:0", content: gateEvidence(0, ["AC-2"]) },
-      secondBrief(DESIGN, "standard", NO_SIGNALS, ["AC-2"]),
+      secondBrief(DESIGN, "standard", undefined, ["AC-2"]),
       { kind: "evidence", label: "overview-gate:1", content: gateEvidence(1, []) },
       { kind: "writeFiles", target: "launch", worktree: null, files: { "overview.md": `${SECOND}\n${NO_SECTIONS}` } },
       { kind: "evidence", label: "overview", content: `${SECOND}\n${NO_SECTIONS}` },
@@ -978,16 +895,16 @@ describe("the overview gate (spec §8, X11): every requirement id named, one mor
     }
   });
 
-  test("the second brief runs at the run's tier and model, with the signals and the floor named as the first did", () => {
+  test("the second brief runs at the run's tier and model, with the owner's floor named as the first did", () => {
     const design: Design = { ...DESIGN, riskSignals: AUTH };
     const a = happy();
     a.design = ok(design);
     a.brief = ok({ overview: NAMES_NONE });
     a.brief1 = ok({ overview: SECOND });
-    const { effects } = handedOver({ ...INPUT, tierFloor: "low" }, tieredConfig(), a);
+    const { effects } = handedOver({ ...INPUT, tierFloor: "critical" }, tieredConfig(), a);
     assert.deepEqual(briefsOf(effects).map((b) => [b.label, b.model]), [["brief:-:0", "brief-crit"], ["brief:-:1", "brief-crit"]]);
-    assert.deepEqual(briefsOf(effects)[1], secondBrief(design, "critical", AUTH_BASIS, ["AC-1", "AC-2"], "brief-crit"));
-    assert.ok(briefsOf(effects)[1].prompt.includes("the risk signals it reports (auth_security_trust) set a floor of critical"));
+    assert.deepEqual(briefsOf(effects)[1], secondBrief(design, "critical", "critical", ["AC-1", "AC-2"], "brief-crit"));
+    assert.ok(briefsOf(effects)[1].prompt.includes("the owner's floor is critical"));
   });
 
   test("the carried state decides the second brief, not the config it is advanced with", () => {
@@ -996,22 +913,22 @@ describe("the overview gate (spec §8, X11): every requirement id named, one mor
     const a = happy();
     a.design = ok({ ...DESIGN, riskSignals: AUTH });
     a.brief = ok({ overview: NAMES_AC1 });
-    let adv = m.start(INPUT, cfg);
+    let adv = m.start({ ...INPUT, tierFloor: "critical" }, cfg);
     while (adv.effect !== null && !(adv.effect.kind === "evidence" && adv.effect.label === "overview-gate:0")) adv = m.advance(adv.state, respond(a, adv.effect), cfg);
     assert.ok(adv.effect?.kind === "evidence");
     const content = gateEvidence(0, ["AC-2"]);
     assert.equal(adv.effect.content, content);
-    assert.deepEqual(adv.state.sub, { step: "overview_gate", attempt: 0, signal: AUTH_BASIS, overview: NAMES_AC1, missing: ["AC-2"], content });
+    assert.deepEqual(adv.state.sub, { step: "overview_gate", attempt: 0, overview: NAMES_AC1, missing: ["AC-2"], content });
     const other = tieredConfig();
     other.workflows.hybrid.riskFloor = [];
     const next = m.advance(adv.state, ok(null), other);
-    assert.deepEqual(next.effect, secondBrief({ ...DESIGN, riskSignals: AUTH }, "critical", AUTH_BASIS, ["AC-2"], "brief-crit"));
-    assert.deepEqual(next.state.sub, { step: "brief", attempt: 1, signal: AUTH_BASIS });
+    assert.deepEqual(next.effect, secondBrief({ ...DESIGN, riskSignals: AUTH }, "critical", "critical", ["AC-2"], "brief-crit"));
+    assert.deepEqual(next.state.sub, { step: "brief", attempt: 1 });
     assert.deepEqual(next.state.run.evidence.map((e) => e.label), ["design", "overview-gate:0"], "the check kept is the one that was sent");
     assert.equal(next.state.run.evidence[1].content, content);
   });
 
-  test("the first brief's state is `brief` at attempt 0 with the signal floor the design step decided on", () => {
+  test("the first brief's state is `brief` at attempt 0 and no signal field", () => {
     const { m, adv } = (() => {
       const m = createMachine(PHASES);
       const a = happy();
@@ -1020,9 +937,9 @@ describe("the overview gate (spec §8, X11): every requirement id named, one mor
       while (adv.effect !== null && !(adv.effect.kind === "agent" && adv.effect.step === "brief")) adv = m.advance(adv.state, respond(a, adv.effect), defaultConfig());
       return { m, adv };
     })();
-    assert.deepEqual(adv.state.sub, { step: "brief", attempt: 0, signal: AUTH_BASIS });
+    assert.deepEqual(adv.state.sub, { step: "brief", attempt: 0 });
     const ok2 = m.advance(adv.state, ok({ overview: OVERVIEW }), defaultConfig());
-    assert.deepEqual(ok2.state.sub, { step: "overview_gate", attempt: 0, signal: AUTH_BASIS, overview: OVERVIEW, missing: [], content: GATE0 });
+    assert.deepEqual(ok2.state.sub, { step: "overview_gate", attempt: 0, overview: OVERVIEW, missing: [], content: GATE0 });
   });
 
   test("a failure of the second brief, or of a check's evidence, ends the run with what was kept", () => {
@@ -1057,29 +974,29 @@ describe("the overview gate (spec §8, X11): every requirement id named, one mor
       "- Node 22 \\*is\\* installed", "",
       "## Risk signals", "",
       "- `auth_security_trust` at `src/auth.ts:10`: touches the token check", "",
-      "Tier floor from risk signals: critical", "",
+      "The design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.", "",
     ].join("\n");
     assert.equal(run.overview?.text, `${OVERVIEW}\n${sections}`);
     const w = effects.find((e) => e.kind === "writeFiles");
     assert.ok(w?.kind === "writeFiles");
     assert.deepEqual(w.files, { "overview.md": `${OVERVIEW}\n${sections}` });
     const [c1] = checkpoints(effects);
-    assert.deepEqual(c1, { kind: "checkpoint", ...c1Checkpoint(design, "critical", OVERVIEW_PATH, `${OVERVIEW}\n${sections}`) });
-    assert.ok(c1.context.includes("Tier floor from risk signals: critical"), "the owner sees the floor at C1");
+    assert.deepEqual(c1, { kind: "checkpoint", ...c1Checkpoint(design, "standard", OVERVIEW_PATH, `${OVERVIEW}\n${sections}`) });
+    assert.ok(c1.context.includes("The design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan."), "the owner sees the note at C1");
     assert.ok(c1.context.includes("- Node 22 \\*is\\* installed"), "and the assumptions");
   });
 
-  test("signals that set no floor are listed and the tier is untouched; a floor below the proposal is still the floor", () => {
+  test("signals are listed and the tier is untouched, whatever the proposal", () => {
     const FAN: Design["riskSignals"] = [{ signal: "high_fan_in", path: "src/util.ts", why: "imported everywhere" }];
     const a = happy();
     a.design = ok({ ...DESIGN, riskSignals: FAN });
     const text = handedOver(INPUT, defaultConfig(), a).run.overview?.text ?? "";
-    assert.ok(text.endsWith("- `high_fan_in` at `src/util.ts`: imported everywhere\n\nNo risk signal raised the tier.\n"), text);
+    assert.ok(text.endsWith("- `high_fan_in` at `src/util.ts`: imported everywhere\n\nThe design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.\n"), text);
     const wire: Design["riskSignals"] = [{ signal: "public_or_wire_contract", path: "src/api.ts", why: "the wire format" }];
     const b = happy();
     b.design = ok({ ...DESIGN, tier: "critical", riskSignals: wire });
     const t2 = handedOver(INPUT, defaultConfig(), b).run.overview?.text ?? "";
-    assert.ok(t2.endsWith("- `public_or_wire_contract` at `src/api.ts`: the wire format\n\nTier floor from risk signals: standard\n"), t2);
+    assert.ok(t2.endsWith("- `public_or_wire_contract` at `src/api.ts`: the wire format\n\nThe design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.\n"), t2);
   });
 
   test("a long brief is written whole and C1 passes pew's validation with the context cut at the cap", () => {
@@ -1171,19 +1088,14 @@ describe("the overview gate (spec §8, X11): every requirement id named, one mor
       return { m, adv };
     };
 
-    test("a run tier below the signal floor, and a signal floor that names no kind: failed with the prompt's message, the check kept", () => {
+    test("a run tier above max(design tier, floor): failed with the prompt's message, the check kept", () => {
       const cfg = defaultConfig();
       const { m, adv } = stateAtGate0(cfg);
       const cases: [string, RunState, RegExp][] = [
         [
-          "a run tier below the signal floor",
-          { ...adv.state, run: { ...adv.state.run, tier: "standard" } },
-          /^brief prompt: tier standard is not max\(design tier standard, floor none, signal floor critical\) = critical/,
-        ],
-        [
-          "a signal floor that names no kind",
-          { ...adv.state, sub: { ...subOf(adv), signal: { tier: "critical", kinds: [] } } },
-          /^brief prompt: /,
+          "a run tier above the design's",
+          { ...adv.state, run: { ...adv.state.run, tier: "critical" } },
+          /^brief prompt: tier critical is not max\(design tier standard, floor none\) = standard/,
         ],
       ];
       for (const [name, state, message] of cases) {
@@ -1558,8 +1470,7 @@ describe("a finished run stays finished (sealed)", () => {
 });
 
 describe("a malformed sub-state fails the run instead of throwing (the state is plain data an adapter may copy)", () => {
-  const GOOD_SIGNAL = { tier: "critical", kinds: ["auth_security_trust"] };
-  const GATE_SUB = { step: "overview_gate", attempt: 0, signal: GOOD_SIGNAL, overview: "AC-1 AC-2", missing: ["AC-2"], content: "{}" };
+  const GATE_SUB = { step: "overview_gate", attempt: 0, overview: "AC-1 AC-2", missing: ["AC-2"], content: "{}" };
   const cfg = defaultConfig();
   const m = createMachine(PHASES);
   const bad: [string, unknown][] = [
@@ -1570,27 +1481,17 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
     ["a step that is no string", { step: 3 }],
     ["a write step without its overview", { step: "write" }],
     ["an inherited key as the step", { step: "toString" }],
-    // the design_evidence step carries the evidence it sent and the signal floor of the design (M6.7 review F3)
-    ["a design_evidence step without its content", { step: "design_evidence", signal: GOOD_SIGNAL }],
-    ["a design_evidence step whose content is no string", { step: "design_evidence", content: 3, signal: GOOD_SIGNAL }],
-    ["a design_evidence step without its signal floor", { step: "design_evidence", content: "{}" }],
-    ["a design_evidence step whose signal floor is null", { step: "design_evidence", content: "{}", signal: null }],
-    ["a design_evidence step whose signal tier is no tier", { step: "design_evidence", content: "{}", signal: { tier: "urgent", kinds: [] } }],
-    ["a design_evidence step whose signal kinds are no list", { step: "design_evidence", content: "{}", signal: { tier: "low", kinds: "high_fan_in" } }],
-    ["a design_evidence step with a kind no design reports", { step: "design_evidence", content: "{}", signal: { tier: "critical", kinds: ["bogus"] } }],
-    // the brief step carries its attempt (the gate allows one more brief) and the signal floor (M6.8)
-    ["a brief step without its attempt", { step: "brief", signal: GOOD_SIGNAL }],
-    ["a brief step whose attempt is 2", { step: "brief", attempt: 2, signal: GOOD_SIGNAL }],
-    ["a brief step whose attempt is -1", { step: "brief", attempt: -1, signal: GOOD_SIGNAL }],
-    ["a brief step whose attempt is 0.5", { step: "brief", attempt: 0.5, signal: GOOD_SIGNAL }],
-    ["a brief step whose attempt is a string", { step: "brief", attempt: "0", signal: GOOD_SIGNAL }],
-    ["a brief step without its signal floor", { step: "brief", attempt: 0 }],
-    ["a brief step whose signal floor is no floor", { step: "brief", attempt: 0, signal: { tier: "urgent", kinds: [] } }],
+    // the design_evidence step carries the evidence it sent
+    ["a design_evidence step without its content", { step: "design_evidence" }],
+    ["a design_evidence step whose content is no string", { step: "design_evidence", content: 3 }],
+    ["a brief step without its attempt", { step: "brief" }],
+    ["a brief step whose attempt is 2", { step: "brief", attempt: 2 }],
+    ["a brief step whose attempt is -1", { step: "brief", attempt: -1 }],
+    ["a brief step whose attempt is 0.5", { step: "brief", attempt: 0.5 }],
+    ["a brief step whose attempt is a string", { step: "brief", attempt: "0" }],
     // the gate step carries the check it sent and what it found (M6.8)
     ["an overview_gate step without its attempt", { ...GATE_SUB, attempt: undefined }],
     ["an overview_gate step whose attempt is 2", { ...GATE_SUB, attempt: 2 }],
-    ["an overview_gate step without its signal floor", { ...GATE_SUB, signal: undefined }],
-    ["an overview_gate step whose signal floor is no floor", { ...GATE_SUB, signal: { tier: "urgent", kinds: [] } }],
     ["an overview_gate step without its overview", { ...GATE_SUB, overview: undefined }],
     ["an overview_gate step whose overview is no string", { ...GATE_SUB, overview: 3 }],
     ["an overview_gate step without its missing ids", { ...GATE_SUB, missing: undefined }],
@@ -1610,8 +1511,8 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
 
   test("a step that needs the design, in a state without it, fails", () => {
     const subs: Record<string, unknown> = {
-      design_evidence: { step: "design_evidence", content: "{}", signal: GOOD_SIGNAL },
-      brief: { step: "brief", attempt: 0, signal: GOOD_SIGNAL },
+      design_evidence: { step: "design_evidence", content: "{}" },
+      brief: { step: "brief", attempt: 0 },
       overview_gate: GATE_SUB,
       overview_evidence: { step: "overview_evidence" },
       c1: { step: "c1" },

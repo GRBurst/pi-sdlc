@@ -7,7 +7,8 @@
 // `CONSULT_PROPERTIES`) replay a question-free run with the guardian flipped (`sim.replay`).
 import { activeGates } from "../../src/core/gates.ts";
 import { QUEUE_BATCH_MAX } from "../../src/core/guardian.ts";
-import { roleAlias, signalFloor } from "../../src/core/routing.ts";
+import { RISK_NOTE } from "../../src/core/brief.ts";
+import { roleAlias } from "../../src/core/routing.ts";
 import { contextListing } from "../../src/core/prompts.ts";
 import { GATE_STEPS } from "../../src/core/types.ts";
 import type { Effect, EffectResult, ReviewGate } from "../../src/core/types.ts";
@@ -274,7 +275,6 @@ const gateOf = (e: Effect | undefined, attempt: number): { missing: string[]; re
 export const overviewGate: Check = ({ info, effects, result }) => {
   const out: string[] = [];
   const ids = info.design.requirements.map((r) => r.id);
-  const floor = signalFloor(info.cfg, info.design.riskSignals);
   effects.forEach((e, i) => {
     if (e.kind !== "agent" || e.step !== "brief") return;
     const attempt = e.label === "brief:-:1" ? 1 : 0;
@@ -312,7 +312,7 @@ export const overviewGate: Check = ({ info, effects, result }) => {
     const tail = text.slice(head).split("\n");
     if (tail.at(-1) !== "") out.push(`${at(i + 2, after)}: overview.md does not end with a newline`);
     const last = tail.at(-2);
-    const wantLast = floor === "low" ? "No risk signal raised the tier." : `Tier floor from risk signals: ${floor}`;
+    const wantLast = RISK_NOTE;
     if (last !== wantLast) out.push(`${at(i + 2, after)}: the sections end with ${JSON.stringify(last)}, not ${JSON.stringify(wantLast)}`);
     if (tail.filter((l) => l.startsWith("- ")).length !== info.design.riskSignals.length) out.push(`${at(i + 2, after)}: not one bullet per risk signal`);
   });

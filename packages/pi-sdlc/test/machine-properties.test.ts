@@ -17,7 +17,7 @@ import type { SdlcConfig } from "../src/core/config.ts";
 import { PHASES } from "../src/core/machine.ts";
 import { QUEUE_BATCH_MAX } from "../src/core/guardian.ts";
 import { contextListing } from "../src/core/prompts.ts";
-import { raiseOffered, signalFloor } from "../src/core/routing.ts";
+import { raiseOffered } from "../src/core/routing.ts";
 import { GATE_STEPS, TIERS } from "../src/core/types.ts";
 import type { Effect, EffectResult, LedgerEntry, LedgerSource, Question, ReviewGate, ScopePath, Slice, Status, TddPlan, Tier } from "../src/core/types.ts";
 import { CONSULT_PROPERTIES, SYNC_PROPERTIES, describe as tag } from "./support/ac4-properties.ts";
@@ -422,8 +422,8 @@ const runRng = (n: number): Rng => new Rng(SEED ^ Math.imul(n + 1, 0x9e3779b1));
 
 const RANK: Record<Tier, number> = { low: 0, standard: 1, critical: 2 };
 const rank = (t: Tier | undefined): number => (t === undefined ? 0 : RANK[t]);
-/** The tier the design phase must decide on: the largest of the proposal, the owner's floor and the signal floor (spec §5.1). */
-const expectedTier = (t: Trace): Tier => TIERS[Math.max(rank(t.info.design.tier), rank(t.info.input.tierFloor), rank(signalFloor(t.info.cfg, t.info.design.riskSignals)))];
+/** The tier the design phase must decide on: the larger of the proposal and the owner's floor (spec §5.1, AC-11); risk signals do not count. */
+const expectedTier = (t: Trace): Tier => TIERS[Math.max(rank(t.info.design.tier), rank(t.info.input.tierFloor))];
 
 /** The languages the listing's answer gives (spec §6): the tracked files' languages when git exited 0, else none. Written
  * apart from the machine's own reading of the answer (the cap's exit 125 is a non-zero exit too). */
@@ -832,9 +832,10 @@ const SESSION_MIN = { extended: 6, owner: 4 };
  * runs reach (measured 2026-12-20: adjust 152, ruled 130, batches 25, retried 37, failedTwice 13, laterFailed 1, fatal 10, yes 24,
  * no 30, notAllowed 26, planned 36, invalid 7, opened 19, committed 14, refused 4, moved 4, assessed 6, blockingAdj 7,
  * retryPast 3, queuePast 12, onOff 512, offOn 66). A later batch failing twice is rare here; `T machine-properties`' scripted
- * `sevenQueued` runs hold it. */
+ * `sevenQueued` runs hold it (`sevenQueued(["q6"])`: "batch 2 of 2 failed twice"). Since the risk signals no longer raise the
+ * tier (AC-11) the seeded runs take other tiers and reach it 0 times in 1000 (and in 1500), so its minimum here is 0. */
 const ADJUST_MIN = {
-  adjust: 76, ruled: 65, batches: 12, retried: 18, failedTwice: 6, laterFailed: 1, fatal: 5, yes: 12, no: 15, notAllowed: 13, planned: 18, invalid: 3, opened: 9,
+  adjust: 76, ruled: 65, batches: 12, retried: 18, failedTwice: 6, laterFailed: 0, fatal: 5, yes: 12, no: 15, notAllowed: 13, planned: 18, invalid: 3, opened: 9,
   committed: 7, refused: 2, moved: 2, assessed: 3, blockingAdj: 3, retryPast: 1, queuePast: 6, onOff: 250, offOn: 33,
 };
 /** A status read of the run lists `sim.EXTRA_PATH` and the scope gate took it (the check follows) or refused it. */
@@ -897,29 +898,31 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
     for (const k of [0, 1, 2, 3]) assert.ok(runs.some((r) => TIERS.some((t) => r.trace.info.cfg.workflows.hybrid.reviews[t].length === k)), `a list of ${k} gates`);
   });
 
-  test("the run's tier is max(proposed, owner floor, signal floor) and C2 is offered iff it is below critical and askRaiseToCritical (AC18, spec §5.1, §8)", () => {
+  test("the run's tier is max(proposed, owner floor), whatever the risk signals, and C2 is offered iff it is below critical and askRaiseToCritical (AC-11, spec §5.1, §8)", () => {
     for (const { n, trace } of runs) assert.deepEqual(tierViolations(trace), [], report(trace, `run #${n}`));
     const reached = runs.filter((r) => r.trace.effects.some((e) => e.kind === "evidence" && e.label === "design"));
-    const raisedBySignals = reached.filter((r) => expectedTier(r.trace) !== TIERS[Math.max(rank(r.trace.info.design.tier), rank(r.trace.info.input.tierFloor))]);
-    assert.ok(raisedBySignals.length >= 30, `${raisedBySignals.length} runs the risk signals raised`);
-    assert.ok(reached.some((r) => r.trace.info.design.riskSignals.length > 0 && expectedTier(r.trace) === r.trace.info.design.tier), "signals that raise nothing");
+    const withSignals = reached.filter((r) => r.trace.info.design.riskSignals.some((s) => s.signal === "auth_security_trust"));
+    assert.ok(withSignals.length >= 30, `${withSignals.length} runs whose design reports auth_security_trust`);
     const offered = (r: { trace: Trace }): boolean => r.trace.effects.some((e) => e.kind === "checkpoint" && e.name === "sdlc-raise-critical");
-    assert.ok(raisedBySignals.some((r) => !offered(r) && expectedTier(r.trace) === "critical"), "a signal-raised critical run is not asked C2");
-    assert.ok(raisedBySignals.some((r) => offered(r) && expectedTier(r.trace) !== "critical"), "a signal-raised run below critical is asked C2");
+    assert.ok(withSignals.some((r) => offered(r) && expectedTier(r.trace) !== "critical"), "an auth_security_trust run below critical is asked C2");
+    assert.ok(withSignals.some((r) => expectedTier(r.trace) === "low"), "an auth_security_trust run stays low");
+    const raisedByOwner = reached.filter((r) => expectedTier(r.trace) !== r.trace.info.design.tier);
+    assert.ok(raisedByOwner.length >= 10, `${raisedByOwner.length} runs the owner's floor raised`);
   });
 
-  test("the tier property catches rules removed after the run, an owner floor the run did not have, and a flipped C2 policy", () => {
+  test("the tier property ignores the riskFloor rules and catches a proposal or an owner floor the run did not have, and a flipped C2 policy", () => {
     const asked = (t: Trace, name: string): boolean => t.effects.some((e) => e.kind === "checkpoint" && e.name === name);
     const c1Approved = (t: Trace): boolean => t.steps.some((s) => s.effect.kind === "checkpoint" && s.effect.name === "sdlc-approve-design" && s.result.ok && JSON.stringify(s.result.value).includes('"approved":true'));
-    const signalRaised = (t: Trace): boolean => rank(signalFloor(t.info.cfg, t.info.design.riskSignals)) > Math.max(rank(t.info.design.tier), rank(t.info.input.tierFloor));
     const pick = (pred: (t: Trace) => boolean, what: string): Trace => {
       const found = runs.find((r) => asked(r.trace, "sdlc-approve-design") && pred(r.trace));
       assert.ok(found !== undefined, `no run: ${what}`);
       assert.deepEqual(tierViolations(found.trace), [], `the base run of "${what}" violates the property`);
       return found.trace;
     };
-    const raised = pick((t) => signalRaised(t) && c1Approved(t) && expectedTier(t) !== "critical", "a risk signal raised the tier to below critical and C1 was approved");
-    assert.ok(tierViolations(withCfg(raised, (c) => { c.workflows.hybrid.riskFloor = []; })).length > 0, "rules removed after the run");
+    const raised = pick((t) => t.info.design.riskSignals.length > 0 && c1Approved(t) && expectedTier(t) !== "critical", "a run with risk signals below critical and C1 approved");
+    assert.deepEqual(tierViolations(withCfg(raised, (c) => { c.workflows.hybrid.riskFloor = []; })), [], "the riskFloor rules do not set the tier");
+    const proposal = { ...raised, info: { ...raised.info, design: { ...raised.info.design, tier: "critical" as const } } };
+    assert.ok(tierViolations(proposal).length > 0, "a proposal the run did not have");
     assert.ok(tierViolations(withCfg(raised, (c) => { c.workflows.hybrid.askRaiseToCritical = !c.workflows.hybrid.askRaiseToCritical; })).length > 0, "C2 policy flipped");
     const below = pick((t) => expectedTier(t) !== "critical", "a tier below critical");
     const owner = { ...below, info: { ...below.info, input: { ...below.info.input, tierFloor: "critical" as const } } };

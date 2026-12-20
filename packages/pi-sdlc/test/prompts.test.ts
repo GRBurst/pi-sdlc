@@ -824,7 +824,7 @@ describe("v0.2.2 review: findings and the design JSON are escaped in prompts", (
       ["adjustment review", adjustmentReviewPrompt(INPUT, HOSTILE_DESIGN, SLICE, [], cfg, ADJ), HOSTILE_DESIGN],
       ["implement", implementPrompt(INPUT, HOSTILE_DESIGN, SLICE, "red", SUITE), HOSTILE_DESIGN],
       ["implement with extras", implementPrompt(INPUT, HOSTILE_DESIGN, SLICE, "green", SUITE, undefined, extras), withoutRequirements],
-      ["brief", briefPrompt(TASK, HOSTILE_DESIGN, "standard", undefined, [], { tier: "low", kinds: [] }), HOSTILE_DESIGN],
+      ["brief", briefPrompt(TASK, HOSTILE_DESIGN, "standard", undefined, []), HOSTILE_DESIGN],
     ];
     for (const [name, p, design] of prompts) {
       assert.ok(!RAW_UNSAFE.test(p), `${name}: ${JSON.stringify(p.match(RAW_UNSAFE))}`);
@@ -840,7 +840,7 @@ describe("v0.2.2 review: findings and the design JSON are escaped in prompts", (
     const plain: Design = { ...DESIGN, riskSignals: [{ signal: "high_fan_in", path: "a b/é😀\u200b.ts", why: "tab\there" }] };
     const p = planPrompt(INPUT, plain, cfg, "standard");
     assert.deepEqual(p.split("\n").filter((l) => l.startsWith("Design (JSON")), [`Design (JSON): ${JSON.stringify(plain)}`]);
-    const b = briefPrompt(TASK, plain, "standard", undefined, [], { tier: "low", kinds: [] });
+    const b = briefPrompt(TASK, plain, "standard", undefined, []);
     assert.ok(b.includes(`: ${JSON.stringify(plain)}\n`) && b.includes(`The title: ${JSON.stringify(plain.title)}.`), b);
   });
 });
