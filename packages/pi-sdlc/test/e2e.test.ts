@@ -16,7 +16,7 @@ import type { SdlcHybridDeps } from "../src/adapter/workflow.ts";
 import { CHECK_OUTPUT_BYTES, READ_CAP, READ_STDERR_BYTES, READ_TIMEOUT_MS, checkCmd, classifyCheck, q, readCmd, userCheckCmd } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { buildLaunchCall } from "../src/core/launch.ts";
-import { STATUS_CMD, parseStatus } from "../src/core/phase-slices.ts";
+import { STATUS_CMD, commitCmd, parseStatus } from "../src/core/phase-slices.ts";
 import { contextListing } from "../src/core/prompts.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import { stepTools } from "../src/core/steps.ts";
@@ -290,6 +290,8 @@ describe("AC7: a whole run on a real repository", () => {
         assert.match(c.branch, BRANCH);
         assert.equal(c.path, join(s.box.base, "pew", "worktrees", c.branch.split("/")[2]));
       }
+      // v0.2.1: pew committed each slice's staged index after its first reviewer; the slice commits are on the base all the same (below)
+      for (const id of ["alpha", "beta"]) assert.ok(s.g.snapshots.some((x) => x.committed && x.label === `pre_review:${id}:0:1`), `pew snapshot after pre_review of ${id}`);
       const firstSliceWork = s.g.log.findIndex((l) => l.op === "agent" && l.step === "implement");
       const lastOpen = s.g.log.findLastIndex((l) => l.op === "withWorktree" && s.g.created.some((c) => c.name === l.name && c.entry === l.entry));
       assert.ok(lastOpen !== -1 && lastOpen < firstSliceWork, "every worktree is made before the first slice's agent");
@@ -524,7 +526,7 @@ describe("AC7 [v0.1.1]: the checks see the files the agents just created (intent
     });
   });
 
-  test("scope gate: a stray file that the red check marked is read as ` A` by the real status read and ends the attempt as out_of_scope, named", async () => {
+  test("scope gate: a stray file the red turn wrote is read by the real status read (pew's snapshots committed it, the machine's fold staged it: `A `) and ends the attempt as out_of_scope, named", async () => {
     let work: Scenario | null = null;
     const statuses: string[] = [];
     await e2e({
@@ -548,8 +550,9 @@ describe("AC7 [v0.1.1]: the checks see the files the agents just created (intent
       assert.match(r.message, /attempt \d failed with out_of_scope/);
       assert.ok(r.message.includes("src/stray.txt"), r.message);
       assert.equal(r.message.includes("test/alpha.sh"), false, "the slice's own test is in scope");
-      // what the red check marked is ` A`, the green turn's own file (written after it) is still untracked: the gate reads both
-      assert.deepEqual(statuses[0].split("\u0000").filter((e) => e !== "").sort(), [" A src/stray.txt", " A test/alpha.sh", "?? src/alpha.txt"]);
+      // v0.2.1: pew's snapshots after the red and the green turn committed every file (`git add -A`), the machine folded them
+      // back with `git reset --soft`: the gate reads all three as staged additions
+      assert.deepEqual(statuses[0].split("\u0000").filter((e) => e !== "").sort(), ["A  src/alpha.txt", "A  src/stray.txt", "A  test/alpha.sh"]);
       assert.deepEqual(parseStatus(statuses[0])?.sort(), ["src/alpha.txt", "src/stray.txt", "test/alpha.sh"]);
       assertCallerUnchanged(s);
     });
@@ -782,6 +785,276 @@ describe("git-ctx: what the context does as pew does (U6)", () => {
         g.ctx.agent("review it", { label: "r", model: "m", sdlcStep: "pre_review", outputSchema: SCHEMAS.review }),
         (e: unknown) => (e as { code?: string }).code === "RESULT_INVALID",
       );
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("v0.2.1: pew's snapshot: after every agent in a scope (a completed one, a failed one, a handle send) `git add -A` and a commit under pew's identity; none after WORKTREE_FAILED, none outside a scope", async () => {
+    const box = gitSandbox("sdlc-gctx-");
+    try {
+      const one = initRepo(box);
+      const fail = new Map<string, string>([["failed", "AGENT_FAILED"], ["worktree", "WORKTREE_FAILED"]]);
+      const g = make(box, {
+        agent: (c) => {
+          if (c.label !== "idle") writeFileSync(join(c.cwd, `${c.label}.txt`), `${c.label}\n`);
+          const code = fail.get(c.label);
+          if (code !== undefined) throw Object.assign(new Error(c.label), { code });
+          return "done";
+        },
+      });
+      await g.ctx.agent("outside", { label: "outside", model: "m", sdlcStep: "recon" });
+      assert.equal(box.git()("rev-parse", "HEAD"), one, "outside every scope: no snapshot");
+      assert.equal(box.git()("status", "--porcelain"), "?? outside.txt");
+      box.sh("rm -f outside.txt");
+      let path = "";
+      await g.ctx.withWorktree("w", async (ref) => {
+        path = ref.path;
+        const git = box.git(ref.path);
+        await g.ctx.agent("first", { label: "first", model: "m", sdlcStep: "implement" });
+        assert.equal(git("log", "-1", "--format=%s|%an <%ae>|%cn <%ce>|%ad", "--date=iso-strict"), "pi-extensible-workflows runtime snapshot|pi-extensible-workflows <pi-extensible-workflows@localhost>|pi-extensible-workflows <pi-extensible-workflows@localhost>|2000-01-01T00:00:00Z");
+        assert.equal(git("rev-parse", "HEAD~1"), one);
+        assert.equal(git("status", "--porcelain"), "");
+        // a staged index is committed as it is, and so is an untracked file (`git add -A`)
+        writeFileSync(join(ref.path, "staged.txt"), "s\n");
+        git("add", "staged.txt");
+        await g.ctx.agent.create({ name: "h", label: "send", model: "m", sdlcStep: "pre_review" }).send("look");
+        assert.deepEqual(git("show", "--name-only", "--format=", "HEAD").split("\n").sort(), ["send.txt", "staged.txt"]);
+        await assert.rejects(g.ctx.agent("x", { label: "failed", model: "m", sdlcStep: "implement" }), (e: unknown) => (e as { code?: string }).code === "AGENT_FAILED");
+        assert.equal(git("show", "--name-only", "--format=", "HEAD"), "failed.txt", "a failed attempt is snapshot too");
+        const before = git("rev-parse", "HEAD");
+        await assert.rejects(g.ctx.agent("x", { label: "worktree", model: "m", sdlcStep: "implement" }), (e: unknown) => (e as { code?: string }).code === "WORKTREE_FAILED");
+        assert.equal(git("rev-parse", "HEAD"), before, "no snapshot after WORKTREE_FAILED");
+        assert.equal(git("status", "--porcelain"), "?? worktree.txt");
+        return null;
+      });
+      assert.deepEqual(g.snapshots.map((x) => [x.label, x.committed, x.scope, x.entry]), [["first", true, "w", 1], ["send", true, "w", 1], ["failed", true, "w", 1]]);
+      assert.equal(g.snapshots[2].head, box.git(path)("rev-parse", "HEAD"));
+      // nothing to commit: no commit, the same HEAD
+      const last = box.git(path)("rev-parse", "HEAD");
+      await g.ctx.withWorktree("w", async () => {
+        box.sh("rm -f worktree.txt", path);
+        await g.ctx.agent("idle", { label: "idle", model: "m", sdlcStep: "implement" });
+        return null;
+      });
+      assert.deepEqual(g.snapshots.slice(3).map((x) => [x.label, x.committed, x.head]), [["idle", false, last]]);
+    } finally {
+      box.remove();
+    }
+  });
+});
+
+// --- v0.2.1: pew's snapshot after every agent of a slice, against the machine's commit ---
+
+describe("v0.2.1: pew commits a slice's worktree after every agent (its snapshot); the slice commit is the tree the gates reviewed (spec §3 R3 (e), R4)", () => {
+  const blocker = { verdict: "fail", findings: [{ severity: "blocker", file: "src/alpha.txt", message: "say it louder" }] };
+  const treeOf = (s: Scenario, rev: string): string => s.git("rev-parse", `${rev}^{tree}`);
+
+  test("every slice commit is a child of its base whose tree is the reviewed one; no snapshot commit is on the feature branch", async () => {
+    await e2e({}, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "completed", r.message);
+      const [alpha, beta] = [s.git("rev-parse", `${FEATURE}~1`), s.git("rev-parse", FEATURE)];
+      assert.equal(s.git("rev-parse", `${alpha}^`), s.launchHead);
+      assert.equal(s.git("rev-parse", `${beta}^`), alpha);
+      assert.deepEqual(lines(s.git("log", "--format=%an", `${s.launchHead}..${FEATURE}`)), ["t", "t"], "the machine's commits, none of pew's");
+      // the reviewed tree: what pew's snapshot after the first reviewer committed (the staged index of the diff read)
+      for (const [id, commit] of [["alpha", alpha], ["beta", beta]]) {
+        const snap = s.g.snapshots.find((x) => x.label === `pre_review:${id}:0:1`);
+        assert.ok(snap?.committed === true, id);
+        assert.equal(treeOf(s, commit), treeOf(s, snap.head), id);
+      }
+    });
+  });
+
+  test("a review gate that blocks: the fix turn's prompt shows the real staged diff (pew had committed the index after the reviewer), the fix is accepted", async () => {
+    await e2e({ agent: (c) => (c.label === "pre_review:alpha:0:1" ? blocker : undefined) }, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "completed", r.message);
+      assert.deepEqual(r.slices.map((x) => [x.id, x.attempts]), [["alpha", 2], ["beta", 1]]);
+      assert.ok(s.g.snapshots.some((x) => x.committed && x.label === "pre_review:alpha:0:1"), "pew committed the index after the reviewer");
+      const fix = s.calls.find((c) => c.step === "fix");
+      assert.ok(fix !== undefined, "a fix turn ran");
+      assert.ok(fix.prompt.includes("pre_review: say it louder"), fix.prompt);
+      for (const line of ["diff --git a/src/alpha.txt b/src/alpha.txt", "+alpha ok", "diff --git a/test/alpha.sh b/test/alpha.sh"]) {
+        assert.ok(fix.prompt.includes(line), `the fix prompt shows ${line}:\n${fix.prompt}`);
+      }
+      assert.equal(fix.prompt.includes("(empty)"), false);
+      assert.deepEqual(lines(s.git("log", "--reverse", "--format=%s", `${s.launchHead}..${FEATURE}`)), [
+        "sdlc(add-a-context-flag/alpha): Do alpha",
+        "sdlc(add-a-context-flag/beta): Do beta",
+      ]);
+      assertCallerUnchanged(s);
+    });
+  });
+
+  test("a tree changed after the review (a reviewer's write, committed by pew): commit_failed naming both trees, nothing committed; the fix restores it and the reviewed tree is committed", async () => {
+    await e2e({
+      agent: (c, n) => {
+        if (c.label !== "final_review:alpha:0:1" || n !== 1) return undefined;
+        writeAt(c.cwd, ["src/alpha.txt", "changed after the review\n"]);
+        return { verdict: "pass", findings: [] };
+      },
+    }, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "completed", r.message);
+      assert.deepEqual(r.slices.map((x) => [x.id, x.attempts]), [["alpha", 2], ["beta", 1]]);
+      const changed = s.g.snapshots.find((x) => x.label === "final_review:alpha:0:1");
+      const reviewed = s.g.snapshots.find((x) => x.label === "pre_review:alpha:0:1");
+      assert.ok(changed?.committed === true && reviewed?.committed === true);
+      const fix = s.calls.find((c) => c.step === "fix");
+      const detail = `the index (tree ${treeOf(s, changed.head)}) is not the reviewed tree ${treeOf(s, reviewed.head)}: nothing was committed`;
+      assert.ok(fix !== undefined && fix.prompt.includes("commit_failed") && fix.prompt.includes(detail), fix?.prompt);
+      assert.equal(treeOf(s, `${FEATURE}~1`), treeOf(s, reviewed.head), "alpha's commit is the tree the gates reviewed");
+      assert.equal(s.git("rev-parse", `${FEATURE}~2`), s.launchHead);
+      assert.equal(s.git("show", `${FEATURE}:src/alpha.txt`), "alpha ok");
+    });
+  });
+
+  const atCommit = (id: string, act: (cwd: string, s: Scenario) => void): Pick<Options, "shell"> & { s?: Scenario; done: boolean } => {
+    const o: Pick<Options, "shell"> & { s?: Scenario; done: boolean } = { done: false };
+    o.shell = (call) => {
+      if (o.done || !call.command.includes("commit -q -m") || !call.command.includes(`sdlc(add-a-context-flag/${id})`) || o.s === undefined) return;
+      o.done = true;
+      act(call.cwd, o.s);
+    };
+    return o;
+  };
+
+  test("a checkout off the slice's branch at the commit: commit_failed `the checkout is not on <branch>: nothing was committed`, then human_stop; no branch moved", async () => {
+    const hook = atCommit("alpha", (cwd, s) => s.box.git(cwd)("checkout", "-q", "-b", "elsewhere"));
+    await e2e({ shell: hook.shell }, async (s) => {
+      hook.s = s;
+      const r = await s.run();
+      assert.ok(hook.done);
+      const branch = s.g.created.find((c) => c.name === "slice-alpha")?.branch ?? "?";
+      assert.equal(r.status, "human_stop", r.message);
+      assert.ok(r.message.includes(`the checkout left branch ${branch} (attempt 0 failed with commit_failed: the checkout is not on ${branch}: nothing was committed)`), r.message);
+      const wt = s.g.pathOf("slice-alpha") ?? "?";
+      const snap = s.g.snapshots.findLast((x) => x.scope === "slice-alpha" && x.committed);
+      assert.equal(s.box.git(wt)("rev-parse", "refs/heads/elsewhere"), snap?.head, "elsewhere was not reset");
+      assert.equal(s.box.git(wt)("rev-parse", `refs/heads/${branch}`), snap?.head, "the slice's branch was not reset");
+    });
+  });
+
+  test("HEAD no descendant of the base at the commit: commit_failed `HEAD is not a descendant of <base>: nothing was committed`, then human_stop; nothing reset", async () => {
+    let orphan = "";
+    const hook = atCommit("alpha", (cwd, s) => {
+      orphan = s.box.sh('c=$(git commit-tree "HEAD^{tree}" -m orphan) && git reset -q --soft "$c" && echo "$c"', cwd).stdout.trim();
+    });
+    await e2e({ shell: hook.shell }, async (s) => {
+      hook.s = s;
+      const r = await s.run();
+      assert.ok(hook.done && /^[0-9a-f]{40}$/.test(orphan), orphan);
+      assert.equal(r.status, "human_stop", r.message);
+      assert.ok(r.message.includes(`HEAD is not a descendant of ${s.launchHead} (attempt 0 failed with commit_failed: HEAD is not a descendant of ${s.launchHead}: nothing was committed)`), r.message);
+      assert.equal(s.box.git(s.g.pathOf("slice-alpha") ?? "?")("rev-parse", "HEAD"), orphan, "nothing was reset");
+    });
+  });
+
+  test("v0.2.1 review M1: a green turn that leaves the slice's branch (pew commits its work there): the checkout is read once more and the slice stops, human_stop; no fix agent works in that checkout, no ref is reset", async () => {
+    await e2e({
+      agent: (c, n, s) => {
+        if (c.label !== "implement:alpha:0" || n !== 2) return undefined;
+        s.box.git(c.cwd)("checkout", "-q", "-b", "elsewhere");
+        writeAt(c.cwd, ["src/alpha.txt", "alpha ok\n"]);
+        return { claimedPassed: false, summary: "wrote the code" };
+      },
+    }, async (s) => {
+      const r = await s.run();
+      const branch = s.g.created.find((c) => c.name === "slice-alpha")?.branch ?? "?";
+      assert.equal(r.status, "human_stop", r.message);
+      assert.equal(r.message, `checkout of slice alpha before attempt 1: the checkout left branch ${branch} (attempt 0 failed with out_of_scope: the checkout left branch ${branch})`);
+      assert.equal(s.calls.some((c) => c.step === "fix"), false, "no fix agent ran");
+      const snaps = s.g.snapshots.filter((x) => x.scope === "slice-alpha");
+      assert.deepEqual(snaps.map((x) => [x.label, x.committed]), [["implement:alpha:0", true], ["implement:alpha:0", true]], "only the red and the green turn were snapshot");
+      const wt = s.box.git(s.g.pathOf("slice-alpha") ?? "?");
+      assert.equal(wt("rev-parse", "refs/heads/elsewhere"), snaps[1].head, "the green turn's work stays on elsewhere, untouched");
+      assert.equal(wt("rev-parse", `refs/heads/${branch}`), snaps[0].head, "the slice's branch keeps the red turn's snapshot");
+      assert.equal(wt("symbolic-ref", "HEAD"), "refs/heads/elsewhere");
+      assertCallerUnchanged(s);
+    });
+  });
+
+  test("v0.2.1 review M2: a pre-commit hook that changes the index (lint-staged style): commit_failed naming both trees, the commit undone (nothing kept); the fix's tree, the reviewed one, is committed exactly", async () => {
+    let hooks = "";
+    let hooked = false;
+    const shell: GitCtxOptions["shell"] = (call) => {
+      if (hooked || !call.command.includes("commit -q -m") || !call.command.includes("sdlc(add-a-context-flag/alpha)")) return;
+      hooked = true;
+      // the repository's hooks run in the slice commit; the sandbox's git turns them off with core.hooksPath=/dev/null (GIT_CONFIG_*_0)
+      return { command: `export GIT_CONFIG_VALUE_0=${q(hooks)}; ${call.command}` };
+    };
+    await e2e({ shell }, async (s) => {
+      hooks = join(s.box.base, "hooks");
+      mkdirSync(hooks, { recursive: true });
+      writeFileSync(join(hooks, "pre-commit"), "#!/bin/sh\necho 'added by the hook' >>src/alpha.txt && git add src/alpha.txt\n");
+      chmodSync(join(hooks, "pre-commit"), 0o755);
+      const r = await s.run();
+      assert.ok(hooked, "the hook ran in alpha's first commit");
+      assert.equal(r.status, "completed", r.message);
+      assert.deepEqual(r.slices.map((x) => [x.id, x.attempts]), [["alpha", 2], ["beta", 1]]);
+      const reviewed = s.g.snapshots.find((x) => x.label === "pre_review:alpha:0:1");
+      assert.ok(reviewed?.committed === true);
+      const fix = s.calls.find((c) => c.step === "fix");
+      assert.ok(fix !== undefined && fix.prompt.includes("commit_failed"), fix?.prompt);
+      const m = /the commit's tree ([0-9a-f]{40}) is not the reviewed tree ([0-9a-f]{40}): a commit hook changed the committed tree; the commit was undone, nothing was kept/.exec(fix.prompt);
+      assert.ok(m !== null, fix.prompt);
+      assert.equal(m[2], treeOf(s, reviewed.head));
+      assert.equal(s.git("show", `${m[1]}:src/alpha.txt`), "alpha ok\nadded by the hook", "the first tree named is the hook's");
+      assert.ok(fix.prompt.includes("src/alpha.txt | 1 +"), `the detail shows what the hook changed:\n${fix.prompt}`);
+      const fixSnap = s.g.snapshots.find((x) => x.label === "fix:alpha:1");
+      assert.ok(fixSnap?.committed === true);
+      assert.equal(s.git("rev-parse", `${fixSnap.head}^`), s.launchHead, "the hook's commit was undone before the fix ran");
+      assert.equal(treeOf(s, `${FEATURE}~1`), treeOf(s, reviewed.head), "alpha's commit is the reviewed tree");
+      assert.equal(s.git("show", `${FEATURE}~1:src/alpha.txt`), "alpha ok");
+      assert.equal(s.git("rev-parse", `${FEATURE}~2`), s.launchHead);
+      assertCallerUnchanged(s);
+    });
+  });
+});
+
+describe("v0.2.1 review M2: the slice commit on a real sh, the repository's pre-commit hook on", () => {
+  test("a hook that stages an edit: exit 1, the refusal's line first (both trees), git's stat after it, the commit undone (HEAD and the branch at the base, the hook's tree in the index); a hook that changes nothing: the reviewed tree is committed on the base", async () => {
+    const box = gitSandbox("sdlc-hook-");
+    try {
+      const git = box.git();
+      const tmp = join(box.base, "tmp");
+      const hooks = join(box.base, "hooks");
+      mkdirSync(tmp);
+      mkdirSync(hooks);
+      git("init", "-q", "-b", "slice");
+      writeAt(box.dir, ["a.txt", "a\n"]);
+      git("add", "-A");
+      git("commit", "-q", "-m", "base");
+      const base = git("rev-parse", "HEAD");
+      writeAt(box.dir, ["a.txt", "reviewed\n"]);
+      git("add", "-A");
+      const tree = git("write-tree");
+      git("commit", "-q", "-m", "pi-extensible-workflows runtime snapshot");
+      writeFileSync(join(hooks, "pre-commit"), "#!/bin/sh\necho 'added by the hook' >>a.txt && git add a.txt\n");
+      chmodSync(join(hooks, "pre-commit"), 0o755);
+      // the sandbox's git turns hooks off with core.hooksPath=/dev/null (GIT_CONFIG_*_0); this commit runs them, as the user's git does
+      const commit = () => box.exec(checkCmd(commitCmd("slice", base, tree, "sdlc(x/y): goal"), 10000).cmd, { env: { TMPDIR: tmp, GIT_CONFIG_VALUE_0: hooks } });
+      const r = await commit();
+      assert.equal(r.exitCode, 1, r.stdout + r.stderr);
+      const hooked = git("write-tree");
+      assert.notEqual(hooked, tree);
+      const out = lines(`${r.stdout}${r.stderr}`.trim());
+      assert.equal(out[0], `the commit's tree ${hooked} is not the reviewed tree ${tree}: a commit hook changed the committed tree; the commit was undone, nothing was kept`);
+      assert.match(out[1], /^ a\.txt \| 1 \+$/);
+      assert.equal(git("rev-parse", "HEAD"), base, "the commit was undone");
+      assert.equal(git("symbolic-ref", "HEAD"), "refs/heads/slice");
+      assert.equal(git("show", ":a.txt"), "reviewed\nadded by the hook", "the hook's index is kept for the fix");
+      // control: the same command with a hook that changes nothing commits exactly the reviewed tree
+      writeFileSync(join(hooks, "pre-commit"), "#!/bin/sh\nexit 0\n");
+      writeAt(box.dir, ["a.txt", "reviewed\n"]);
+      git("add", "-A");
+      const ok = await commit();
+      assert.equal(ok.exitCode, 0, ok.stdout + ok.stderr);
+      assert.equal(git("rev-parse", "HEAD^{tree}"), tree);
+      assert.equal(git("rev-parse", "HEAD^"), base);
+      assert.equal(git("log", "-1", "--format=%s"), "sdlc(x/y): goal");
     } finally {
       box.remove();
     }

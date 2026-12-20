@@ -570,7 +570,7 @@ describe("non-blocking questions (spec §5.6 Non-blocking: the queue, with the s
     const first = Q("first-chunk", { blocking: false, question: "Is the first half right?" });
     const second = Q("second-chunk", { blocking: false, question: "Is the second half right?" });
     const d = drive({
-      "diff:alpha:0": shell(0, sim.fileDiff("src/alpha.ts", 30) + sim.fileDiff("test/alpha.test.ts", 3)),
+      "diff:alpha:0": shell(0, sim.staged(sim.fileDiff("src/alpha.ts", 30) + sim.fileDiff("test/alpha.test.ts", 3))),
       "pre_review:alpha:0:1": reviewAsking(first),
       "pre_review:alpha:0:2": reviewAsking(second),
     }, cfg);
@@ -578,7 +578,7 @@ describe("non-blocking questions (spec §5.6 Non-blocking: the queue, with the s
     const gate = (chunk: number): LedgerSource => ({ step: "pre_review", sliceId: "alpha", attempt: 0, turn: null, gate: "pre_review", chunk });
     assert.deepEqual(leftByTheSlices(d).ledger, [queued("q1", first, [gate(1)]), queued("q2", second, [gate(2)])]);
     // chunk 1 alone asks: still queued
-    const one = drive({ "diff:alpha:0": shell(0, sim.fileDiff("src/alpha.ts", 30) + sim.fileDiff("test/alpha.test.ts", 3)), "pre_review:alpha:0:1": reviewAsking(first) }, cfg);
+    const one = drive({ "diff:alpha:0": shell(0, sim.staged(sim.fileDiff("src/alpha.ts", 30) + sim.fileDiff("test/alpha.test.ts", 3))), "pre_review:alpha:0:1": reviewAsking(first) }, cfg);
     assert.deepEqual(leftByTheSlices(one).ledger, [queued("q1", first, [gate(1)])]);
   });
 
@@ -851,7 +851,8 @@ const fixSrc = (sliceId: string, attempt: number): LedgerSource => ({ step: "fix
 const FIX_ANSWER = (id: string, a: number): string => `agent fix:${id}:${a} @slice-${id}`;
 /** `git status --porcelain -z` listing `paths` as untracked, and the staged diff of the same paths. */
 const listing = (...paths: string[]): EffectResult => shell(0, paths.map((p) => `?? ${p}\u0000`).join(""));
-const diffOf = (...paths: string[]): EffectResult => shell(0, paths.map((p) => sim.fileDiff(p, 3)).join(""));
+/** The staged diff read of `paths` (v0.2.1: the reviewed tree first). */
+const diffOf = (...paths: string[]): EffectResult => shell(0, sim.staged(paths.map((p) => sim.fileDiff(p, 3)).join("")));
 const S3_FLAGS = { ...NO_FLAGS, changesAcceptance: true };
 /** A scope ruling (spec §5.6: `needsScope` with `addPaths`), S2 unless `over` says otherwise. */
 const scopeR = (qid: string, answer: string, addPaths: ScopePath[], over: Partial<Ruling> = {}): Ruling =>

@@ -80,6 +80,11 @@ export function keyOf(e: Effect): string {
 const porcelain = (...entries: string[]): string => entries.map((e) => `${e}\u0000`).join("");
 const zPaths = (...paths: string[]): string => paths.map((p) => `${p}\u0000`).join("");
 const headOut = (ref: string, head: string): string => `${ref}\n${head}\n1\n`;
+/** The tree the staged diff read prints on its first line (v0.2.1, spec §3 R3 (e): `git write-tree` of the index the gates
+ * review, which the commit must find again), 40 hex digits. */
+export const REVIEWED_TREE = "7e57".repeat(10);
+/** The stdout of the staged diff read (label `diff:`): the tree, then the diff. A fix's read (`fix-diff:`) prints the diff alone. */
+export const staged = (diff: string, tree: string = REVIEWED_TREE): string => `${tree}\n${diff}`;
 export const fileDiff = (path: string, lines: number): string =>
   [
     `diff --git a/${path} b/${path}`, "new file mode 100644", "index 0000000..1111111", "--- /dev/null", `+++ b/${path}`,
@@ -172,7 +177,7 @@ export function happyWorld(info: { plan: TddPlan; design: Design }, turns: Map<s
           case "verify":
           case "head": return shell(0, headOut(`refs/heads/${branchOf(id)}`, /is-ancestor '([0-9a-f]{40})'/.exec(e.cmd)?.[1] ?? "?"));
           case "status": return shell(0, porcelain(`?? src/${id}.ts`, `?? test/${id}.test.ts`));
-          case "diff":
+          case "diff": return shell(0, staged(fileDiff(`src/${id}.ts`, 3) + fileDiff(`test/${id}.test.ts`, 3)));
           case "fix-diff": return shell(0, fileDiff(`src/${id}.ts`, 3) + fileDiff(`test/${id}.test.ts`, 3));
           case "commit-id": return shell(0, `${shaOf(id)}\n`);
           case "cleanup-head": {

@@ -14,7 +14,7 @@ import type { SdlcConfig } from "../src/core/config.ts";
 import { implValue } from "../src/core/decode.ts";
 import { PHASES, createMachine } from "../src/core/machine.ts";
 import { phasePlan } from "../src/core/phase-plan.ts";
-import { parseStatus, phaseSlices } from "../src/core/phase-slices.ts";
+import { commitCmd, parseStatus, phaseSlices } from "../src/core/phase-slices.ts";
 import { phaseAdjust } from "../src/core/phase-adjust.ts";
 import { implementPrompt, reviewPrompt } from "../src/core/prompts.ts";
 import type { PromptExtras } from "../src/core/prompts.ts";
@@ -26,6 +26,7 @@ import { utf8Bytes } from "../src/core/text.ts";
 import type { Design, Effect, EffectResult, Flag, LedgerEntry, Requirement, Review, ReviewGate, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
 import { defaultConfig as fullConfig } from "./support/config-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
+import { REVIEWED_TREE as TREE, staged } from "./support/sim.ts";
 import { USAGE } from "./support/usage-fixture.ts";
 
 /** The config of these tests: the ladder is one local rung and `localRetryCap` is 1, so `R` is two local rungs and the
@@ -121,7 +122,7 @@ const happy = (): Answers => ({
   status: (id) => shell(0, porcelain(`?? src/${id}.ts`, `?? test/${id}.test.ts`)),
   check: () => shell(0, "ok\n"),
   suite: () => shell(0, "ok\n"),
-  diff: (id) => shell(0, diffOf(id)),
+  diff: (id) => shell(0, staged(diffOf(id))),
   review: () => ok(structuredClone(PASS)),
   commit: () => shell(0),
   commitId: (id) => shell(0, `${shaOf(id)}\n`),
@@ -288,8 +289,9 @@ const ALPHA_TRACE = [
 /** The failing attempt's trace up to and including the effect `last`, then the machine's `usage`. */
 const upTo = (trace: readonly string[], last: string): string[] => [...trace.slice(0, trace.indexOf(last) + 1), "usage"];
 
-/** The staged diff read (spec §5.5; M6.9 review F8: `diff.suppressBlankEmpty=false` keeps a blank context line a " " line, as the parser counts). */
-const DIFF_CMD = "git add -A && git -c diff.suppressBlankEmpty=false -c diff.renames=true -c diff.orderFile=/dev/null diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
+/** The staged diff read (spec §5.5; M6.9 review F8: `diff.suppressBlankEmpty=false` keeps a blank context line a " " line, as the parser counts;
+ * v0.2.1: the tree of the staged index first, the one the gates review and the commit must find again). */
+const DIFF_CMD = "git add -A && git write-tree && git -c diff.suppressBlankEmpty=false -c diff.renames=true -c diff.orderFile=/dev/null diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
 
 const AC1: Requirement = { id: "AC-1", kind: "ac", text: "--context a.md b.md copies both" };
 const AC2: Requirement = { id: "AC-2", kind: "ac", text: "a missing file stops the run before anything is copied" };
@@ -639,7 +641,7 @@ describe("the scope gate (spec §3 R3 (a), §5.5)", () => {
     const spaced = slice("alpha", { files: ["src/a b.ts"] });
     const plan: TddPlan = { slices: [spaced], suiteCheck: null };
     const diff = fileDiff("src/a b.ts", 3) + fileDiff("test/alpha.test.ts", 3);
-    const { result } = drive({ ...happy(), status: () => shell(0, porcelain("?? src/a b.ts", "?? test/alpha.test.ts")), diff: () => shell(0, diff) }, { plan });
+    const { result } = drive({ ...happy(), status: () => shell(0, porcelain("?? src/a b.ts", "?? test/alpha.test.ts")), diff: () => shell(0, staged(diff)) }, { plan });
     assert.equal(result.message, "finalize stub");
   });
 
@@ -786,7 +788,7 @@ describe("the staged diff against the scope (spec §3 R3 (a), (e); M1.12 review 
   const stray = fileDiff("src/alpha.ts", 3) + fileDiff("test/alpha.test.ts", 3) + fileDiff("coverage/lcov.info", 2) + fileDiff("a/first.ts", 2);
 
   test("a path the status read did not list but the staged diff holds is out_of_scope, sorted, once, before any review", () => {
-    const { result, trace } = drive({ ...happy(), diff: () => shell(0, stray) });
+    const { result, trace } = drive({ ...happy(), diff: () => shell(0, staged(stray)) });
     assert.equal(result.message, "slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\na/first.ts\ncoverage/lcov.info");
     assert.equal(trace.at(-2), "shell diff:alpha:0 @slice-alpha");
     assert.equal(trace.some((t) => t.includes("review")), false);
@@ -795,13 +797,13 @@ describe("the staged diff against the scope (spec §3 R3 (a), (e); M1.12 review 
   test("a deletion or a rename out of the scope is caught by either of its paths", () => {
     const deleted = "diff --git a/docs/old.md b/docs/old.md\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/docs/old.md\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-x\n";
     const renamed = "diff --git a/src/alpha.ts b/lib/alpha.ts\nsimilarity index 100%\nrename from src/alpha.ts\nrename to lib/alpha.ts\n";
-    assert.match(drive({ ...happy(), diff: () => shell(0, diffOf("alpha") + deleted) }).result.message, /out_of_scope; the ladder ends here\ndocs\/old\.md$/);
-    assert.match(drive({ ...happy(), diff: () => shell(0, diffOf("alpha") + renamed) }).result.message, /out_of_scope; the ladder ends here\nlib\/alpha\.ts$/);
+    assert.match(drive({ ...happy(), diff: () => shell(0, staged(diffOf("alpha") + deleted)) }).result.message, /out_of_scope; the ladder ends here\ndocs\/old\.md$/);
+    assert.match(drive({ ...happy(), diff: () => shell(0, staged(diffOf("alpha") + renamed)) }).result.message, /out_of_scope; the ladder ends here\nlib\/alpha\.ts$/);
   });
 
   test("the slice's own files and tests, however they changed, pass", () => {
     const modify = "diff --git a/src/alpha.ts b/src/alpha.ts\nindex 1111111..2222222 100644\n--- a/src/alpha.ts\n+++ b/src/alpha.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n";
-    assert.equal(drive({ ...happy(), diff: () => shell(0, modify + fileDiff("test/alpha.test.ts", 2)) }, { plan: { slices: [ALPHA], suiteCheck: null } }).result.message, "finalize stub");
+    assert.equal(drive({ ...happy(), diff: () => shell(0, staged(modify + fileDiff("test/alpha.test.ts", 2))) }, { plan: { slices: [ALPHA], suiteCheck: null } }).result.message, "finalize stub");
   });
 
   test("the commit takes the index as it was read: it has no add of its own", () => {
@@ -851,7 +853,7 @@ describe("the gates' evidence (spec R6, §14.3; M1.12 review F4)", () => {
     const a: Answers = {
       ...happy(),
       status: () => shell(0, porcelain("?? src/alpha.ts", "?? src/alpha2.ts", "?? test/alpha.test.ts")),
-      diff: () => shell(0, fileDiff("src/alpha.ts", 4) + fileDiff("src/alpha2.ts", 4) + fileDiff("test/alpha.test.ts", 3)),
+      diff: () => shell(0, staged(fileDiff("src/alpha.ts", 4) + fileDiff("src/alpha2.ts", 4) + fileDiff("test/alpha.test.ts", 3))),
       review: (g, _id, _a, k) => (g === "pre_review" && k === 2 ? ok(blocker("second")) : ok(PASS)),
     };
     const { effects, trace } = drive(a, { cfg, plan: { slices: [wide], suiteCheck: null } });
@@ -1000,7 +1002,7 @@ describe("the staged diff and its chunks (spec §5.3)", () => {
 
   test("a diff with no file section is empty_diff, never a pass of every gate", () => {
     for (const text of ["", "\n", "nothing here\n"]) {
-      const { result, trace } = drive({ ...happy(), diff: () => shell(0, text) });
+      const { result, trace } = drive({ ...happy(), diff: () => shell(0, staged(text)) });
       assert.equal(result.message, "slice alpha: attempt 0 failed with empty_diff; the ladder ends here\nthe staged diff has no file section", JSON.stringify(text));
       assert.equal(trace.some((t) => t.includes("review")), false);
     }
@@ -1015,8 +1017,38 @@ describe("the staged diff and its chunks (spec §5.3)", () => {
     assert.equal(drive({ ...happy(), diff: () => ok(null) }).result.message, "staged diff of slice alpha (attempt 0): unexpected result (a shell result)");
   });
 
+  test("v0.2.1: a read whose first line is no tree id fails the run before any gate (the commit could not find the reviewed tree)", () => {
+    for (const text of [diffOf("alpha"), "", `${TREE}`, `${TREE.slice(1)}\n${diffOf("alpha")}`, ` ${TREE}\n${diffOf("alpha")}`, `${TREE.toUpperCase()}\n${diffOf("alpha")}`]) {
+      const { result, trace } = drive({ ...happy(), diff: () => shell(0, text) });
+      assert.equal(result.status, "failed", JSON.stringify(text));
+      assert.equal(result.message, "staged diff of slice alpha (attempt 0): unexpected result (the reviewed tree, then the staged diff; a run begun before pi-sdlc 0.2.1 cannot be resumed: relaunch it)");
+      assert.equal(trace.some((t) => t.includes("review")), false);
+    }
+  });
+
+  test("v0.2.1: the review step keeps the diff without its tree line and the tree beside it (the state an adapter may keep)", () => {
+    const cfg = defaultConfig();
+    const m = sliceMachine();
+    const turns = new Map<string, number>();
+    let adv: Advance = m.start(INPUT, cfg);
+    while (adv.effect !== null && !(adv.effect.kind === "agent" && adv.effect.label === "pre_review:alpha:0:1")) {
+      adv = m.advance(adv.state, respond(happy(), adv.effect, turns), cfg);
+    }
+    const sub = adv.state.sub as { step: string; diff: string; tree: string };
+    assert.deepEqual([sub.step, sub.diff, sub.tree], ["review", diffOf("alpha"), TREE]);
+  });
+
+  test("v0.2.1: the gates review the diff without its tree line; a sha256 tree (64 hex digits) is a tree", () => {
+    const long = "5a".repeat(32);
+    const { effects } = finalized({ ...happy(), diff: (id) => shell(0, staged(diffOf(id), long)) });
+    const prompt = agentOf(effects, "pre_review:alpha:0:1").prompt;
+    assert.equal(prompt.includes(long), false, "the tree is no line of the reviewed diff");
+    assert.ok(prompt.includes("+++ b/src/alpha.ts\n@@ -0,0 +1,3 @@\n+const line0 = 0;"), prompt);
+    assert.equal(shellOf(effects, "commit:alpha:0").cmd, checkCmd(commitOf("'sdlc(context-flag/alpha): Do alpha'", { tree: long }), 900000).cmd);
+  });
+
   test("the measured implLines are the non-test +/- lines of the whole diff", () => {
-    const { run } = finalized({ ...happy(), diff: (id) => shell(0, diffOf(id, 7)) });
+    const { run } = finalized({ ...happy(), diff: (id) => shell(0, staged(diffOf(id, 7))) });
     assert.deepEqual(run.slices.map((s) => s.implLines), [7, 7]);
   });
 });
@@ -1189,7 +1221,7 @@ describe("the review gates (spec §3 R3 (d), §5.4)", () => {
     const wideAnswers = (): Answers => ({
       ...happy(),
       status: () => shell(0, porcelain("?? src/alpha.ts", "?? src/alpha2.ts", "?? test/alpha.test.ts")),
-      diff: () => shell(0, wideDiff),
+      diff: () => shell(0, staged(wideDiff)),
     });
 
     test("the fixture diff has two chunks at chunkLines 5", () => {
@@ -1259,7 +1291,7 @@ describe("the review gates (spec §3 R3 (d), §5.4)", () => {
       const a: Answers = {
         ...happy(),
         status: () => shell(0, porcelain("?? src/alpha.ts", "?? src/alpha2.ts", "?? test/alpha.test.ts")),
-        diff: () => shell(0, fileDiff("src/alpha.ts", 4) + fileDiff("src/alpha2.ts", 4) + fileDiff("test/alpha.test.ts", 3)),
+        diff: () => shell(0, staged(fileDiff("src/alpha.ts", 4) + fileDiff("src/alpha2.ts", 4) + fileDiff("test/alpha.test.ts", 3))),
         review: (_g, _id, _a, k) => (k === 2 ? err("AGENT_FAILED", "gone") : ok(PASS)),
       };
       const { result } = drive(a, { cfg, plan: { slices: [wide], suiteCheck: null } });
@@ -1273,13 +1305,54 @@ describe("the review gates (spec §3 R3 (d), §5.4)", () => {
   });
 });
 
+/** The commit's command (spec §3 R3 (e), v0.2.1), written out by hand: pew committed the index after every reviewer (its
+ * worktree snapshot), so the commit checks that the checkout is on the slice's branch and descends from the base, folds
+ * whatever was committed since back into the index (`git reset -q --soft <base>`), requires the index to be the tree the
+ * gates reviewed, and commits; every refusal says that nothing was committed. The repository's hooks run (v0.2.1 review M2):
+ * a commit whose tree is not the reviewed one (a pre-commit hook changed the index) is undone (`git reset -q --soft <base>`)
+ * and refused. Each tree refusal adds git's stat of the two trees after its line. `message` is quoted already. */
+function commitOf(message: string, o: { branch?: string; base?: string; tree?: string } = {}): string {
+  const branch = o.branch ?? branchOf("alpha");
+  const base = o.base ?? HEAD;
+  const tree = o.tree ?? TREE;
+  const stat = (other: string): string => `git diff --no-color --stat=80 --stat-count=5 '${tree}' "${other}" >&2; `;
+  return (
+    `[ "$(git symbolic-ref -q HEAD)" = 'refs/heads/${branch}' ] || { echo 'the checkout is not on ${branch}: nothing was committed' >&2; exit 1; }; ` +
+    `git merge-base --is-ancestor '${base}' HEAD || { echo 'HEAD is not a descendant of ${base}: nothing was committed' >&2; exit 1; }; ` +
+    `git reset -q --soft '${base}' || exit $?; ` +
+    "t=$(git write-tree) || exit $?; " +
+    `[ "$t" = '${tree}' ] || { echo "the index (tree $t) is not the reviewed tree ${tree}: nothing was committed" >&2; ${stat("$t")}exit 1; }; ` +
+    `git -c commit.gpgsign=false commit -q -m ${message} || exit $?; ` +
+    "h=$(git rev-parse -q --verify 'HEAD^{tree}'); " +
+    `[ "$h" = '${tree}' ] || { git reset -q --soft '${base}' || exit $?; ` +
+    `echo "the commit's tree $h is not the reviewed tree ${tree}: a commit hook changed the committed tree; the commit was undone, nothing was kept" >&2; ${stat("$h")}exit 1; }`
+  );
+}
+
 describe("the commit (spec §3 R3 (e), §5.5)", () => {
-  test("an unsigned commit of the index as it was reviewed (no second git add -A), with the slice's goal, bounded like a check, in the slice's scope", () => {
+  test("an unsigned commit of the tree the gates reviewed (no second git add -A; pew's snapshot commits folded back first), with the slice's goal, bounded like a check, in the slice's scope", () => {
     const { effects } = finalized();
     assert.deepEqual(shellOf(effects, "commit:alpha:0"), {
       kind: "shell", label: "commit:alpha:0", worktree: "slice-alpha",
-      ...checkCmd("git -c commit.gpgsign=false commit -q -m 'sdlc(context-flag/alpha): Do alpha'", 900000),
+      ...checkCmd(commitOf("'sdlc(context-flag/alpha): Do alpha'"), 900000),
     });
+  });
+
+  test("v0.2.1: the commit of the second slice names its own branch, its base (the first slice's commit) and the tree its diff read printed", () => {
+    const other = "b0b0".repeat(10);
+    const { effects } = finalized({ ...happy(), diff: (id) => shell(0, staged(diffOf(id), id === "beta" ? other : TREE)) });
+    assert.deepEqual(shellOf(effects, "commit:beta:0"), {
+      kind: "shell", label: "commit:beta:0", worktree: "slice-beta",
+      ...checkCmd(commitOf("'sdlc(context-flag/beta): Do beta'", { branch: branchOf("beta"), base: shaOf("alpha"), tree: other }), 900000),
+    });
+  });
+
+  test("v0.2.1: a commit without a review gate takes the tree of its diff read all the same", () => {
+    const cfg = defaultConfig();
+    for (const tier of ["low", "standard", "critical"] as const) cfg.workflows.hybrid.reviews[tier] = [];
+    const { effects, trace } = finalized(happy(), { cfg });
+    assert.equal(trace.some((t) => t.startsWith("agent pre_review") || t.startsWith("agent final_review")), false);
+    assert.equal(shellOf(effects, "commit:alpha:0").cmd, checkCmd(commitOf("'sdlc(context-flag/alpha): Do alpha'"), 900000).cmd);
   });
 
   test("the message is one line, quoted: a goal with newlines, quotes and shell syntax is a message, not a command", () => {
@@ -1287,8 +1360,15 @@ describe("the commit (spec §3 R3 (e), §5.5)", () => {
     const { effects } = finalized(happy(), { plan: { slices: [wild], suiteCheck: null } });
     assert.deepEqual(shellOf(effects, "commit:alpha:0"), {
       kind: "shell", label: "commit:alpha:0", worktree: "slice-alpha",
-      ...checkCmd("git -c commit.gpgsign=false commit -q -m 'sdlc(context-flag/alpha): Fix '\\''it'\\'' $(rm -rf /) now;'", 900000),
+      ...checkCmd(commitOf("'sdlc(context-flag/alpha): Fix '\\''it'\\'' $(rm -rf /) now;'"), 900000),
     });
+  });
+
+  test("v0.2.1 review L3: commitCmd refuses a tree that is no tree id (RangeError), before any text is built", () => {
+    for (const tree of ["HEAD", "", TREE.toUpperCase(), `${TREE}\n`, `${TREE}'; rm -rf /; '`, TREE.slice(1)]) {
+      assert.throws(() => commitCmd(branchOf("alpha"), HEAD, tree, "m"), RangeError, JSON.stringify(tree));
+    }
+    assert.equal(commitCmd(branchOf("alpha"), HEAD, TREE, "m"), commitOf("'m'"));
   });
 
   test("a goal that cannot be quoted (a NUL) fails the run instead of throwing", () => {
@@ -1498,18 +1578,23 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
     ["an attempt whose red flag is no boolean", { step: "red", w: { ...w, red: 1 } }],
     ["a head step without a report", { step: "head", w }],
     ["an uncommit step without a report", { step: "uncommit", w }],
-    ["an evidence step without its content", { step: "evidence", w, report, diff: "", implLines: 0, gate: 0, reviews: [] }],
-    ["an evidence step with reviews of no shape", { step: "evidence", w, report, diff: "", implLines: 0, gate: 0, reviews: [1], content: "{}" }],
-    ["a review step without its chunk total", { step: "review", w, report, diff: "", implLines: 0, gate: 0, chunk: 1, reviews: [] }],
-    ["a review step past its chunk total", { step: "review", w, report, diff: "", implLines: 0, gate: 0, chunk: 2, total: 1, reviews: [] }],
+    ["an evidence step without its content", { step: "evidence", w, report, diff: "", tree: TREE, implLines: 0, gate: 0, reviews: [] }],
+    ["an evidence step with reviews of no shape", { step: "evidence", w, report, diff: "", tree: TREE, implLines: 0, gate: 0, reviews: [1], content: "{}" }],
+    ["v0.2.1: an evidence step without its tree", { step: "evidence", w, report, diff: "", implLines: 0, gate: 0, reviews: [], content: "{}" }],
+    ["a review step without its chunk total", { step: "review", w, report, diff: "", tree: TREE, implLines: 0, gate: 0, chunk: 1, reviews: [] }],
+    ["a review step past its chunk total", { step: "review", w, report, diff: "", tree: TREE, implLines: 0, gate: 0, chunk: 2, total: 1, reviews: [] }],
     ["a status step without a report", { step: "status", w }],
     ["a status step with a report of no shape", { step: "status", w, report: { claimedPassed: 1, summary: "s" } }],
     ["a diff step without a report", { step: "diff", w }],
-    ["a review step without its diff", { step: "review", w, report, implLines: 0, gate: 0, chunk: 1, total: 1, reviews: [] }],
-    ["a review step with a chunk below 1", { step: "review", w, report, diff: "", implLines: 0, gate: 0, chunk: 0, total: 1, reviews: [] }],
-    ["a review step with reviews of no shape", { step: "review", w, report, diff: "", implLines: 0, gate: 0, chunk: 1, total: 1, reviews: [3] }],
-    ["a commit step without its implLines", { step: "commit", w, audited: false }],
-    ["a commit step without its audited flag", { step: "commit", w, implLines: 1 }],
+    ["a review step without its diff", { step: "review", w, report, tree: TREE, implLines: 0, gate: 0, chunk: 1, total: 1, reviews: [] }],
+    ["a review step with a chunk below 1", { step: "review", w, report, diff: "", tree: TREE, implLines: 0, gate: 0, chunk: 0, total: 1, reviews: [] }],
+    ["a review step with reviews of no shape", { step: "review", w, report, diff: "", tree: TREE, implLines: 0, gate: 0, chunk: 1, total: 1, reviews: [3] }],
+    ["v0.2.1: a review step without its tree", { step: "review", w, report, diff: "", implLines: 0, gate: 0, chunk: 1, total: 1, reviews: [] }],
+    ["v0.2.1: a review step whose tree is no id", { step: "review", w, report, diff: "", tree: "HEAD", implLines: 0, gate: 0, chunk: 1, total: 1, reviews: [] }],
+    ["a commit step without its implLines", { step: "commit", w, audited: false, tree: TREE }],
+    ["a commit step without its audited flag", { step: "commit", w, implLines: 1, tree: TREE }],
+    ["v0.2.1: a commit step without its tree", { step: "commit", w, implLines: 1, audited: false }],
+    ["v0.2.1: a commit step whose tree is no id", { step: "commit", w, implLines: 1, audited: false, tree: "'; rm -rf /" }],
     ["a merge step without its attempt", { step: "merge" }],
   ];
   for (const [name, sub] of bad) {
@@ -1574,7 +1659,7 @@ describe("the guides of the slice's agents (spec §6, M6.20)", () => {
   const answers = (s: Slice): Answers => ({
     ...happy(),
     status: () => shell(0, porcelain(...[...s.files, ...s.tests].map((p) => `?? ${p}`))),
-    diff: () => shell(0, [...s.files, ...s.tests].map((p) => fileDiff(p, 2)).join("")),
+    diff: () => shell(0, staged([...s.files, ...s.tests].map((p) => fileDiff(p, 2)).join(""))),
   });
   const withGates = (edit: (c: SdlcConfig) => void = () => {}): SdlcConfig => {
     const cfg = defaultConfig();
@@ -1636,7 +1721,7 @@ describe("the guides of the slice's agents (spec §6, M6.20)", () => {
     const a: Answers = {
       ...happy(),
       status: (id) => shell(0, id === "alpha" ? porcelain("?? src/alpha.ts", "?? test/alpha.test.ts") : porcelain("?? beta.nix", "?? checks/beta.nix")),
-      diff: (id) => shell(0, id === "alpha" ? diffOf("alpha") : fileDiff("beta.nix", 3) + fileDiff("checks/beta.nix", 3)),
+      diff: (id) => shell(0, staged(id === "alpha" ? diffOf("alpha") : fileDiff("beta.nix", 3) + fileDiff("checks/beta.nix", 3))),
     };
     const { effects } = finalized(a, { plan });
     for (const e of effects) {
@@ -1787,7 +1872,10 @@ describe("the diff read does not depend on the repository's diff configuration (
       edit(box);
       const out = box.sh(shellOf(finalized().effects, "diff:alpha:0").cmd);
       assert.equal(out.status, 0, out.stderr);
-      return out.stdout;
+      // v0.2.1: the first line is the tree of the index the read staged
+      const nl = out.stdout.indexOf("\n");
+      assert.equal(out.stdout.slice(0, nl), git("write-tree"));
+      return out.stdout.slice(nl + 1);
     } finally {
       box.remove();
     }
@@ -1846,7 +1934,7 @@ describe("the flags of the staged diff (spec §3 R3 (c′), §5.4, R6; M6.20)", 
   const world = (diff: string, paths: string[] = ["src/alpha.ts", "test/alpha.test.ts"]): Answers => ({
     ...happy(),
     status: () => shell(0, porcelain(...paths.map((p) => ` M ${p}`))),
-    diff: () => shell(0, diff),
+    diff: () => shell(0, staged(diff)),
   });
   const failMode = (edit: (c: SdlcConfig) => void = () => {}): SdlcConfig => {
     const cfg = defaultConfig();
@@ -2006,7 +2094,7 @@ describe("the flags of the staged diff (spec §3 R3 (c′), §5.4, R6; M6.20)", 
       const wide = slice("alpha", { files: ["src/alpha.ts", "src/alpha2.ts"] });
       const added = ["diff --git a/src/alpha.ts b/src/alpha.ts", "new file mode 100644", "index 0000000..1111111", "--- /dev/null", "+++ b/src/alpha.ts", "@@ -0,0 +1,4 @@", "+const a = 1;", "+// TODO later", "+const b = 2;", "+const c = 3;"].join("\n") + "\n";
       const diff = added + fileDiff("src/alpha2.ts", 4) + fileDiff("test/alpha.test.ts", 3);
-      const a: Answers = { ...happy(), status: () => shell(0, porcelain("?? src/alpha.ts", "?? src/alpha2.ts", "?? test/alpha.test.ts")), diff: () => shell(0, diff) };
+      const a: Answers = { ...happy(), status: () => shell(0, porcelain("?? src/alpha.ts", "?? src/alpha2.ts", "?? test/alpha.test.ts")), diff: () => shell(0, staged(diff)) };
       const { effects, trace } = finalized(a, { cfg, plan: { slices: [wide], suiteCheck: null } });
       const chunked = chunkDiff(diff, cfg.review, wide, "implemented");
       assert.equal(chunked.chunks.length, 2);
@@ -2114,7 +2202,7 @@ describe("generated diffs: the machine finds the flags the diff was built from (
   const drive1 = (c: ReturnType<typeof caseOf>, tamper: "flag" | "fail") => {
     const cfg = defaultConfig();
     cfg.review.tamper = tamper;
-    const a: Answers = { ...happy(), status: () => shell(0, porcelain(...c.status)), diff: () => shell(0, c.diff) };
+    const a: Answers = { ...happy(), status: () => shell(0, porcelain(...c.status)), diff: () => shell(0, staged(c.diff)) };
     return drive(a, { cfg, plan: { slices: [c.slice], suiteCheck: null } });
   };
   const SEEDS = Array.from({ length: 120 }, (_, i) => 1000 + i);

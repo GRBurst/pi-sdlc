@@ -11,6 +11,8 @@
 // a journal entry only on an `ok` outcome (`pew:host.ts:1152-1153`), so after a resume it runs live again, as the same turn (a
 // turn is counted per invocation, after the send's validations, `pew:host-runtime.ts:384-410`). A plain `ctx.agent` (variant F)
 // is prepared per call, its setup identity has no handle. Test support only: it models what the adapter can observe, not pew's code.
+// It has no repository: pew's worktree snapshot after every agent in a worktree scope (a `git add -A` and a commit, v0.2.1) is
+// modelled by `git-ctx.ts`, the context of the end-to-end tests on real git.
 import type { TurnBudgetHook, TurnSession, TurnSetupContext, TurnTransport } from "../../src/adapter/turn-budget.ts";
 import { makeFakeCtx, workflowError } from "./fake-ctx.ts";
 import type { FakeCall, FakeCtx } from "./fake-ctx.ts";

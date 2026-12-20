@@ -11,12 +11,16 @@ export interface IoDeps {
 
 export type LoadResult = { ok: true; value: SdlcConfig } | { ok: false; error: string };
 
+/** `path` with a leading `~` or `~/` as the home (pi passes words and settings unexpanded); `~user/…` and every other path as given. */
+export function expandHome(path: string, home: string): string {
+  if (path === "~") return home;
+  return path.startsWith("~/") ? `${home}/${path.slice(2)}` : path;
+}
+
 /** pi's agent directory: `$PI_CODING_AGENT_DIR` (when non-empty; a leading `~` or `~/` is the home) or `<home>/.pi/agent`. */
 export function agentDir(env: Readonly<Record<string, string | undefined>>, home: string): string {
   const v = env.PI_CODING_AGENT_DIR;
-  if (!v) return `${home}/.pi/agent`;
-  if (v === "~") return home;
-  return v.startsWith("~/") ? `${home}/${v.slice(2)}` : v;
+  return v ? expandHome(v, home) : `${home}/.pi/agent`;
 }
 
 export function configPath(deps: Pick<IoDeps, "env" | "home">): string {

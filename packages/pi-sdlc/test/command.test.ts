@@ -51,6 +51,12 @@ test("success: START_NOTICE, the launch dir, the record, then exactly one launch
   assert.deepEqual(sentCall(w.log.sent[0]).args.startContext.map((c) => c.path), [`${DIR}/context/1-a.md`, `${DIR}/context/2-b c.md`]);
 });
 
+test("v0.2.1: a `--context ~/x` is copied from the home, not from `<cwd>/~/x` (the paths P12 stat'ed)", async () => {
+  const w = await launch(`--context ~/notes.md --context "~/a b.md" fix the bug`, { home: "/h" });
+  assert.deepEqual(w.log.notes, [{ message: START_NOTICE, type: "info" }]);
+  assert.deepEqual(w.log.launchDirs, [{ agentDir: "/h/.pi/agent", nonce: NONCE, paths: ["/h/notes.md", "/h/a b.md"] }]);
+});
+
 test("success without --tier and --context: no tierFloor key, startContext [], the agent dir the launch store's (one source, M2.9)", async () => {
   const w = await launch("fix the bug", { env: { PI_CODING_AGENT_DIR: "/elsewhere" }, agentDir: "/agent" });
   assert.deepEqual(w.log.launchDirs, [{ agentDir: "/agent", nonce: NONCE, paths: [] }]);

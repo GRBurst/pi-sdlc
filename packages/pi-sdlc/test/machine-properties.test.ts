@@ -123,7 +123,7 @@ const scopeSays = (shiftTier: 1 | 2 | 3): EffectResult =>
   guardianSays({ shiftTier, flags: { ...S3_FLAGS, changesAcceptance: false, needsScope: true }, addPaths: [{ path: sim.EXTRA_PATH, role: "file" }] });
 /** The status and the staged diff of a slice whose worker also edited `sim.EXTRA_PATH`. */
 const withExtra = (id: string): EffectResult => shell(0, [`src/${id}.ts`, sim.EXTRA_PATH, `test/${id}.test.ts`].map((p) => `?? ${p}\u0000`).join(""));
-const extraDiff = (id: string): EffectResult => shell(0, fileDiff(`src/${id}.ts`, 3) + fileDiff(sim.EXTRA_PATH, 3) + fileDiff(`test/${id}.test.ts`, 3));
+const extraDiff = (id: string): EffectResult => shell(0, sim.staged(fileDiff(`src/${id}.ts`, 3) + fileDiff(sim.EXTRA_PATH, 3) + fileDiff(`test/${id}.test.ts`, 3)));
 
 const SCENARIOS: Scenario[] = [
   // design, brief, C1, C2
@@ -403,7 +403,8 @@ function genRun(rng: Rng, n: number): { info: RunInfo; policy: sim.Policy; liste
       const id = e.label.split(":")[1];
       // a worker whose scope question was ruled on edits the added path (M6.21b): its slice's scope gate decides
       const extra = asked.touched.includes(id) ? fileDiff(asked.extra, 3) : "";
-      return shell(0, fileDiff(`src/${id}.ts`, rng.int(3, 60)) + extra + fileDiff(`test/${id}.test.ts`, rng.int(3, 60)));
+      const diff = fileDiff(`src/${id}.ts`, rng.int(3, 60)) + extra + fileDiff(`test/${id}.test.ts`, rng.int(3, 60));
+      return shell(0, e.label.startsWith("diff:") ? sim.staged(diff) : diff); // v0.2.1: the gates' read prints the reviewed tree first
     }
     if (e.kind === "shell" && e.label.startsWith("status:") && asked.touched.includes(e.label.split(":")[1])) {
       const id = e.label.split(":")[1];
@@ -1761,7 +1762,7 @@ describe("the fix turn's and the scope properties catch planted mutations (spec 
     "implement:alpha:0": (n) => (n === 0 ? EXTRA_Q : IMPLEMENTED),
     "guardian:-:1": guardianSays({ shiftTier: 2, flags: { ...S3_FLAGS, changesAcceptance: false, needsScope: true }, addPaths: [{ path: sim.EXTRA_PATH_NIX, role: "file" }] }),
     "status:alpha:0": shell(0, ["src/alpha.ts", sim.EXTRA_PATH_NIX, "test/alpha.test.ts"].map((p) => `?? ${p}\u0000`).join("")),
-    "diff:alpha:0": shell(0, fileDiff("src/alpha.ts", 3) + fileDiff(sim.EXTRA_PATH_NIX, 3) + fileDiff("test/alpha.test.ts", 3)),
+    "diff:alpha:0": shell(0, sim.staged(fileDiff("src/alpha.ts", 3) + fileDiff(sim.EXTRA_PATH_NIX, 3) + fileDiff("test/alpha.test.ts", 3))),
   });
   const guides = (t: Trace, label: string): string[][] => t.effects.flatMap((e) => (e.kind === "agent" && e.label === label ? [e.guides] : []));
   const guided = (t: Trace, p: (e: AgentEffect, i: number) => boolean, guide: string[]): Trace =>

@@ -70,8 +70,9 @@ export interface GitSandbox {
   readonly dir: string;
   readonly home: string;
   readonly env: NodeJS.ProcessEnv;
-  /** git in `cwd` (default `dir`); a non-zero exit fails the test; the trimmed stdout. */
-  git(cwd?: string): (...args: string[]) => string;
+  /** git in `cwd` (default `dir`), `extra` added to the scrubbed environment (pew's snapshot identity); a non-zero exit fails
+   * the test; the trimmed stdout. */
+  git(cwd?: string, extra?: Readonly<Record<string, string>>): (...args: string[]) => string;
   /** `sh -c cmd` in `cwd` (default `dir`), as the adapter would run an effect's command. */
   sh(cmd: string, cwd?: string): SpawnSyncReturns<string>;
   /** pew's `executeShellCommand` (`pew:execution.ts:482-535`) under the scrubbed environment: `spawn(cmd, {shell: true})` in
@@ -92,8 +93,8 @@ export function gitSandbox(prefix: string): GitSandbox {
     dir,
     home,
     env,
-    git: (cwd = dir) => (...args) => {
-      const r = spawnSync("git", args, { cwd, encoding: "utf8", env });
+    git: (cwd = dir, extra = {}) => (...args) => {
+      const r = spawnSync("git", args, { cwd, encoding: "utf8", env: { ...env, ...extra } });
       if (r.status !== 0) throw new Error(`git ${args.join(" ")}: exit ${r.status}: ${r.stderr}`);
       return r.stdout.trim();
     },

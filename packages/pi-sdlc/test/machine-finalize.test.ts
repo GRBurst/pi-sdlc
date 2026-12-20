@@ -24,6 +24,7 @@ import type { Design, Effect, EffectResult, LedgerEntry, LedgerEvent, LedgerSour
 import { defaultConfig } from "./support/config-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
 import type { GitSandbox } from "./support/git.ts";
+import { staged } from "./support/sim.ts";
 import { USAGE } from "./support/usage-fixture.ts";
 
 const INPUT: RunInput = { task: "Add a --context flag to /sdlc-hybrid", slug: "context-flag", seed: "ab12cd34", nonce: "n-1", startContext: [] };
@@ -2711,7 +2712,7 @@ function sliceAnswer(e: Effect, turns: Map<string, number>): EffectResult {
       case "status": return shell(0, porcelain(`?? src/${id}.ts`, `?? test/${id}.test.ts`));
       case "check":
       case "suite": return shell(0, "ok\n");
-      case "diff": return shell(0, fileDiff(`src/${id}.ts`, 3) + fileDiff(`test/${id}.test.ts`, 3));
+      case "diff": return shell(0, staged(fileDiff(`src/${id}.ts`, 3) + fileDiff(`test/${id}.test.ts`, 3)));
       case "commit-id": return shell(0, `${shaOf(id)}\n`);
       case "merge":
       case "commit": return shell(0);

@@ -4,7 +4,9 @@
 // implementer's own commits are folded back into the index), and the gates in order: scope, the slice's
 // check, the suite check, the staged diff (its paths too; with `review.tamper = "fail"` a tamper flag of it ends the attempt
 // as `test_tamper`, R3 (c′)) in chunks and every active review gate (one agent per chunk, carrying the diff's flags, one
-// evidence per gate), then the commit of the reviewed index and the commit's id. Every agent of a slice carries the prompt
+// evidence per gate), then the commit of the reviewed tree and the commit's id. pew commits the worktree after every agent of the
+// scope (its runtime snapshot, v0.2.1): the diff read records the tree the gates review, and the commit folds whatever was committed
+// since back into the index and commits that tree only (spec §3 R3 (e)). Every agent of a slice carries the prompt
 // extras and the guides of the slice's languages (`slice-review.ts`); a fix runs on its own handle `<sliceId>-f<a>`. Every effect
 // runs in the slice's own scope (the partial branch of a `human_stop` and a consult apart); the phase never reads usage
 // and never seals its end (the machine does both).
@@ -114,7 +116,7 @@ type Sub =
   | { step: "diff"; w: Where; report: ImplReport }
   | ReviewStep<Where>
   | EvidenceStep<Where>
-  | { step: "commit"; w: Where; implLines: number; audited: boolean }
+  | { step: "commit"; w: Where; implLines: number; audited: boolean; tree: string }
   | { step: "commit_id"; w: Where; implLines: number; audited: boolean }
   | { step: "done" };
 
@@ -161,6 +163,8 @@ function isFailure(x: unknown): x is AttemptFailure {
 const isTurnOf = (x: Readonly<Record<string, unknown>>): boolean => isWhere(x.w) && isTurn(x.turn) && (x.turn !== "fix" || x.w.a >= 1);
 
 const isReport = (x: unknown): x is ImplReport => implValue(x) !== null;
+/** A tree id as `git write-tree` prints it (the object format of a commit id). */
+const isTree = (x: unknown): x is string => isStr(x) && COMMIT_ID.test(x);
 const isReviews = (x: unknown): x is Review[] => Array.isArray(x) && x.every((r) => reviewValue(r) !== null);
 
 /** A sub-state of this phase, as far as `advance` reads it. */
@@ -198,15 +202,16 @@ function isSub(x: unknown): x is Sub {
       return isWhere(x.w) && isReport(x.report);
     case "review":
       return (
-        isWhere(x.w) && isReport(x.report) && isStr(x.diff) && isCount(x.implLines) && isCount(x.gate) &&
+        isWhere(x.w) && isReport(x.report) && isStr(x.diff) && isTree(x.tree) && isCount(x.implLines) && isCount(x.gate) &&
         isCount(x.chunk) && isCount(x.total) && x.chunk >= 1 && x.chunk <= x.total && isReviews(x.reviews)
       );
     case "evidence":
       return (
-        isWhere(x.w) && isReport(x.report) && isStr(x.diff) && isCount(x.implLines) && isCount(x.gate) &&
+        isWhere(x.w) && isReport(x.report) && isStr(x.diff) && isTree(x.tree) && isCount(x.implLines) && isCount(x.gate) &&
         isReviews(x.reviews) && isStr(x.content)
       );
     case "commit":
+      return isWhere(x.w) && isCount(x.implLines) && typeof x.audited === "boolean" && isTree(x.tree);
     case "commit_id":
       return isWhere(x.w) && isCount(x.implLines) && typeof x.audited === "boolean";
     default:
@@ -331,9 +336,12 @@ const AGENT_FAULTS = new Map<string, { kind: FailureKind; lead: string }>([
 
 /** The steps whose failure comes before the checkout was read: the failed turn (red, green or fix) may have
  * committed, or left the branch, so that the next attempt verifies the tree first; so may the commit, whose
- * ref can move before a hook ends it (`timeout`). A failure after the read (the gates) leaves the folded index
- * as it is; `head`'s own violation is repaired by the fix. An answered turn (`answer`) is the turn. */
-const BEFORE_CHECKOUT: ReadonlySet<string> = new Set(["red", "red_check", "green", "answer", "fix", "commit"]);
+ * ref can move before a hook ends it (`timeout`), and a blocked review gate, the step `evidence` (v0.2.1: pew committed the
+ * staged index after the reviewer, its runtime snapshot; spec §3 R4). A failure of the other gates leaves the folded index
+ * as it is. `head`'s own violation (v0.2.1 review M1): the turn left the slice's branch or moved HEAD off its base, and pew
+ * committed the turn's work on whatever HEAD names; the checkout is read again and, still out of bounds, the slice stops, so
+ * that no further agent works (and is snapshot) in a checkout the run does not own. An answered turn (`answer`) is the turn. */
+const BEFORE_CHECKOUT: ReadonlySet<string> = new Set(["red", "red_check", "green", "answer", "fix", "commit", "evidence", "head"]);
 
 /** The attempt `w` of slice `c` failed with `f` (spec §3 R3, §5.2): the ladder answers with the next rung or
  * the end. The failure goes into the history with whether red was established (R4); the next attempt is
@@ -433,7 +441,7 @@ function askFold(run: RunFacts, cfg: SdlcConfig, c: Ctx, to: Where, base: string
 
 /** The staged diff the fix prompt carries (spec §5.2): read before every fix, from the tree the fix works on. */
 function askFixDiff(run: RunFacts, cfg: SdlcConfig, c: Ctx, to: Where, fail: AttemptFailure): PhaseAdvance {
-  return ask(run, { step: "fix_diff", w: to, fail }, c, cfg, `fix-diff:${c.slice.id}:${to.a}`, () => readCmd(DIFF_CMD));
+  return ask(run, { step: "fix_diff", w: to, fail }, c, cfg, `fix-diff:${c.slice.id}:${to.a}`, () => readCmd(FIX_DIFF_CMD));
 }
 
 /** The fix turn (spec §3 row 7, R4): the failure's kind and detail, the findings of every blocking chunk and the
@@ -712,21 +720,57 @@ function afterCheck(run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, report: Im
 
 /** The scope gate's read (spec R3 (a)); finalize's cleanup gate reads the same (§9). */
 export const STATUS_CMD = "git status --porcelain -z --untracked-files=all";
-const DIFF_CMD = "git add -A && git -c diff.suppressBlankEmpty=false -c diff.renames=true -c diff.orderFile=/dev/null diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
+/** The staged diff a fix prompt shows. */
+const FIX_DIFF_CMD = "git add -A && git -c diff.suppressBlankEmpty=false -c diff.renames=true -c diff.orderFile=/dev/null diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
+/** The staged diff the gates review, after the tree of the staged index on a line of its own (v0.2.1: the reviewed tree, which the
+ * commit must find again; spec §3 R3 (e)). */
+const DIFF_CMD = FIX_DIFF_CMD.replace("git add -A && ", "git add -A && git write-tree && ");
+
+/** The diff read's output: the reviewed tree (its first line) and the diff after it; null for any other text. */
+export function parseStaged(text: string): { tree: string; diff: string } | null {
+  const nl = text.indexOf("\n");
+  if (nl === -1) return null;
+  const tree = text.slice(0, nl);
+  return COMMIT_ID.test(tree) ? { tree, diff: text.slice(nl + 1) } : null;
+}
 
 function askDiff(run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, report: ImplReport): PhaseAdvance {
   return ask(run, { step: "diff", w, report }, c, cfg, `diff:${c.slice.id}:${w.a}`, () => readCmd(DIFF_CMD));
 }
 
-function askCommit(run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, implLines: number): PhaseAdvance {
-  const audited = gatesOf(cfg, c, w).some((g) => g.step === "audit");
-  // One line, quoted as a whole: the goal is the plan's text, not ours. The index is what the diff read staged
-  // and the gates reviewed: no second `git add`, so what is committed is what was reviewed.
-  const message = `sdlc(${run.input.slug}/${c.slice.id}): ${c.slice.goal.replace(/\s+/g, " ").trim()}`;
-  return ask(
-    run, { step: "commit", w, implLines, audited }, c, cfg, `commit:${c.slice.id}:${w.a}`,
-    () => checkCmd(`git -c commit.gpgsign=false commit -q -m ${q(message)}`, cfg.timeouts.checkMs),
+/** The slice commit (spec §3 R3 (e), v0.2.1): pew committed the worktree after every agent of the scope, so the commit first checks
+ * that the checkout is on the slice's `branch` and descends from its `base` (else the soft reset would move a branch the run does not
+ * own, or drop a commit that is not the run's), folds whatever was committed since the base back into the index, requires the index to be
+ * the reviewed `tree`, then commits it with `message`. The repository's hooks run; a commit whose tree is not the reviewed one (a
+ * pre-commit hook changed the index; v0.2.1 review M2) is undone with a soft reset to the base and refused. Every refusal exits 1 and
+ * says that nothing was committed, or kept; a tree refusal adds git's stat of the two trees after its line (at most five files, so that
+ * the line stays within the end message's last kilobyte). */
+export function commitCmd(branch: string, base: string, tree: string, message: string): string {
+  if (!COMMIT_ID.test(tree)) throw new RangeError(`commitCmd: ${JSON.stringify(tree)} is no tree id`);
+  const stat = (other: string): string => `git diff --no-color --stat=80 --stat-count=5 ${q(tree)} "${other}" >&2; `;
+  return (
+    `[ "$(git symbolic-ref -q HEAD)" = ${q(`refs/heads/${branch}`)} ] || { echo ${q(`the checkout is not on ${branch}: nothing was committed`)} >&2; exit 1; }; ` +
+    `git merge-base --is-ancestor ${q(base)} HEAD || { echo ${q(`HEAD is not a descendant of ${base}: nothing was committed`)} >&2; exit 1; }; ` +
+    `git reset -q --soft ${q(base)} || exit $?; ` +
+    "t=$(git write-tree) || exit $?; " +
+    `[ "$t" = ${q(tree)} ] || { echo "the index (tree $t) is not the reviewed tree ${tree}: nothing was committed" >&2; ${stat("$t")}exit 1; }; ` +
+    `git -c commit.gpgsign=false commit -q -m ${q(message)} || exit $?; ` +
+    "h=$(git rev-parse -q --verify 'HEAD^{tree}'); " +
+    `[ "$h" = ${q(tree)} ] || { git reset -q --soft ${q(base)} || exit $?; ` +
+    `echo "the commit's tree $h is not the reviewed tree ${tree}: a commit hook changed the committed tree; the commit was undone, nothing was kept" >&2; ${stat("$h")}exit 1; }`
   );
+}
+
+function askCommit(run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, implLines: number, tree: string): PhaseAdvance {
+  const audited = gatesOf(cfg, c, w).some((g) => g.step === "audit");
+  const sub: Working = { step: "commit", w, implLines, audited, tree };
+  const base = baseOf(run, c, w.index);
+  const branch = c.opened.worktrees[w.index]?.branch;
+  if (base === null || branch === undefined) return lost(at(run, sub), base === null ? `commit of slice #${w.index}` : `worktree of slice #${w.index + 1}`);
+  // One line, quoted as a whole: the goal is the plan's text, not ours. The tree is what the diff read staged and the gates
+  // reviewed: no second `git add`, so what is committed is what was reviewed.
+  const message = `sdlc(${run.input.slug}/${c.slice.id}): ${c.slice.goal.replace(/\s+/g, " ").trim()}`;
+  return ask(run, sub, c, cfg, `commit:${c.slice.id}:${w.a}`, () => checkCmd(commitCmd(branch, base, tree, message), cfg.timeouts.checkMs));
 }
 
 function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseAdvance {
@@ -878,15 +922,19 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const read = classifyRead(out);
       if (read === "oversized") return fail("out_of_scope", "oversized staged diff");
       if (read === "error") return exitFailed(state, what(), out);
-      const chunked = chunksOf(cfg, c, out.stdout, sub.report);
+      const staged = parseStaged(out.stdout);
+      // a run begun under 0.2.0 replays its journaled diff read, which has no tree line (resume replays from the start)
+      if (staged === null) return unexpected("the reviewed tree, then the staged diff; a run begun before pi-sdlc 0.2.1 cannot be resumed: relaunch it");
+      const { tree, diff } = staged;
+      const chunked = chunksOf(cfg, c, diff, sub.report);
       if (chunked.chunks.length === 0) return fail("empty_diff", "the staged diff has no file section");
-      // What the commit takes is this index: its paths are checked as the status read's were (R3 (a)).
-      const outside = outsideScope(c.slice, parseDiff(out.stdout).flatMap((f) => [f.oldPath, f.newPath]));
+      // What the commit takes is this tree: its paths are checked as the status read's were (R3 (a)).
+      const outside = outsideScope(c.slice, parseDiff(diff).flatMap((f) => [f.oldPath, f.newPath]));
       if (outside.length > 0) return fail("out_of_scope", outside.join("\n"));
       // R3 (c′): with `review.tamper = "fail"` the first tamper flag in diff order ends the attempt before any gate; else the
       // gates carry the flags (the review part reads them from the same diff). The flags are counted here, once per attempt,
       // and kept for the report (spec §11 Flags): an attempt whose diff has one, with whether it failed on them.
-      const flags = diffFlags(out.stdout, cfg.review, c.slice);
+      const flags = diffFlags(diff, cfg.review, c.slice);
       const tamper = cfg.review.tamper === "fail" ? flags.tamper[0] : undefined;
       const flagged: RunFacts = flags.hygiene.length + flags.tamper.length === 0 ? run : {
         ...run,
@@ -895,9 +943,9 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
         }],
       };
       if (tamper !== undefined) return failAttempt({ ...state, run: flagged }, cfg, c, w, { kind: "test_tamper", detail: `test tamper: ${tamper.file}:${tamper.line}: ${tamper.kind}`, findings: [] });
-      const implLines = countImplLines(out.stdout, c.slice, cfg.review.testPathMarkers);
-      if (gatesOf(cfg, c, w).length === 0) return askCommit(flagged, cfg, c, w, implLines);
-      return askReview(flagged, cfg, c, w, { report: sub.report, diff: out.stdout, implLines }, 0, 1, [], chunked);
+      const implLines = countImplLines(diff, c.slice, cfg.review.testPathMarkers);
+      if (gatesOf(cfg, c, w).length === 0) return askCommit(flagged, cfg, c, w, implLines, tree);
+      return askReview(flagged, cfg, c, w, { report: sub.report, diff, tree, implLines }, 0, 1, [], chunked);
     }
     case "review": {
       const review = reviewValue(r.value);
@@ -913,8 +961,8 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const j = judgeEvidence(state, cfg, c, sub);
       if ("effect" in j) return j;
       if (j.failure !== null) return failAttempt(at(j.kept, sub), cfg, c, w, j.failure);
-      const rest = { report: sub.report, diff: sub.diff, implLines: sub.implLines };
-      return j.more ? askReview(j.kept, cfg, c, w, rest, sub.gate + 1, 1, []) : askCommit(j.kept, cfg, c, w, sub.implLines);
+      const rest = { report: sub.report, diff: sub.diff, tree: sub.tree, implLines: sub.implLines };
+      return j.more ? askReview(j.kept, cfg, c, w, rest, sub.gate + 1, 1, []) : askCommit(j.kept, cfg, c, w, sub.implLines, sub.tree);
     }
     case "commit": {
       const out = shellValue(r.value);

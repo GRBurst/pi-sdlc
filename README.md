@@ -30,7 +30,10 @@ runtime facts: [`docs/runtime-facts.md`](docs/runtime-facts.md).
   note; 256 KiB in total at most. Files are copied into the run's launch
   directory (`<agentDir>/pi-sdlc/launch/<nonce>/`) when it starts (a snapshot:
   later edits do not reach the run) and agents get paths, never the content in a
-  message. Only recon, design, brief and plan see them.
+  message. Only recon, design, brief and plan see them. A path that is `~` or
+  starts with `~/` is in your home directory (pi passes the words unexpanded, so
+  the command expands them itself; `~user` is not expanded); any other relative
+  path is relative to the repository's top level.
 - Flags go before the task; `--` ends them.
 
 Prechecks report all failures at once: pew loaded, session idle, valid config, a
@@ -298,7 +301,9 @@ proposal's path, and counts questions by shift and those the owner decided.
   requests. Only a person can resume, **in the TUI**: the model's
   `workflow_resume` is refused, and pi's RPC mode exits at startup when that
   prompt is raised. A run whose state cannot be replayed stops with an error
-  that says to relaunch.
+  that says to relaunch. A run started under an earlier pi-sdlc version cannot
+  be resumed after an upgrade (a 0.2.0 run on 0.2.1 fails at its first replayed
+  staged diff read): relaunch it.
 - **A killed process (SIGKILL)** can leave pew's worker (`pi-wf-*/child.cjs`)
   running and `pi-wf-*` directories in the runtime temporary directory. Kill the
   worker and remove those directories before relaunching.
@@ -319,7 +324,18 @@ proposal's path, and counts questions by shift and those the owner decided.
   (`git add -N`), so a check that reads the git index (a Nix flake) sees what the
   agents just created; a marking that fails is "could not run", not a red.
   After each implementer turn the machine verifies the slice checkout: a commit
-  is folded back, a reset or branch switch fails the attempt.
+  is folded back; a branch switch, a detached HEAD or a reset off the slice's
+  base stops the slice (`human_stop`) at once, so no further agent works in a
+  checkout the run does not own.
+  pi-extensible-workflows commits a worktree after every agent that runs in it
+  (its runtime snapshot), the review agents included. The machine therefore
+  records the tree the reviewers see, and its commit folds those snapshot
+  commits back and commits exactly that tree: a tree that changed after the
+  review is refused (`commit_failed`, naming both trees; nothing is committed),
+  and no snapshot commit ends up on a slice branch. The repository's commit
+  hooks run; a hook that changes the committed tree (say, a formatter that
+  stages its edits) gets its commit undone and is refused the same way, so a
+  slice commit is always exactly the reviewed tree.
 
 ## Install (Home Manager)
 

@@ -17,6 +17,7 @@ import { finish, handOver, initialFacts } from "../src/core/state.ts";
 import type { Advance, Phase, RunFacts, RunState } from "../src/core/state.ts";
 import type { Design, Effect, EffectResult, Finding, Flag, Review, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
+import { staged } from "./support/sim.ts";
 import { USAGE } from "./support/usage-fixture.ts";
 
 const INPUT: RunInput = { task: "Add a --context flag to /sdlc-hybrid", slug: "context-flag", seed: "ab12cd34", nonce: "n-1", startContext: [] };
@@ -82,7 +83,7 @@ function fallback(e: Effect): EffectResult {
         case "head":
         case "verify": return shell(0, headOut(`refs/heads/${branchOf(id)}`, base));
         case "status": return shell(0, porcelain(`?? src/${id}.ts`, `?? test/${id}.test.ts`));
-        case "diff":
+        case "diff": return shell(0, staged(diffOf(id)));
         case "fix-diff": return shell(0, diffOf(id));
         case "commit-id": return shell(0, `${shaOf(id)}\n`);
         case "red-check": return shell(1, "FAIL: nothing implemented\n");
@@ -310,7 +311,7 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
 
   test("a fix keeps the tree: no reset, no clean, no red turn", () => {
     const { effects } = finalized({ "check:alpha:0": shell(1, "boom\n") });
-    assert.equal(effects.some((e) => e.kind === "shell" && /reset|clean/.test(e.cmd)), false);
+    assert.equal(effects.some((e) => e.kind === "shell" && !e.label.startsWith("commit:") && /reset|clean/.test(e.cmd)), false, "no reset or clean but the commit's fold (v0.2.1)");
     assert.equal(effects.filter((e) => e.kind === "agent" && e.step === "implement").length, 2);
   });
 
@@ -322,10 +323,10 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
     const wideDiff = fileDiff("src/alpha.ts", 4) + fileDiff("src/alpha2.ts", 4) + fileDiff("test/alpha.test.ts", 3);
     const script: Script = {
       "status:alpha:0": shell(0, porcelain("?? src/alpha.ts", "?? src/alpha2.ts", "?? test/alpha.test.ts")),
-      "diff:alpha:0": shell(0, wideDiff),
+      "diff:alpha:0": shell(0, staged(wideDiff)),
       "fix-diff:alpha:1": shell(0, wideDiff),
       "status:alpha:1": shell(0, porcelain("?? src/alpha.ts", "?? src/alpha2.ts", "?? test/alpha.test.ts")),
-      "diff:alpha:1": shell(0, wideDiff),
+      "diff:alpha:1": shell(0, staged(wideDiff)),
       "pre_review:alpha:0:1": ok(blocker("b second")),
       "pre_review:alpha:0:2": ok(blocker("a first", "src/alpha2.ts")),
     };
@@ -360,16 +361,14 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
       kind: "tool_claim", detail: "nope\n", model: 2,
     },
     {
-      name: "pre_review_blocked", script: { "pre_review:alpha:0:1": ok(blocker("bad")) }, kind: "pre_review_blocked", detail: "pre_review: bad", findings: [finding("bad")],
+      name: "pre_review_blocked (v0.2.1: pew committed the index after the reviewer, so the checkout is read first)", script: { "pre_review:alpha:0:1": ok(blocker("bad")) },
+      kind: "pre_review_blocked", detail: "pre_review: bad", findings: [finding("bad")], verified: true,
     },
     {
-      name: "final_review_blocked", script: { "final_review:alpha:0:1": ok(blocker("worse")) }, kind: "final_review_blocked", detail: "final_review: worse", findings: [finding("worse")],
+      name: "final_review_blocked (v0.2.1: as pre_review_blocked)", script: { "final_review:alpha:0:1": ok(blocker("worse")) },
+      kind: "final_review_blocked", detail: "final_review: worse", findings: [finding("worse")], verified: true,
     },
     { name: "commit_failed", script: { "commit:alpha:0": shell(1, "hook says no\n") }, kind: "commit_failed", detail: "hook says no\n", verified: true },
-    {
-      name: "out_of_scope (the checkout left the branch; the fix may repair it, so no checkout read comes first)",
-      script: { "head:alpha:0": shell(0, headOut("refs/heads/other", HEAD)) }, kind: "out_of_scope", detail: `the checkout left branch ${branchOf("alpha")}`,
-    },
   ];
   for (const k of kinds) {
     test(`${k.name}: a fix on rung ${k.model ?? 1} with the kind, the detail and the findings`, () => {
@@ -391,10 +390,27 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
     assert.deepEqual(shellOf(effects, "fold:alpha:1"), { kind: "shell", label: "fold:alpha:1", worktree: "slice-alpha", ...gitCmd(`git reset -q --soft '${HEAD}'`) });
   });
 
-  test("a gate that blocks stores its evidence before the fix: the label carries the attempt", () => {
+  test("a gate that blocks stores its evidence before the fix: the label carries the attempt; the checkout is read next (v0.2.1)", () => {
     const { trace } = finalized({ "pre_review:alpha:0:1": ok(blocker("bad")) });
     const i = trace.indexOf(ag("pre_review:alpha:0:1"));
-    assert.deepEqual(trace.slice(i, i + 3), [ag("pre_review:alpha:0:1"), ev("review:pre_review:alpha:0"), sh("fix-diff:alpha:1")]);
+    assert.deepEqual(trace.slice(i, i + 4), [ag("pre_review:alpha:0:1"), ev("review:pre_review:alpha:0"), sh("verify:alpha:1"), sh("fix-diff:alpha:1")]);
+  });
+
+  test("v0.2.1: a gate that blocks after pew committed the index (HEAD ahead of the base): folded before the diff is read, so the fix sees the work", () => {
+    const moved = shell(0, headOut(`refs/heads/${branchOf("alpha")}`, MOVED));
+    for (const gate of ["pre_review", "final_review"]) {
+      const { trace, effects } = finalized({ [`${gate}:alpha:0:1`]: ok(blocker("bad")), "verify:alpha:1": moved });
+      const i = trace.indexOf(ev(`review:${gate}:alpha:0`));
+      assert.deepEqual(trace.slice(i, i + 5), [ev(`review:${gate}:alpha:0`), sh("verify:alpha:1"), sh("fold:alpha:1"), sh("fix-diff:alpha:1"), ag("fix:alpha:1")], gate);
+      assert.deepEqual(shellOf(effects, "fold:alpha:1"), { kind: "shell", label: "fold:alpha:1", worktree: "slice-alpha", ...gitCmd(`git reset -q --soft '${HEAD}'`) });
+    }
+  });
+
+  test("v0.2.1: a gate that blocks and a checkout off the slice's branch at its read: human_stop, nothing reset or folded", () => {
+    const { result, trace } = drive({ "final_review:alpha:0:1": ok(blocker("bad")), "verify:alpha:1": shell(0, headOut("refs/heads/other", MOVED)) });
+    assert.equal(result.status, "human_stop");
+    assert.ok(result.message.startsWith(`checkout of slice alpha before attempt 1: the checkout left branch ${branchOf("alpha")} (attempt 0 failed with final_review_blocked: final_review: bad)`), result.message);
+    assert.equal(trace.some((t) => /shell (reset|fold|fix-diff)/.test(t)), false);
   });
 
   test("the first-attempt gate does not run at attempt 1; the other gates and their evidence carry the attempt", () => {
@@ -447,15 +463,29 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
     assert.deepEqual(shellOf(effects, "uncommit:alpha:1"), { kind: "shell", label: "uncommit:alpha:1", worktree: "slice-alpha", ...gitCmd(`git reset -q --soft '${HEAD}'`) });
   });
 
-  test("a fix turn that left the branch, or whose HEAD is no descendant of the base, is out_of_scope: the next fix is told", () => {
+  test("v0.2.1 review M1: a green turn that left the branch is out_of_scope, and the checkout is read again before the next attempt: still out of bounds, human_stop, no fix in a checkout the run does not own", () => {
+    const left = shell(0, headOut("refs/heads/other", MOVED));
+    const { result, trace } = drive({ "head:alpha:0": left, "verify:alpha:1": left });
+    const detail = `the checkout left branch ${branchOf("alpha")}`;
+    assert.equal(result.status, "human_stop");
+    assert.equal(result.message, `checkout of slice alpha before attempt 1: ${detail} (attempt 0 failed with out_of_scope: ${detail})`);
+    const i = trace.indexOf(sh("head:alpha:0"));
+    assert.deepEqual(trace.slice(i, i + 2), [sh("head:alpha:0"), sh("verify:alpha:1")]);
+    assert.equal(trace.some((t) => /fix|reset|fold|uncommit/.test(t)), false, trace.join("\n"));
+  });
+
+  test("v0.2.1 review M1: a fix turn that left the branch, or whose HEAD is no descendant of the base, is out_of_scope; the checkout read before the next attempt stops the slice (human_stop), no further fix", () => {
     const left = shell(0, headOut("refs/heads/other", HEAD));
     const unrelated = shell(0, headOut(`refs/heads/${branchOf("alpha")}`, MOVED, false));
     for (const [head, detail] of [[left, `the checkout left branch ${branchOf("alpha")}`], [unrelated, `HEAD is not a descendant of ${HEAD}`]] as const) {
-      const { effects, trace } = finalized({ "check:alpha:0": shell(1, "boom\n"), "head:alpha:1": head });
-      assert.equal(agentOf(effects, "fix:alpha:2").prompt, fixPrompt(INPUT, ALPHA, { kind: "out_of_scope", detail }, [], diffOf("alpha"), "npm test", EX), detail);
-      assert.ok(trace.indexOf(sh("fix-diff:alpha:2")) === trace.indexOf(sh("head:alpha:1")) + 1, detail);
+      const { result, trace } = drive({ "check:alpha:0": shell(1, "boom\n"), "head:alpha:1": head, "verify:alpha:2": head });
+      assert.equal(result.status, "human_stop", detail);
+      assert.equal(result.message, `checkout of slice alpha before attempt 2: ${detail} (attempt 1 failed with out_of_scope: ${detail})`);
+      assert.equal(trace.indexOf(sh("verify:alpha:2")), trace.indexOf(sh("head:alpha:1")) + 1, detail);
+      assert.equal(trace.some((t) => t.includes("fix-diff:alpha:2") || t.includes("fix:alpha:2")), false, detail);
     }
   });
+
 
   test("a turn of the second slice fixes in its own scope, and its base for the checkout is the first slice's commit", () => {
     const { trace, effects } = finalized({ "check:beta:0": shell(1, "boom\n"), "fix:beta:1": report(), "head:beta:1": shell(0, headOut(`refs/heads/${branchOf("beta")}`, MOVED)) }, { plan: TWO });
@@ -655,6 +685,7 @@ describe("the ladder's end comes first: no verify, no reset, no fold before a hu
     ["not_red (the red check passes)", { "red-check:alpha:0": shell(0, "passes\n") }, ["phase slices", ag("implement:alpha:0"), sh("red-check:alpha:0"), "usage"], "not_red"],
     ["not_red (the red turn fails)", { "implement:alpha:0": err("AGENT_FAILED", "gave up") }, ["phase slices", ag("implement:alpha:0"), "usage"], "not_red"],
     ["agent_failed (the green turn)", { "implement:alpha:0": [null, err("AGENT_TIMEOUT", "slow")] }, ["phase slices", ...redGreen("alpha", 0), "usage"], "agent_failed"],
+    ["out_of_scope (the green turn left the branch; v0.2.1 review M1)", { "head:alpha:0": shell(0, headOut("refs/heads/other", MOVED)) }, ["phase slices", ...redGreen("alpha", 0), sh("head:alpha:0"), "usage"], "out_of_scope"],
     ["commit_failed", { "commit:alpha:0": shell(1, "hook\n") }, ["phase slices", ...redGreen("alpha", 0), sh("head:alpha:0"), sh("status:alpha:0"), sh("check:alpha:0"), sh("suite:alpha:0"), sh("diff:alpha:0"), ag("pre_review:alpha:0:1"), ev("review:pre_review:alpha:0"), ag("final_review:alpha:0:1"), ev("review:final_review:alpha:0"), sh("commit:alpha:0"), "usage"], "commit_failed"],
   ];
   for (const [name, script, expected, kind] of cases) {
@@ -886,7 +917,7 @@ describe("later attempts: gates, evidence, audited, the commit (R3, §5.4)", () 
 
   test("implLines of the accepted attempt are those of its own diff", () => {
     const bigger = fileDiff("src/alpha.ts", 7) + fileDiff("test/alpha.test.ts", 3);
-    const { run } = finalized({ "check:alpha:0": shell(1, "boom\n"), "diff:alpha:1": shell(0, bigger) });
+    const { run } = finalized({ "check:alpha:0": shell(1, "boom\n"), "diff:alpha:1": shell(0, staged(bigger)) });
     assert.equal(run.slices[0].implLines, 7);
   });
 });
@@ -1022,22 +1053,22 @@ describe('test_tamper: review.tamper = "fail" and a tamper flag in the staged di
     cfg.review.tamper = "fail";
     return cfg;
   };
-  const tampered = (a: number): Script => ({ [`diff:alpha:${a}`]: shell(0, REMOVED_DIFF), [`fix-diff:alpha:${a + 1}`]: shell(0, REMOVED_DIFF) });
+  const tampered = (a: number): Script => ({ [`diff:alpha:${a}`]: shell(0, staged(REMOVED_DIFF)), [`fix-diff:alpha:${a + 1}`]: shell(0, REMOVED_DIFF) });
   const TAMPER_BLOCK = "- test/alpha.test.ts:2: removed_assertion: assert.equal(a, 1);";
 
   test("it is a failure like any other: no checkout read, no reset, the staged diff is read and a fix runs on the next rung, no red turn", () => {
-    const { trace, effects, run } = finalized({ ...tampered(0), "diff:alpha:1": shell(0, diffOf("alpha")) }, { cfg: failMode() });
+    const { trace, effects, run } = finalized({ ...tampered(0), "diff:alpha:1": shell(0, staged(diffOf("alpha"))) }, { cfg: failMode() });
     assert.deepEqual(trace, [
       "phase slices", ...redGreen("alpha", 0), sh("head:alpha:0"), sh("status:alpha:0"), sh("check:alpha:0"), sh("suite:alpha:0"), sh("diff:alpha:0"),
       sh("fix-diff:alpha:1"), ag("fix:alpha:1"), ...accepted("alpha", 1),
     ]);
-    assert.equal(effects.some((e) => e.kind === "shell" && /reset|clean/.test(e.cmd)), false);
+    assert.equal(effects.some((e) => e.kind === "shell" && !e.label.startsWith("commit:") && /reset|clean/.test(e.cmd)), false, "no reset or clean but the commit's fold (v0.2.1)");
     assert.equal(run.slices[0].attempts, 2);
     assert.equal(run.slices[0].finalModel, "local/deep:xhigh");
   });
 
   test("the fix prompt carries the failure's detail and the tamper flags of the diff, with the covered requirements", () => {
-    const { effects } = finalized({ ...tampered(0), "diff:alpha:1": shell(0, diffOf("alpha")) }, { cfg: failMode() });
+    const { effects } = finalized({ ...tampered(0), "diff:alpha:1": shell(0, staged(diffOf("alpha"))) }, { cfg: failMode() });
     const fix = agentOf(effects, "fix:alpha:1");
     assert.equal(fix.prompt, fixPrompt(INPUT, ALPHA, { kind: "test_tamper", detail: DETAIL }, [], REMOVED_DIFF, "npm test", extras({ flags: [REMOVED] })));
     assert.ok(fix.prompt.split("\n").includes(TAMPER_BLOCK));
@@ -1053,7 +1084,7 @@ describe('test_tamper: review.tamper = "fail" and a tamper flag in the staged di
 
   test("the fix's own diff is read again: a tamper at attempt 1 gives attempt 2 a fix with that attempt's flags", () => {
     const { effects, trace, result } = drive({
-      "check:alpha:0": shell(1, "boom\n"), ...tampered(1), "diff:alpha:2": shell(0, diffOf("alpha")),
+      "check:alpha:0": shell(1, "boom\n"), ...tampered(1), "diff:alpha:2": shell(0, staged(diffOf("alpha"))),
     }, { cfg: failMode() });
     assert.equal(result.message, "finalize stub", result.message);
     assert.ok(trace.includes(ag("fix:alpha:2")));
@@ -1063,9 +1094,9 @@ describe('test_tamper: review.tamper = "fail" and a tamper flag in the staged di
   });
 
   test('with "flag" the same diff is no failure, and with the ladder spent "fail" ends the slice with the detail', () => {
-    const flag = finalized({ "diff:alpha:0": shell(0, REMOVED_DIFF) });
+    const flag = finalized({ "diff:alpha:0": shell(0, staged(REMOVED_DIFF)) });
     assert.equal(flag.trace.includes(ag("fix:alpha:1")), false);
-    const stop = drive({ "diff:alpha:0": shell(0, REMOVED_DIFF), "diff:alpha:1": shell(0, REMOVED_DIFF), "fix-diff:alpha:1": shell(0, REMOVED_DIFF) }, {
+    const stop = drive({ "diff:alpha:0": shell(0, staged(REMOVED_DIFF)), "diff:alpha:1": shell(0, staged(REMOVED_DIFF)), "fix-diff:alpha:1": shell(0, REMOVED_DIFF) }, {
       cfg: (() => { const c = failMode(); c.workflows.hybrid.ladder.standard = ["sdlc-hybrid-fix1"]; return c; })(),
     });
     assert.equal(stop.result.status, "human_stop");
@@ -1074,7 +1105,7 @@ describe('test_tamper: review.tamper = "fail" and a tamper flag in the staged di
 
   test("a tamper flag is no trigger: it does not skip the local rungs (§5.2)", () => {
     const cfg = failMode();
-    const { effects } = finalized({ ...tampered(0), "diff:alpha:1": shell(0, diffOf("alpha")) }, { cfg });
+    const { effects } = finalized({ ...tampered(0), "diff:alpha:1": shell(0, staged(diffOf("alpha"))) }, { cfg });
     assert.equal(agentOf(effects, "fix:alpha:1").model, FIX(1));
   });
 
@@ -1082,14 +1113,14 @@ describe('test_tamper: review.tamper = "fail" and a tamper flag in the staged di
     const cfg = failMode();
     cfg.workflows.hybrid.ladder.standard = [FIX(1), FIX(1), FIX(1), FIX(2)];
     cfg.workflows.hybrid.localRetryCap = 4;
-    const { effects } = finalized({ ...tampered(0), ...tampered(1), "diff:alpha:2": shell(0, diffOf("alpha")) }, { cfg });
+    const { effects } = finalized({ ...tampered(0), ...tampered(1), "diff:alpha:2": shell(0, staged(diffOf("alpha"))) }, { cfg });
     const models = effects.flatMap((e) => (e.kind === "agent" && e.step === "fix" ? [e.model] : []));
     assert.deepEqual(models, [FIX(1), FIX(2)]);
   });
 
   test("the fix's gates carry the flags of the fix's diff (attempt 1), in every gate prompt", () => {
     const cfg = defaultConfig(); // "flag": the fix after a failed check is gated with its own flags
-    const { effects } = finalized({ "check:alpha:0": shell(1, "boom\n"), "diff:alpha:1": shell(0, REMOVED_DIFF) }, { cfg });
+    const { effects } = finalized({ "check:alpha:0": shell(1, "boom\n"), "diff:alpha:1": shell(0, staged(REMOVED_DIFF)) }, { cfg });
     const prompt = agentOf(effects, "final_review:alpha:1:1").prompt;
     assert.ok(prompt.split("\n").includes(TAMPER_BLOCK));
     assert.ok(prompt.includes("Risk tier: standard"));

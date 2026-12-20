@@ -31,12 +31,22 @@ export interface ReviewWhere {
   readonly a: number;
 }
 
+/** What every step of a gate run carries of the attempt: the green turn's report, the staged diff, its tree and the measured lines. */
+export interface ReviewRest {
+  readonly report: ImplReport;
+  readonly diff: string;
+  readonly tree: string;
+  readonly implLines: number;
+}
+
 /** The two sub-states of a gate run (their meaning is told with the phase's `Sub`). */
 export interface ReviewStep<W extends ReviewWhere> {
   step: "review";
   w: W;
   report: ImplReport;
   diff: string;
+  /** The tree of the staged index the diff was read from (v0.2.1): what the commit must find again. */
+  tree: string;
   implLines: number;
   gate: number;
   chunk: number;
@@ -48,6 +58,7 @@ export interface EvidenceStep<W extends ReviewWhere> {
   w: W;
   report: ImplReport;
   diff: string;
+  tree: string;
   implLines: number;
   gate: number;
   reviews: Review[];
@@ -131,7 +142,7 @@ function reviewAgent(run: RunFacts, cfg: SdlcConfig, c: ReviewCtx, w: ReviewWher
 
 /** Chunk `chunk` of the gate at position `gate`; `reviews` are the answers for the chunks before it. */
 export function askReview<W extends ReviewWhere>(
-  run: RunFacts, cfg: SdlcConfig, c: ReviewCtx, w: W, rest: { report: ImplReport; diff: string; implLines: number },
+  run: RunFacts, cfg: SdlcConfig, c: ReviewCtx, w: W, rest: ReviewRest,
   gate: number, chunk: number, reviews: Review[], chunked: ReturnType<typeof chunksOf> = chunksOf(cfg, c, rest.diff, rest.report),
 ): PhaseAdvance {
   const total = chunked.chunks.length;
@@ -149,11 +160,11 @@ export function afterReview<W extends ReviewWhere>(state: RunState, cfg: SdlcCon
   if (gate === undefined) return lost(state, `gate #${sub.gate + 1}`);
   const reviews = [...sub.reviews, review];
   if (sub.chunk < sub.total) {
-    return askReview(run, cfg, c, w, { report: sub.report, diff: sub.diff, implLines: sub.implLines }, sub.gate, sub.chunk + 1, reviews);
+    return askReview(run, cfg, c, w, { report: sub.report, diff: sub.diff, tree: sub.tree, implLines: sub.implLines }, sub.gate, sub.chunk + 1, reviews);
   }
   // Every chunk of the gate is reviewed, then the gate is stored and judged (R3 (d), R6).
   const content = gateEvidence(cfg, c, w, gate, reviews, diffFlags(sub.diff, cfg.review, c.slice));
-  const next: EvidenceStep<W> = { step: "evidence", w, report: sub.report, diff: sub.diff, implLines: sub.implLines, gate: sub.gate, reviews, content };
+  const next: EvidenceStep<W> = { step: "evidence", w, report: sub.report, diff: sub.diff, tree: sub.tree, implLines: sub.implLines, gate: sub.gate, reviews, content };
   return proceed(at(run, next), { kind: "evidence", label: evidenceLabel(gate.name, c, w), content });
 }
 

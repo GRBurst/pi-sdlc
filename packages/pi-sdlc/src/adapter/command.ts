@@ -16,7 +16,7 @@ import { parseCommandArgs } from "../core/launch-args.ts";
 import { featureBranchRef, slugify } from "../core/plan.ts";
 import { LOCAL_HEALTH_TIMEOUT_MS, evaluatePrechecks, formatPrecheckFailure, taskError } from "../core/precheck.ts";
 import type { BranchFact, ContextFileFact, GitFacts, PrecheckFacts } from "../core/precheck.ts";
-import { loadConfig, message } from "./config-io.ts";
+import { expandHome, loadConfig, message } from "./config-io.ts";
 import type { IoDeps } from "./config-io.ts";
 import { resolveContextPath } from "./launch-dir.ts";
 import type { LaunchDirResult } from "./launch-dir.ts";
@@ -196,7 +196,9 @@ export async function gatherFacts(deps: FactDeps, text: string, ctx: CommandCont
   const pewLoaded = deps.pi.getAllTools().some((t) => t.name === "workflow");
   const loaded = await loadConfig(deps.io);
   const cfg = loaded.ok ? loaded.value : null;
-  const args = parseCommandArgs(text);
+  const parsed = parseCommandArgs(text);
+  // pi passes the words unexpanded: a leading `~` or `~/` of a `--context` path is the home, here once for P12 and the launch (v0.2.1)
+  const args = parsed.ok ? { ...parsed, context: parsed.context.map((p) => expandHome(p, deps.io.home)) } : parsed;
 
   const healthUrl = cfg?.localHealthUrl ?? null;
   // started before git, so the 3 s run concurrently with it

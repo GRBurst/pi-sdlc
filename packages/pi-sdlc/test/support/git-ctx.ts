@@ -8,6 +8,12 @@
 // agents (`agent` gets the call and the directory it runs in, and returns the answer or throws a pew error; an answer
 // that does not satisfy the call's `outputSchema` is `RESULT_INVALID`, as pew's), the checkpoints. Every spawn goes
 // through `GitSandbox` (the guard in git-support.test.ts).
+// pew's worktree snapshot (v0.2.1): after EVERY agent call (a one-off agent or a handle send) that runs in a worktree scope,
+// pew commits the worktree (`pew:agent-execution.js:1364-1367` `onBeforeComplete` on completion; `:1459-1460` after a failed
+// attempt unless its code is `WORKTREE_FAILED`, a snapshot error then swallowed; `pew:store.js:830-850` `snapshotWorktree`:
+// up to 3 times `git add -A`, stop when `git status --porcelain` is empty, else `git commit -m "pi-extensible-workflows runtime
+// snapshot"` under pew's fixed identity (`pew:io.js:41-44`), then `git rev-parse HEAD`; a throw is `WORKTREE_FAILED`). This
+// context does the same, in the same order, and records each one in `snapshots`.
 import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -58,6 +64,23 @@ export type Logged =
   | { op: "checkpoint"; name: string; prompt: string; context: unknown }
   | { op: "withWorktree"; entry: number; name: string };
 
+/** One pew snapshot after an agent call in a scope: the HEAD it left, and whether it committed. */
+export interface Snapshot {
+  scope: string;
+  entry: number;
+  label: string;
+  committed: boolean;
+  head: string;
+}
+
+/** pew's identity of its snapshot commits (`pew:io.js:41-44`). */
+export const PEW_IDENTITY: Readonly<Record<string, string>> = {
+  GIT_AUTHOR_NAME: "pi-extensible-workflows", GIT_AUTHOR_EMAIL: "pi-extensible-workflows@localhost",
+  GIT_COMMITTER_NAME: "pi-extensible-workflows", GIT_COMMITTER_EMAIL: "pi-extensible-workflows@localhost",
+  GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
+};
+export const SNAPSHOT_MESSAGE = "pi-extensible-workflows runtime snapshot";
+
 export interface GitCtxOptions {
   box: GitSandbox;
   /** The caller's repository, the run's `cwd` (default: the sandbox's `dir`). */
@@ -78,6 +101,8 @@ export interface GitCtx {
   /** Every worktree made, in order. */
   readonly created: Created[];
   readonly log: Logged[];
+  /** pew's snapshot after every agent call in a scope, in order. */
+  readonly snapshots: Snapshot[];
   /** The scope entered by each `withWorktree` call, in order (entry number n is `entries[n - 1]`). */
   readonly entries: string[];
   /** The path of the worktree made for `name`. */
@@ -90,6 +115,7 @@ export function makeGitCtx(o: GitCtxOptions): GitCtx {
   const root = o.worktreeRoot ?? join(box.base, "pew", "worktrees");
   const created: Created[] = [];
   const log: Logged[] = [];
+  const snapshots: Snapshot[] = [];
   const entries: string[] = [];
   let entry = 0;
   let g!: GitCtx;
@@ -153,6 +179,28 @@ export function makeGitCtx(o: GitCtxOptions): GitCtx {
     }
   }
 
+  /** pew's `snapshotWorktree` (`pew:store.js:830-850`) in the scope's worktree; a throw is `WORKTREE_FAILED`. */
+  function snapshot(at: { scope: string; cwd: string; entry: number }, label: string): void {
+    const git = box.git(at.cwd, PEW_IDENTITY);
+    try {
+      let committed = false;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        git("add", "-A");
+        if (!git("status", "--porcelain")) break;
+        try {
+          git("commit", "-q", "-m", SNAPSHOT_MESSAGE);
+          committed = true;
+          break;
+        } catch (e) {
+          if (attempt === 2) throw e;
+        }
+      }
+      snapshots.push({ scope: at.scope, entry: at.entry, label, committed, head: git("rev-parse", "HEAD") });
+    } catch (e) {
+      throw workflowError("WORKTREE_FAILED", e instanceof Error ? e.message : String(e));
+    }
+  }
+
   async function agent(call: Extract<FakeCall, { op: "agent" | "send" }>): Promise<unknown> {
     const options = call.op === "agent" ? call.options : call.merged;
     const at = where();
@@ -161,10 +209,25 @@ export function makeGitCtx(o: GitCtxOptions): GitCtx {
     const handle = call.op === "send" ? call.handle : null;
     log.push({ op: "agent", entry: at.entry, scope: at.scope, step, label, handle });
     const schema = options.outputSchema ?? null;
-    const answer = await o.agent(
-      { step, label, prompt: call.prompt, model: String(options.model), schema, handle, scope: at.scope, cwd: at.cwd, entry: at.entry, options },
-      g,
-    );
+    const scoped = at.scope === null ? null : { scope: at.scope, cwd: at.cwd, entry: at.entry };
+    let answer: unknown;
+    try {
+      answer = await o.agent(
+        { step, label, prompt: call.prompt, model: String(options.model), schema, handle, scope: at.scope, cwd: at.cwd, entry: at.entry, options },
+        g,
+      );
+    } catch (e) {
+      // a failed attempt: pew snapshots all the same unless it failed with WORKTREE_FAILED, and swallows a snapshot error
+      if (scoped !== null && (e as { code?: unknown }).code !== "WORKTREE_FAILED") {
+        try {
+          snapshot(scoped, label);
+        } catch {
+          /* pew: `.catch(() => undefined)` */
+        }
+      }
+      throw e;
+    }
+    if (scoped !== null) snapshot(scoped, label); // onBeforeComplete: its error is the call's
     if (schema !== null) {
       const errors = schemaErrors(schema, answer);
       if (errors.length > 0) throw workflowError("RESULT_INVALID", `the answer of ${label} does not satisfy its schema: ${errors.join("; ")}`);
@@ -211,6 +274,7 @@ export function makeGitCtx(o: GitCtxOptions): GitCtx {
     },
     created,
     log,
+    snapshots,
     entries,
     pathOf: (name) => created.find((c) => c.name === name)?.path,
   };

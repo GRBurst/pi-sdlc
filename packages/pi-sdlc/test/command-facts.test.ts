@@ -116,6 +116,14 @@ test("P12: contextFacts gets the --context paths as typed, in order, with ctx.cw
   assert.deepEqual(bad.log.contextFacts, []);
 });
 
+test("v0.2.1: P12 expands a leading `~` or `~/` to the home, as for PI_CODING_AGENT_DIR (pi passes the words unexpanded); `~user/x`, `a~/b` and `./~` stay as typed", async () => {
+  const w = makeWorld({ cwd: "/link", home: "/h" });
+  const facts = await gatherFacts(w.deps, `--context ~/notes.md --context ~ --context "~/a b.md" --context ~other/x --context a~/b --context ./~ ${TASK}`, w.ctx);
+  const expanded = ["/h/notes.md", "/h", "/h/a b.md", "~other/x", "a~/b", "./~"];
+  assert.deepEqual(w.log.contextFacts, [{ paths: expanded, cwd: "/link" }]);
+  assert.deepEqual(facts.contextFiles.map((c) => c.arg), expanded);
+});
+
 test("paths: realpath of ctx.cwd, $HOME and every gitDotDirs entry; a failing realpath keeps the literal", async () => {
   const w = makeWorld({
     cwd: "/link",
