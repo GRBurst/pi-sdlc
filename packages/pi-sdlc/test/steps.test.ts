@@ -293,7 +293,7 @@ describe("steps/*.md", () => {
     duty1("recon", /impacted tests/i, /one gold exemplar/i);
     duty1("recon", /never invent one/i);
     duty1("plan_review", /an id no slice covers/i);
-    duty1("recon", /six kinds/i, /`high_fan_in`/, /`thin_or_missing_tests`/, /`path:line`/);
+    duty1("recon", /seven kinds/i, /`high_fan_in`/, /`thin_or_missing_tests`/, /`path:line`/);
     duty1("recon", /pruned/i, /the reason you pruned it/i);
     duty1("recon", /did not inspect/i, /pruned/i, /the reason/i);
     duty1("plan_review", /traceability/i, /every requirement id/i, /`covers`/);
@@ -311,5 +311,17 @@ describe("steps/*.md", () => {
   test("package.nix installs steps/", () => {
     const nix = readFileSync(new URL("../package.nix", import.meta.url), "utf8");
     assert.ok(nix.includes("cp -r index.ts steps lang package.json"));
+  });
+});
+
+describe("seven risk kinds, signals do not set the tier (config-scorer)", () => {
+  for (const s of ["design", "recon"] as const) {
+    test(`${s}.md names destructive_irreversible`, () => {
+      assert.ok(readFileSync(new URL(`../steps/${s}.md`, import.meta.url), "utf8").includes("destructive_irreversible"));
+    });
+  }
+  test("design.md says the signals do not set the tier", () => {
+    const t = readFileSync(new URL("../steps/design.md", import.meta.url), "utf8");
+    assert.match(t, /do(es)? not set the (run's )?tier/i);
   });
 });

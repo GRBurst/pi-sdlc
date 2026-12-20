@@ -104,19 +104,22 @@ test("documents broken above the rules' parts never throw", () => {
     { aliases: { a: "cloud/m:high" }, providerRequirements: { cloud: "s" }, childExtensions: { base: "s" } },
   ];
   for (const raw of broken) assert.ok(paths(raw).length > 0);
+  // a scoring block broken above its parts: field errors only, never a TypeError from the scoring rule
+  const scoringBroken: [string, unknown][] = [
+    ["scoring {}", {}], ["scoring []", []], ["scoring.weights 5", { weights: 5 }],
+    ["scoring.weights.high_fan_in 5, thresholds []", { ...hy(defaultConfig()).scoring, weights: { ...hy(defaultConfig()).scoring.weights, high_fan_in: 5 }, thresholds: [] }],
+    ["scoring.fanIn null, thinTestsCap \"x\"", { ...hy(defaultConfig()).scoring, fanIn: null, thinTestsCap: "x" }],
+  ];
+  for (const [name, scoring] of scoringBroken) {
+    const c: Json = defaultConfig();
+    hy(c).scoring = scoring;
+    assert.ok(paths(c).length > 0, name);
+  }
 });
 
-// v0.2.0 rules (d) and (e): every error pinned in full; an unnamed duplicate must not hide behind a field error.
-const RFP = "workflows.hybrid.riskFloor";
+// v0.2.0 rule (d): every error pinned in full; an unnamed duplicate must not hide behind a field error.
 const G = (i: number) => `languages.guides.${i}`;
 const RULES: [string, (c: Json) => void, { path: string; message: string }[]][] = [
-  ["(e) when repeats a kind", (c) => { hy(c).riskFloor[3].when = ["high_fan_in", "high_fan_in"]; },
-    [{ path: `${RFP}.3.when`, message: "must not repeat a kind" }]],
-  ["(e) when repeats a kind, later position", (c) => { hy(c).riskFloor[0].when = ["auth_security_trust", "high_fan_in", "auth_security_trust"]; },
-    [{ path: `${RFP}.0.when`, message: "must not repeat a kind" }]],
-  ["(e) when empty", (c) => { hy(c).riskFloor[4].when = []; },
-    [{ path: `${RFP}.4.when`, message: "must have 1..6 entries" }]],
-  ["(e) the same when in two rules is allowed", (c) => { hy(c).riskFloor.push({ ...hy(c).riskFloor[0], tier: "standard" }); }, []],
   ["(d) duplicate guide name", (c) => { c.languages.guides[2].name = "rust"; },
     [{ path: `${G(2)}.name`, message: "duplicate guide name" }]],
   ["(d) no manifest and no extension", (c) => { c.languages.guides[1].manifests = []; c.languages.guides[1].extensions = []; },
@@ -131,7 +134,7 @@ const RULES: [string, (c: Json) => void, { path: string; message: string }[]][] 
     [{ path: G(0), message: "must be an object" }]],
 ];
 for (const [name, mutate, expected] of RULES) {
-  test(`languages/riskFloor rules: ${name}`, () => {
+  test(`languages rules: ${name}`, () => {
     const c = defaultConfig();
     mutate(c);
     const r = parseConfig(c);
@@ -139,11 +142,24 @@ for (const [name, mutate, expected] of RULES) {
   });
 }
 
-test("riskFloor when with 7 entries: the size error, and the unavoidable repeat", () => {
-  const c: Json = defaultConfig();
-  hy(c).riskFloor[0].when = [
-    "high_fan_in", "public_or_wire_contract", "auth_security_trust", "schema_serialization_migration",
-    "concurrency_unsafe_ffi", "thin_or_missing_tests", "high_fan_in",
-  ];
-  assert.deepEqual(paths(c), [`${RFP}.0.when`, `${RFP}.0.when`]);
-});
+
+const SC = "workflows.hybrid.scoring";
+const scoreCases: [string, (c: any) => void, string, string][] = [
+  ["level2 below level1", (c) => { c.workflows.hybrid.scoring.weights.high_fan_in = { level1: 3, level2: 2 }; }, `${SC}.weights.high_fan_in.level2`, "must be ≥ level1 (3)"],
+  ["critical not above standard", (c) => { c.workflows.hybrid.scoring.thresholds = { standard: 5, critical: 5 }; }, `${SC}.thresholds.critical`, "must be greater than thresholds.standard (5)"],
+  ["fanIn level2 below level1", (c) => { c.workflows.hybrid.scoring.fanIn = { level1: 5, level2: 4 }; }, `${SC}.fanIn.level2`, "must be ≥ fanIn.level1 (5)"],
+  ["thin cap at critical", (c) => { c.workflows.hybrid.scoring.thinTestsCap = 5; }, `${SC}.thinTestsCap`, "must be below thresholds.critical (5)"],
+  ["two level-1 reach critical", (c) => { c.workflows.hybrid.scoring.weights.destructive_irreversible.level1 = 3; }, `${SC}.weights`, "two level-1 signals reach the critical threshold: destructive_irreversible (3) + auth_security_trust (2) ≥ 5"],
+  ["veto repeats", (c) => { c.workflows.hybrid.scoring.veto = ["high_fan_in", "high_fan_in"]; }, `${SC}.veto`, "must not repeat a kind"],
+  ["weight out of range", (c) => { c.workflows.hybrid.scoring.weights.high_fan_in.level2 = 21; }, `${SC}.weights.high_fan_in.level2`, "must be an integer in 0..20"],
+  ["scoring missing", (c) => { delete c.workflows.hybrid.scoring; }, SC, "missing"],
+];
+for (const [name, edit, path, message] of scoreCases) {
+  test(`scoring rules: ${name}`, () => {
+    const c: any = defaultConfig();
+    edit(c);
+    const r = parseConfig(c);
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.ok(r.errors.some((e) => e.path === path && e.message === message), JSON.stringify(r.errors));
+  });
+}

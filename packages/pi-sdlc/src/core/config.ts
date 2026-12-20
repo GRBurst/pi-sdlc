@@ -2,7 +2,7 @@
 // rendered by Home Manager. Every error is collected with its dot-joined path (a version other than 2 is the one exception: the only error), nothing is
 // defaulted or rewritten. Pure: no node, pi or pew imports.
 import { GATE_STEPS, GATE_WHEN, RISK_SIGNAL_KINDS, ROLES, STEPS, TIERS } from "./types.ts";
-import type { ReviewGate, RiskSignalKind, Step, Tier, TierMap } from "./types.ts";
+import type { ReviewGate, Step, TierMap } from "./types.ts";
 import { PHYSICAL_REF, THINKING_LEVELS } from "./model-ref.ts";
 
 export { THINKING_LEVELS };
@@ -14,7 +14,7 @@ export type ContextScope = (typeof CONTEXT_SCOPES)[number];
 export const ON_EXCEED = ["warn", "reject"] as const;
 
 /** The config version this core reads (v0.2.0, GD §9); any other is one error (spec §14.2 (c)). */
-export const CONFIG_VERSION = 2;
+export const CONFIG_VERSION = 3;
 
 /** The lowest tier at which a shift goes to the owner, or never (spec §5.6, §14.1). */
 export const HUMAN_AT = [...TIERS, "never"] as const;
@@ -38,10 +38,14 @@ export interface GuardianConfig {
 /** What a tamper finding does to a review (spec §5.4, X10). */
 export const TAMPER = ["flag", "fail"] as const;
 
-/** A floor on a run's tier: any of these signal kinds together raise it to `tier` (spec §5.1, X3). */
-export interface RiskFloorRule {
-  when: RiskSignalKind[]; // 1..6 unique
-  tier: Tier;
+/** Deterministic tier scoring: weights per kind and level, vetoes, thresholds (config version 3). */
+export interface ScoringConfig {
+  weights: Record<(typeof RISK_SIGNAL_KINDS)[number], { level1: number; level2: number }>;
+  veto: (typeof RISK_SIGNAL_KINDS)[number][];
+  thresholds: { standard: number; critical: number };
+  thinTestsCap: number;
+  fanIn: { level1: number; level2: number };
+  docExtensions: string[];
 }
 
 /** A language guide (spec §6, X7). */
@@ -68,7 +72,7 @@ export interface HybridConfig {
   askRaiseToCritical: boolean;
   startAtCloud: boolean; // v0.2.0 (D24 Q8, spec §5.2): a slice may start at the cloud rung only with this on
   finalizeCleanup: boolean;
-  riskFloor: RiskFloorRule[]; // 0..16
+  scoring: ScoringConfig;
   guardian: GuardianConfig;
 }
 
@@ -198,9 +202,10 @@ const gate = strict({
 });
 
 /** A 0.1.x rendering is one clear error: re-render, never migrate (spec §14.1, GD §9). */
-const V1_MESSAGE = "config version 1 is from pi-sdlc 0.1.x: re-render it with the pi-sdlc 0.2 module (version 2)";
+const V1_MESSAGE = "config version 1 is from pi-sdlc 0.1.x: re-render it with the pi-sdlc 0.3 module (version 3)";
+const V2_MESSAGE = "config version 2 is from pi-sdlc 0.2.x: re-render it with the pi-sdlc 0.3 module (version 3)";
 const version: Check = (v, p) =>
-  v === CONFIG_VERSION ? [] : fail(p, v === 1 ? V1_MESSAGE : `must be ${CONFIG_VERSION}`);
+  v === CONFIG_VERSION ? [] : fail(p, v === 1 ? V1_MESSAGE : v === 2 ? V2_MESSAGE : `must be ${CONFIG_VERSION}`);
 
 const guardian = strict({
   enable: bool,
@@ -221,9 +226,21 @@ const distinct = (what: string): Check => (v, p) =>
   Array.isArray(v) && new Set(v).size !== v.length ? fail(p, `must not repeat ${what}`) : [];
 const both = (...cs: Check[]): Check => (v, p) => cs.flatMap((c) => c(v, p));
 
-const riskRule = strict({
-  when: both(list(oneOf(RISK_SIGNAL_KINDS), 1, RISK_SIGNAL_KINDS.length), distinct("a kind")), // rule (e)
-  tier: oneOf(TIERS),
+const levelWeights = strict({ level1: int(0, 20), level2: int(0, 20) });
+const scoring = strict({
+  weights: strict(Object.fromEntries(RISK_SIGNAL_KINDS.map((k) => [k, levelWeights]))),
+  veto: both(
+    list(
+      both(oneOf(RISK_SIGNAL_KINDS), holds((v) => v !== "thin_or_missing_tests", "must not be thin_or_missing_tests")),
+      0,
+      RISK_SIGNAL_KINDS.length - 1,
+    ),
+    distinct("a kind"),
+  ),
+  thresholds: strict({ standard: int(1, 100), critical: int(1, 100) }),
+  thinTestsCap: int(0, 20),
+  fanIn: strict({ level1: int(1, 10000), level2: int(1, 10000) }),
+  docExtensions: list(matches(/^\.[^./]+$/, 'an extension like ".md"'), 0, 32),
 });
 
 /** A manifest is matched against a path's last segment, an extension is ext(p): other values never match (F4). */
@@ -261,7 +278,7 @@ function fields(known: Set<string> | null): Check {
         askRaiseToCritical: bool,
         startAtCloud: bool,
         finalizeCleanup: bool,
-        riskFloor: list(riskRule, 0, 16),
+        scoring,
         guardian,
       }),
     }),
@@ -355,6 +372,58 @@ function gateRule(raw: unknown, errors: ConfigError[]): ConfigError[] {
   });
 }
 
+/**
+ * (e) scoring: level2 ≥ level1, critical > standard, fanIn, the thin cap and the two largest level-1 points stay below critical.
+ * Each check reads only parts whose field rules passed, and only numbers it finds there: a broken document never throws.
+ */
+function scoringRule(raw: unknown, errors: ConfigError[]): ConfigError[] {
+  const base = "workflows.hybrid.scoring";
+  const sc = get(raw, "workflows", "hybrid", "scoring");
+  if (!isRecord(sc)) return [];
+  const ok = (sub: string): boolean => passed(errors, `${base}.${sub}`);
+  /** The number at `keys` under scoring when that part passed its field rules, else undefined. */
+  const num = (...keys: string[]): number | undefined => {
+    const v = get(sc, ...keys);
+    return ok(keys.join(".")) && isNum(v) ? v : undefined;
+  };
+  const out: ConfigError[] = [];
+  for (const k of RISK_SIGNAL_KINDS) {
+    const l1 = num("weights", k, "level1");
+    const l2 = num("weights", k, "level2");
+    if (ok(`weights.${k}`) && l1 !== undefined && l2 !== undefined && l2 < l1) {
+      out.push(...fail(`${base}.weights.${k}.level2`, `must be ≥ level1 (${l1})`));
+    }
+  }
+  const thOk = ok("thresholds");
+  const standard = thOk ? num("thresholds", "standard") : undefined;
+  const critical = thOk ? num("thresholds", "critical") : undefined;
+  if (standard !== undefined && critical !== undefined && critical <= standard) {
+    out.push(...fail(`${base}.thresholds.critical`, `must be greater than thresholds.standard (${standard})`));
+  }
+  const fanOk = ok("fanIn");
+  const f1 = fanOk ? num("fanIn", "level1") : undefined;
+  const f2 = fanOk ? num("fanIn", "level2") : undefined;
+  if (f1 !== undefined && f2 !== undefined && f2 < f1) {
+    out.push(...fail(`${base}.fanIn.level2`, `must be ≥ fanIn.level1 (${f1})`));
+  }
+  const cap = num("thinTestsCap");
+  if (critical !== undefined && cap !== undefined && cap >= critical) {
+    out.push(...fail(`${base}.thinTestsCap`, `must be below thresholds.critical (${critical})`));
+  }
+  if (critical !== undefined && cap !== undefined && ok("weights")) {
+    const pts: { k: string; i: number; p: number }[] = [];
+    RISK_SIGNAL_KINDS.forEach((k, i) => {
+      const l1 = num("weights", k, "level1");
+      if (l1 !== undefined) pts.push({ k, i, p: k === "thin_or_missing_tests" ? Math.min(l1, cap) : l1 });
+    });
+    const [a, b] = [...pts].sort((x, y) => y.p - x.p || x.i - y.i);
+    if (pts.length === RISK_SIGNAL_KINDS.length && a && b && a.p + b.p >= critical) {
+      out.push(...fail(`${base}.weights`, `two level-1 signals reach the critical threshold: ${a.k} (${a.p}) + ${b.k} (${b.p}) ≥ ${critical}`));
+    }
+  }
+  return out;
+}
+
 /** (d) languages.guides: names unique, each guide with a manifest or an extension. */
 function languageRule(raw: unknown, errors: ConfigError[]): ConfigError[] {
   const guides = get(raw, "languages", "guides");
@@ -376,13 +445,13 @@ function languageRule(raw: unknown, errors: ConfigError[]): ConfigError[] {
 
 /**
  * Parse `<agentDir>/pi-sdlc/config.json` (spec §14.2): all errors at once, or the value as given.
- * A version other than 2 is the only error (rule (c)): the rest of the document is another shape.
+ * A version other than 3 is the only error (rule (c)): the rest of the document is another shape.
  */
 export function parseConfig(raw: unknown): ConfigResult {
   const aliases = isRecord(raw) && isRecord(raw.aliases) ? new Set(Object.keys(raw.aliases)) : null;
   const fieldErrors = fields(aliases)(raw, ROOT);
   const versionErrors = fieldErrors.filter((e) => e.path === "version");
   if (versionErrors.length > 0) return { ok: false, errors: versionErrors };
-  const errors = [...fieldErrors, ...providerRule(raw, fieldErrors), ...gateRule(raw, fieldErrors), ...languageRule(raw, fieldErrors)];
+  const errors = [...fieldErrors, ...providerRule(raw, fieldErrors), ...gateRule(raw, fieldErrors), ...languageRule(raw, fieldErrors), ...scoringRule(raw, fieldErrors)];
   return errors.length === 0 ? { ok: true, value: raw as SdlcConfig } : { ok: false, errors };
 }

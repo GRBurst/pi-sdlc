@@ -299,15 +299,6 @@ export function randomRiskSignals(rng: Rng): RiskSignal[] {
   }));
 }
 
-/** 0 to 4 random `riskFloor` rules over 1 to 3 distinct kinds each, any tier (the config's rule (e): 1 to 6 distinct kinds). */
-export function randomRiskRules(rng: Rng): { when: (typeof RISK_SIGNAL_KINDS)[number][]; tier: Tier }[] {
-  return Array.from({ length: rng.int(0, 4) }, () => {
-    const when = new Set<(typeof RISK_SIGNAL_KINDS)[number]>();
-    for (let n = rng.int(1, 3); n > 0; n--) when.add(rng.pick(RISK_SIGNAL_KINDS));
-    return { when: [...when], tier: rng.pick(["low", "standard", "critical"] as const) };
-  });
-}
-
 const MESSAGES = ["a path with a blank is not quoted", "one assertion too few", "the error is swallowed", "a missing await"];
 const blockerReview = (rng: Rng, file: string): Review => {
   const findings: Finding[] = [{ severity: rng.pick(["blocker", "major"] as const), file, message: rng.pick(MESSAGES) }];

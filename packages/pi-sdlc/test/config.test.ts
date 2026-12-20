@@ -48,7 +48,7 @@ test("the fixture has the shape of HM's default rendering over the fixture slots
   const h = c.workflows.hybrid;
   assert.equal(Object.keys(ALIASES_22).length, 22);
   assert.deepEqual(c.aliases, ALIASES_22);
-  assert.equal(c.version, 2);
+  assert.equal(c.version, 3);
   assert.deepEqual(h.models.guardian, {
     low: "sdlc-hybrid-guardian", standard: "sdlc-hybrid-guardian", critical: "sdlc-hybrid-guardian",
   });
@@ -342,7 +342,8 @@ test("the guardian section is required, every key of it too", () => {
 
 // --- version (spec §14.1, §14.2 (c); GD §9: a v0.1.0 rendering fails with one clear version error) ---
 
-const V1_MESSAGE = "config version 1 is from pi-sdlc 0.1.x: re-render it with the pi-sdlc 0.2 module (version 2)";
+const V1_MESSAGE = "config version 1 is from pi-sdlc 0.1.x: re-render it with the pi-sdlc 0.3 module (version 3)";
+const V2_MESSAGE = "config version 2 is from pi-sdlc 0.2.x: re-render it with the pi-sdlc 0.3 module (version 3)";
 
 /** The shape of pi-sdlc 0.1.x's rendering: version 1, no guardian role, step, section or turn budget. */
 function v1Rendering(): Json {
@@ -368,8 +369,8 @@ test("version 1: exactly one error, the re-render message, also for a whole 0.1.
   assert.deepEqual(parseConfig(broken), want, "other errors of a 0.1.x document are not listed");
 });
 
-test("any version but 2: one error at version, never the 0.1.x message", () => {
-  for (const v of [3, 0, "2", null, 2.5, [2], undefined]) {
+test("any version but 3: one error at version, never the 0.1.x or 0.2.x message", () => {
+  for (const v of [4, 0, "2", null, 2.5, [2], undefined]) {
     const c: Json = defaultConfig();
     if (v === undefined) delete c.version;
     else c.version = v;
@@ -379,7 +380,8 @@ test("any version but 2: one error at version, never the 0.1.x message", () => {
     assert.equal(r.errors.length, 1, String(v));
     assert.equal(r.errors[0]!.path, "version", String(v));
     assert.notEqual(r.errors[0]!.message, V1_MESSAGE, String(v));
-    assert.equal(r.errors[0]!.message, v === undefined ? "missing" : "must be 2", String(v));
+    assert.notEqual(r.errors[0]!.message, V2_MESSAGE, String(v));
+    assert.equal(r.errors[0]!.message, v === undefined ? "missing" : "must be 3", String(v));
   }
 });
 
@@ -407,26 +409,13 @@ test("all errors at once", () => {
 
 // --- v0.2.0 (M6.5): riskFloor, review markers and tamper, languages (spec §14.1) ---
 
-const RF = "workflows.hybrid.riskFloor";
 const STEP_LIST = "recon, design, brief, plan, plan_review, implement, fix, pre_review, final_review, audit, cleanup, guardian";
-const KINDS6 = [
-  "high_fan_in", "public_or_wire_contract", "auth_security_trust",
-  "schema_serialization_migration", "concurrency_unsafe_ffi", "thin_or_missing_tests",
-];
-const rule = (i: number) => ({ when: [KINDS6[i % 6]], tier: "low" });
 
 const MANIFEST_MSG = "must be a file name (no /)";
 const EXT_MSG = 'must be an extension like ".rs"';
 
 /** [name, mutation, path, message]: one exact error each. */
 const V2_ROWS: [string, (c: Json) => void, string, string][] = [
-  ["riskFloor not an array", (c) => { hy(c).riskFloor = {}; }, RF, "must be an array"],
-  ["riskFloor 17 rules", (c) => { hy(c).riskFloor = Array.from({ length: 17 }, (_, i) => rule(i)); }, RF, "must have 0..16 entries"],
-  ["riskFloor unknown rule key", (c) => { hy(c).riskFloor[0].extra = 1; }, `${RF}.0.extra`, "unknown key"],
-  ["riskFloor tier missing", (c) => { delete hy(c).riskFloor[0].tier; }, `${RF}.0.tier`, "missing"],
-  ["riskFloor tier urgent", (c) => { hy(c).riskFloor[1].tier = "urgent"; }, `${RF}.1.tier`, "must be one of low, standard, critical"],
-  ["riskFloor when missing", (c) => { delete hy(c).riskFloor[0].when; }, `${RF}.0.when`, "missing"],
-  ["riskFloor when unknown kind", (c) => { hy(c).riskFloor[0].when = ["flaky"]; }, `${RF}.0.when.0`, `must be one of ${KINDS6.join(", ")}`],
   ["review.hygieneMarkers 65 entries", (c) => { c.review.hygieneMarkers = Array.from({ length: 65 }, (_, i) => `m${i}`); }, "review.hygieneMarkers", "must have 0..64 entries"],
   ["review.hygieneMarkers empty marker", (c) => { c.review.hygieneMarkers[2] = ""; }, "review.hygieneMarkers.2", "must be a non-empty string"],
   ["review.hygieneMarkers missing", (c) => { delete c.review.hygieneMarkers; }, "review.hygieneMarkers", "missing"],
@@ -470,10 +459,6 @@ for (const [name, mutate, path, message] of V2_ROWS) {
 
 {
   const edges: [string, (c: Json) => void][] = [
-    ["riskFloor empty", (c) => { hy(c).riskFloor = []; }],
-    ["riskFloor 16 rules", (c) => { hy(c).riskFloor = Array.from({ length: 16 }, (_, i) => rule(i)); }],
-    ["when of all six kinds", (c) => { hy(c).riskFloor = [{ when: [...KINDS6], tier: "standard" }]; }],
-    ["every tier", (c) => { hy(c).riskFloor = ["low", "standard", "critical"].map((tier, i) => ({ when: [KINDS6[i]], tier })); }],
     ["no hygiene markers", (c) => { c.review.hygieneMarkers = []; }],
     ["64 hygiene markers", (c) => { c.review.hygieneMarkers = Array.from({ length: 64 }, (_, i) => `m${i}`); }],
     ["no skip markers", (c) => { c.review.skipMarkers = []; }],
@@ -500,13 +485,7 @@ for (const [name, mutate, path, message] of V2_ROWS) {
 
 test("the fixture's v0.2.0 defaults are spec §14.1's, written out", () => {
   const c: Json = defaultConfig();
-  assert.deepEqual(hy(c).riskFloor.map((r: Json) => [r.when.join("+"), r.tier]), [
-    ["auth_security_trust", "critical"],
-    ["schema_serialization_migration", "critical"],
-    ["concurrency_unsafe_ffi", "critical"],
-    ["high_fan_in+thin_or_missing_tests", "critical"],
-    ["public_or_wire_contract", "standard"],
-  ]);
+  assert.deepEqual(hy(c).scoring.thresholds, { standard: 2, critical: 5 });
   assert.deepEqual(c.review.hygieneMarkers, [
     "@ts-ignore", "@ts-expect-error", "eslint-disable", "#[allow(", ".unwrap()", "dbg!(", "console.log(",
     "TODO", "FIXME", "XXX", "noqa", "nolint", "builtins.trace",
@@ -527,8 +506,17 @@ test("the fixture's v0.2.0 defaults are spec §14.1's, written out", () => {
   );
 });
 
-test("riskFloor missing: one error", () => {
+
+test("version 2 is one clear error, any other value says must be 3", () => {
   const c: Json = defaultConfig();
-  delete hy(c).riskFloor;
-  assert.deepEqual(parseConfig(c), { ok: false, errors: [{ path: RF, message: "missing" }] });
+  c.version = 2;
+  assert.deepEqual(parseConfig(c), { ok: false, errors: [{ path: "version", message: V2_MESSAGE }] });
+  c.version = 4;
+  assert.deepEqual(parseConfig(c), { ok: false, errors: [{ path: "version", message: "must be 3" }] });
+});
+
+test("riskFloor is an unknown key in v3", () => {
+  const c: Json = defaultConfig();
+  c.workflows.hybrid.riskFloor = [];
+  assert.deepEqual(parseConfig(c), { ok: false, errors: [{ path: "workflows.hybrid.riskFloor", message: "unknown key" }] });
 });

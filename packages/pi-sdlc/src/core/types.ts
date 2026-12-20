@@ -98,10 +98,11 @@ export interface Requirement {
   text: string; // 1..1000 chars
 }
 
-/** The six factual kinds of a risk signal, in spec order (§5.1, §14.3, X3). */
+/** The seven factual kinds of a risk signal, in spec order (§5.1, §14.3, X3). */
 export const RISK_SIGNAL_KINDS = [
   "high_fan_in", "public_or_wire_contract", "auth_security_trust",
   "schema_serialization_migration", "concurrency_unsafe_ffi", "thin_or_missing_tests",
+  "destructive_irreversible",
 ] as const;
 export type RiskSignalKind = (typeof RISK_SIGNAL_KINDS)[number];
 
@@ -440,4 +441,33 @@ export interface SdlcResult {
   proposal: string | null;
   /** Counts only; null iff the guardian is off. */
   shifts: ShiftCounts | null;
+}
+
+/** A graded risk level of one kind: none, some, strong. */
+export type Level = 0 | 1 | 2;
+
+/** One fact an extractor found: the evidence behind a level (the extension point's format). */
+export interface Witness {
+  kind: RiskSignalKind;
+  level: 1 | 2;
+  path: string; // toplevel-relative
+  rule: "surface" | "fan_in" | "tests";
+  detail: string; // ≤ 300 chars
+}
+
+/** The plan-time score: levels per kind, their witnesses and the tier they give. */
+export interface TierScore {
+  levels: Record<RiskSignalKind, Level>;
+  witnesses: Witness[];
+  score: number;
+  vetoes: RiskSignalKind[];
+  tier: Tier;
+  undecided: string | null; // why the extraction could not decide (tier is then critical)
+}
+
+/** The owner's answer to the one tier question. */
+export interface TierQuestion {
+  recommended: Tier;
+  previous: Tier;
+  answer: Tier;
 }

@@ -340,7 +340,7 @@ function genRun(rng: Rng, n: number): { info: RunInfo; policy: sim.Policy; liste
   const tier = rng.pick(TIERS);
   // the risk signals and rules come from a stream of their own: the draws of the rest of a run stay what they were
   const risk = new Rng(SEED ^ Math.imul(n + 1, 0x85ebca6b));
-  if (risk.chance(0.5)) cfg.workflows.hybrid.riskFloor = sim.randomRiskRules(risk);
+  risk.chance(0.5); // the draw of the removed riskFloor rules: the later draws of this stream stay what they were
   const slices: Slice[] = IDS.slice(0, rng.int(1, 3)).map((id) =>
     slice(id, {
       estImplLines: rng.int(5, 100),
@@ -910,7 +910,7 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
     assert.ok(raisedByOwner.length >= 10, `${raisedByOwner.length} runs the owner's floor raised`);
   });
 
-  test("the tier property ignores the riskFloor rules and catches a proposal or an owner floor the run did not have, and a flipped C2 policy", () => {
+  test("the tier property ignores the scoring config and catches a proposal or an owner floor the run did not have, and a flipped C2 policy", () => {
     const asked = (t: Trace, name: string): boolean => t.effects.some((e) => e.kind === "checkpoint" && e.name === name);
     const c1Approved = (t: Trace): boolean => t.steps.some((s) => s.effect.kind === "checkpoint" && s.effect.name === "sdlc-approve-design" && s.result.ok && JSON.stringify(s.result.value).includes('"approved":true'));
     const pick = (pred: (t: Trace) => boolean, what: string): Trace => {
@@ -920,7 +920,7 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
       return found.trace;
     };
     const raised = pick((t) => t.info.design.riskSignals.length > 0 && c1Approved(t) && expectedTier(t) !== "critical", "a run with risk signals below critical and C1 approved");
-    assert.deepEqual(tierViolations(withCfg(raised, (c) => { c.workflows.hybrid.riskFloor = []; })), [], "the riskFloor rules do not set the tier");
+    assert.deepEqual(tierViolations(withCfg(raised, (c) => { c.workflows.hybrid.scoring.thresholds.standard = 1; })), [], "the scoring config does not set the design tier");
     const proposal = { ...raised, info: { ...raised.info, design: { ...raised.info.design, tier: "critical" as const } } };
     assert.ok(tierViolations(proposal).length > 0, "a proposal the run did not have");
     assert.ok(tierViolations(withCfg(raised, (c) => { c.workflows.hybrid.askRaiseToCritical = !c.workflows.hybrid.askRaiseToCritical; })).length > 0, "C2 policy flipped");

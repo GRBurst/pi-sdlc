@@ -56,6 +56,7 @@ test("constants equal spec §14.3, §5.2 and §14.1", () => {
   assert.deepEqual(RISK_SIGNAL_KINDS, [
     "high_fan_in", "public_or_wire_contract", "auth_security_trust",
     "schema_serialization_migration", "concurrency_unsafe_ffi", "thin_or_missing_tests",
+    "destructive_irreversible",
   ]);
 });
 
@@ -506,7 +507,7 @@ describe("designValue (spec §14.3, AC17)", () => {
       ],
       assumptions: Array.from({ length: 20 }, () => "a".repeat(500)),
       alternatives: Array.from({ length: 5 }, () => ({ option: "o".repeat(500), whyRejected: "w".repeat(500) })),
-      riskSignals: RISK_SIGNAL_KINDS.flatMap((signal) => Array.from({ length: 4 }, () => ({ signal, path: "p".repeat(300), why: "w".repeat(500) }))),
+      riskSignals: Array.from({ length: 24 }, (_, i) => ({ signal: RISK_SIGNAL_KINDS[i % RISK_SIGNAL_KINDS.length]!, path: "p".repeat(300), why: "w".repeat(500) })),
     };
     assert.equal(d.requirements.length, 64);
     assert.equal(d.riskSignals.length, 24);

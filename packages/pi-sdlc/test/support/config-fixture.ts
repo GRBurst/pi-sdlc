@@ -88,7 +88,7 @@ export function defaultConfig(): SdlcConfig {
     ]),
   ) as Record<Step, StepConfig>;
   return {
-    version: 2,
+    version: 3,
     aliases,
     localProviders: ["local"],
     workflows: {
@@ -101,13 +101,22 @@ export function defaultConfig(): SdlcConfig {
         askRaiseToCritical: true,
         startAtCloud: false,
         finalizeCleanup: true,
-        riskFloor: [
-          { when: ["auth_security_trust"], tier: "critical" },
-          { when: ["schema_serialization_migration"], tier: "critical" },
-          { when: ["concurrency_unsafe_ffi"], tier: "critical" },
-          { when: ["high_fan_in", "thin_or_missing_tests"], tier: "critical" },
-          { when: ["public_or_wire_contract"], tier: "standard" },
-        ],
+        scoring: {
+          weights: {
+            high_fan_in: { level1: 1, level2: 3 },
+            public_or_wire_contract: { level1: 1, level2: 4 },
+            auth_security_trust: { level1: 2, level2: 5 },
+            schema_serialization_migration: { level1: 2, level2: 5 },
+            concurrency_unsafe_ffi: { level1: 1, level2: 4 },
+            thin_or_missing_tests: { level1: 1, level2: 2 },
+            destructive_irreversible: { level1: 2, level2: 5 },
+          },
+          veto: ["auth_security_trust", "schema_serialization_migration", "destructive_irreversible"],
+          thresholds: { standard: 2, critical: 5 },
+          thinTestsCap: 2,
+          fanIn: { level1: 5, level2: 10 },
+          docExtensions: [".md", ".markdown", ".txt", ".rst", ".adoc"],
+        },
         guardian: {
           enable: true,
           humanAt: { shift1: "never", shift2: "critical" },
