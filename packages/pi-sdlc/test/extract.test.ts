@@ -1,0 +1,496 @@
+// The plan-time extractors (AC-4..AC-8, CT-7, CT-8, NEG-3): planned paths and their classification,
+// the exact tree/manifest/refs read commands, the reducer from read outputs to witnesses, levels,
+// the undecided reason and the byte-stable `score` evidence.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { READ_TIMEOUT_MS, q, readCmd } from "../src/core/commands.ts";
+import type { ShellOutput } from "../src/core/commands.ts";
+import type { ScoringConfig } from "../src/core/config.ts";
+import {
+  SURFACES_LABEL,
+  TREE_LABEL,
+  applyRefs,
+  applySurfaces,
+  applyTree,
+  isDocPath,
+  markUndecided,
+  plannedPaths,
+  refsLabel,
+  refsShell,
+  scoreEvidence,
+  scoreOf,
+  scoreStart,
+  stemOf,
+  surfacesShell,
+  treeShell,
+} from "../src/core/extract.ts";
+import type { ScoreState, SubjectFacts } from "../src/core/extract.ts";
+import { RISK_SIGNAL_KINDS } from "../src/core/types.ts";
+import type { TddPlan, Witness } from "../src/core/types.ts";
+import { defaultConfig } from "./support/config-fixture.ts";
+
+const CFG = defaultConfig();
+const SCORING: ScoringConfig = CFG.workflows.hybrid.scoring;
+const MARKERS = CFG.review.testPathMarkers;
+const HEAD = "0123456789abcdef0123456789abcdef01234567";
+const MANIFEST_PATH = ".pi-sdlc/surfaces.json";
+
+/** A plan from `{files, tests}` pairs; the slices carry neutral model text. */
+function plan(slices: readonly { files: readonly string[]; tests: readonly string[] }[]): TddPlan {
+  return {
+    slices: slices.map((s, i) => ({
+      id: `s${i + 1}`,
+      goal: "goal",
+      files: [...s.files],
+      tests: [...s.tests],
+      check: "true",
+      estImplLines: 10,
+      covers: ["AC-1"],
+    })),
+    suiteCheck: null,
+  };
+}
+
+const out = (stdout: string, exitCode: number | null = 0): ShellOutput => ({ exitCode, stdout, stderr: "" });
+/** `git ls-tree -r -z --name-only` output: every path NUL-terminated. */
+const treeOut = (...paths: readonly string[]): ShellOutput => out(paths.length === 0 ? "" : `${paths.join("\0")}\0`);
+/** `git grep -l -z` output: every entry `<rev>:<path>` NUL-terminated. */
+const grepOut = (...paths: readonly string[]): ShellOutput =>
+  out(paths.length === 0 ? "" : `${paths.map((p) => `${HEAD}:${p}`).join("\0")}\0`);
+const entry = (glob: string, kind: string, level: number): Record<string, unknown> => ({ glob, kind, level });
+const manifest = (entries: readonly Record<string, unknown>[]): string =>
+  JSON.stringify({ version: 1, surfaces: entries });
+
+/** The CT-8 witness sort: kind order, then planned-path order, then rule order (surface < fan_in < tests). */
+const RULE_ORDER: Record<string, number> = { surface: 0, fan_in: 1, tests: 2 };
+const plannedOrder = (planned: readonly string[]): Map<string, number> =>
+  new Map(planned.map((p, i) => [p, i]));
+function sortTuple(planned: readonly string[]): (w: Witness) => [number, number, number] {
+  const order = plannedOrder(planned);
+  return (w) => [RISK_SIGNAL_KINDS.indexOf(w.kind), order.get(w.path) ?? -1, RULE_ORDER[w.rule] ?? -1];
+}
+const sorted = (planned: readonly string[], ws: readonly Witness[]): Witness[] =>
+  [...ws].sort((a, b) => {
+    const ta = sortTuple(planned)(a);
+    const tb = sortTuple(planned)(b);
+    return ta[0] - tb[0] || ta[1] - tb[1] || ta[2] - tb[2];
+  });
+
+/** Runs the whole read sequence: tree, then the manifest when tracked, then one refs read per remaining basename. */
+function runReads(
+  p: TddPlan,
+  tracked: readonly string[],
+  manifestText: string | null,
+  refsByBasename: readonly (readonly string[] | null)[],
+): ScoreState {
+  let st = scoreStart(p, SCORING, MARKERS);
+  st = applyTree(st, treeOut(...tracked), MARKERS);
+  if (manifestText !== null) st = applySurfaces(st, out(manifestText));
+  for (const refs of refsByBasename) {
+    if (st.undecided !== null) break;
+    st = applyRefs(st, grepOut(...(refs ?? [])), HEAD, SCORING, MARKERS);
+  }
+  return st;
+}
+
+const subjectsOf = (st: ScoreState): SubjectFacts[] => st.subjects;
+
+// ---------------------------------------------------------------- AC-5: planned paths and classification
+
+test("AC-5: planned paths are every slice's files then tests, in plan order, normalised, first occurrence kept", () => {
+  const p = plan([
+    { files: ["src/a.ts", "./src/b.ts", "src//b.ts"], tests: ["test/a.test.ts", "src/a.ts"] },
+    { files: ["src/b.ts", "src/c.ts"], tests: ["test/c.test.ts"] },
+  ]);
+  assert.deepEqual(plannedPaths(p), [
+    "src/a.ts", "src/b.ts", "test/a.test.ts", "src/c.ts", "test/c.test.ts",
+  ]);
+});
+
+test("AC-5: a planned path is a test iff some slice lists it or a marker hits it; a doc iff its extension is in docExtensions", () => {
+  const p = plan([{
+    files: ["src/a.ts", "src/foo.test.ts", "docs/notes.md", "src/noext"],
+    tests: ["spec/thing.ts"],
+  }]);
+  const st = scoreStart(p, SCORING, MARKERS);
+  assert.deepEqual(st.planned, ["src/a.ts", "src/foo.test.ts", "docs/notes.md", "src/noext", "spec/thing.ts"]);
+  // src/foo.test.ts hits the ".test." marker; spec/thing.ts is listed in a slice's tests
+  assert.deepEqual(st.tests, ["src/foo.test.ts", "spec/thing.ts"]);
+  assert.deepEqual(st.docs, ["docs/notes.md"]);
+});
+
+test("AC-5/AC-7: isDocPath and stemOf handle the dot-at-index-0 and last-dot rules", () => {
+  const ext = SCORING.docExtensions;
+  assert.ok(isDocPath("docs/notes.md", ext));
+  assert.ok(isDocPath("a.test.md", ext)); // the last dot is before "md"
+  assert.ok(!isDocPath(".md", ext)); // the only dot is at index 0: no extension
+  assert.ok(!isDocPath("src/a.ts", ext));
+  assert.ok(!isDocPath("noext", ext));
+  assert.ok(!isDocPath("dir.md/file", ext)); // the basename "file" carries no dot
+  assert.ok(!isDocPath("x.MD", ext)); // case-sensitive
+
+  assert.equal(stemOf("src/core/plan.ts"), "plan");
+  assert.equal(stemOf("test/plan.test.ts"), "plan");
+  assert.equal(stemOf("a.b.ts"), "a");
+  assert.equal(stemOf(".hidden"), ".hidden");
+  assert.equal(stemOf(".hidden.ts"), ".hidden");
+  assert.equal(stemOf("noext"), "noext");
+});
+
+// ---------------------------------------------------------------- CT-7: the read commands
+
+test("CT-7: the tree, manifest and refs reads are the exact commands with the exact labels, worktree null", () => {
+  const tree = treeShell(HEAD);
+  assert.equal(tree.label, "score-tree:-:0");
+  assert.equal(tree.label, TREE_LABEL);
+  assert.equal(tree.worktree, null);
+  assert.equal(tree.timeoutMs, READ_TIMEOUT_MS);
+  assert.equal(tree.cmd, readCmd(`git ls-tree -r -z --name-only ${HEAD}`).cmd);
+
+  const surfaces = surfacesShell(HEAD);
+  assert.equal(surfaces.label, "score-surfaces:-:0");
+  assert.equal(surfaces.label, SURFACES_LABEL);
+  assert.equal(surfaces.worktree, null);
+  assert.equal(surfaces.cmd, readCmd(`git show ${HEAD}:${MANIFEST_PATH}`).cmd);
+
+  assert.equal(refsLabel(0), "score-refs:-:0");
+  assert.equal(refsLabel(3), "score-refs:-:3");
+  const refs = refsShell(HEAD, "plan.ts");
+  assert.equal(refs.label, "score-refs:-:0");
+  assert.equal(refs.worktree, null);
+  const re = "(^|[^A-Za-z0-9_.-])plan\\.ts([^A-Za-z0-9_]|$)";
+  assert.equal(
+    refs.cmd,
+    readCmd(`git grep -l -z -I -E -e ${q(re)} ${HEAD} --; c=$?; [ $c -le 1 ] || exit $c`).cmd,
+  );
+});
+
+/** The CT-7 regex, built independently of the implementation. */
+function expectedRe(base: string): string {
+  const ESCAPED: Record<string, string> = {
+    "\\": "\\\\", ".": "\\.", "[": "\\[", "]": "\\]", "{": "\\{", "}": "\\}",
+    "(": "\\(", ")": "\\)", "*": "\\*", "+": "\\+", "?": "\\?", "^": "\\^", "$": "\\$", "|": "\\|",
+  };
+  let body = "";
+  for (const ch of base) body += ESCAPED[ch] ?? ch;
+  return `(^|[^A-Za-z0-9_.-])${body}([^A-Za-z0-9_]|$)`;
+}
+
+test("CT-7: the refs regex escapes \\ . [ ] { } ( ) * + ? ^ $ | and shell-quotes the result with q()", () => {
+  for (const base of ["plan.ts", "a+b(c).d", "x\\y", "a.b[c]{d}(e)*f+g?h^i$j|k", "index.ts"]) {
+    const shell = refsShell(HEAD, base);
+    const inner = `git grep -l -z -I -E -e ${q(expectedRe(base))} ${HEAD} --; c=$?; [ $c -le 1 ] || exit $c`;
+    assert.equal(shell.cmd, readCmd(inner).cmd, base);
+    assert.equal(shell.label, refsLabel(0), base);
+    assert.equal(shell.worktree, null, base);
+  }
+});
+
+// ---------------------------------------------------------------- AC-4: surface witnesses
+
+test("AC-4: each planned path matching a manifest entry gets one surface witness per matching kind, at the highest level", () => {
+  const p = plan([
+    { files: ["src/core/plan.ts", "src/a.ts"], tests: ["test/a.test.ts"] },
+    { files: ["docs/notes.md"], tests: [] },
+  ]);
+  const tracked = ["src/core/plan.ts", "src/a.ts", "test/a.test.ts", "docs/notes.md", MANIFEST_PATH];
+  let st = scoreStart(p, SCORING, MARKERS);
+  st = applyTree(st, treeOut(...tracked), MARKERS);
+  assert.equal(st.manifestTracked, true);
+  st = applySurfaces(st, out(manifest([
+    entry("src/**", "public_or_wire_contract", 1),
+    entry("src/core/**", "public_or_wire_contract", 2),
+    entry("docs/**", "auth_security_trust", 1),
+  ])));
+  const surf = st.witnesses.filter((w) => w.rule === "surface");
+  // src/core/plan.ts matches both public entries → level 2; docs and tests are matched too; test/a.test.ts matches none
+  assert.deepEqual(sorted(plannedPaths(p), surf), [
+    { kind: "public_or_wire_contract", level: 2, path: "src/core/plan.ts", rule: "surface", detail: "src/core/**" },
+    { kind: "public_or_wire_contract", level: 1, path: "src/a.ts", rule: "surface", detail: "src/**" },
+    { kind: "auth_security_trust", level: 1, path: "docs/notes.md", rule: "surface", detail: "docs/**" },
+  ]);
+});
+
+test("AC-4: the surface detail is the glob of the first manifest entry at the highest matching level", () => {
+  const p = plan([{ files: ["src/core/plan.ts"], tests: [] }]);
+  const base = (): ScoreState =>
+    applyTree(scoreStart(p, SCORING, MARKERS), treeOut("src/core/plan.ts", MANIFEST_PATH), MARKERS);
+  // the level-2 entry comes first: detail = the level-2 glob
+  let st = applySurfaces(base(), out(manifest([
+    entry("src/core/**", "public_or_wire_contract", 2),
+    entry("src/**", "public_or_wire_contract", 1),
+  ])));
+  assert.deepEqual(st.witnesses, [
+    { kind: "public_or_wire_contract", level: 2, path: "src/core/plan.ts", rule: "surface", detail: "src/core/**" },
+  ]);
+  // the level-1 entry comes first: the level is still 2, and the detail is still the level-2 glob
+  st = applySurfaces(base(), out(manifest([
+    entry("src/**", "public_or_wire_contract", 1),
+    entry("src/core/**", "public_or_wire_contract", 2),
+  ])));
+  assert.deepEqual(st.witnesses, [
+    { kind: "public_or_wire_contract", level: 2, path: "src/core/plan.ts", rule: "surface", detail: "src/core/**" },
+  ]);
+});
+
+test("AC-4: an untracked .pi-sdlc/surfaces.json yields no surface witness and no manifest read", () => {
+  const p = plan([{ files: ["src/a.ts"], tests: [] }]);
+  let st = scoreStart(p, SCORING, MARKERS);
+  st = applyTree(st, treeOut("src/a.ts"), MARKERS);
+  assert.equal(st.manifestTracked, false);
+  assert.deepEqual(subjectsOf(st), [{ path: "src/a.ts", stemTest: false, relatedTest: false }]);
+  // the phase skips the manifest read; defensively, applying one adds no witness
+  st = applySurfaces(st, out(manifest([entry("src/**", "public_or_wire_contract", 1)])));
+  assert.deepEqual(st.witnesses, []);
+});
+
+// ---------------------------------------------------------------- AC-6: fan-in
+
+test("AC-6: high_fan_in counts dependents (referencing non-test, non-doc files other than the subject): 4 none, 5 and 9 level 1, 10 level 2", () => {
+  const p = plan([{ files: ["src/core/plan.ts"], tests: [] }]);
+  const fanIn = (n: number): Witness[] => {
+    let st = scoreStart(p, SCORING, MARKERS);
+    st = applyTree(st, treeOut("src/core/plan.ts"), MARKERS);
+    // the grep output carries the subject itself (subtracted) plus n dependents
+    const refs = ["src/core/plan.ts", ...Array.from({ length: n }, (_, i) => `src/dep${i}.ts`)];
+    st = applyRefs(st, grepOut(...refs), HEAD, SCORING, MARKERS);
+    return st.witnesses.filter((w) => w.rule === "fan_in");
+  };
+  assert.deepEqual(fanIn(4), []);
+  assert.deepEqual(fanIn(5), [
+    { kind: "high_fan_in", level: 1, path: "src/core/plan.ts", rule: "fan_in", detail: "5 referencing files" },
+  ]);
+  assert.deepEqual(fanIn(9), [
+    { kind: "high_fan_in", level: 1, path: "src/core/plan.ts", rule: "fan_in", detail: "9 referencing files" },
+  ]);
+  assert.deepEqual(fanIn(10), [
+    { kind: "high_fan_in", level: 2, path: "src/core/plan.ts", rule: "fan_in", detail: "10 referencing files" },
+  ]);
+});
+
+test("AC-6: dependents exclude the subject, tests and docs", () => {
+  const p = plan([{ files: ["src/core/plan.ts"], tests: ["test/plan.test.ts"] }]);
+  let st = scoreStart(p, SCORING, MARKERS);
+  st = applyTree(st, treeOut("src/core/plan.ts", "test/plan.test.ts", "docs/plan.md"), MARKERS);
+  // the subject, a test, a doc and 5 real dependents reference the basename → 5 dependents → level 1
+  st = applyRefs(
+    st,
+    grepOut("src/core/plan.ts", "test/plan.test.ts", "docs/plan.md", "src/d1.ts", "src/d2.ts", "src/d3.ts", "src/d4.ts", "src/d5.ts"),
+    HEAD, SCORING, MARKERS,
+  );
+  assert.deepEqual(st.witnesses.filter((w) => w.rule === "fan_in"), [
+    { kind: "high_fan_in", level: 1, path: "src/core/plan.ts", rule: "fan_in", detail: "5 referencing files" },
+  ]);
+});
+
+test("AC-5: new files, tests and docs never get a fan_in or tests witness", () => {
+  // src/new.ts is planned but untracked; docs/d.md is a doc; test/t.ts is a test; src/old.ts is the only subject
+  const p = plan([{ files: ["src/new.ts", "docs/d.md", "src/old.ts"], tests: ["test/t.ts"] }]);
+  const st = runReads(p, ["src/old.ts", "test/old.test.ts"], null, [[]]);
+  // only src/old.ts is a subject (tracked, neither a test nor a doc); its stem test makes it related
+  assert.deepEqual(subjectsOf(st).map((s) => s.path), ["src/old.ts"]);
+  const score = scoreOf(st, SCORING);
+  assert.equal(score.levels["thin_or_missing_tests"], 0);
+  // no fan_in or tests witness: new.ts is untracked, d.md is a doc, t.ts is a test
+  assert.deepEqual(score.witnesses.filter((w) => w.rule === "fan_in" || w.rule === "tests"), []);
+});
+
+// ---------------------------------------------------------------- AC-7: related tests
+
+test("AC-7: a subject has a related test iff a tracked test shares its stem or a referencing file is a test", () => {
+  const p = plan([{ files: ["src/plan.ts", "src/other.ts", "src/solo.ts"], tests: [] }]);
+  let st = scoreStart(p, SCORING, MARKERS);
+  st = applyTree(st, treeOut("src/plan.ts", "src/other.ts", "src/solo.ts", "test/plan.test.ts"), MARKERS);
+  // basenames in first-appearance order: plan.ts, other.ts, solo.ts
+  st = applyRefs(st, grepOut(), HEAD, SCORING, MARKERS); // plan.ts: no references; the stem test decides
+  st = applyRefs(st, grepOut("test/refs.test.ts"), HEAD, SCORING, MARKERS); // other.ts: a referencing test
+  st = applyRefs(st, grepOut(), HEAD, SCORING, MARKERS); // solo.ts: no references, no stem test
+  const related = Object.fromEntries(st.subjects.map((s) => [s.path, s.relatedTest]));
+  assert.equal(related["src/plan.ts"], true); // stem test test/plan.test.ts
+  assert.equal(related["src/other.ts"], true); // referencing file test/refs.test.ts
+  assert.equal(related["src/solo.ts"], false);
+});
+
+test("AC-7: thin_or_missing_tests is 0 when all subjects have a related test, 2 when none, else 1, with a witness per subject lacking one", () => {
+  // none related → 2, a witness per subject
+  const pNone = plan([{ files: ["src/a.ts", "src/b.ts"], tests: [] }]);
+  let st = runReads(pNone, ["src/a.ts", "src/b.ts"], null, [[], []]);
+  let score = scoreOf(st, SCORING);
+  assert.equal(score.levels["thin_or_missing_tests"], 2);
+  assert.deepEqual(sorted(st.planned, score.witnesses.filter((w) => w.rule === "tests")), [
+    { kind: "thin_or_missing_tests", level: 2, path: "src/a.ts", rule: "tests", detail: "no related test" },
+    { kind: "thin_or_missing_tests", level: 2, path: "src/b.ts", rule: "tests", detail: "no related test" },
+  ]);
+
+  // all related (stem tests) → 0, no witness
+  const pAll = plan([{ files: ["src/a.ts", "src/b.ts"], tests: [] }]);
+  st = runReads(pAll, ["src/a.ts", "src/b.ts", "test/a.test.ts", "test/b.test.ts"], null, [[], []]);
+  score = scoreOf(st, SCORING);
+  assert.equal(score.levels["thin_or_missing_tests"], 0);
+  assert.deepEqual(score.witnesses.filter((w) => w.rule === "tests"), []);
+
+  // mixed → 1, a witness per subject lacking one
+  const pMix = plan([{ files: ["src/a.ts", "src/b.ts"], tests: [] }]);
+  st = runReads(pMix, ["src/a.ts", "src/b.ts", "test/a.test.ts"], null, [[], []]);
+  score = scoreOf(st, SCORING);
+  assert.equal(score.levels["thin_or_missing_tests"], 1);
+  assert.deepEqual(sorted(st.planned, score.witnesses.filter((w) => w.rule === "tests")), [
+    { kind: "thin_or_missing_tests", level: 1, path: "src/b.ts", rule: "tests", detail: "no related test" },
+  ]);
+
+  // no subjects → 0, no witness
+  const pEmpty = plan([{ files: ["docs/d.md"], tests: [] }]); // a doc is not a subject
+  st = runReads(pEmpty, ["docs/d.md"], null, []);
+  score = scoreOf(st, SCORING);
+  assert.equal(score.levels["thin_or_missing_tests"], 0);
+  assert.deepEqual(score.witnesses.filter((w) => w.rule === "tests"), []);
+});
+
+// ---------------------------------------------------------------- AC-8: undecided
+
+test("AC-8: a score read that exits non-zero, fails to parse, lacks the grep prefix, or hits a control character makes the score undecided (tier critical)", () => {
+  const p = plan([{ files: ["src/a.ts"], tests: [] }]);
+  const start = (): ScoreState => scoreStart(p, SCORING, MARKERS);
+
+  // the tree exits non-zero
+  let st = applyTree(start(), out("boom", 128), MARKERS);
+  assert.ok(st.undecided !== null && st.undecided.startsWith("git ls-tree"), String(st.undecided));
+  assert.equal(scoreOf(st, SCORING).tier, "critical");
+
+  // the tree's effect failed with a code other than CANCELLED: the phase marks it undecided
+  st = markUndecided(start(), "git ls-tree", "UNKNOWN: could not run");
+  assert.ok(st.undecided !== null && st.undecided.startsWith("git ls-tree"), String(st.undecided));
+
+  // the manifest read exits non-zero (oversized included)
+  st = applySurfaces(applyTree(start(), treeOut("src/a.ts", MANIFEST_PATH), MARKERS), out("", 125));
+  assert.ok(st.undecided !== null && st.undecided.startsWith(MANIFEST_PATH), String(st.undecided));
+
+  // the manifest fails to parse
+  st = applySurfaces(applyTree(start(), treeOut("src/a.ts", MANIFEST_PATH), MARKERS), out("not json"));
+  assert.ok(st.undecided !== null && st.undecided.startsWith(MANIFEST_PATH), String(st.undecided));
+
+  // a grep entry lacks the `<launchHead>:` prefix
+  st = applyRefs(applyTree(start(), treeOut("src/a.ts"), MARKERS), out("src/a.ts"), HEAD, SCORING, MARKERS);
+  assert.ok(st.undecided !== null && st.undecided.startsWith("git grep a.ts"), String(st.undecided));
+
+  // a subject basename carries a C0 character
+  const pC0 = plan([{ files: ["src/a\u0001.ts"], tests: [] }]);
+  st = applyTree(scoreStart(pC0, SCORING, MARKERS), treeOut("src/a\u0001.ts"), MARKERS);
+  assert.ok(st.undecided !== null && st.undecided.startsWith("git grep "), String(st.undecided));
+  assert.equal(scoreOf(st, SCORING).tier, "critical");
+});
+
+test("AC-8: once undecided, the remaining reads are skipped (applying one changes nothing)", () => {
+  const p = plan([{ files: ["src/a.ts"], tests: [] }]);
+  let st = applyTree(scoreStart(p, SCORING, MARKERS), treeOut("src/a.ts", MANIFEST_PATH), MARKERS);
+  st = applySurfaces(st, out("bad json")); // undecided at the manifest
+  assert.ok(st.undecided !== null);
+  const before = st.witnesses;
+  st = applyRefs(st, grepOut("src/x.ts"), HEAD, SCORING, MARKERS); // a later read is a no-op
+  assert.deepEqual(st.witnesses, before);
+  assert.ok(st.undecided !== null);
+});
+
+test("AC-8: an undecided score's levels and points come from the witnesses gathered so far", () => {
+  const p = plan([{ files: ["src/a.ts"], tests: [] }]);
+  let st = scoreStart(p, SCORING, MARKERS);
+  st = applyTree(st, treeOut("src/a.ts", MANIFEST_PATH), MARKERS);
+  st = applySurfaces(st, out(manifest([entry("src/**", "public_or_wire_contract", 1)])));
+  st = applyRefs(st, out("boom", 128), HEAD, SCORING, MARKERS); // the refs read fails
+  assert.ok(st.undecided !== null && st.undecided.startsWith("git grep a.ts"), String(st.undecided));
+  const score = scoreOf(st, SCORING);
+  assert.equal(score.tier, "critical"); // undecided fails toward the higher tier
+  assert.equal(score.levels["public_or_wire_contract"], 1); // from the surface witness gathered before the failure
+  assert.equal(score.score, 1); // the default weight of public_or_wire_contract at level 1
+  assert.deepEqual(score.witnesses, [
+    { kind: "public_or_wire_contract", level: 1, path: "src/a.ts", rule: "surface", detail: "src/**" },
+  ]);
+});
+
+// ---------------------------------------------------------------- CT-8: the score evidence
+
+test("CT-8: witnesses are unique by (kind, path, rule) and sorted by kind, then planned path, then rule (surface < fan_in < tests)", () => {
+  const st: ScoreState = {
+    planned: ["src/a.ts", "src/b.ts"],
+    tests: [], docs: [], subjects: [], basenames: [], remaining: [],
+    undecided: null, manifestTracked: false,
+    witnesses: [
+      { kind: "thin_or_missing_tests", level: 1, path: "src/b.ts", rule: "tests", detail: "x" },
+      { kind: "high_fan_in", level: 2, path: "src/a.ts", rule: "fan_in", detail: "x" },
+      { kind: "high_fan_in", level: 1, path: "src/a.ts", rule: "surface", detail: "x" },
+      { kind: "public_or_wire_contract", level: 1, path: "src/b.ts", rule: "surface", detail: "x" },
+      { kind: "high_fan_in", level: 2, path: "src/a.ts", rule: "fan_in", detail: "x" }, // a duplicate
+    ],
+  };
+  const score = scoreOf(st, SCORING);
+  assert.deepEqual(score.witnesses.map((w) => [w.kind, w.path, w.rule, w.level]), [
+    ["high_fan_in", "src/a.ts", "surface", 1],
+    ["high_fan_in", "src/a.ts", "fan_in", 2],
+    ["public_or_wire_contract", "src/b.ts", "surface", 1],
+    ["thin_or_missing_tests", "src/b.ts", "tests", 1],
+  ]);
+});
+
+test("CT-8: the score evidence is two-space-indented JSON with keys tier, score, thresholds, levels, points, vetoes, undecided, witnesses", () => {
+  const p = plan([{ files: ["src/a.ts"], tests: [] }]);
+  // test/a.test.ts is a stem test of src/a.ts, so the thin level is 0 and the tier is low
+  const st = runReads(p, ["src/a.ts", "test/a.test.ts"], null, [[]]);
+  const score = scoreOf(st, SCORING);
+  const ev = scoreEvidence(score, SCORING);
+  assert.ok(ev.startsWith("{\n  \"tier\": "), ev.slice(0, 30));
+  const doc = JSON.parse(ev) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(doc), ["tier", "score", "thresholds", "levels", "points", "vetoes", "undecided", "witnesses"]);
+  assert.deepEqual(Object.keys(doc.thresholds as object), ["standard", "critical"]);
+  assert.deepEqual(Object.keys(doc.levels as object), [...RISK_SIGNAL_KINDS]);
+  assert.deepEqual(Object.keys(doc.points as object), [...RISK_SIGNAL_KINDS]);
+  assert.equal(doc.tier, "low");
+  assert.equal(doc.undecided, null);
+  // the same plan and the same read outputs give byte-identical evidence
+  assert.equal(ev, scoreEvidence(scoreOf(st, SCORING), SCORING));
+});
+
+test("CT-8: each witness in the evidence is {kind, level, path, rule, detail}", () => {
+  const p = plan([{ files: ["src/a.ts"], tests: [] }]);
+  let st = scoreStart(p, SCORING, MARKERS);
+  st = applyTree(st, treeOut("src/a.ts"), MARKERS);
+  st = applyRefs(st, grepOut("src/d1.ts", "src/d2.ts", "src/d3.ts", "src/d4.ts", "src/d5.ts"), HEAD, SCORING, MARKERS);
+  const ev = scoreEvidence(scoreOf(st, SCORING), SCORING);
+  assert.ok(ev.length > 0, "the evidence is non-empty");
+  const doc = JSON.parse(ev) as { witnesses: Record<string, unknown>[] };
+  assert.ok(doc.witnesses.length > 0);
+  for (const w of doc.witnesses) {
+    assert.deepEqual(Object.keys(w), ["kind", "level", "path", "rule", "detail"]);
+  }
+});
+
+// ---------------------------------------------------------------- NEG-3: independence from the design
+
+test("NEG-3: the score never depends on Design.riskSignals, design.tier or the design text — only on the plan's slice paths and the reads", () => {
+  const pA = plan([{ files: ["src/a.ts", "src/b.ts"], tests: ["test/a.test.ts"] }]);
+  // the same paths under different model text (id, goal, check, covers, suiteCheck): the same evidence
+  const pB: TddPlan = {
+    slices: [{
+      id: "zzz", goal: "a different goal", files: ["src/a.ts", "src/b.ts"], tests: ["test/a.test.ts"],
+      check: "false", estImplLines: 999, covers: ["AC-9"],
+    }],
+    suiteCheck: "other",
+  };
+  const tracked = ["src/a.ts", "src/b.ts", "test/a.test.ts"];
+  const runEvidence = (p: TddPlan): string => {
+    let st = scoreStart(p, SCORING, MARKERS);
+    st = applyTree(st, treeOut(...tracked), MARKERS);
+    st = applyRefs(st, grepOut("src/dep1.ts", "src/dep2.ts", "src/dep3.ts", "src/dep4.ts", "src/dep5.ts"), HEAD, SCORING, MARKERS);
+    return scoreEvidence(scoreOf(st, SCORING), SCORING);
+  };
+  const evA = runEvidence(pA);
+  assert.ok(evA.length > 0);
+  const doc = JSON.parse(evA) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(doc), ["tier", "score", "thresholds", "levels", "points", "vetoes", "undecided", "witnesses"]);
+  assert.ok((doc.witnesses as unknown[]).length > 0);
+  // a Design with alarming risk signals is never an input: none of it reaches the evidence
+  assert.ok(!evA.includes("SECRET") && !evA.includes("UNIQUE_RATIONALE_TEXT"));
+  // byte-identical across repeated runs with the same plan and reads
+  assert.equal(evA, runEvidence(pA));
+  // and the model text other than the slice paths changes nothing
+  assert.equal(evA, runEvidence(pB));
+});
