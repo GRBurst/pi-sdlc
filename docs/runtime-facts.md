@@ -169,9 +169,11 @@ journaled yet). G2 therefore keeps the binding on disk as well:
 ## Overview display (U15)
 
 - **Mechanism** (candidate (a), chosen). At extension load:
-  `pi.registerEntryRenderer("sdlc-overview", (entry, {expanded}, theme) => new Box(1, 1, bg) ⊃ Text(title) + Markdown(entry.data.text, 0, 0, getMarkdownTheme()))`
-  (imports `@earendil-works/pi-tui`, `@earendil-works/pi-coding-agent`; `pi` is captured in the registration
-  closure). In the function, right before `ctx.checkpoint({name, prompt, context})`:
+  `pi.registerEntryRenderer("sdlc-overview", (entry, {expanded}, theme) => new Box(1, 1, bg) ⊃ Text(title) + Markdown(text) + Markdown(summary) + Text("Full text: <path>"))`,
+  the whole text unchanged (`entry.data.text`) and the footer (`summary`, the pointer) from the pure `overviewFooter(text, path)`
+  (`src/core/overview-footer.ts`), computed at render time from the stored entry — the document's title, what is being decided
+  and the pointer to the full file; each footer child is left out when empty, and both only when `data.path` is a string
+  (imports `@earendil-works/pi-tui`, `@earendil-works/pi-coding-agent`; `pi` is captured in the registration closure). In the function, right before `ctx.checkpoint({name, prompt, context})`:
   `pi.appendEntry("sdlc-overview", {path, text})`.
 - **Order measured over RPC**: `tool_execution_update` → `entry_appended` (custom type `sdlc-overview`) →
   `tool_execution_update` → `extension_ui_request` select, ~6 ms apart (37 ms with a real model). In pi's interactive
@@ -183,9 +185,10 @@ journaled yet). G2 therefore keeps the binding on disk as well:
   assistant(toolCall) → custom `sdlc-overview` → toolResult. Neither a head nor a tail sentinel of the text appeared
   in any mock request; with a real model the sentinels appear once each, only in the custom entry.
 - **Taller than a screen**: an in-process render of the 6087-byte overview gives 139 lines at width 100; the top stays
-  in scrollback and the select sits under the tail. A real TUI capture shows the rendered overview (tail sentinel,
-  markdown, code block) directly above the select, the head sentinel in scrollback; with the run in the background or
-  detached: no select line at all.
+  in scrollback and the select sits under the tail. The decision footer (title, question/decision, `Full text: <path>`) sits
+  under the tail, directly above the select, so what is being decided stays visible however long the text is. A real TUI
+  capture shows the rendered overview (tail sentinel, markdown, code block) directly above the select, the head sentinel
+  in scrollback; with the run in the background or detached: no select line at all.
 - **Rules for M2.2a / M2.9**: append only when the run's delivery is foreground and attached (`RunStore` delivery
   check: `loadStatus().delivery` = `{mode: "foreground", state: "attached"}`), else skip — a background run would
   still land a passive transcript entry. In the background pew delivers the checkpoint's `prompt` and `context` to

@@ -172,7 +172,7 @@ describe("activate: registration with pew and pi", () => {
     assert.equal(launchRenderer.args[0], w.tui);
     assert.deepEqual(w.log.renderers, [[OVERVIEW_ENTRY, renderer.result], [LAUNCH_ENTRY, launchRenderer.result]]);
     const box = (renderer.result as (e: unknown, o: unknown, t: unknown) => { children: { constructor: { name: string } }[] })({ data: { path: "/o/overview.md", text: "# O" } }, { expanded: false }, {});
-    assert.deepEqual(box.children.slice(1).map((c) => c.constructor.name), ["Text", "Markdown"]);
+    assert.deepEqual(box.children.slice(1).map((c) => c.constructor.name), ["Text", "Markdown", "Markdown", "Text"]);
   });
 });
 
@@ -431,6 +431,6 @@ describe("activate: the production default path (no factories override)", () => 
     assert.notEqual(again.registered[0].agentSetupHooks.sdlcTurns, turns);
     assert.notEqual(again.registered[0].functions.sdlcHybrid, r.functions.sdlcHybrid);
     const box = (log.renderers[0][1] as (e: unknown, o: unknown, t: unknown) => { children: { constructor: { name: string } }[] })({ data: { path: "/o/overview.md", text: "# O" } }, { expanded: false }, {});
-    assert.deepEqual(box.children.slice(1).map((c) => c.constructor.name), ["Text", "Markdown"]);
+    assert.deepEqual(box.children.slice(1).map((c) => c.constructor.name), ["Text", "Markdown", "Markdown", "Text"]);
   });
 });

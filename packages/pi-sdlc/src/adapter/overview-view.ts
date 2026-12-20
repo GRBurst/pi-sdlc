@@ -1,8 +1,11 @@
 // The overview and proposal display (M2.2a, M6.30, U15 candidate (a); docs/runtime-facts.md "Overview display"): right before the C1
-// dialog the overview is appended as an `sdlc-overview` entry, which the renderer shows as markdown. The entry is no model request; a
+// dialog the overview is appended as an `sdlc-overview` entry, which the renderer shows as markdown plus a short decision footer
+// (`overviewFooter`, core): the title, what is being decided and `Full text: <path>`, so a text taller than the terminal still
+// shows what is being decided above the select. The entry is no model request; a
 // checkpoint's `context` (the overview's lines, capped) is the core's, see runtime-facts. `activate` (M2.9) registers the renderer with pi.
 // Adapter: pi and pi-tui come in through injection; no import of either.
 import { basename } from "node:path";
+import { overviewFooter } from "../core/overview-footer.ts";
 
 export const OVERVIEW_ENTRY = "sdlc-overview";
 
@@ -46,13 +49,23 @@ interface ThemeLike {
   bg?(color: string, text: string): string;
 }
 
-/** The entry renderer: Box ⊃ Text(the file's name: overview.md, q3.md, adjust.md; spec §8) + Markdown(text, 0, 0, markdown theme). */
+/** The entry renderer: Box ⊃ Text(the file's name: overview.md, q3.md, adjust.md; spec §8) + Markdown(the whole text, 0, 0, markdown
+ * theme) + the decision footer (slice footer-render): Markdown(footer.summary) and Text(footer.pointer, "Full text: <path>"), each
+ * left out when empty, only when `data.path` is a string. The footer is the pure `overviewFooter(text, path)`, computed at render
+ * time from the stored entry: no I/O, nothing persisted changes, and old entries get the footer when they are rendered again. */
 export function makeOverviewRenderer(tui: TuiConstructors) {
-  return (entry: { data?: { path?: string; text?: string } }, _options: { expanded: boolean }, theme: ThemeLike): unknown => {
+  return (entry: { data?: { path?: unknown; text?: unknown } }, _options: { expanded: boolean }, theme: ThemeLike): unknown => {
     const bg = theme.bg === undefined ? undefined : (s: string) => theme.bg!("customMessageBg", s);
     const box = new tui.Box(1, 1, bg);
-    box.addChild(new tui.Text(basename(entry.data?.path ?? ""), 0, 0));
-    box.addChild(new tui.Markdown(entry.data?.text ?? "", 0, 0, tui.getMarkdownTheme()));
+    const path = entry.data?.path;
+    const text = typeof entry.data?.text === "string" ? entry.data.text : "";
+    box.addChild(new tui.Text(basename(typeof path === "string" ? path : ""), 0, 0));
+    box.addChild(new tui.Markdown(text, 0, 0, tui.getMarkdownTheme()));
+    if (typeof path === "string") {
+      const footer = overviewFooter(text, path);
+      if (footer.summary !== "") box.addChild(new tui.Markdown(footer.summary, 0, 0, tui.getMarkdownTheme()));
+      if (footer.pointer !== "") box.addChild(new tui.Text(footer.pointer, 0, 0));
+    }
     return box;
   };
 }
