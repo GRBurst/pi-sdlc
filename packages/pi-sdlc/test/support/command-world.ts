@@ -73,13 +73,15 @@ export function makeWorld(o: WorldOptions = {}) {
     discarded: [] as string[],
     setActiveTools: [] as string[][],
     sent: [] as unknown[],
+    /** `pi.appendEntry(type, data)` calls. */
+    entries: [] as { type: string; data: unknown }[],
     notes: [] as Note[],
     contextFacts: [] as { paths: string[]; cwd: string }[],
     reads: [] as string[],
     launchDirs: [] as { agentDir: string; nonce: string; paths: string[] }[],
     records: [] as LaunchCall[],
     random: [] as string[],
-    /** The order of the visible steps: `notify:<type>`, `launchDir`, `record`, `send`. */
+    /** The order of the visible steps: `notify:<type>`, `launchDir`, `record`, `entry`, `send`. */
     events: [] as string[],
   };
   const tools = o.tools ?? ALL_TOOLS;
@@ -96,6 +98,7 @@ export function makeWorld(o: WorldOptions = {}) {
       log.setActiveTools.push([...names]);
       active = names.filter((n) => tools.includes(n) && !ignored.has(n));
     },
+    appendEntry: (type: string, data?: unknown) => void (log.events.push("entry"), log.entries.push({ type, data })),
     sendUserMessage: (content: unknown) => void (log.events.push("send"), log.sent.push(content)),
   };
   const ctx = {

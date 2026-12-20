@@ -2,7 +2,7 @@
 // facts of P0–P12 with host code and judges them with the pure `evaluatePrechecks`; any failure is one
 // error notification and nothing else (no message, no model turn, no launch dir). On success: (0)
 // START_NOTICE, (1) seed and nonce, (1b) the launch dir with the starting context, (2) the call,
-// (3) recorded as pending (call.json), (4) one launch message, sent only while the session is still idle.
+// (3) recorded as pending (call.json), (4) one TUI-only launch line (an entry) and one launch message, both only while the session is still idle.
 // A failing step after (0) is one error notification and no message; after (1b) it also removes the launch
 // dir this call created and discards the nonce if it was recorded (M2.7 review H2, M1).
 // Every git fact fails closed: an exit code other than the expected ones, a signal, a timeout or a spawn
@@ -11,7 +11,7 @@
 // config read, `contextFacts`, `createLaunchDir`, `removeLaunchDir`, the launch store, `random`). `CommandPi`/`CommandContext` are the structural parts of pi's
 // `ExtensionAPI` and `ExtensionCommandContext` it touches (pi 1.10.0, docs/extensions.md).
 import { resolve } from "node:path";
-import { START_NOTICE, buildLaunchCall, buildLaunchMessage } from "../core/launch.ts";
+import { LAUNCH_ENTRY, START_NOTICE, buildLaunchCall, buildLaunchEntry, buildLaunchMessage } from "../core/launch.ts";
 import { parseCommandArgs } from "../core/launch-args.ts";
 import { featureBranchRef, slugify } from "../core/plan.ts";
 import { LOCAL_HEALTH_TIMEOUT_MS, evaluatePrechecks, formatPrecheckFailure, taskError } from "../core/precheck.ts";
@@ -39,6 +39,8 @@ export interface CommandPi {
   getActiveTools(): string[];
   /** Ignores unknown and hidden tools (pi: extensions.md). */
   setActiveTools(names: string[]): void;
+  /** The TUI-only launch line: an entry that is never sent to the model (pi: extensions.md). Synchronous in pi. */
+  appendEntry(customType: string, data?: unknown): void;
   /** pi's returns void and never throws for a delivery error: it is fire-and-forget, and a message it cannot
    * deliver (a run already active, compaction, no model) ends as a pi extension error the handler never
    * sees. Hence the idle check right before it, with no await in between (M2.7 review H2). */
@@ -272,6 +274,13 @@ export function makeCommand(deps: CommandDeps) {
       // H2: no await between this check and the send (pi rejects a message during a run outside this handler)
       else if (!ctx.isIdle()) why = "the session became busy while the launch was prepared; run /sdlc-hybrid again";
       else {
+        // v0.2.2: the launch line comes after the idle check, in the same synchronous step as the send (no await), so a
+        // launch that fails never leaves one; a failing append is only a missing line and never blocks the launch
+        try {
+          deps.pi.appendEntry(LAUNCH_ENTRY, buildLaunchEntry(call));
+        } catch {
+          // a line the owner does not see changes nothing the run needs
+        }
         deps.pi.sendUserMessage(buildLaunchMessage(call));
         return;
       }

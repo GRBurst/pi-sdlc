@@ -725,7 +725,7 @@ describe("no adjustment slice: an invalid or rejected plan (spec §5.6 (4), (5))
     const d = drive(adjusting({ "plan_review:-:adj": ok({ verdict: "fail", findings: [minor, finding] }) }), defaultConfig(), withQueue(3));
     assert.deepEqual(afterSlices(d), [...PLANNED, LEDGER]);
     assert.deepEqual(d.run.warnings, [
-      "adjustment slice plan rejected by the plan review: [blocker] src/gamma.ts: the check runs nothing; [minor] test/gamma.test.ts: name the case; q1, q3 go to the backlog",
+      'adjustment slice plan rejected by the plan review: [blocker] "src/gamma.ts": the check runs nothing; [minor] "test/gamma.test.ts": name the case; q1, q3 go to the backlog',
     ]);
     assert.deepEqual(decisions(d), [["q1", "guardian", "backlog", "guardian"], ["q2", "guardian", "moot", "guardian"], ["q3", "guardian", "backlog", "guardian"]]);
     assert.deepEqual(evidenceOf(d, "plan:adjust"), {
@@ -739,7 +739,7 @@ describe("no adjustment slice: an invalid or rejected plan (spec §5.6 (4), (5))
   test("a blocking finding under a pass verdict rejects it too; a fail without findings is named", () => {
     const blocker = { severity: "blocker" as const, file: "src/gamma.ts", message: "wrong file" };
     const pass = drive(adjusting({ "plan_review:-:adj": ok({ verdict: "pass", findings: [blocker] }) }), defaultConfig(), withQueue(3));
-    assert.deepEqual(pass.run.warnings, ["adjustment slice plan rejected by the plan review: [blocker] src/gamma.ts: wrong file; q1, q3 go to the backlog"]);
+    assert.deepEqual(pass.run.warnings, ["adjustment slice plan rejected by the plan review: [blocker] \"src/gamma.ts\": wrong file; q1, q3 go to the backlog"]);
     const bare = drive(adjusting({ "plan_review:-:adj": ok({ verdict: "fail", findings: [] }) }), defaultConfig(), withQueue(3));
     assert.deepEqual(bare.run.warnings, ["adjustment slice plan rejected by the plan review: the plan review failed the plan without giving findings; q1, q3 go to the backlog"]);
   });
@@ -1248,7 +1248,7 @@ describe("runs of the real phase table (PHASES): the adjust phase in the order o
     assert.ok(t.effects.some((e) => e.kind === "phase" && e.name === "finalize"));
     assert.equal(t.result.status, "failed");
     assert.equal(t.result.featureBranch, PARTIAL.replace(/-partial$/, ""));
-    assert.match(t.result.message, /uncommitted changes: notes\.md/);
+    assert.match(t.result.message, /uncommitted changes: "notes\.md"/);
     assert.deepEqual(t.result.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta"]);
     assert.ok(t.result.warnings.includes("adjustment slice not opened: WORKTREE_FAILED: uncommitted changes; q1 go to the backlog"), t.result.warnings.join("\n"));
     check(t);

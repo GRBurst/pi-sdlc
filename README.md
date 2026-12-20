@@ -35,6 +35,9 @@ runtime facts: [`docs/runtime-facts.md`](docs/runtime-facts.md).
   the command expands them itself; `~user` is not expanded); any other relative
   path is relative to the repository's top level.
 - Flags go before the task; `--` ends them.
+- On launch one line is shown in the transcript (`sdlc-hybrid ▸ <task> · tier
+  floor <x|none> · context: <n files> · run code <first 8 of the nonce>`); it is
+  for you only and is not sent to the model.
 
 Prechecks report all failures at once: pew loaded, session idle, valid config, a
 git repository at its root (not a dotfile repository) with a commit and a clean
@@ -314,7 +317,8 @@ proposal's path, and counts questions by shift and those the owner decided.
   workflow call (any other is blocked or rewritten), and the main model's
   attempts to answer a checkpoint or retry a run are blocked. You answer in
   `/workflow`. Child agents get an explicit extension list (`!*` plus your
-  names), a per-step tool class, and no nesting or spawning tools.
+  names), a per-step tool class, and no nesting or spawning tools (an exclusion of
+  a tool pew does not authorize is dropped, so pew prints no warning for it).
 - A provider that needs an extension in every child (say an auth extension) is
   declared in `providerRequirements`. The build fails if a routed model's
   provider lacks it in `childExtensions.base`; otherwise the child would run

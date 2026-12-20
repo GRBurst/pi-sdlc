@@ -218,6 +218,11 @@ describe("steps/*.md", () => {
     test("plan.md: never names the optional cloud-start flag (M6)", () => assert.ok(!text("plan").includes("startAtCloud")));
   });
 
+  describe("plan.md, guardian.md: a scope path is one line of plain text (v0.2.2, AC-9)", () => {
+    duty1("plan", /toplevel-relative/, /no control, line-separator or bidirectional character/i);
+    duty1("guardian", /`addPaths`/, /toplevel-relative/, /no control, line-separator or bidirectional character/i);
+  });
+
   describe("brief.md (M6.32)", () => {
     duty1("brief", /leave none out and invent none/i);
     duty1("brief", /every requirement/i, /written out in full/i, /as a word of its own/i, /no range/i);

@@ -22,13 +22,14 @@ import { makeInterpreter } from "../src/adapter/interpreter.ts";
 import type { InterpreterDeps } from "../src/adapter/interpreter.ts";
 import { contextFacts, createLaunchDir } from "../src/adapter/launch-dir.ts";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
+import { makeLaunchRenderer } from "../src/adapter/launch-view.ts";
 import { OVERVIEW_ENTRY, makeOverviewRenderer } from "../src/adapter/overview-view.ts";
 import { makeBudgetMarks, makeTurnBudgetHook } from "../src/adapter/turn-budget.ts";
 import type { TurnBudgetDeps } from "../src/adapter/turn-budget.ts";
 import { usageEffectValue } from "../src/adapter/usage.ts";
 import { makeSdlcHybrid } from "../src/adapter/workflow.ts";
 import type { SdlcHybridDeps } from "../src/adapter/workflow.ts";
-import { buildLaunchCall } from "../src/core/launch.ts";
+import { LAUNCH_ENTRY, buildLaunchCall } from "../src/core/launch.ts";
 import type { Machine } from "../src/core/machine.ts";
 import { initialFacts, resultOf } from "../src/core/state.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
@@ -64,6 +65,7 @@ function seams() {
     makeSdlcStepHook: wrap("makeSdlcStepHook", makeSdlcStepHook),
     makeTurnBudgetHook: wrap("makeTurnBudgetHook", makeTurnBudgetHook),
     makeOverviewRenderer: wrap("makeOverviewRenderer", makeOverviewRenderer),
+    makeLaunchRenderer: wrap("makeLaunchRenderer", makeLaunchRenderer),
   };
   const one = <T>(name: string): { args: unknown[]; result: T } => {
     assert.equal(seen[name]?.length, 1, `${name} made exactly once`);
@@ -159,14 +161,16 @@ describe("activate: registration with pew and pi", () => {
     assert.equal(r.agentSetupHooks.sdlcTurns, w.one("makeTurnBudgetHook").result);
   });
 
-  test("pi: exactly one tool_call handler (the guards), the command sdlc-hybrid, the overview renderer at load", () => {
+  test("pi: exactly one tool_call handler (the guards), the command sdlc-hybrid, the overview and launch renderers at load", () => {
     const w = world();
     assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call"]);
     assert.equal(w.log.on[0].handler, w.one("makeToolCallGuard").result);
     assert.deepEqual(w.log.commands, [[COMMAND_NAME, w.one("makeCommand").result]]);
     const renderer = w.one("makeOverviewRenderer");
     assert.equal(renderer.args[0], w.tui);
-    assert.deepEqual(w.log.renderers, [[OVERVIEW_ENTRY, renderer.result]]);
+    const launchRenderer = w.one("makeLaunchRenderer");
+    assert.equal(launchRenderer.args[0], w.tui);
+    assert.deepEqual(w.log.renderers, [[OVERVIEW_ENTRY, renderer.result], [LAUNCH_ENTRY, launchRenderer.result]]);
     const box = (renderer.result as (e: unknown, o: unknown, t: unknown) => { children: { constructor: { name: string } }[] })({ data: { path: "/o/overview.md", text: "# O" } }, { expanded: false }, {});
     assert.deepEqual(box.children.slice(1).map((c) => c.constructor.name), ["Text", "Markdown"]);
   });
@@ -223,7 +227,7 @@ describe("activate: one shared object each", () => {
       assert.equal(w.log.registered.length, 1, "no process-global 'registered' guard");
       assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call"]);
       assert.equal(w.log.commands.length, 1);
-      assert.equal(w.log.renderers.length, 1);
+      assert.equal(w.log.renderers.length, 2); // the overview's and the launch line's
     }
     for (const name of ["createLaunchStore", "makeBudgetMarks", "makeContextTokenEntries", "makeTurnBudgetHook", "makeSdlcStepHook", "makeSdlcHybrid", "makeToolCallGuard", "makeCommand", "makeOverviewRenderer"]) {
       assert.notEqual(a.one(name).result, b.one(name).result, `${name}: one per activate`);
@@ -399,7 +403,7 @@ describe("activate: production I/O made from injectable defaults", () => {
 });
 
 describe("activate: the production default path (no factories override)", () => {
-  test("registers the real factories' shapes: sdlcStep is the step hook, sdlcTurns the turn-budget hook, one guard, the command, the renderer", () => {
+  test("registers the real factories' shapes: sdlcStep is the step hook, sdlcTurns the turn-budget hook, one guard, the command, the two renderers", () => {
     const log = { registered: [] as Record<string, Record<string, any>>[], on: [] as { event: string; handler: (e: unknown) => unknown }[], commands: [] as unknown[][], renderers: [] as unknown[][] };
     const pi = { on: (event: string, handler: (e: unknown) => unknown) => void log.on.push({ event, handler }), registerCommand: (...a: unknown[]) => void log.commands.push(a), registerEntryRenderer: (...a: unknown[]) => void log.renderers.push(a), appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };
     activate(pi as never, { register: (r) => void log.registered.push(r as never), RunStore: class { async loadStatus() { return {}; } }, source: SOURCE, tui: fakeTui(), system: { env: {}, home: HOME } });
@@ -416,12 +420,14 @@ describe("activate: the production default path (no factories override)", () => 
     assert.equal(log.on[0].handler({ toolName: "read", input: {} }), undefined);
     assert.equal(log.commands[0][0], COMMAND_NAME);
     assert.equal(typeof (log.commands[0][1] as { handler: unknown }).handler, "function");
-    assert.equal(log.renderers[0][0], OVERVIEW_ENTRY);
+    assert.deepEqual(log.renderers.map((r) => r[0]), [OVERVIEW_ENTRY, LAUNCH_ENTRY]);
+    const line = (log.renderers[1][1] as (e: unknown, o: unknown, t: unknown) => { children: { children: { args: unknown[] }[] }[] })({ data: { task: "t", contextFiles: 0, nonce: "abcdefghij" } }, { expanded: false }, {});
+    assert.match(String(line.children[1].children[0].args[0]), /^sdlc-hybrid ▸ t · .* · run code abcdefgh$/);
     // a runtime replacement (P6b: /resume reloads the extensions in the same process) activates again on a new pi: it registers again
     const again = { registered: [] as Record<string, Record<string, any>>[], on: [] as unknown[], commands: [] as unknown[], renderers: [] as unknown[] };
     const pi2 = { on: (...a: unknown[]) => void again.on.push(a), registerCommand: (...a: unknown[]) => void again.commands.push(a), registerEntryRenderer: (...a: unknown[]) => void again.renderers.push(a), appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };
     activate(pi2 as never, { register: (x) => void again.registered.push(x as never), RunStore: class { async loadStatus() { return {}; } }, source: SOURCE, tui: fakeTui(), system: { env: {}, home: HOME } });
-    assert.deepEqual([again.registered.length, again.on.length, again.commands.length, again.renderers.length], [1, 1, 1, 1]);
+    assert.deepEqual([again.registered.length, again.on.length, again.commands.length, again.renderers.length], [1, 1, 1, 2]);
     assert.notEqual(again.registered[0].agentSetupHooks.sdlcTurns, turns);
     assert.notEqual(again.registered[0].functions.sdlcHybrid, r.functions.sdlcHybrid);
     const box = (log.renderers[0][1] as (e: unknown, o: unknown, t: unknown) => { children: { constructor: { name: string } }[] })({ data: { path: "/o/overview.md", text: "# O" } }, { expanded: false }, {});

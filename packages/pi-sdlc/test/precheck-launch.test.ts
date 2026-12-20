@@ -19,7 +19,9 @@ import {
   LAUNCH_SCRIPT,
   START_NOTICE,
   buildLaunchCall,
+  buildLaunchEntry,
   buildLaunchMessage,
+  formatLaunchLine,
   sameCall,
 } from "../src/core/launch.ts";
 import type { LaunchCall } from "../src/core/launch.ts";
@@ -823,4 +825,65 @@ describe("no host I/O in the core (facts are gathered in M2.7)", () => {
       assert.ok(!/\b(process|Date\.now|new Date|Math\.random|crypto|fetch|execFile)\b/.test(code), `${f} touches the host`);
     });
   }
+});
+
+// ---------- v0.2.2: the launch line (spec §7 (4), AC6) ----------
+
+describe("v0.2.2 launch entry", () => {
+  const call = buildLaunchCall({ task: "fix the bug", tierFloor: "low", seed: "deadbeef", nonce: "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b", startContext: [{ path: "/p/1-a.md", bytes: 3 }] });
+
+  test("buildLaunchEntry: exactly {task, tierFloor?, contextFiles, nonce} from the call; JSON-safe (no undefined key)", () => {
+    assert.deepEqual(buildLaunchEntry(call), { task: "fix the bug", tierFloor: "low", contextFiles: 1, nonce: call.args.nonce });
+    const bare = buildLaunchCall({ task: "t", seed: "deadbeef", nonce: "n", startContext: [] });
+    assert.deepEqual(Object.keys(buildLaunchEntry(bare)), ["task", "contextFiles", "nonce"]);
+  });
+
+  test("formatLaunchLine: task, tier floor, context count, the first 8 characters of the nonce", () => {
+    assert.equal(formatLaunchLine(buildLaunchEntry(call)), "sdlc-hybrid ▸ fix the bug · tier floor low · context: 1 file · run code 6f1c2b3a");
+    const bare = buildLaunchEntry(buildLaunchCall({ task: "t", seed: "deadbeef", nonce: "abcdefghijkl", startContext: [] }));
+    assert.equal(formatLaunchLine(bare), "sdlc-hybrid ▸ t · tier floor none · context: 0 files · run code abcdefgh");
+  });
+
+  test("a long task is cut to 120 code points with an ellipsis (never in the middle of a surrogate pair)", () => {
+    const line = formatLaunchLine({ task: "x".repeat(500), contextFiles: 0, nonce: "n" });
+    assert.ok(line.includes(`${"x".repeat(119)}… ·`), line);
+    const emoji = formatLaunchLine({ task: "😀".repeat(500), contextFiles: 0, nonce: "n" });
+    assert.ok(emoji.includes(`${"😀".repeat(119)}… ·`), emoji);
+    assert.equal(formatLaunchLine({ task: "y".repeat(120), contextFiles: 0, nonce: "n" }).includes("…"), false, "120 fit");
+  });
+
+  test("v0.2.2 review L3: the cut is exactly at 120 code points: 121 show 119 and …, 120 show all (astral characters too)", () => {
+    const TAIL = " · tier floor none · context: 0 files · run code n";
+    const line = (task: string): string => formatLaunchLine({ task, contextFiles: 0, nonce: "n" });
+    for (const ch of ["x", "😀", "𝔸"]) {
+      assert.equal(line(ch.repeat(121)), `sdlc-hybrid ▸ ${ch.repeat(119)}…${TAIL}`, `${ch} × 121`);
+      assert.equal(line(ch.repeat(500)), `sdlc-hybrid ▸ ${ch.repeat(119)}…${TAIL}`, `${ch} × 500`);
+      assert.equal(line(ch.repeat(120)), `sdlc-hybrid ▸ ${ch.repeat(120)}${TAIL}`, `${ch} × 120`);
+      assert.equal(line(ch.repeat(119)), `sdlc-hybrid ▸ ${ch.repeat(119)}${TAIL}`, `${ch} × 119`);
+    }
+  });
+
+  test("hostile text (newline, CR, U+2028/2029, NEL, bidi, ESC, zero-width) leaves one line with none of them", () => {
+    const hostile = "a\nb\r\nc\u2028d\u2029e\u0085f\u202eg\u2066h\u200bi\u001b[31mj\u0000k";
+    const line = formatLaunchLine({ task: hostile, tierFloor: "low\nx\u202e", contextFiles: 0, nonce: "ab\ncd\u202eefghij" });
+    assert.doesNotMatch(line, /[\p{Cc}\u2028\u2029\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069]/u);
+    assert.ok(line.startsWith("sdlc-hybrid ▸ a b c d e f g h i [31mj k · "), line);
+  });
+
+  test("an entry of a foreign shape (the session file is not ours to trust) still renders one line", () => {
+    for (const bad of [undefined, null, 7, "x", [], { task: 5, contextFiles: "many", nonce: {} }]) {
+      const line = formatLaunchLine(bad);
+      assert.ok(line.startsWith("sdlc-hybrid ▸ "), line);
+      assert.equal(line.includes("\n"), false);
+    }
+  });
+
+  test("v0.2.2 review L4: a foreign contextFiles (a string, a fraction, a negative, NaN, ∞) shows as 0 files, the exact line", () => {
+    for (const contextFiles of ["1\n2", "many", "3", 1.5, -1, NaN, Infinity, null, [2], { n: 2 }, true]) {
+      assert.equal(formatLaunchLine({ task: "t", contextFiles, nonce: "n" }), "sdlc-hybrid ▸ t · tier floor none · context: 0 files · run code n", String(contextFiles));
+    }
+    for (const bad of [undefined, null, 7, "x", [], { task: 5, contextFiles: "many", nonce: {} }]) {
+      assert.equal(formatLaunchLine(bad), "sdlc-hybrid ▸  · tier floor none · context: 0 files · run code ", JSON.stringify(bad));
+    }
+  });
 });

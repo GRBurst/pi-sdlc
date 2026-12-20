@@ -622,14 +622,22 @@ describe("the cleanup's scope gate (spec §9: ∪ (files ∪ tests) of every sli
   test("a path outside every slice's scope discards the cleanup, naming the paths sorted; no check runs", () => {
     const { result, trace } = drive({ "cleanup-status:-:0": shell(0, porcelain("?? zz.log", " M src/alpha.ts", "?? notes/debug.txt")) });
     assert.equal(result.cleanup, "discarded");
-    assert.equal(result.warnings.at(-1), "cleanup discarded: paths outside the scope: notes/debug.txt, zz.log");
+    assert.equal(result.warnings.at(-1), "cleanup discarded: paths outside the scope: \"notes/debug.txt\", \"zz.log\"");
     assert.equal(trace.some((t) => t.includes("cleanup-check")), false);
     assert.equal(trace[trace.indexOf("shell cleanup-status:-:0 @slice-beta") + 1], "shell cleanup-reset:-:0 @slice-beta");
   });
 
   test("a rename counts both paths: a file renamed from outside the scope discards the cleanup", () => {
     const { result } = drive({ "cleanup-status:-:0": shell(0, porcelain("R  src/alpha.ts", "lib/old.ts")) });
-    assert.equal(result.warnings.at(-1), "cleanup discarded: paths outside the scope: lib/old.ts");
+    assert.equal(result.warnings.at(-1), "cleanup discarded: paths outside the scope: \"lib/old.ts\"");
+  });
+
+  test("v0.2.2 review L2: a stray path with a newline, line separator, C1 or bidi character is named as quotePath writes it", () => {
+    const evil = "notes/a\u2028- forged\u0085\u202e\nb.txt";
+    const { result } = drive({ "cleanup-status:-:0": shell(0, porcelain(`?? ${evil}`, "?? zz.log")) });
+    assert.equal(result.warnings.at(-1), 'cleanup discarded: paths outside the scope: "notes/a\\u2028- forged\\u0085\\u202e\\nb.txt", "zz.log"');
+    const staged = drive({ "cleanup-staged:-:0": shell(0, zPaths("src/alpha.ts", evil)) }).result;
+    assert.equal(staged.warnings.at(-1), 'cleanup discarded: staged paths outside the scope: "notes/a\\u2028- forged\\u0085\\u202e\\nb.txt"');
   });
 
   test("an oversized path list (read exit 125) discards the cleanup", () => {
@@ -746,7 +754,7 @@ describe("the staged paths and the cleanup commit (spec §9)", () => {
 
   test("a staged path outside the scope (a check left a file) discards the cleanup", () => {
     const { result, trace } = drive({ "cleanup-staged:-:0": shell(0, zPaths("src/alpha.ts", "coverage/out.json")) });
-    assert.equal(result.warnings.at(-1), "cleanup discarded: staged paths outside the scope: coverage/out.json");
+    assert.equal(result.warnings.at(-1), "cleanup discarded: staged paths outside the scope: \"coverage/out.json\"");
     assert.equal(trace.some((t) => t.includes("cleanup-commit")), false);
   });
 
@@ -1116,14 +1124,14 @@ describe("finalize (1): the caller's checkout (spec §9; a mismatch is recorded,
   test("uncommitted changes: failed, naming the paths", () => {
     mismatch(
       { "caller:-:0": shell(0, `${HEAD}\n${porcelain(" M README.md", "?? notes.txt")}`) },
-      "the caller's checkout changed during the run: uncommitted changes: README.md, notes.txt; every worktree is kept\nfeature branch sdlc/context-flag created",
+      "the caller's checkout changed during the run: uncommitted changes: \"README.md\", \"notes.txt\"; every worktree is kept\nfeature branch sdlc/context-flag created",
     );
   });
 
   test("both: HEAD first, then the changes", () => {
     mismatch(
       { "caller:-:0": shell(0, `${MOVED}\n${porcelain(" M README.md")}`) },
-      `the caller's checkout changed during the run: HEAD moved from ${HEAD} to ${MOVED}; uncommitted changes: README.md; every worktree is kept\n` +
+      `the caller's checkout changed during the run: HEAD moved from ${HEAD} to ${MOVED}; uncommitted changes: "README.md"; every worktree is kept\n` +
         "feature branch sdlc/context-flag created",
     );
   });
@@ -1131,8 +1139,17 @@ describe("finalize (1): the caller's checkout (spec §9; a mismatch is recorded,
   test("many changes: the first ten paths, sorted, then how many more", () => {
     const entries = Array.from({ length: 13 }, (_, i) => `?? f${String(i).padStart(2, "0")}.txt`);
     const { result } = drive({ "caller:-:0": shell(0, `${HEAD}\n${porcelain(...entries.reverse())}`) });
-    const names = Array.from({ length: 10 }, (_, i) => `f${String(i).padStart(2, "0")}.txt`).join(", ");
+    const names = Array.from({ length: 10 }, (_, i) => `"f${String(i).padStart(2, "0")}.txt"`).join(", ");
     assert.equal(result.message.split("\n")[0], `the caller's checkout changed during the run: uncommitted changes: ${names} and 3 more; every worktree is kept`);
+  });
+
+  test("v0.2.2 review L2: a caller's path with a newline, line separator, C1 or bidi character is named as quotePath writes it", () => {
+    const evil = "a\u2028- forged\u0085\u202e\nb.txt";
+    const { result } = drive({ "caller:-:0": shell(0, `${HEAD}\n${porcelain(`?? ${evil}`)}`) });
+    assert.equal(
+      result.message.split("\n")[0],
+      'the caller\'s checkout changed during the run: uncommitted changes: "a\\u2028- forged\\u0085\\u202e\\nb.txt"; every worktree is kept',
+    );
   });
 
   test("a read that fails: the checkout cannot be verified, which counts as a mismatch (nothing removed)", () => {
@@ -1211,7 +1228,7 @@ describe("finalize (1): the caller's checkout (spec §9; a mismatch is recorded,
       const dirty = run();
       assert.equal(dirty.status, 0);
       const { result } = drive({ "caller:-:0": shell(0, dirty.stdout) }, { facts: { launchHead: head } });
-      assert.equal(result.message.split("\n")[0], "the caller's checkout changed during the run: uncommitted changes: new file.txt; every worktree is kept");
+      assert.equal(result.message.split("\n")[0], "the caller's checkout changed during the run: uncommitted changes: \"new file.txt\"; every worktree is kept");
     } finally {
       box.remove();
     }
@@ -1917,7 +1934,7 @@ describe("every git effect of the phase against a real repository (the commands,
       assert.equal(result.status, "completed", result.message);
       assert.equal(result.cleanup, "discarded");
       assert.equal(gone, true, "the stray file is gone and the tree is the accepted one after the reset");
-      assert.equal(result.warnings.at(-1), "cleanup discarded: paths outside the scope: notes.txt");
+      assert.equal(result.warnings.at(-1), "cleanup discarded: paths outside the scope: \"notes.txt\"");
       assert.equal(r.git("rev-parse", "sdlc/context-flag"), r.beta);
       assert.equal(r.git("log", "--format=%s", "sdlc/context-flag"), "beta\nalpha\nlaunch");
       assert.equal(r.git("ls-tree", "-r", "--name-only", "sdlc/context-flag").includes("notes.txt"), false);
@@ -1937,7 +1954,7 @@ describe("every git effect of the phase against a real repository (the commands,
         return { result: d.result, trace: d.effects.map(tag) };
       })();
       assert.equal(result.status, "failed");
-      assert.equal(result.message.split("\n")[0], "the caller's checkout changed during the run: uncommitted changes: mine.txt; every worktree is kept");
+      assert.equal(result.message.split("\n")[0], "the caller's checkout changed during the run: uncommitted changes: \"mine.txt\"; every worktree is kept");
       assert.equal(trace.some((t) => t.startsWith("shell remove")), false);
       assert.equal(r.git("rev-parse", "sdlc/context-flag"), r.git("rev-parse", branchOf("beta")));
       assert.deepEqual(branches(r, "pi-extensible-workflows/*").sort(), [branchOf("alpha"), branchOf("beta")]);
@@ -2271,11 +2288,11 @@ describe("M6.25 the adjustment slice: the cleanup, the scope gate and the checks
 
   test("a path no slice names (the adjustment's included) discards the cleanup, the stray ones named sorted", () => {
     const status = shell(0, porcelain(" M src/gamma.ts", "?? notes/z.md", " M docs/a.md"));
-    assert.equal(warn({ "cleanup-status:-:0": status }, adj()), "cleanup discarded: paths outside the scope: docs/a.md, notes/z.md");
+    assert.equal(warn({ "cleanup-status:-:0": status }, adj()), "cleanup discarded: paths outside the scope: \"docs/a.md\", \"notes/z.md\"");
   });
 
   test("the staged paths are held to the same union: the adjustment's paths pass, a stray one discards", () => {
-    assert.equal(warn({ ...GSCRIPT, "cleanup-staged:-:0": shell(0, zPaths("src/gamma.ts", "src/other.ts")) }, adj()), "cleanup discarded: staged paths outside the scope: src/other.ts");
+    assert.equal(warn({ ...GSCRIPT, "cleanup-staged:-:0": shell(0, zPaths("src/gamma.ts", "src/other.ts")) }, adj()), "cleanup discarded: staged paths outside the scope: \"src/other.ts\"");
   });
 
   test("a path added to a slice by an S2 scope delta (run.plan's files and tests) is in scope", () => {

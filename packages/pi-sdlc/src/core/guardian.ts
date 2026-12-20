@@ -4,7 +4,7 @@
 import type { SdlcConfig } from "./config.ts";
 import { clip, isObj, isStr, isStrs, isText, listOf } from "./decode.ts";
 import { digestLine, seedDigest } from "./ledger.ts";
-import { normPath, pathProblem } from "./plan.ts";
+import { normPath, pathProblem, quotePath } from "./plan.ts";
 import { prompt as promptText, requirementLine, trimNewlines } from "./prompts.ts";
 import { roleAlias } from "./routing.ts";
 import { SCHEMAS } from "./schemas.ts";
@@ -81,17 +81,17 @@ function rulingShape(v: unknown, bounds: TextBounds): Ruling | string {
   };
 }
 
-/** The scope delta of a ruling: its `addPaths` (only with `needsScope`), each a canonical slice path (`plan.ts`), none listed
- * twice or in both roles, then without the paths the slice already holds in either role (rev 6.1, L11). */
+/** The scope delta of a ruling: its `addPaths` (only with `needsScope`), each a canonical slice path (`plan.ts`), free of control
+ * characters, none listed twice or in both roles, then without the paths the slice already holds in either role (rev 6.1, L11). */
 function scopeDelta(r: Ruling, at: string, slice: Pick<Slice, "files" | "tests">): Decoded<ScopePath[]> {
   if (r.addPaths.length > 0 && !r.flags.needsScope) return fail(`${at}: addPaths without needsScope`);
   const roles = new Map<string, PathRole>();
   for (const { path, role } of r.addPaths) {
     const why = pathProblem(path);
-    if (why !== null) return fail(`${at}: addPaths: path ${JSON.stringify(path)} ${why}`);
+    if (why !== null) return fail(`${at}: addPaths: path ${quotePath(path)} ${why}`);
     const before = roles.get(path);
-    if (before === role) return fail(`${at}: addPaths: path ${JSON.stringify(path)} is listed twice`);
-    if (before !== undefined) return fail(`${at}: addPaths: path ${JSON.stringify(path)} is listed as file and as test`);
+    if (before === role) return fail(`${at}: addPaths: path ${quotePath(path)} is listed twice`);
+    if (before !== undefined) return fail(`${at}: addPaths: path ${quotePath(path)} is listed as file and as test`);
     roles.set(path, role);
   }
   const held = new Set([...slice.files, ...slice.tests].map(normPath));
@@ -434,7 +434,10 @@ function designSection(d: Design): string[] {
 function planSection(plan: TddPlan, cap: number): string[] {
   const head = "## 4. Executed plan";
   const covers = (s: TddPlan["slices"][number]): string => `covers: ${s.covers.join(", ")}`;
-  const fixed = plan.slices.map((s) => `- ${s.id}: ${one(s.goal, 240)} [${covers(s)}]`);
+  // the line's head and tail around the paths, joined as they are (v0.2.2 review L7: a string `.replace` read `$&`, `$1`, `$$` in a
+  // path as replacement patterns, and put the paths after the first ` [covers` even when the goal held one)
+  const lead = plan.slices.map((s) => `- ${s.id}: ${one(s.goal, 240)} [`);
+  const fixed = plan.slices.map((s, i) => `${lead[i]}${covers(s)}]`);
   // each line also holds the path labels and, at worst, the `… and <n> more` tail
   const labels = utf8Bytes("files: ; tests: ; ") + utf8Bytes(" … and 9999 more");
   let room = cap - utf8Bytes(head) - fixed.reduce((a, l) => a + utf8Bytes(l) + labels + 1, 0);
@@ -456,7 +459,7 @@ function planSection(plan: TddPlan, cap: number): string[] {
     take(s.tests, tests);
     const more = omitted > 0 ? ` … and ${omitted} more` : "";
     const paths = `files: ${files.join(", ")}; tests: ${tests.join(", ")}${more}`;
-    return fixed[i].replace(" [covers", ` [${paths}; covers`);
+    return `${lead[i]}${paths}; ${covers(s)}]`;
   });
   return [head, ...lines];
 }

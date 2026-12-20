@@ -19,13 +19,27 @@ export function normPath(path: string): string {
   return path.split("/").filter((seg, i) => seg !== "" && !(seg === "." && i === 0)).join("/");
 }
 
+/** Characters a scope path must not hold: C0, DEL and C1 controls, the line and paragraph
+ * separators, the bidirectional overrides and isolates (the class of `UNSAFE` in review-chunks.ts):
+ * scope paths are listed one per line in prompts, and any of these could start or reorder a line of
+ * its own. */
+const PATH_UNSAFE = /[\p{Cc}\u2028\u2029\u202a-\u202e\u2066-\u2069]/u;
+const PATH_UNSAFE_ALL = new RegExp(PATH_UNSAFE, "gu");
+
+/** A code point as upper-case hex, zero-padded to 4 digits (every character of `PATH_UNSAFE` is in
+ * the BMP). */
+const hex4 = (cp: number): string => cp.toString(16).toUpperCase().padStart(4, "0");
+
 /** Why `path` cannot be a scope path (toplevel-relative, canonical), or null. Canonical: not
  * absolute, no empty, `.` or `..` segment (so `./x`, `a//b`, `a/`, `a/../b` are errors: the scope
- * gate compares git's spelling, and two spellings of one file would hide an overlap). The message
- * of a fixable spelling says how to fix it. */
+ * gate compares git's spelling, and two spellings of one file would hide an overlap), and no control,
+ * line, paragraph or bidirectional character (a scope path is one line of plain text in a prompt).
+ * The message of a fixable spelling says how to fix it. */
 export function pathProblem(path: string): string | null {
   if (path === "") return "is empty";
   if (path.includes("\u0000")) return NUL_PROBLEM;
+  const bad = PATH_UNSAFE.exec(path);
+  if (bad !== null) return `contains the control character U+${hex4(bad[0].charCodeAt(0))} (a scope path is one line of plain text)`;
   if (path.startsWith("/")) return "is absolute (paths are relative to the repository top level)";
   const segs = path.split("/");
   if (segs.includes("..")) return 'contains ".." (paths stay inside the repository)';
@@ -37,6 +51,22 @@ export function pathProblem(path: string): string | null {
       : `is not canonical (an empty or "." segment): write "${fix}"`;
   }
   return null;
+}
+
+/** `v` as JSON on one line of plain text: `JSON.stringify(v)` with every character it leaves raw
+ * that could start or reorder a line in a prompt (DEL, C1, U+2028/U+2029, the bidirectional controls)
+ * written as `\u` and 4 lower-case hex digits. `JSON.stringify` escapes C0 itself and writes its
+ * structure in ASCII, so each such character stands inside a string literal, where the escape reads
+ * back as the character: `JSON.parse` gives the same value. For a value without them the result is
+ * byte-identical to `JSON.stringify`. */
+export function quoteJson(v: string | object): string {
+  return JSON.stringify(v).replace(PATH_UNSAFE_ALL, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/** A path as a message repeats it (`quoteJson`): a rejected scope path, a worker's, a reviewer's or the caller's file
+ * name, so that none can forge lines in a later prompt or in the main model's result. */
+export function quotePath(path: string): string {
+  return quoteJson(path);
 }
 
 const blank = (s: string): boolean => s.trim() === "";
@@ -57,8 +87,8 @@ function coverProblems(at: string, covers: readonly string[], ids: readonly stri
   const known = ids.length === 0 ? "the design has no requirements" : `the design has ${ids.join(", ")}`;
   const seen = new Set<string>();
   for (const id of covers) {
-    if (!ids.includes(id)) out.push(`${at}: covers: unknown requirement id ${JSON.stringify(id)} (${known})`);
-    else if (seen.has(id)) out.push(`${at}: covers: id ${JSON.stringify(id)} is listed twice`);
+    if (!ids.includes(id)) out.push(`${at}: covers: unknown requirement id ${quoteJson(id)} (${known})`);
+    else if (seen.has(id)) out.push(`${at}: covers: id ${quoteJson(id)} is listed twice`);
     seen.add(id);
   }
   return out;
@@ -87,8 +117,9 @@ export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: reado
 
   const seen = new Set<string>();
   for (const [i, s] of plan.slices.entries()) {
-    const at = `slice #${i + 1} (${s.id})`;
-    if (!SLICE_ID.test(s.id)) errors.push(`${at}: id: ${JSON.stringify(s.id)} does not match ${SLICE_ID.source}`);
+    // an id that is no slice id is model text: named as quoteJson writes it (v0.2.2 review L8); a slice id needs no quoting
+    const at = `slice #${i + 1} (${SLICE_ID.test(s.id) ? s.id : quoteJson(s.id)})`;
+    if (!SLICE_ID.test(s.id)) errors.push(`${at}: id: ${quoteJson(s.id)} does not match ${SLICE_ID.source}`);
     if (seen.has(s.id)) errors.push(`${at}: id: duplicate slice id`);
     seen.add(s.id);
 
@@ -98,15 +129,15 @@ export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: reado
       const listed = new Set<string>();
       for (const p of list) {
         const why = pathProblem(p);
-        if (why !== null) errors.push(`${at}: ${field}: path ${JSON.stringify(p)} ${why}`);
+        if (why !== null) errors.push(`${at}: ${field}: path ${quotePath(p)} ${why}`);
         const n = normPath(p);
-        if (listed.has(n)) errors.push(`${at}: ${field}: path ${JSON.stringify(p)} is listed twice`);
+        if (listed.has(n)) errors.push(`${at}: ${field}: path ${quotePath(p)} is listed twice`);
         listed.add(n);
       }
     }
     const testSet = new Set(s.tests.map(normPath));
     for (const p of new Set(s.files.map(normPath))) {
-      if (testSet.has(p)) errors.push(`${at}: files and tests: path ${JSON.stringify(p)} is in both`);
+      if (testSet.has(p)) errors.push(`${at}: files and tests: path ${quotePath(p)} is in both`);
     }
 
     if (blank(s.check)) errors.push(`${at}: check: is empty`);
@@ -136,7 +167,7 @@ export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: reado
   }
   const covered = new Set(plan.slices.flatMap((s) => s.covers));
   for (const id of ids) {
-    if (!covered.has(id)) errors.push(`slices: requirement ${JSON.stringify(id)} is covered by no slice`);
+    if (!covered.has(id)) errors.push(`slices: requirement ${quoteJson(id)} is covered by no slice`);
   }
   return { ok: errors.length === 0, errors, warnings };
 }

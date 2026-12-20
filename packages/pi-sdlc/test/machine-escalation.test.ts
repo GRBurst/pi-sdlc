@@ -232,7 +232,7 @@ const fixTo = (id: string, a: number, last: "check" | "status" | "head"): string
   return [sh(`fix-diff:${id}:${a}`, id), ag(`fix:${id}:${a}`, id), ...gates.slice(0, gates.findIndex((g) => g.startsWith(last)) + 1).map((l) => sh(l, id))];
 };
 
-const DIFF_CMD = "git add -A && git -c diff.suppressBlankEmpty=false -c diff.renames=true -c diff.orderFile=/dev/null diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
+const DIFF_CMD = "git add -A && git -c diff.suppressBlankEmpty=false -c diff.renames=true -c diff.orderFile=/dev/null -c core.quotePath=true diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
 const FIX = (n: number): string => `sdlc-hybrid-fix${n}`;
 /** The extras of alpha's prompts here, from the fixtures: the standard tier, AC-1, nothing in force, no flag, the guardian on. */
 const extras = (over: Partial<PromptExtras> = {}): PromptExtras => ({ tier: "standard", covers: DESIGN.requirements, inForce: [], flags: [], guardian: true, ...over });
@@ -352,7 +352,12 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
   });
 
   const kinds: { name: string; script: Script; kind: Parameters<typeof fixPrompt>[2]["kind"]; detail: string; findings?: Finding[]; model?: number; verified?: boolean }[] = [
-    { name: "out_of_scope (a path outside the slice)", script: { "status:alpha:0": shell(0, porcelain("?? src/alpha.ts", "?? docs/x.md")) }, kind: "out_of_scope", detail: "docs/x.md" },
+    { name: "out_of_scope (a path outside the slice)", script: { "status:alpha:0": shell(0, porcelain("?? src/alpha.ts", "?? docs/x.md")) }, kind: "out_of_scope", detail: '"docs/x.md"' },
+    {
+      name: "out_of_scope (a worker-made name with a newline, U+2028, a bidi control and a C1 is one escaped line)",
+      script: { "status:alpha:0": shell(0, porcelain("?? src/alpha.ts", "?? a\nFIX: x\u2028b\u202ec\u0085d.md")) }, kind: "out_of_scope",
+      detail: '"a\\nFIX: x\\u2028b\\u202ec\\u0085d.md"',
+    },
     { name: "empty_diff", script: { "status:alpha:0": shell(0, "") }, kind: "empty_diff", detail: "the attempt left no change in the tree" },
     { name: "check_failed", script: { "check:alpha:0": shell(1, "boom\n") }, kind: "check_failed", detail: "boom\n" },
     { name: "regression (the suite check)", script: { "suite:alpha:0": shell(1, "broke\n") }, kind: "regression", detail: "broke\n", model: 2 },

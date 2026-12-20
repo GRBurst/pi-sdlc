@@ -166,3 +166,46 @@ test("stepSkills: !* first, then the step's configured skills", () => {
   assert.deepEqual(stepSkills("brief", cfg), ["!*", "overview-skill"]);
   assert.deepEqual(stepSkills("design", cfg), ["!*"]);
 });
+// v0.2.2: negated plain names of tools the child cannot get are dropped (pew warns for each).
+import { dropUnauthorizedExclusions as drop } from "../src/core/steps.ts";
+
+test("dropUnauthorizedExclusions: authorized exclusion kept, unauthorized dropped", () => {
+  const sel = ["*", "!agent", "!get_subagent_result", "!steer_subagent"];
+  assert.deepEqual(drop(sel, ["read", "agent"]), ["*", "!agent"]);
+  assert.deepEqual(drop(sel, []), ["*"]);
+  assert.deepEqual(drop(sel, ["agent", "get_subagent_result", "steer_subagent"]), sel);
+});
+
+test("dropUnauthorizedExclusions: magic negations, positives and order stay; no list = unchanged", () => {
+  const sel = ["!*", "read", "nope", "!context_*", "!a?", "![ab]", "!{x,y}", "!(z)", "!zz"];
+  assert.deepEqual(drop(sel, ["read"]), sel.slice(0, 8));
+  for (const bad of [undefined, null, "agent", { tools: [] }]) assert.deepEqual(drop(sel, bad), sel);
+  assert.deepEqual(drop(["!!x", "!#y", "!a\\b", "!"], []), ["!!x", "!#y", "!a\\b", "!"]);
+});
+
+test("dropUnauthorizedExclusions (v0.2.2 review L1): only a name of [A-Za-z0-9_-] is dropped; any other negation stays", () => {
+  // pew's minimatch reads these as more than the name itself: `!a` excludes `a/`, `!a/b` `a//b` and `x\y`, `!a/../b` `b`.
+  const kept = ["!a/", "!a/b", "!a//b", "!a/../b", "!x\\y", "!a.b", "!.", "!é", "!a b", "!a\tb", "!a+b", "!a$", "!a@b", "!~"];
+  assert.deepEqual(drop([...kept, "!A-b_9", "!agent"], []), kept);
+  assert.deepEqual(drop([...kept, "!A-b_9"], ["A-b_9"]), [...kept, "!A-b_9"]);
+});
+
+test("dropUnauthorizedExclusions: property vs an oracle", () => {
+  let seed = 12345;
+  // the high bits: the low bits of this generator repeat with a short period (16 names would pair "!" with half of them only)
+  const rnd = (n: number) => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff), (seed >>> 16) % n);
+  const names = ["agent", "read", "ls", "a*", "x?y", "[a]", "{b}", "(c)", "d", "a/", "a/b", "a/../b", "x\\y", "a.b", "é", "A-b_9"];
+  for (let i = 0; i < 500; i++) {
+    const sel = Array.from({ length: rnd(8) }, () => (rnd(2) ? "!" : "") + names[rnd(names.length)]);
+    const auth = names.filter(() => rnd(2) === 0);
+    const out = drop(sel, auth);
+    const expected: string[] = [];
+    for (const s of sel) {
+      const neg = s[0] === "!";
+      const plain = s.length > 1 && [...s.slice(1)].every((c) => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-".includes(c));
+      if (neg && plain && !auth.includes(s.slice(1))) continue;
+      expected.push(s);
+    }
+    assert.deepEqual(out, expected);
+  }
+});

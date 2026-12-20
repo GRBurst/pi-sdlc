@@ -3,7 +3,7 @@
 import { loadConfig, message } from "./config-io.ts";
 import type { IoDeps } from "./config-io.ts";
 import type { ContextScope, LanguageGuide } from "../core/config.ts";
-import { stepContextFiles, stepExtensions, stepSkills, stepTools } from "../core/steps.ts";
+import { dropUnauthorizedExclusions, stepContextFiles, stepExtensions, stepSkills, stepTools } from "../core/steps.ts";
 import { STEPS } from "../core/types.ts";
 import type { Step } from "../core/types.ts";
 
@@ -84,7 +84,7 @@ export function makeSdlcStepHook(deps: IoDeps): SdlcStepHook {
       configuration.systemPromptAppend = had === "" ? body : `${had}\n\n${body}`;
       configuration.skills = stepSkills(s, cfg);
       configuration.extensions = stepExtensions(s, cfg);
-      configuration.tools = stepTools(s);
+      configuration.tools = dropUnauthorizedExclusions(stepTools(s), (context as { capabilities?: { tools?: unknown } }).capabilities?.tools);
       configuration.contextFiles = stepContextFiles(s, cfg);
     },
   };

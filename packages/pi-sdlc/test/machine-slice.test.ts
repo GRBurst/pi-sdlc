@@ -291,7 +291,7 @@ const upTo = (trace: readonly string[], last: string): string[] => [...trace.sli
 
 /** The staged diff read (spec §5.5; M6.9 review F8: `diff.suppressBlankEmpty=false` keeps a blank context line a " " line, as the parser counts;
  * v0.2.1: the tree of the staged index first, the one the gates review and the commit must find again). */
-const DIFF_CMD = "git add -A && git write-tree && git -c diff.suppressBlankEmpty=false -c diff.renames=true -c diff.orderFile=/dev/null diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
+const DIFF_CMD = "git add -A && git write-tree && git -c diff.suppressBlankEmpty=false -c diff.renames=true -c diff.orderFile=/dev/null -c core.quotePath=true diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
 
 const AC1: Requirement = { id: "AC-1", kind: "ac", text: "--context a.md b.md copies both" };
 const AC2: Requirement = { id: "AC-2", kind: "ac", text: "a missing file stops the run before anything is copied" };
@@ -612,29 +612,29 @@ describe("the scope gate (spec §3 R3 (a), §5.5)", () => {
     const inside = drive({ ...happy(), status: () => shell(0, porcelain(" A src/alpha.ts", " A test/alpha.test.ts")) }, { plan });
     assert.equal(inside.result.message, "finalize stub");
     const outside = (status: string): string => drive({ ...happy(), status: () => shell(0, status) }).result.message;
-    const stray = "slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\na/first.ts\nz/last.ts";
+    const stray = "slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\n\"a/first.ts\"\n\"z/last.ts\"";
     assert.equal(outside(porcelain("?? src/alpha.ts", "?? z/last.ts", "?? a/first.ts")), stray);
     assert.equal(outside(porcelain(" A src/alpha.ts", " A z/last.ts", " A a/first.ts")), stray, "the same message for ` A`");
     assert.equal(outside(porcelain(" A src/alpha.ts", "?? z/last.ts", " A a/first.ts", " A z/last.ts")), stray, "mixed, once each");
-    assert.equal(outside(porcelain(" A src/alpha.ts", " D scratch.txt")), "slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\nscratch.txt", "a marked file that is gone again is still a changed path");
+    assert.equal(outside(porcelain(" A src/alpha.ts", " D scratch.txt")), "slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\n\"scratch.txt\"", "a marked file that is gone again is still a changed path");
   });
 
   test("a path outside files ∪ tests is out_of_scope; the detail lists every such path once, sorted", () => {
     const status = porcelain("?? src/alpha.ts", "?? z/last.ts", "?? a/first.ts", "?? z/last.ts");
     const { result, trace } = drive({ ...happy(), status: () => shell(0, status) });
     assert.equal(result.status, "human_stop");
-    assert.equal(result.message, "slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\na/first.ts\nz/last.ts");
+    assert.equal(result.message, "slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\n\"a/first.ts\"\n\"z/last.ts\"");
     assert.deepEqual(trace, upTo(["phase slices", ...ALPHA_TRACE], "shell status:alpha:0 @slice-alpha"));
   });
 
   test("another slice's file is outside the scope", () => {
     const { result } = drive({ ...happy(), status: () => shell(0, porcelain("?? src/alpha.ts", "?? src/beta.ts")) });
-    assert.match(result.message, /^slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\nsrc\/beta\.ts$/);
+    assert.match(result.message, /^slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\n\"src\/beta\.ts\"$/);
   });
 
   test("a staged rename out of the scope is caught by the path it came from", () => {
     const { result } = drive({ ...happy(), status: () => shell(0, "R  src/alpha.ts\u0000docs/old.md\u0000") });
-    assert.match(result.message, /^slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\ndocs\/old\.md$/);
+    assert.match(result.message, /^slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\n\"docs\/old\.md\"$/);
   });
 
   test("a path with blanks that the plan lists passes (no quoting)", () => {
@@ -789,7 +789,7 @@ describe("the staged diff against the scope (spec §3 R3 (a), (e); M1.12 review 
 
   test("a path the status read did not list but the staged diff holds is out_of_scope, sorted, once, before any review", () => {
     const { result, trace } = drive({ ...happy(), diff: () => shell(0, staged(stray)) });
-    assert.equal(result.message, "slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\na/first.ts\ncoverage/lcov.info");
+    assert.equal(result.message, "slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\n\"a/first.ts\"\n\"coverage/lcov.info\"");
     assert.equal(trace.at(-2), "shell diff:alpha:0 @slice-alpha");
     assert.equal(trace.some((t) => t.includes("review")), false);
   });
@@ -797,8 +797,13 @@ describe("the staged diff against the scope (spec §3 R3 (a), (e); M1.12 review 
   test("a deletion or a rename out of the scope is caught by either of its paths", () => {
     const deleted = "diff --git a/docs/old.md b/docs/old.md\ndeleted file mode 100644\nindex 1111111..0000000\n--- a/docs/old.md\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-x\n";
     const renamed = "diff --git a/src/alpha.ts b/lib/alpha.ts\nsimilarity index 100%\nrename from src/alpha.ts\nrename to lib/alpha.ts\n";
-    assert.match(drive({ ...happy(), diff: () => shell(0, staged(diffOf("alpha") + deleted)) }).result.message, /out_of_scope; the ladder ends here\ndocs\/old\.md$/);
-    assert.match(drive({ ...happy(), diff: () => shell(0, staged(diffOf("alpha") + renamed)) }).result.message, /out_of_scope; the ladder ends here\nlib\/alpha\.ts$/);
+    assert.match(drive({ ...happy(), diff: () => shell(0, staged(diffOf("alpha") + deleted)) }).result.message, /out_of_scope; the ladder ends here\n\"docs\/old\.md\"$/);
+    assert.match(drive({ ...happy(), diff: () => shell(0, staged(diffOf("alpha") + renamed)) }).result.message, /out_of_scope; the ladder ends here\n\"lib\/alpha\.ts\"$/);
+  });
+
+  test("a staged path with U+2028 or a bidi control reaches the fix prompt escaped, as one line", () => {
+    const bidi = fileDiff("docs/a\u2028b\u202ec.md", 2);
+    assert.equal(drive({ ...happy(), diff: () => shell(0, staged(diffOf("alpha") + bidi)) }).result.message, "slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\n\"docs/a\\u2028b\\u202ec.md\"");
   });
 
   test("the slice's own files and tests, however they changed, pass", () => {
@@ -1315,7 +1320,7 @@ function commitOf(message: string, o: { branch?: string; base?: string; tree?: s
   const branch = o.branch ?? branchOf("alpha");
   const base = o.base ?? HEAD;
   const tree = o.tree ?? TREE;
-  const stat = (other: string): string => `git diff --no-color --stat=80 --stat-count=5 '${tree}' "${other}" >&2; `;
+  const stat = (other: string): string => `git -c core.quotePath=true diff --no-color --stat=80 --stat-count=5 '${tree}' "${other}" >&2; `;
   return (
     `[ "$(git symbolic-ref -q HEAD)" = 'refs/heads/${branch}' ] || { echo 'the checkout is not on ${branch}: nothing was committed' >&2; exit 1; }; ` +
     `git merge-base --is-ancestor '${base}' HEAD || { echo 'HEAD is not a descendant of ${base}: nothing was committed' >&2; exit 1; }; ` +
@@ -1903,6 +1908,20 @@ describe("the diff read does not depend on the repository's diff configuration (
     });
   }
 
+  test("core.quotePath=false (v0.2.2 review L2): the read still quotes a path with a line separator, C1 or bidi character in its headers", () => {
+    const name = "a\u2028b\u0085c\u202ed.txt";
+    const out = read([["core.quotePath", "false"]], { "x.txt": "x\n" }, (box) => {
+      writeFileSync(join(box.dir, name), "n\n");
+      // Control: git itself, with the user's setting, prints the name raw.
+      box.git()("add", "-A");
+      assert.ok(box.sh("git diff --cached --no-color").stdout.includes(`diff --git a/${name} b/${name}`), "the control: the user's setting yields the raw name");
+      box.git()("reset", "-q");
+    });
+    assert.ok(!/[\u0085\u2028\u202e]/.test(out), JSON.stringify(out));
+    const q = "a\\342\\200\\250b\\302\\205c\\342\\200\\256d.txt";
+    assert.deepEqual(out.split("\n").filter((l) => l.startsWith("diff --git ")), [`diff --git "a/${q}" "b/${q}"`]);
+  });
+
   test("diff.orderFile: the file sections stay in path order, so that the first flag in diff order does not move", () => {
     const out = read([["diff.orderFile", "order.txt"]], { "a.txt": "a\n", "b.txt": "b\n", "order.txt": "b.txt\na.txt\n" }, (box) => {
       writeFileSync(join(box.dir, "a.txt"), "a\n1\n");
@@ -1986,7 +2005,7 @@ describe("the flags of the staged diff (spec §3 R3 (c′), §5.4, R6; M6.20)", 
 
     test("the scope of the diff's paths and the empty diff come first: a path outside the slice is out_of_scope, not test_tamper", () => {
       const { result } = drive(world(fileDiff("src/other.ts", 2) + REMOVED_DIFF), { cfg: failMode(), plan: PLAN1 });
-      assert.match(result.message, /^slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\nsrc\/other\.ts$/);
+      assert.match(result.message, /^slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\n\"src\/other\.ts\"$/);
     });
 
     test("hygiene flags alone fail nothing: the gates run, with the block in every gate prompt", () => {

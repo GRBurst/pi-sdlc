@@ -735,3 +735,29 @@ describe("decodeQueueRuling: the adjustment (only the last batch; iff a disposit
     assert.deepEqual(valueOf(qdecode(batchRaw(), true, false)).warnings, []);
   });
 });
+
+// ---- scope paths hold no control characters (path-validate: AC-3, AC-4, AC-7) ----
+
+describe("addPaths with control characters (path-validate)", () => {
+  const scope = (paths: ScopePath[]) => ({ flags: flagsOf({ needsScope: true }), addPaths: paths });
+  const CTL = "contains the control character U+000A (a scope path is one line of plain text)";
+  test("AC-3: a consult ruling whose addPaths holds a newline: the exact guardian decode failure", () => {
+    assert.equal(errorOf(one(scope([P("src/a\nb.ts")]))), `ruling q1: addPaths: path "src/a\\nb.ts" ${CTL}`);
+  });
+  test("AC-3: the queue-ruling decode fails the same way, after its own ruling label", () => {
+    const raw = batchRaw({ rulings: [rulingRaw("q1", scope([P("src/a\nb.ts")])), rulingRaw("q2"), rulingRaw("q3")] });
+    assert.equal(errorOf(qdecode(raw)), `ruling q1: addPaths: path "src/a\\nb.ts" ${CTL}`);
+  });
+  test("AC-4: U+2028 and U+007F are escaped in the guardian's message too", () => {
+    assert.equal(
+      errorOf(one(scope([P("a\u2028b.ts")]))),
+      'ruling q1: addPaths: path "a\\u2028b.ts" contains the control character U+2028 (a scope path is one line of plain text)',
+    );
+    const e = errorOf(one(scope([P("a\u007fb.ts")])));
+    assert.ok(e.includes('"a\\u007fb.ts"'), e);
+    assert.ok(!e.includes("\u007f"), e);
+  });
+  test("AC-7: a legal spaced path still decodes", () => {
+    assert.deepEqual(valueOf(one(scope([P("a b/c.ts")])))[0].addPaths, [P("a b/c.ts")]);
+  });
+});

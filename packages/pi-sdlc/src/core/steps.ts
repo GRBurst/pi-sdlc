@@ -55,6 +55,25 @@ export function stepTools(s: Step): string[] {
   return e.extClass === "research" ? [...read, "web_search", "web_fetch"] : read;
 }
 
+/** A tool name that pew's minimatch matches only as itself: ASCII letters, digits, `_` and `-` (v0.2.2 review L1: `!a`
+ * also excludes `a/`, `!a/b` also `a//b` and `x\y`, `!a/../b` also `b`; magic characters match more still). */
+const PLAIN_TOOL_NAME = /^[A-Za-z0-9_-]+$/;
+
+/** Selectors that would warn for nothing (spec §6, v0.2.2): a negated plain name (`!name`, `name` of
+ * `[A-Za-z0-9_-]` only) that is not among the authorized tools excludes a tool the child cannot get
+ * anyway, so it is dropped. Every other selector stays, in order: positive ones, magic ones and any
+ * name with another character (`/`, `.`, `\`, `!`, `#`, a blank, non-ASCII …) still warn when
+ * unmatched, which is useful. Without an authorized list the selectors stay unchanged (stricter). */
+export function dropUnauthorizedExclusions(selectors: readonly string[], authorized: unknown): string[] {
+  if (!Array.isArray(authorized)) return [...selectors];
+  return selectors.filter((sel) => {
+    if (!sel.startsWith("!")) return true;
+    const name = sel.slice(1);
+    if (!PLAIN_TOOL_NAME.test(name)) return true;
+    return authorized.includes(name);
+  });
+}
+
 /** The child's extensions (spec §6): `!*` first, then the base class, plus the research
  * class for research steps. pi-sdlc names no extension install name; the selectors come
  * from the config (`childExtensions`, §12). */

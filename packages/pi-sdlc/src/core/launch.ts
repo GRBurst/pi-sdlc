@@ -3,7 +3,8 @@
 // `undefined`, because G1's `structuredClone` would keep an `undefined` key the model never sent, pew's
 // input check rejects it, and G2's deep equality would differ between the memory copy and the file.
 import { slugify } from "./plan.ts";
-import type { RunInput, StartContextItem } from "./types.ts";
+import { oneLine } from "./text.ts";
+import type { RunInput, StartContextItem, Tier } from "./types.ts";
 
 export const LAUNCH_NAME = "sdlc-hybrid";
 export const LAUNCH_SCRIPT = "return await sdlcHybrid(args)";
@@ -41,6 +42,49 @@ export function buildLaunchCall(p: LaunchParams): LaunchCall {
 export function buildLaunchMessage(call: LaunchCall): string {
   const json = JSON.stringify(call).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029").replace(/\u0085/g, "\\u0085");
   return `${LAUNCH_INSTRUCTION}\n${json}`;
+}
+
+/** The custom entry type of the TUI-only launch line (v0.2.2): shown to the owner, never sent to the model. */
+export const LAUNCH_ENTRY = "sdlc-launch";
+/** The longest task, in code points, the launch line shows (a longer one ends in `…`). */
+export const LAUNCH_LINE_TASK_CHARS = 120;
+const NONCE_SHOWN_CHARS = 8;
+
+/** The entry's data: JSON-safe, an absent tier floor is an omitted key. */
+export interface LaunchEntryData {
+  task: string;
+  tierFloor?: Tier;
+  contextFiles: number;
+  nonce: string;
+}
+
+/** What the launch line shows of a call: the task, the tier floor, the number of starting-context files, the nonce. */
+export function buildLaunchEntry(call: LaunchCall): LaunchEntryData {
+  const { task, tierFloor, startContext, nonce } = call.args;
+  return { task, ...(tierFloor === undefined ? {} : { tierFloor }), contextFiles: startContext.length, nonce };
+}
+
+/** The first `max` code points of an already one-lined text; `…` replaces the rest. */
+function cut(text: string, max: number): string {
+  const points = Array.from(text);
+  return points.length <= max ? text : `${points.slice(0, max - 1).join("")}…`;
+}
+
+/** The launch line: one line whatever the data holds (`oneLine` removes controls, line separators and bidi marks; the
+ * session file is not ours to trust, so a foreign shape shows its fields as empty). */
+export function formatLaunchLine(data: unknown): string {
+  const d = typeof data === "object" && data !== null ? (data as Record<string, unknown>) : {};
+  const text = (v: unknown): string => (typeof v === "string" ? oneLine(v) : "");
+  const files = typeof d.contextFiles === "number" && Number.isInteger(d.contextFiles) && d.contextFiles >= 0 ? d.contextFiles : 0;
+  const tier = cut(text(d.tierFloor), 16) || "none";
+  const code = Array.from(text(d.nonce)).slice(0, NONCE_SHOWN_CHARS).join("");
+  const parts = [
+    `sdlc-hybrid ▸ ${cut(text(d.task), LAUNCH_LINE_TASK_CHARS)}`,
+    `tier floor ${tier}`,
+    `context: ${files} file${files === 1 ? "" : "s"}`,
+    `run code ${code}`,
+  ];
+  return parts.join(" · ");
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);

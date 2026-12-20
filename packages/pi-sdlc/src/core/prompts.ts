@@ -4,7 +4,7 @@
 import { fenceLines, oneLine, rawLines, utf8Bytes } from "./text.ts";
 import { clip } from "./decode.ts";
 import type { SdlcConfig } from "./config.ts";
-import { SLICE_ID } from "./plan.ts";
+import { SLICE_ID, quoteJson, quotePath } from "./plan.ts";
 import { flagsBlock } from "./review-flags.ts";
 import type { ChunkedDiff } from "./review-chunks.ts";
 import { CHECK_TAIL_BYTES, checkTail } from "./signature.ts";
@@ -31,6 +31,8 @@ export const FIX_DIFF_MAX_BYTES = 100 * 1024;
  * property (the listing reaches recon, design and plan alone) holds by type as well as by test. */
 type TaskOnly = Pick<RunInput, "task">;
 
+/** A value on one line. The design is model text that no validator bounds (a risk signal's `path`, its prose): every prompt
+ * repeats it with `quoteJson` instead, so that no character of it can start or reorder a line (v0.2.2 review L2). */
 const json = (v: unknown): string => JSON.stringify(v);
 
 export const trimNewlines = (s: string): string => {
@@ -253,10 +255,13 @@ function sizeGuidance(cfg: SdlcConfig): string {
 /** The slice flag `startAtCloud` is invited only with the switch on at tier critical (spec §5.2, §6 rev 6.1). */
 const startAtCloudInvited = (cfg: SdlcConfig, tier: Tier): boolean => cfg.workflows.hybrid.startAtCloud && tier === "critical";
 
-/** The rules of one slice's paths, lists and check (§5.3), shared by the plan and the adjustment slice's plan. */
+/** The rules of one slice's paths, lists and check (§5.3), shared by the plan and the adjustment slice's plan. The
+ * characters named are those `pathProblem` rejects (v0.2.2). */
 const PATH_RULE =
   'Every path is toplevel-relative and canonical: not absolute, no leading "./", no "..", no empty segment ' +
-  '(`a//b`, `a/`), no "." segment; a path is listed once within one slice\'s `files` or `tests` (two slices may list the same path).';
+  '(`a//b`, `a/`), no "." segment, no control, line-separator or bidirectional character (U+0000–U+001F, ' +
+  "U+007F–U+009F, U+2028, U+2029, U+202A–U+202E, U+2066–U+2069: a path is one line of plain text); a path is listed " +
+  "once within one slice's `files` or `tests` (two slices may list the same path).";
 const LISTS_RULE = "`files` holds the non-test files and `tests` the test files; each list is non-empty and the two are disjoint.";
 const CHECK_RULE =
   "`check` is one non-empty shell command, run from the repository's top level in a fresh worktree: it runs the " +
@@ -282,9 +287,11 @@ function planRules(cfg: SdlcConfig, tier: Tier, design: Design): string {
   ]);
 }
 
-/** One finding as a prompt or a result message prints it: a reviewer's, or a `validatePlan` error. */
+/** One finding as a prompt or a result message prints it: a reviewer's, or a `validatePlan` error. A reviewer's `file` and
+ * `message` are model text (v0.2.2 review M1): the file as `quotePath` writes it, the message on one line (`oneLine`), so that
+ * neither can start or reorder a line of the fix or the re-plan prompt. */
 export const findingLine = (f: Finding | string): string =>
-  typeof f === "string" ? f : `[${f.severity}] ${f.file}: ${f.message}`;
+  typeof f === "string" ? f : `[${f.severity}] ${quotePath(f.file)}: ${oneLine(f.message)}`;
 
 /** The plan prompt (§3 phase 3): the task, the approved design, the starting context, the sizing
  * guidance, the rules `validatePlan` enforces and — from the second round on (R2) — the rejected
@@ -300,7 +307,7 @@ export function planPrompt(
   return prompt(
     "# TDD plan",
     `Task: ${input.task}`,
-    `Design (JSON): ${json(design)}`,
+    `Design (JSON): ${quoteJson(design)}`,
     requirementsSection(design.requirements),
     contextSection(input.startContext, "Read the context files in full before you plan."),
     sizeGuidance(cfg),
@@ -308,7 +315,8 @@ export function planPrompt(
     ...(rejected === undefined
       ? []
       : [
-          `The last plan (JSON): ${json(rejected.plan)}`,
+          // escaped (quoteJson): the plan may be one validatePlan rejected for a path that would break this line
+          `The last plan (JSON): ${quoteJson(rejected.plan)}`,
           `That plan was rejected; fix these findings:\n${bullets(rejected.findings.map(findingLine))}`,
         ]),
     'Answer with the plan JSON: {"slices": [{"id", "goal", "files", "tests", "check", "estImplLines", "covers" ' +
@@ -330,7 +338,7 @@ export function planReviewPrompt(
   return prompt(
     "# Plan review",
     `Task: ${input.task}`,
-    `Design (JSON): ${json(design)}`,
+    `Design (JSON): ${quoteJson(design)}`,
     `Plan (JSON): ${json(plan)}`,
     "Check commands the machine will run (none has run yet; judge whether each one really runs the slice's tests):\n" +
       bullets([...plan.slices.map((s) => `slice ${s.id}: ${s.check}`), `suiteCheck: ${plan.suiteCheck ?? "none"}`]),
@@ -379,7 +387,7 @@ export function adjustmentPlanPrompt(input: TaskOnly, design: Design, cfg: SdlcC
   return prompt(
     "# Adjustment slice plan",
     `Task: ${input.task}`,
-    `Design (JSON): ${json(design)}`,
+    `Design (JSON): ${quoteJson(design)}`,
     requirementsSection(design.requirements),
     adjustmentLines(a),
     questionLines(a),
@@ -409,7 +417,7 @@ export function adjustmentReviewPrompt(input: TaskOnly, design: Design, slice: S
   return prompt(
     "# Adjustment slice review",
     `Task: ${input.task}`,
-    `Design (JSON): ${json(design)}`,
+    `Design (JSON): ${quoteJson(design)}`,
     adjustmentLines(a),
     questionLines(a),
     acceptedLine(a),
@@ -481,7 +489,7 @@ export function implementPrompt(
   return prompt(
     `# Implement: slice ${slice.id}`,
     `Task: ${input.task}`,
-    `${extras === undefined ? "Design (JSON)" : "Design (JSON; the requirements are listed below, for this slice only)"}: ${json(designJson)}`,
+    `${extras === undefined ? "Design (JSON)" : "Design (JSON; the requirements are listed below, for this slice only)"}: ${quoteJson(designJson)}`,
     coveredSection(extras),
     inForceSection(extras),
     `Slice (JSON, from the approved plan): ${json(slice)}`,

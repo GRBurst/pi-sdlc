@@ -36,7 +36,7 @@ import { CLIP_BYTES, COMMIT_ID, clip, findingValue, implValue, isObj, reviewValu
 import { oneLine } from "./text.ts";
 import { nextRung, redRequired, rungs } from "./ladder.ts";
 import type { Attempt } from "./ladder.ts";
-import { countImplLines, featureBranch, parseDiff } from "./plan.ts";
+import { countImplLines, featureBranch, parseDiff, quotePath } from "./plan.ts";
 import { fixPrompt, implementPrompt } from "./prompts.ts";
 import { diffFlags, flagLines } from "./review-flags.ts";
 import { physical } from "./routing.ts";
@@ -720,8 +720,10 @@ function afterCheck(run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, report: Im
 
 /** The scope gate's read (spec R3 (a)); finalize's cleanup gate reads the same (§9). */
 export const STATUS_CMD = "git status --porcelain -z --untracked-files=all";
-/** The staged diff a fix prompt shows. */
-const FIX_DIFF_CMD = "git add -A && git -c diff.suppressBlankEmpty=false -c diff.renames=true -c diff.orderFile=/dev/null diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
+/** The staged diff a fix prompt shows. `core.quotePath=true` (git's default, pinned: v0.2.2 review L2): a header quotes a path
+ * with a byte above 0x7f in octal, so that a worker-made name with a line separator, C1 or bidi character cannot add or reorder a
+ * line of the prompt under a user's `core.quotePath=false` (`parseDiff` decodes the quoting). */
+const FIX_DIFF_CMD = "git add -A && git -c diff.suppressBlankEmpty=false -c diff.renames=true -c diff.orderFile=/dev/null -c core.quotePath=true diff --cached --no-color --src-prefix=a/ --dst-prefix=b/ --no-ext-diff --no-textconv";
 /** The staged diff the gates review, after the tree of the staged index on a line of its own (v0.2.1: the reviewed tree, which the
  * commit must find again; spec §3 R3 (e)). */
 const DIFF_CMD = FIX_DIFF_CMD.replace("git add -A && ", "git add -A && git write-tree && ");
@@ -747,7 +749,7 @@ function askDiff(run: RunFacts, cfg: SdlcConfig, c: Ctx, w: Where, report: ImplR
  * the line stays within the end message's last kilobyte). */
 export function commitCmd(branch: string, base: string, tree: string, message: string): string {
   if (!COMMIT_ID.test(tree)) throw new RangeError(`commitCmd: ${JSON.stringify(tree)} is no tree id`);
-  const stat = (other: string): string => `git diff --no-color --stat=80 --stat-count=5 ${q(tree)} "${other}" >&2; `;
+  const stat = (other: string): string => `git -c core.quotePath=true diff --no-color --stat=80 --stat-count=5 ${q(tree)} "${other}" >&2; `;
   return (
     `[ "$(git symbolic-ref -q HEAD)" = ${q(`refs/heads/${branch}`)} ] || { echo ${q(`the checkout is not on ${branch}: nothing was committed`)} >&2; exit 1; }; ` +
     `git merge-base --is-ancestor ${q(base)} HEAD || { echo ${q(`HEAD is not a descendant of ${base}: nothing was committed`)} >&2; exit 1; }; ` +
@@ -901,7 +903,8 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       if (paths === null) return unexpected("git status --porcelain -z output");
       if (paths.length === 0) return fail("empty_diff", "the attempt left no change in the tree");
       const outside = outsideScope(c.slice, paths);
-      if (outside.length > 0) return fail("out_of_scope", outside.join("\n"));
+      // each path escaped (quotePath, as every message that repeats a rejected or worker-made path): a worker-made name cannot add lines to the fix prompt
+      if (outside.length > 0) return fail("out_of_scope", outside.map(quotePath).join("\n"));
       return afterScope(run, cfg, c, w, sub.report);
     }
     case "check":
@@ -930,7 +933,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       if (chunked.chunks.length === 0) return fail("empty_diff", "the staged diff has no file section");
       // What the commit takes is this tree: its paths are checked as the status read's were (R3 (a)).
       const outside = outsideScope(c.slice, parseDiff(diff).flatMap((f) => [f.oldPath, f.newPath]));
-      if (outside.length > 0) return fail("out_of_scope", outside.join("\n"));
+      if (outside.length > 0) return fail("out_of_scope", outside.map(quotePath).join("\n"));
       // R3 (c′): with `review.tamper = "fail"` the first tamper flag in diff order ends the attempt before any gate; else the
       // gates carry the flags (the review part reads them from the same diff). The flags are counted here, once per attempt,
       // and kept for the report (spec §11 Flags): an attempt whose diff has one, with whether it failed on them.

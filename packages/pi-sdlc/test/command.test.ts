@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { makeCommand } from "../src/adapter/command.ts";
 import { contextFacts, createLaunchDir } from "../src/adapter/launch-dir.ts";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
-import { LAUNCH_INSTRUCTION, START_NOTICE, buildLaunchCall, buildLaunchMessage } from "../src/core/launch.ts";
+import { LAUNCH_ENTRY, LAUNCH_INSTRUCTION, START_NOTICE, buildLaunchCall, buildLaunchMessage } from "../src/core/launch.ts";
 import type { LaunchCall } from "../src/core/launch.ts";
 import { HOME, NONCE, REPO, cleanRepo, makeWorld } from "./support/command-world.ts";
 import type { WorldOptions } from "./support/command-world.ts";
@@ -32,7 +32,7 @@ const sentCall = (message: unknown): LaunchCall => {
 
 test("success: START_NOTICE, the launch dir, the record, then exactly one launch message, in this order", async () => {
   const w = await launch(`--tier critical --context a.md --context "/abs/b c.md" -- fix the bug`);
-  assert.deepEqual(w.log.events, ["notify:info", "launchDir", "record", "send"]);
+  assert.deepEqual(w.log.events, ["notify:info", "launchDir", "record", "entry", "send"]);
   assert.deepEqual(w.log.notes, [{ message: START_NOTICE, type: "info" }]);
   assert.deepEqual(w.log.random.sort(), ["bytes(4)", "uuid"]);
   assert.deepEqual(w.log.launchDirs, [{ agentDir: AGENT, nonce: NONCE, paths: [`${REPO}/a.md`, "/abs/b c.md"] }]);
@@ -77,7 +77,7 @@ test("the seed is 8 lowercase hex chars of 4 random bytes (leading zeros kept); 
 
 test("missing read tools: activated, one info line, then the launch proceeds", async () => {
   const w = await launch("fix the bug", { active: ["read", "bash", "workflow"] });
-  assert.deepEqual(w.log.events, ["notify:info", "notify:info", "launchDir", "record", "send"]);
+  assert.deepEqual(w.log.events, ["notify:info", "notify:info", "launchDir", "record", "entry", "send"]);
   assert.equal(w.log.notes[1].message, START_NOTICE);
   assert.equal(w.log.sent.length, 1);
 });
@@ -243,4 +243,66 @@ test("M1 on the real file system: a record failure leaves no launch dir", async 
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
+});
+
+// ---------- v0.2.2: the TUI-only launch line (spec §7 (4), AC6) ----------
+
+test("v0.2.2: one launch entry, right before the message, with exactly {task, tierFloor, contextFiles, nonce}", async () => {
+  const w = await launch(`--tier critical --context a.md --context "/abs/b c.md" -- fix the bug`);
+  assert.deepEqual(w.log.entries, [
+    { type: LAUNCH_ENTRY, data: { task: "fix the bug", tierFloor: "critical", contextFiles: 2, nonce: NONCE } },
+  ]);
+  assert.equal(LAUNCH_ENTRY, "sdlc-launch");
+  assert.deepEqual(w.log.events.slice(-2), ["entry", "send"]);
+});
+
+test("v0.2.2: without --tier the entry has no tierFloor key; the message is byte for byte the launch message", async () => {
+  const w = await launch("fix the bug");
+  assert.deepEqual(w.log.entries, [{ type: LAUNCH_ENTRY, data: { task: "fix the bug", contextFiles: 0, nonce: NONCE } }]);
+  assert.equal("tierFloor" in (w.log.entries[0].data as object), false);
+  const call = buildLaunchCall({ task: "fix the bug", seed: "deadbeef", nonce: NONCE, startContext: [] });
+  assert.deepEqual(w.log.sent, [buildLaunchMessage(call)]);
+});
+
+test("v0.2.2: no entry on any failure path (precheck, launch dir, record, busy at the send)", async () => {
+  assert.deepEqual((await launch("")).log.entries, []); // P3
+  assert.deepEqual((await launch("fix the bug", { idle: false })).log.entries, []); // P1
+  assert.deepEqual((await launch("fix the bug", { launchDirFails: "EEXIST" })).log.entries, []);
+  assert.deepEqual((await launch("fix the bug", { recordFails: "EROFS" })).log.entries, []);
+  assert.deepEqual((await launch("fix the bug", { idle: (n) => n < 2 })).log.entries, []);
+  const w = makeWorld();
+  w.deps.launches.record = async () => {
+    throw new Error("boom");
+  };
+  await makeCommand(w.deps).handler("fix the bug", w.ctx);
+  assert.deepEqual(w.log.entries, []);
+});
+
+test("v0.2.2: a throwing appendEntry does not block the launch (no notification either); the message is sent", async () => {
+  const w = makeWorld();
+  w.deps.pi.appendEntry = () => {
+    throw new Error("ui gone");
+  };
+  await makeCommand(w.deps).handler("fix the bug", w.ctx);
+  assert.equal(w.log.sent.length, 1);
+  assert.deepEqual(w.log.notes, [{ message: START_NOTICE, type: "info" }]);
+  assert.deepEqual(w.log.discarded, []);
+});
+
+test("v0.2.2: H2 still holds with the entry: no await between the last idle check, the entry and the send", async () => {
+  const w = makeWorld();
+  let step = 0;
+  let checkedAt = -1;
+  w.ctx.isIdle = () => {
+    checkedAt = step;
+    queueMicrotask(() => void step++);
+    return true;
+  };
+  const same: string[] = [];
+  const append = w.deps.pi.appendEntry;
+  const send = w.deps.pi.sendUserMessage;
+  w.deps.pi.appendEntry = (t: string, d?: unknown) => (same.push(`entry:${step === checkedAt}`), append(t, d));
+  w.deps.pi.sendUserMessage = (c: unknown) => (same.push(`send:${step === checkedAt}`), send(c));
+  await makeCommand(w.deps).handler("fix the bug", w.ctx);
+  assert.deepEqual(same, ["entry:true", "send:true"]);
 });

@@ -252,6 +252,12 @@ describe("seed: six sections in spec order", () => {
     assert.ok(p.includes("AC-1"), p);
     assert.ok(!p.includes("check"), p);
   });
+  test("v0.2.2 review L7: paths with `$&`, `$1`, `$$`, `` $` ``, `$'` are listed literally; a goal holding ` [covers` keeps its text", () => {
+    const files = ["src/$&.ts", "src/$1.ts", "src/$$.ts", "src/$`.ts", "src/$'.ts", "src/$<n>.ts"];
+    const slice = { ...PLAN.slices[0], goal: "keep [covers: x] as it is", files, tests: ["test/$&$$.test.ts"] };
+    const p = sections(seed(facts({ plan: { slices: [slice], suiteCheck: null } }), defaultConfig()))[3].split("\n");
+    assert.deepEqual(p, ["## 4. Executed plan", `- s1: keep [covers: x] as it is [files: ${files.join(", ")}; tests: test/$&$$.test.ts; covers: AC-1]`]);
+  });
   test("the ledger section is seedDigest's lines; the facts section the effective tier and the accepted commits", () => {
     const l = sections(text)[4];
     assert.ok(l.includes(digestLine(entry(1))) && l.includes(digestLine(entry(2))));

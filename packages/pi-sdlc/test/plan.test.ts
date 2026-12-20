@@ -2,7 +2,7 @@
 // countImplLines. The property tests run over seeded random plans: deterministic, no Math.random.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { countImplLines, isTestPath, parseDiff, slugify, validatePlan } from "../src/core/plan.ts";
+import { countImplLines, isTestPath, parseDiff, pathProblem, quoteJson, quotePath, slugify, validatePlan } from "../src/core/plan.ts";
 import type { PlanVerdict } from "../src/core/plan.ts";
 import type { Slice, TddPlan, Tier } from "../src/core/types.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
@@ -108,13 +108,13 @@ describe("validatePlan: structure", () => {
     }
   });
 
-  test("error labels are `slice #<n> (<id>)`, 1-based, so a duplicate id is told apart", () => {
+  test("error labels are `slice #<n> (<id>)`, 1-based, so a duplicate id is told apart; an id that is no slice id is quoted (v0.2.2 review L8)", () => {
     const v = check(planOf([slice({ id: "x" }), slice({ id: "x", files: [] })]));
     assert.ok(v.errors.some((e) => e.startsWith("slice #2 (x): files:")), v.errors.join("\n"));
     assert.ok(v.errors.some((e) => e.startsWith("slice #2 (x): id:") && /duplicate/.test(e)));
     assert.ok(!v.errors.some((e) => e.startsWith("slice #1")));
     const e = check(planOf([slice({ id: "" })])).errors;
-    assert.ok(e.some((m) => m.startsWith("slice #1 ():")), e.join("\n"));
+    assert.ok(e.some((m) => m.startsWith("slice #1 (\"\"):")), e.join("\n"));
   });
 
   test("a non-canonical path's error says how to fix it", () => {
@@ -154,7 +154,7 @@ describe("validatePlan: structure", () => {
 
   test("M1 cleanup C: a NUL in a slice id, a path, `check` or `suiteCheck` is an error (q() throws on NUL): exact messages", () => {
     const NUL = "a\u0000b";
-    assert.deepEqual(check(planOf([slice({ id: NUL })])).errors, ['slice #1 (a\u0000b): id: "a\\u0000b" does not match ^[a-z0-9][a-z0-9-]{0,23}$']);
+    assert.deepEqual(check(planOf([slice({ id: NUL })])).errors, ['slice #1 ("a\\u0000b"): id: "a\\u0000b" does not match ^[a-z0-9][a-z0-9-]{0,23}$']);
     assert.deepEqual(check(planOf([slice({ files: ["src/\u0000.ts"] })])).errors, [
       'slice #1 (s1): files: path "src/\\u0000.ts" contains a NUL character (a shell word cannot hold one)',
     ]);
@@ -928,7 +928,242 @@ describe("generated diffs", () => {
   });
 });
 
+// ---- scope paths hold no control characters (path-validate: AC-1..AC-7, INV-1..INV-3, NEG-2, NEG-3, CT-1..CT-3) ----
+
+/** The unsafe set as a table over the BMP (no surrogates): C0 and DEL/C1 controls, the line and
+ * paragraph separators, the bidirectional overrides and isolates. */
+const unsafeCodePoints = (): number[] => {
+  const out: number[] = [];
+  for (let cp = 0; cp <= 0xffff; cp++) {
+    if (cp >= 0xd800 && cp <= 0xdfff) continue;
+    if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) || cp === 0x2028 || cp === 0x2029 ||
+        (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069)) out.push(cp);
+  }
+  return out;
+};
+const hex4 = (cp: number): string => cp.toString(16).toUpperCase().padStart(4, "0");
+const CTL_TAIL = "(a scope path is one line of plain text)";
+
+const fieldSlice = (field: "files" | "tests", p: string): Slice =>
+  field === "files" ? slice({ files: [p] }) : slice({ tests: [p] });
+
+describe("scope paths hold no control characters", () => {
+  test("AC-1: a newline in a path: the exact message, in files and in tests", () => {
+    assert.deepEqual(check(planOf([slice({ files: ["src/a\nb.ts"] })])).errors, [
+      `slice #1 (s1): files: path "src/a\\nb.ts" contains the control character U+000A ${CTL_TAIL}`,
+    ]);
+    assert.deepEqual(check(planOf([slice({ tests: ["src/a\nb.ts"] })])).errors, [
+      `slice #1 (s1): tests: path "src/a\\nb.ts" contains the control character U+000A ${CTL_TAIL}`,
+    ]);
+  });
+
+  test("AC-2: every control, separator and bidi character: exactly one error naming its code point", () => {
+    for (const cp of [0x09, 0x0a, 0x0d, 0x1b, 0x7f, 0x85, 0x9b, 0x2028, 0x2029, 0x202a, 0x202e, 0x2066, 0x2069]) {
+      const c = String.fromCharCode(cp);
+      for (const field of ["files", "tests"] as const) {
+        const v = check(planOf([fieldSlice(field, `src/a${c}b.ts`)]));
+        assert.equal(v.errors.length, 1, `U+${hex4(cp)} in ${field}: ${v.errors.join(" | ")}`);
+        assert.ok(
+          v.errors[0].endsWith(`contains the control character U+${hex4(cp)} ${CTL_TAIL}`),
+          `U+${hex4(cp)} in ${field}: ${v.errors[0]}`,
+        );
+      }
+    }
+  });
+
+  test("AC-4: the quoted path holds no raw unsafe character: U+2028 and U+007F", () => {
+    const e1 = check(planOf([slice({ files: ["a\u2028b.ts"] })])).errors;
+    assert.deepEqual(e1, [`slice #1 (s1): files: path "a\\u2028b.ts" contains the control character U+2028 ${CTL_TAIL}`]);
+    assert.ok(!e1[0].includes("\u2028"), "no raw U+2028");
+    const e2 = check(planOf([slice({ files: ["a\u007fb.ts"] })])).errors;
+    assert.deepEqual(e2, [`slice #1 (s1): files: path "a\\u007fb.ts" contains the control character U+007F ${CTL_TAIL}`]);
+    assert.ok(!e2[0].includes("\u007f"), "no raw U+007F");
+  });
+
+  test("AC-5: several unsafe characters: the first in string order is named", () => {
+    assert.deepEqual(check(planOf([slice({ files: ["a\u202eb\nc"] })])).errors, [
+      `slice #1 (s1): files: path "a\\u202eb\\nc" contains the control character U+202E ${CTL_TAIL}`,
+    ]);
+  });
+
+  test("AC-6: check order: the control character before absolute and `..`, NUL before all", () => {
+    assert.deepEqual(check(planOf([slice({ files: ["/abs\n.ts"] })])).errors, [
+      `slice #1 (s1): files: path "/abs\\n.ts" contains the control character U+000A ${CTL_TAIL}`,
+    ]);
+    assert.deepEqual(check(planOf([slice({ files: ["a\n/../b"] })])).errors, [
+      `slice #1 (s1): files: path "a\\n/../b" contains the control character U+000A ${CTL_TAIL}`,
+    ]);
+    assert.deepEqual(check(planOf([slice({ files: ["a\u0000\nb"] })])).errors, [
+      'slice #1 (s1): files: path "a\\u0000\\nb" contains a NUL character (a shell word cannot hold one)',
+    ]);
+  });
+
+  test("AC-7 / NEG-3: paths that were legal stay legal: spaces, zero-width, non-ASCII letters and symbols", () => {
+    const okPaths = ["a b/c.ts", "src/é.ts", "src/\u200bx.ts", "src/😀.ts", ".gitignore", "src/..hidden", " lead.ts", "trail.ts "];
+    assert.deepEqual(check(planOf([slice({ files: okPaths })])), { ok: true, errors: [], warnings: [] });
+    for (const p of [...okPaths, "src/\u200fb.ts", "src/\u061cb.ts", "src/\u200b\u200d.ts"]) {
+      assert.equal(pathProblem(p), null, JSON.stringify(p));
+    }
+  });
+
+  test("NEG-2: a check or suiteCheck holding a tab or newline is still accepted (commandProblem unchanged)", () => {
+    assert.deepEqual(check(planOf([slice({ check: "printf 'a\tb'" })])), { ok: true, errors: [], warnings: [] });
+    assert.deepEqual(check(planOf([slice()], "echo a\necho b")), { ok: true, errors: [], warnings: [] });
+  });
+
+  test("CT-1: pathProblem keeps its signature (string => string | null); quotePath is exported", () => {
+    assert.equal(typeof pathProblem, "function");
+    assert.equal(typeof quotePath, "function");
+    assert.equal(pathProblem("src/a.ts"), null);
+    assert.equal(pathProblem(""), "is empty");
+    assert.equal(typeof pathProblem("a\u2028b.ts"), "string");
+  });
+
+  test("CT-3: every path echo in validatePlan quotes with quotePath: no raw unsafe character in any message", () => {
+    const v = check(planOf([slice({ files: ["a\u2028b.ts", "a\u2028b.ts"], tests: ["a\u2028b.ts"] })]));
+    assert.ok(v.errors.length >= 3, v.errors.join(" | "));
+    for (const e of v.errors) {
+      assert.ok(!/[\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(e), JSON.stringify(e));
+      assert.ok(e.includes('"a\\u2028b.ts"'), e);
+    }
+    assert.ok(v.errors.some((e) => e.includes("is listed twice")), v.errors.join(" | "));
+    assert.ok(v.errors.some((e) => e.includes("is in both")), v.errors.join(" | "));
+  });
+
+  test("INV-1: exhaustive over the BMP: pathProblem rejects exactly the unsafe code points", () => {
+    const unsafe = new Set(unsafeCodePoints());
+    for (let cp = 0; cp <= 0xffff; cp++) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue;
+      const got = pathProblem(`a${String.fromCharCode(cp)}b`);
+      if (unsafe.has(cp)) {
+        assert.ok(got !== null, `U+${hex4(cp)} must be rejected`);
+        if (cp !== 0) {
+          assert.equal(got, `contains the control character U+${hex4(cp)} ${CTL_TAIL}`, `U+${hex4(cp)}`);
+        }
+      } else {
+        assert.equal(got, null, `U+${hex4(cp)} must be accepted`);
+      }
+    }
+  });
+
+  test("INV-2 (300 seeds): quotePath round-trips and holds no unsafe character, no newline, no CR", () => {
+    const printable = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i));
+    const pool = [...printable, "\t", "\n", "\r", "\u007f", "\u0085", "\u009b", "\u2028", "\u2029", "\u202a", "\u2066", "é", "😀", "\u200b"];
+    for (let seed = 1; seed <= 300; seed++) {
+      const r = prng(seed);
+      const p = Array.from({ length: int(r, 0, 16) }, () => pick(r, pool)).join("");
+      const q = quotePath(p);
+      assert.equal(JSON.parse(q), p, `seed ${seed}`);
+      assert.ok(!/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(q), `seed ${seed}: ${JSON.stringify(q)}`);
+    }
+  });
+
+  test("INV-3: for paths without DEL, C1, separators or bidi controls, quotePath is JSON.stringify", () => {
+    const paths = [
+      "src/a.ts", "a b/c.ts", 'q"r/x.ts', "a\\b.ts", "src/é.ts", "src/😀.ts", "", " lead.ts", "trail.ts ",
+      "a\tb.ts", "a\nb.ts", "a\rb.ts", ".gitignore", "src/\u200bx.ts", "日本", "src/\u061cb.ts",
+    ];
+    for (const p of paths) assert.equal(quotePath(p), JSON.stringify(p), JSON.stringify(p));
+    const safe = [...Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)), "é", "😀", "\u200b"];
+    for (let seed = 1; seed <= 200; seed++) {
+      const r = prng(seed);
+      const p = Array.from({ length: int(r, 0, 12) }, () => pick(r, safe)).join("");
+      assert.equal(quotePath(p), JSON.stringify(p), `seed ${seed}: ${JSON.stringify(p)}`);
+    }
+  });
+});
+
+// ---- quoteJson: a whole value as one line of plain text (v0.2.2: the rejected plan a re-plan prompt repeats) ----
+
+/** The characters no quoted text may hold raw (an oracle of its own: C0, DEL and C1, U+2028/U+2029, the bidirectional
+ * overrides and isolates). */
+const RAW_UNSAFE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+
+describe("quoteJson (v0.2.2)", () => {
+  const unsafePool = ["\t", "\n", "\r", "\u001b", "\u007f", "\u0085", "\u009b", "\u2028", "\u2029", "\u202a", "\u202e", "\u2066", "\u2069"];
+  const safePool = [...Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)), "é", "😀", "\u200b", "\u061c"];
+  const text = (r: () => number, pool: readonly string[]): string => Array.from({ length: int(r, 0, 12) }, () => pick(r, pool)).join("");
+  /** A plan-shaped value: nested objects and arrays, strings, numbers, booleans and null. */
+  const value = (r: () => number, pool: readonly string[]) => ({
+    slices: Array.from({ length: int(r, 1, 3) }, () => ({
+      id: text(r, pool),
+      files: Array.from({ length: int(r, 0, 3) }, () => text(r, pool)),
+      estImplLines: int(r, 0, 500),
+      mechanical: r() < 0.5,
+    })),
+    suiteCheck: r() < 0.5 ? null : text(r, pool),
+  });
+
+  test("round-trips and holds no raw unsafe character (300 seeds)", () => {
+    for (let seed = 1; seed <= 300; seed++) {
+      const v = value(prng(seed), [...safePool, ...unsafePool]);
+      const q = quoteJson(v);
+      assert.deepEqual(JSON.parse(q), v, `seed ${seed}`);
+      assert.ok(!RAW_UNSAFE.test(q), `seed ${seed}: ${JSON.stringify(q)}`);
+    }
+  });
+
+  test("is JSON.stringify for a value without DEL, C1, separators or bidi controls (200 seeds)", () => {
+    for (let seed = 1; seed <= 200; seed++) {
+      const v = value(prng(seed), [...safePool, "\t", "\n", "\r", "\u001b"]);
+      assert.equal(quoteJson(v), JSON.stringify(v), `seed ${seed}`);
+    }
+  });
+
+  test("escapes every occurrence as \\u and 4 lower-case hex digits, after a backslash too", () => {
+    assert.equal(quoteJson({ p: "a\u2028b\u2028c\u202Ed\u0085e\u007f" }), '{"p":"a\\u2028b\\u2028c\\u202ed\\u0085e\\u007f"}');
+    assert.equal(quoteJson(["\\\u2029"]), '["\\\\\\u2029"]');
+    assert.deepEqual(JSON.parse(quoteJson(["\\\u2029"])), ["\\\u2029"]);
+  });
+
+  test("quotePath is quoteJson of the path, for every BMP character", () => {
+    for (let cp = 0; cp <= 0xffff; cp++) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue;
+      const p = `a${String.fromCharCode(cp)}b`;
+      assert.equal(quotePath(p), quoteJson(p), `U+${hex4(cp)}`);
+    }
+  });
+});
+
 // ---- requirement coverage (spec §14.3 X2, AC17) ----
+
+describe("validatePlan: ids in messages (v0.2.2 review L8)", () => {
+  /** Raw in a message: any C0, DEL and C1, U+2028/U+2029, the bidi overrides and isolates. */
+  const RAW_UNSAFE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+  const ids = ["AC-1"];
+  const run = (p: TddPlan) => validatePlan(p, defaultConfig(), "standard", ids);
+
+  test("an id that is no slice id is named as quoteJson writes it, in `at` and in the id error; a valid id stays bare", () => {
+    const id = "a\u2028- forged\u0085\u202e";
+    const q = '"a\\u2028- forged\\u0085\\u202e"';
+    assert.deepEqual(run(planOf([slice({ id, covers: ["AC-1"], estImplLines: -1 })])).errors, [
+      `slice #1 (${q}): id: ${q} does not match ^[a-z0-9][a-z0-9-]{0,23}$`,
+      `slice #1 (${q}): estImplLines: -1 is not a non-negative integer`,
+    ]);
+    assert.deepEqual(run(planOf([slice({ id: "Alpha", covers: ["AC-1"] })])).errors, [
+      'slice #1 ("Alpha"): id: "Alpha" does not match ^[a-z0-9][a-z0-9-]{0,23}$',
+    ]);
+    assert.deepEqual(run(planOf([slice({ id: "s1", covers: ["AC-1"], estImplLines: -1 })])).errors, ["slice #1 (s1): estImplLines: -1 is not a non-negative integer"]);
+  });
+
+  test("a covers id is named as quoteJson writes it (unknown, listed twice)", () => {
+    const bad = "AC-1\u2029- forged\u009b";
+    assert.deepEqual(run(planOf([slice({ covers: ["AC-1", bad, bad] })])).errors, [
+      'slice #1 (s1): covers: unknown requirement id "AC-1\\u2029- forged\\u009b" (the design has AC-1)',
+      'slice #1 (s1): covers: unknown requirement id "AC-1\\u2029- forged\\u009b" (the design has AC-1)',
+    ]);
+    assert.deepEqual(run(planOf([slice({ covers: ["AC-1", "AC-1"] })])).errors, ['slice #1 (s1): covers: id "AC-1" is listed twice']);
+  });
+
+  test("no message of validatePlan holds a raw unsafe character, whatever the ids hold", () => {
+    for (const cp of [0x01, 0x0a, 0x0d, 0x1b, 0x7f, 0x85, 0x9b, 0x2028, 0x2029, 0x202a, 0x202e, 0x2066, 0x2069]) {
+      const c = String.fromCharCode(cp);
+      const v = run(planOf([slice({ id: `s${c}1`, covers: [`AC-${c}`], estImplLines: 9999 }), slice({ id: `s${c}1`, covers: ["AC-1"] })]));
+      for (const m of [...v.errors, ...v.warnings]) assert.ok(!RAW_UNSAFE.test(m), `U+${cp.toString(16)}: ${JSON.stringify(m)}`);
+      assert.ok(v.errors.length >= 3, v.errors.join(" | "));
+    }
+  });
+});
 
 describe("validatePlan: requirement coverage (X2)", () => {
   const ids = ["AC-1", "AC-2", "NEG-1"];

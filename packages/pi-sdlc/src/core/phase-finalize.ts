@@ -26,7 +26,7 @@ import type { SdlcConfig } from "./config.ts";
 import { COMMIT_ID, clip, isObj, shellValue, textValue, usageRead, writeValue } from "./decode.ts";
 import { guidesFor, pathLanguages } from "./languages.ts";
 import { ledgerJson, ledgerMarkdown } from "./ledger.ts";
-import { featureBranch } from "./plan.ts";
+import { featureBranch, quotePath } from "./plan.ts";
 import { STATUS_CMD, headCmd, parseHead, parseStatus } from "./phase-slices.ts";
 import { cleanupPrompt, indentRest, requirementLine } from "./prompts.ts";
 import { isUsageReport, renderReport, reportFacts } from "./report.ts";
@@ -279,7 +279,8 @@ function classify(state: RunState<Sub>, c: Ctx, what: string, out: ShellOutput, 
   }
 }
 
-/** The paths among `paths` that no slice of the plan names, each once, sorted (spec §9: ∪ (files ∪ tests)). */
+/** The paths among `paths` that no slice of the plan names, each once, sorted (spec §9: ∪ (files ∪ tests)). A warning names them
+ * as `quotePath` writes them: they are the cleanup agent's file names, and the warnings reach the main model (v0.2.2 review L2). */
 function outsidePlan(plan: TddPlan, paths: readonly string[]): string[] {
   const scope = new Set(plan.slices.flatMap((s) => [...s.files, ...s.tests]));
   return [...new Set(paths.filter((p) => p !== "" && !scope.has(p)))].sort();
@@ -421,10 +422,11 @@ function askArtifactsCommit(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): P
 const askCaller = (run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance =>
   outside(run, { step: "caller", fin }, c, cfg, "caller:-:0", () => readCmd(CALLER_CMD));
 
-/** The paths of a listing, sorted, the first ten named and the rest counted. */
+/** The paths of a listing, sorted, the first ten named (each as `quotePath` writes it: the caller's file names reach the main
+ * model's result, v0.2.2 review L2) and the rest counted. */
 function listed(paths: readonly string[]): string {
   const all = [...new Set(paths)].sort();
-  const shown = all.slice(0, 10).join(", ");
+  const shown = all.slice(0, 10).map(quotePath).join(", ");
   return all.length > 10 ? `${shown} and ${all.length - 10} more` : shown;
 }
 
@@ -667,7 +669,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       if (paths === null) return fail(unexpected("git status --porcelain -z output"));
       if (paths.length === 0) return noChange(run, cfg, c, fin);
       const stray = outsidePlan(c.opened.plan, paths);
-      return stray.length > 0 ? askReset(run, cfg, c, fin, `paths outside the scope: ${stray.join(", ")}`) : askCheck(run, cfg, c, fin, 0);
+      return stray.length > 0 ? askReset(run, cfg, c, fin, `paths outside the scope: ${stray.map(quotePath).join(", ")}`) : askCheck(run, cfg, c, fin, 0);
     }
     case "cleanup_check":
     case "cleanup_suite": {
@@ -687,7 +689,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       if (paths === null) return fail(unexpected("git diff --name-only -z output"));
       if (paths.length === 0) return noChange(run, cfg, c, fin);
       const stray = outsidePlan(c.opened.plan, paths);
-      if (stray.length > 0) return askReset(run, cfg, c, fin, `staged paths outside the scope: ${stray.join(", ")}`);
+      if (stray.length > 0) return askReset(run, cfg, c, fin, `staged paths outside the scope: ${stray.map(quotePath).join(", ")}`);
       const message = `sdlc(${run.input.slug}): cleanup`;
       return inLast(
         run, { step: "cleanup_commit", fin }, c, cfg, "cleanup-commit:-:0",

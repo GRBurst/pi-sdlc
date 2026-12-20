@@ -1154,7 +1154,7 @@ describe("an applied ruling's addPaths extend the asking slice in run.plan (spec
     assert.deepEqual(d.run.plan, PLAN);
     assert.deepEqual(d.result.warnings, ["guardian ruling q1: the added paths src/extra.ts would pass slices.maxFiles; none added"]);
     assert.equal(d.result.status, "human_stop");
-    assert.equal(d.result.message, "slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\nsrc/extra.ts");
+    assert.equal(d.result.message, "slice alpha: attempt 0 failed with out_of_scope; the ladder ends here\n\"src/extra.ts\"");
   });
 
   test("a consult where one ruling fits and one passes slices.maxFiles: the slice gains the first's path, the answer names the second's alone (M6.21b review L4)", () => {
@@ -1231,7 +1231,7 @@ describe("an applied ruling's addPaths extend the asking slice in run.plan (spec
       "status:beta:0": listing("src/beta.ts", "test/beta.test.ts", "src/extra.ts"),
     });
     assert.deepEqual(d.run.plan?.slices[1], PLAN.slices[1]);
-    assert.equal(d.result.message, "slice beta: attempt 0 failed with out_of_scope; the ladder ends here\nsrc/extra.ts");
+    assert.equal(d.result.message, "slice beta: attempt 0 failed with out_of_scope; the ladder ends here\n\"src/extra.ts\"");
   });
 
   test("an owner's No: nothing of that consult reaches run.plan, not even a guardian-routed delta of the same consult", () => {

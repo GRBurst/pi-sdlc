@@ -15,6 +15,7 @@ import { readFile, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { env as processEnv } from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
+import { LAUNCH_ENTRY } from "../core/launch.ts";
 import { COMMAND_NAME, makeCommand } from "./command.ts";
 import type { CommandContext, CommandPi, ExecResult, FactDeps, LaunchDeps } from "./command.ts";
 import { agentDir, loadConfig, message } from "./config-io.ts";
@@ -27,6 +28,7 @@ import type { SdlcStepHook } from "./hook.ts";
 import { contextFacts, createLaunchDir } from "./launch-dir.ts";
 import { writeCallFile } from "./launch-record.ts";
 import { createLaunchStore } from "./launch-store.ts";
+import { makeLaunchRenderer } from "./launch-view.ts";
 import { OVERVIEW_ENTRY, makeOverviewRenderer } from "./overview-view.ts";
 import type { TuiConstructors } from "./overview-view.ts";
 import { makeBudgetMarks, makeTurnBudgetHook } from "./turn-budget.ts";
@@ -35,7 +37,7 @@ import type { RunStoreClass } from "./usage.ts";
 import { makeSdlcHybrid } from "./workflow.ts";
 
 /** The registration's version: package.json's (`test/activate.test.ts` pins the two together). */
-export const VERSION = "0.2.1";
+export const VERSION = "0.2.2";
 export const HEADLINE = "pi-sdlc: the sdlc-hybrid workflow (design, owner approval, a reviewed TDD plan, test-first slices)";
 /** A git call's output bound, stdout and stderr each: more kills the process, and its fact fails closed (code null). */
 export const EXEC_MAX_BUFFER = 16 * 1024 * 1024;
@@ -109,6 +111,7 @@ export interface ActivateFactories {
   makeSdlcStepHook: typeof makeSdlcStepHook;
   makeTurnBudgetHook: typeof makeTurnBudgetHook;
   makeOverviewRenderer: typeof makeOverviewRenderer;
+  makeLaunchRenderer: typeof makeLaunchRenderer;
 }
 
 export interface ActivateDeps {
@@ -135,6 +138,7 @@ const FACTORIES: ActivateFactories = {
   makeSdlcStepHook,
   makeTurnBudgetHook,
   makeOverviewRenderer,
+  makeLaunchRenderer,
 };
 
 export function defaultSystem(): ActivateSystem {
@@ -223,4 +227,5 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
     }),
   );
   pi.registerEntryRenderer(OVERVIEW_ENTRY, make.makeOverviewRenderer(deps.tui));
+  pi.registerEntryRenderer(LAUNCH_ENTRY, make.makeLaunchRenderer(deps.tui));
 }

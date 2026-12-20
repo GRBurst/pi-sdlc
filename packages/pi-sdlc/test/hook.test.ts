@@ -336,3 +336,24 @@ test("sdlcGuides: unknown name, unreadable file or bad shape rejects with `sdlcG
     e.cleanup();
   }
 });
+
+test("prepare drops the exclusions of tools pew does not authorize (v0.2.2), keeps them otherwise", async () => {
+  const e = setup();
+  try {
+    writeConfig(e);
+    const h = makeSdlcStepHook(deps(e));
+    const run = async (capabilities: unknown) => {
+      const c: Record<string, unknown> = { ...fresh(), contextFiles: ["global"] };
+      const ctx = { ...ctxOf({ sdlcStep: "implement", sdlcTurnToken: "t" }), ...(capabilities === undefined ? {} : { capabilities }) };
+      await h.prepare(c as never, ctx as never);
+      return c.tools;
+    };
+    assert.deepEqual(await run({ tools: ["read", "bash"] }), ["*"]);
+    assert.deepEqual(await run({ tools: ["read", "agent"] }), ["*", "!agent"]);
+    assert.deepEqual(await run(undefined), ALL);
+    assert.deepEqual(await run({}), ALL);
+    assert.deepEqual(await run({ tools: "agent" }), ALL);
+  } finally {
+    e.cleanup();
+  }
+});
