@@ -288,6 +288,8 @@ describe("the happy path", () => {
       slices: [],
       ledger: [],
       ledgerEvents: [],
+      score: null,
+      tierQuestion: null,
       queue: [],
       questions: 0,
       guardian: { generation: 1, sends: 0, consults: 0, lastContextTokens: null },
@@ -920,7 +922,6 @@ describe("the overview gate (spec §8, X11): every requirement id named, one mor
     assert.equal(adv.effect.content, content);
     assert.deepEqual(adv.state.sub, { step: "overview_gate", attempt: 0, overview: NAMES_AC1, missing: ["AC-2"], content });
     const other = tieredConfig();
-    other.workflows.hybrid.riskFloor = [];
     const next = m.advance(adv.state, ok(null), other);
     assert.deepEqual(next.effect, secondBrief({ ...DESIGN, riskSignals: AUTH }, "critical", "critical", ["AC-2"], "brief-crit"));
     assert.deepEqual(next.state.sub, { step: "brief", attempt: 1 });
