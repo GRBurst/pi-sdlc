@@ -466,6 +466,14 @@ pi 1.10.0 and pew 6.4.0 (this flake pins pew), `git`, and coreutils (`timeout`,
   context for review and fix prompts are not supported yet.
 - A free-text note channel at a proposal's checkpoint (an ask tool) and design
   clarification rounds at C1 are follow-ups.
+- Recovering an interrupted run is unverified. A run that died with an owner
+  checkpoint open and was resumed after a machine restart re-ran the first
+  slice's implementer instead of continuing where it stopped, then ended
+  `failed` on a slice-checkout read (run
+  `e6b001a6-8776-4693-9e90-a0ceba6bd6d7`, 2026-12-21; five slices were already
+  committed on their own branches and none of them reached a feature branch).
+  Follow up: what a resume replays versus re-executes, how to tell a resumed run
+  from a fresh one, and how to keep the slices a dead run already committed.
 - Open: phases as data, local-only and cloud-only workflows, a plan checkpoint
   for tier `critical`, pruning of launch directories.
 
