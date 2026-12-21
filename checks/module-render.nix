@@ -188,17 +188,19 @@
     fanIn = w 6 12;
     docExtensions = [".md"];
   };
-  scoringSetRendered = scoringDefault // {
-    weights = scoringDefault.weights // {high_fan_in = w 2 6;};
-    veto = ["auth_security_trust"];
-    thresholds = {
-      standard = 3;
-      critical = 7;
+  scoringSetRendered =
+    scoringDefault
+    // {
+      weights = scoringDefault.weights // {high_fan_in = w 2 6;};
+      veto = ["auth_security_trust"];
+      thresholds = {
+        standard = 3;
+        critical = 7;
+      };
+      thinTestsCap = 1;
+      fanIn = w 6 12;
+      docExtensions = [".md"];
     };
-    thinTestsCap = 1;
-    fanIn = w 6 12;
-    docExtensions = [".md"];
-  };
   guardianDefault = {
     enable = true;
     humanAt = {
@@ -880,12 +882,38 @@ in {
       docs = ["${p}.docExtensions: 33 extensions, at most 32"];
     };
     actual = {
-      thresholds = sc {thresholds = {standard = 6; critical = 6;};};
-      fanIn = sc {fanIn = {level1 = 5; level2 = 4;};};
+      thresholds = sc {
+        thresholds = {
+          standard = 6;
+          critical = 6;
+        };
+      };
+      fanIn = sc {
+        fanIn = {
+          level1 = 5;
+          level2 = 4;
+        };
+      };
       veto = sc {veto = ["auth_security_trust" "auth_security_trust"];};
-      weight = sc {weights.high_fan_in = {level1 = 2; level2 = 1;};};
-      cap = sc {thresholds = {standard = 2; critical = 6;}; thinTestsCap = 6;};
-      pair = sc {thresholds = {standard = 2; critical = 4;};};
+      weight = sc {
+        weights.high_fan_in = {
+          level1 = 2;
+          level2 = 1;
+        };
+      };
+      cap = sc {
+        thresholds = {
+          standard = 2;
+          critical = 6;
+        };
+        thinTestsCap = 6;
+      };
+      pair = sc {
+        thresholds = {
+          standard = 2;
+          critical = 4;
+        };
+      };
       docs = sc {docExtensions = lib.genList (i: ".e${toString i}") 33;};
     };
   };

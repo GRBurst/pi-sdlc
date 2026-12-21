@@ -272,14 +272,15 @@
     p = "${hybridPath}.scoring";
     cap = sc.thinTestsCap;
     crit = sc.thresholds.critical;
-    pts = map (k: {
-      inherit k;
-      p =
-        if k == "thin_or_missing_tests"
-        then lib.min sc.weights.${k}.level1 cap
-        else sc.weights.${k}.level1;
-    })
-    riskKinds;
+    pts =
+      map (k: {
+        inherit k;
+        p =
+          if k == "thin_or_missing_tests"
+          then lib.min sc.weights.${k}.level1 cap
+          else sc.weights.${k}.level1;
+      })
+      riskKinds;
     top = lib.sort (x: y: x.p > y.p) pts;
     a = builtins.elemAt top 0;
     b = builtins.elemAt top 1;
