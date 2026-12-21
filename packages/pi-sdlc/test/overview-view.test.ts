@@ -193,7 +193,7 @@ function tuiRec() {
       constructor(...args: unknown[]) {
         this.args = args;
       }
-      addChild(c: unknown) {
+      addChild(c: Rec["children"][number]) {
         this.children.push(c);
       }
     };

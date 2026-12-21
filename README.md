@@ -58,7 +58,8 @@ mid-conversation.
 ## Phases
 
 1. **Recon, design.** A read-only agent surveys the repository; a design agent
-   proposes the approach and the tier.
+   proposes the approach and a tier. `--tier` is a hard floor: the run is never
+   below it.
 2. **Brief and checkpoint C1.** A plain-language overview (`overview.md`: tier
    and why, acceptance criteria, what changes for you) is written to the launch
    directory and shown for approval. On reject the run ends: give feedback in
@@ -66,13 +67,17 @@ mid-conversation.
    `critical` (`askRaiseToCritical`, default on). The design carries numbered
    requirements and risk signals (below); the overview must name every
    requirement id, else one more brief agent is asked and a second miss fails
-   the run. Assumptions and risk signals are appended to it. C1 and C2 are the
-   fixed human checkpoints; there is no plan approval. Only a guardian
-   proposal (below) can add a checkpoint.
+   the run. Assumptions and risk signals (notes only) are appended to it. C1,
+   C2 and C3 are the fixed human checkpoints; there is no plan approval. Only a
+   guardian proposal (below) can add a checkpoint.
 3. **Plan and plan review.** Slices, each with files, a test, a check command and
    a size estimate, reviewed by a fresh agent (two rounds at most by default).
    The check commands run unseen by you; the review records and the report list
-   them.
+   them. Once the plan is accepted, and before the first worktree opens, the
+   planned files are scored (see "Requirements, tier scoring and flags") and the
+   run's tier is set. When the scored tier and the design's tier fall on
+   different sides of the standard/critical line, checkpoint **C3**
+   (`sdlc-confirm-tier`) asks one yes/no question.
 4. **Slices**, in plan order, each in its own worktree. Before slice 1 the plan's
    suite check runs once in slice 1's fresh worktree; if it is already red the
    run fails instead of blaming the slices. Per slice: a **red** turn (its check
@@ -157,7 +162,7 @@ programs.piSdlc.workflows.hybrid = {
 A list replaces the tier's default, so write all its gates. A gate whose role is
 not a key of `models` fails the build.
 
-## Requirements, risk floor and flags
+## Requirements, tier scoring and flags
 
 The design lists numbered requirements, each `<id> (<kind>): <text>` with a kind
 of `ac` (acceptance), `inv` (invariant), `neg` (forbidden behaviour) or
@@ -166,15 +171,29 @@ is valid only if each id is covered. Plan, implement, fix and review prompts
 quote the covered requirements, and the report lists, per requirement, its
 slices and whether all of them were accepted.
 
-The design also reports **risk signals** (high fan-in, public or wire contract,
+The design's **risk signals** (high fan-in, public or wire contract,
 auth/security/trust, schema or migration, concurrency or unsafe FFI, thin or
-missing tests), each with a path and a reason. `workflows.hybrid.riskFloor` is a
-list of rules `{when = [signal kinds]; tier}`: when a design reports every kind
-of a rule, the run's tier is at least that rule's tier. The effective tier is
-the highest of the design's proposal, `--tier` and this floor. It raises without
-asking; the overview names the signals and C1 shows the tier. The defaults put
-auth, migration, concurrency, and high fan-in with thin tests at `critical`, and
-public contracts at `standard`. A list replaces the defaults.
+missing tests, destructive or irreversible) are notes: they do not set the tier.
+After the plan is accepted the planned files are **scored** from built-in
+extractors: the repository's surfaces manifest, fan-in (files that reference a
+planned file's name) and related tests. Each witness has a kind and a level (1
+or 2) and adds points by `workflows.hybrid.scoring.weights`. Defaults, as
+level 1 / level 2 points: high_fan_in 1/3, public_or_wire_contract 1/4,
+auth_security_trust 2/5, schema_serialization_migration 2/5,
+concurrency_unsafe_ffi 1/4, thin_or_missing_tests 1/2, destructive_irreversible
+2/5. Vetoes (`veto`): a level-2 witness of auth_security_trust,
+schema_serialization_migration or destructive_irreversible alone makes the run
+`critical`. Thresholds: `standard` at 2 points, `critical` at 5. The thin-tests
+cap (`thinTestsCap`) is 2 points. Fan-in is level 1 at 5 referencing files and
+level 2 at 10 (`fanIn`). `docExtensions` lists documentation extensions. A score
+that could not be decided (a read failed) is `critical`.
+
+The scored tier is never below `--tier`. When it and the design's tier fall on
+different sides of the standard/critical line, the owner gets one question,
+`sdlc-confirm-tier` (C3): Approve gives the recommended tier, Reject keeps the
+previous one. It is never asked after an approved C2. The answer goes to the
+ledger and to the report's `## Tier` section, which also shows the score and its
+witnesses.
 
 Each slice diff is also scanned for **flags**. Hygiene flags are added lines
 with a marker of `review.hygieneMarkers` (`TODO`, `@ts-ignore`, `dbg!(` …).
@@ -404,13 +423,13 @@ Without the entry `/sdlc-hybrid` stops at its first check, "pew loaded".
 (`timeouts.checkMs`), agent 20 min (`agentMs`), implement/fix 45 min
 (`implementMs`), 40 turns per implement attempt (`budget.implementTurns`).
 
-**Config version 2.** `config.json` has `version = 2`; a version 1 file from
-0.1.x is rejected with one error: update the input and re-render with Home
-Manager. Every v0.2 option has a default; two change behaviour: the guardian is
+**Config version 3.** `config.json` has `version = 3`; a version 1 file from
+0.1.x or a version 2 file from 0.2.x is rejected with one error: re-render it
+with the pi-sdlc 0.3 Home Manager module. Every v0.2 option has a default; two change behaviour: the guardian is
 on, and `startAtCloud` is off (v0.1 allowed the slice flag at `critical`).
 
 **Other options.** `workflows.hybrid.*` (models, ladder, reviews, caps,
-`askRaiseToCritical`, `finalizeCleanup`, `startAtCloud`, `riskFloor`,
+`askRaiseToCritical`, `finalizeCleanup`, `startAtCloud`, `scoring.*`,
 `guardian.*`), `slices.*`, `review.*`, `budget.*` (`guardianTurns`, default 15),
 `languages.*`, `timeouts.*`, `steps.<step>.*`, `featureBranchPrefix` (default
 `sdlc/`), `gitDotDirs`
@@ -453,12 +472,28 @@ activation. Do not use it; change slots and cells in Nix.
 Gates are data; phases are code (one pure module each). A new step is a registry
 entry, an instructions file, a config default and a module option.
 
+**Surfaces manifest.** `.pi-sdlc/surfaces.json` in the repository:
+`{"version": 1, "surfaces": [{"glob": "src/auth/**", "kind": "auth_security_trust", "level": 1}]}`.
+Globs are toplevel-relative; `kind` is a risk kind and `level` 1 or 2.
+
+**Witness format.** A witness is `{kind, level, path, rule, detail}`.
+
+**Planned witness commands.** Configured commands that emit witnesses in this
+JSON format are planned (F3); none exist yet.
+
 ## Prerequisites
 
 pi 1.10.0 and pew 6.4.0 (this flake pins pew), `git`, and coreutils (`timeout`,
 `mktemp`, `tail`, `wc`, `cat`, `rm`) and `/bin/sh` on the pi process's `PATH`.
 
 ## Limits and follow-ups
+
+- F1: an isolated annotator that may only raise the tier, with a mechanical verifier.
+- F2: per-slice diff-time scoring (comment and doc hunk filter, destructive deny-list); it may raise slice gates.
+- F3: configured witness commands that emit the witness JSON.
+- F4: a cross-run audit of the question rate that warns above 20%.
+- F5: remove the design's risk signals once F1 lands.
+- F6: a labelled corpus of real tasks as a regression harness.
 
 - Normal git repositories only: no dotfile repositories, none without a commit.
 - One agent at a time (concurrency 1); parallel cloud agents are a follow-up.

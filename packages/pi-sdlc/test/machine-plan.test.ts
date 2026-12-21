@@ -1233,7 +1233,7 @@ describe("plan-time tier scoring (AC-1, AC-2, AC-5..AC-9)", () => {
 
   test("AC-9: a malformed score sub-state is an unknown sub-state", () => {
     const cfg = defaultConfig();
-    const state = { phase: "plan", run: { ...initialFacts(INPUT), ...approved() }, sub: { step: "score_refs", index: -1, score: {} } } as unknown as RunState<unknown>;
+    const state = { phase: "plan", run: { ...initialFacts(INPUT, true), ...approved() }, sub: { step: "score_refs", index: -1, score: {} } } as unknown as RunState<unknown>;
     const adv = phasePlan.advance(state as never, shell(0, ""), cfg);
     assert.equal(adv.result?.message, "plan phase: unknown sub-state");
   });
@@ -1378,10 +1378,10 @@ describe("plan-time tier scoring: the reads, their failures and the decision (AC
       { step: "tier_question", recommended: "low", previous: "critical", direction: "sideways" },
     ];
     for (const sub of subs) {
-      const state = { phase: "plan", run: { ...initialFacts(INPUT), ...approved() }, sub } as unknown as RunState<unknown>;
+      const state = { phase: "plan", run: { ...initialFacts(INPUT, true), ...approved() }, sub } as unknown as RunState<unknown>;
       assert.equal(phasePlan.advance(state as never, shell(0, ""), cfg).result?.message, "plan phase: unknown sub-state", JSON.stringify(sub));
     }
-    const fine = { phase: "plan", run: { ...initialFacts(INPUT), ...approved() }, sub: { step: "score_refs", index: 0, score: { ...good, witnesses: [witness] } } } as unknown as RunState<unknown>;
+    const fine = { phase: "plan", run: { ...initialFacts(INPUT, true), ...approved() }, sub: { step: "score_refs", index: 0, score: { ...good, witnesses: [witness] } } } as unknown as RunState<unknown>;
     assert.notEqual(phasePlan.advance(fine as never, shell(0, ""), cfg).result?.message, "plan phase: unknown sub-state");
   });
 

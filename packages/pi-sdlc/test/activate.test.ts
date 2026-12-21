@@ -434,3 +434,11 @@ describe("activate: the production default path (no factories override)", () => 
     assert.deepEqual(box.children.slice(1).map((c) => c.constructor.name), ["Text", "Markdown", "Markdown", "Text"]);
   });
 });
+
+describe("VERSION", () => {
+  test("equals package.json's version (0.3.0)", () => {
+    const pkg = JSON.parse(readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8")) as { version: string };
+    assert.equal(VERSION, pkg.version);
+    assert.equal(VERSION, "0.3.0");
+  });
+});
