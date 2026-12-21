@@ -168,6 +168,9 @@ export function happyWorld(info: { plan: TddPlan; design: Design }, turns: Map<s
         switch (kind) {
           case "launch-head":
           case "slice-head": return shell(0, `${HEAD}\n`);
+          // The plan-time score agrees with the design's tier (an empty tree scores low; a failed read is undecided, so critical),
+          // so that the happy world asks no tier question; a test that wants one overrides the read.
+          case "score-tree": return info.design.tier === "critical" ? shell(1, "", "fatal: no tree\n") : shell(0);
           case "baseline":
           case "check":
           case "suite":
@@ -312,6 +315,8 @@ export function chaosPolicy(rng: Rng, rate = 1): Policy {
   const p = (x: number): number => Math.min(1, x * rate);
   return (e, _key, _nth) => {
     if (e.kind === "usage") return rng.chance(p(0.05)) ? err("USAGE", "the meter is unreadable") : undefined;
+    // The plan-time score reads and evidence are exempt and draw nothing, so the generated runs' random stream stays what it was.
+    if ((e.kind === "shell" && e.label.startsWith("score-")) || (e.kind === "evidence" && e.label === "score")) return undefined;
     if (rng.chance(p(0.012))) return err("EFFECT_FAILED", `random failure of ${keyOf(e)}`);
     switch (e.kind) {
       case "checkpoint":

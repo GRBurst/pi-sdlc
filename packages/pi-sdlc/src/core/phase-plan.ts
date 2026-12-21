@@ -9,7 +9,9 @@
 import { classifyCheck, userCheckCmd } from "./commands.ts";
 import type { CheckVerdict } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
-import { CLIP_BYTES, clip, findingValue, isObj, planValue, reviewValue, shellValue } from "./decode.ts";
+import { CLIP_BYTES, checkpointValue, clip, findingValue, isObj, planValue, reviewValue, shellValue } from "./decode.ts";
+import { applyRefs, applySurfaces, applyTree, markUndecided, refsShell, scoreEvidence, scoreOf, scoreStart, surfacesShell, treeShell } from "./extract.ts";
+import type { ScoreState } from "./extract.ts";
 import { NO_FINDINGS, reviewBlocks, worstFirst } from "./gates.ts";
 import { guidesFor } from "./languages.ts";
 import { openEffect, openedWorktree, readHead } from "./open-slice.ts";
@@ -18,7 +20,10 @@ import { findingLine, planPrompt, planReviewPrompt } from "./prompts.ts";
 import { approvedDesign, failedEffect, finish, freshAgent, handOver, proceed, sliceWorktreeName, withEvidence } from "./state.ts";
 import type { Finished, Phase, PhaseAdvance, RunFacts, RunState } from "./state.ts";
 import { checkTail } from "./signature.ts";
-import type { EffectResult, Finding, Review, TddPlan, Tier } from "./types.ts";
+import { decideTier, tierCheckpoint } from "./tier-question.ts";
+import type { TierAsk } from "./tier-question.ts";
+import { RISK_SIGNAL_KINDS } from "./types.ts";
+import type { Effect, EffectResult, Finding, Review, TddPlan, Tier } from "./types.ts";
 
 /** What a re-plan is told about the plan that failed: the plan and the findings that rejected it (a
  * reviewer's finding, or a `validatePlan` error). */
@@ -38,6 +43,11 @@ type Sub =
   | { step: "invalid_evidence"; round: number; plan: TddPlan; errors: string[]; content: string }
   | { step: "review_evidence"; round: number; plan: TddPlan; warnings: string[]; blocked: boolean; findings: (Finding | string)[]; content: string }
   | { step: "plan_evidence"; content: string }
+  | { step: "score_tree"; score: ScoreState }
+  | { step: "score_surfaces"; score: ScoreState }
+  | { step: "score_refs"; index: number; score: ScoreState }
+  | { step: "score_evidence"; score: ScoreState; content: string }
+  | { step: "tier_question"; recommended: Tier; previous: Tier; direction: "raise" | "lower" }
   | { step: "open"; index: number }
   | { step: "head"; index: number }
   | { step: "baseline" }
@@ -62,6 +72,11 @@ function what(run: RunFacts, sub: Sub): string {
     case "invalid_evidence": return `evidence ${invalidLabel(sub.round)}`;
     case "review_evidence": return `evidence ${reviewLabel(sub.round)}`;
     case "plan_evidence": return "evidence plan";
+    case "score_tree": return "score tree";
+    case "score_surfaces": return "score surfaces";
+    case "score_refs": return `score refs ${sub.index}`;
+    case "score_evidence": return "evidence score";
+    case "tier_question": return "C3";
     case "open": return `openWorktree ${sliceName(run, sub.index)}`;
     case "head": return `HEAD of ${sliceName(run, sub.index)}`;
     case "baseline": return "suiteCheck baseline";
@@ -85,6 +100,19 @@ const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every((w)
 const isFindings = (v: unknown): v is (Finding | string)[] =>
   Array.isArray(v) && v.every((f) => typeof f === "string" || findingValue(f) !== null);
 
+const isBool = (v: unknown): v is boolean => typeof v === "boolean";
+const isTier = (v: unknown): v is Tier => v === "low" || v === "standard" || v === "critical";
+const RULES: readonly unknown[] = ["surface", "fan_in", "tests"];
+const isSubject = (v: unknown): boolean => isObj(v) && typeof v.path === "string" && isBool(v.stemTest) && isBool(v.relatedTest);
+const isWitness = (v: unknown): boolean =>
+  isObj(v) && RISK_SIGNAL_KINDS.some((k) => k === v.kind) && (v.level === 1 || v.level === 2) &&
+  RULES.includes(v.rule) && typeof v.path === "string" && typeof v.detail === "string";
+function isScoreState(v: unknown): v is ScoreState {
+  return isObj(v) && isStrings(v.planned) && isStrings(v.tests) && isStrings(v.docs) && isStrings(v.basenames) && isStrings(v.remaining) &&
+    Array.isArray(v.subjects) && v.subjects.every(isSubject) && Array.isArray(v.witnesses) && v.witnesses.every(isWitness) &&
+    (v.undecided === null || typeof v.undecided === "string") && isBool(v.manifestTracked);
+}
+
 /** A sub-state of this phase, as far as `advance` reads it. */
 function isSub(x: unknown): x is Sub {
   if (!isObj(x) || typeof x.step !== "string") return false;
@@ -103,6 +131,15 @@ function isSub(x: unknown): x is Sub {
       return isCount(x.round) && isPlan(x.plan) && isStrings(x.warnings) && typeof x.blocked === "boolean" && isFindings(x.findings) && typeof x.content === "string";
     case "plan_evidence":
       return typeof x.content === "string";
+    case "score_tree":
+    case "score_surfaces":
+      return isScoreState(x.score);
+    case "score_refs":
+      return isCount(x.index) && isScoreState(x.score);
+    case "score_evidence":
+      return isScoreState(x.score) && typeof x.content === "string";
+    case "tier_question":
+      return isTier(x.recommended) && isTier(x.previous) && (x.direction === "raise" || x.direction === "lower");
     case "open":
     case "head":
       return isCount(x.index);
@@ -172,6 +209,49 @@ function openSlice(run: RunFacts, index: number): PhaseAdvance {
   return proceed(at(run, { step: "open", index }), openEffect(slice.id));
 }
 
+/** The next score read, or the score evidence. The manifest is read once, straight after the tree. */
+function nextScoreStep(run: RunFacts, cfg: SdlcConfig, head: string, score: ScoreState, afterTree: boolean): PhaseAdvance {
+  const scoring = cfg.workflows.hybrid.scoring;
+  if (afterTree && score.manifestTracked && score.undecided === null) {
+    return proceed(at(run, { step: "score_surfaces", score }), surfacesShell(head));
+  }
+  const b = score.remaining[0];
+  if (b !== undefined && score.undecided === null) {
+    const index = score.basenames.length - score.remaining.length;
+    return proceed(at(run, { step: "score_refs", index, score }), refsShell(head, b, index));
+  }
+  const content = scoreEvidence(scoreOf(score, scoring), scoring);
+  return proceed(at(run, { step: "score_evidence", score, content }), { kind: "evidence", label: "score", content });
+}
+
+/** The score read that was awaited: a failed effect undecides the score (CANCELLED ends the run), a value that is no
+ * shell result ends it. */
+function scoreRead(state: RunState<Sub>, sub: Sub, r: EffectResult, cfg: SdlcConfig, head: string): PhaseAdvance | null {
+  const { run } = state;
+  const markers = cfg.review.testPathMarkers;
+  const scoring = cfg.workflows.hybrid.scoring;
+  if (sub.step !== "score_tree" && sub.step !== "score_surfaces" && sub.step !== "score_refs") return null;
+  if (!r.ok) {
+    if (r.code === "CANCELLED") return failedEffect(state, what(run, sub), r);
+    const read = sub.step === "score_tree" ? "git ls-tree" : sub.step === "score_surfaces" ? ".pi-sdlc/surfaces.json" : `git grep ${sub.score.remaining[0] ?? ""}`;
+    return nextScoreStep(run, cfg, head, markUndecided(sub.score, read, `${r.code}: ${r.message}`), false);
+  }
+  const out = shellValue(r.value);
+  if (out === null) return unexpected(state, "a shell result");
+  switch (sub.step) {
+    case "score_tree": return nextScoreStep(run, cfg, head, applyTree(sub.score, out, markers), true);
+    case "score_surfaces": return nextScoreStep(run, cfg, head, applySurfaces(sub.score, out), false);
+    case "score_refs": return nextScoreStep(run, cfg, head, applyRefs(sub.score, out, head, scoring, markers), false);
+  }
+}
+
+/** The tier the run goes on with: kept, or put to the owner once (C3). */
+function askTier(run: RunFacts, ask: TierAsk, cfg: SdlcConfig): PhaseAdvance {
+  const state = at(run, { step: "tier_question", recommended: ask.recommended, previous: ask.previous, direction: ask.direction });
+  if (run.score === null) return lost(state, "score");
+  return proceed(state, { kind: "checkpoint", ...tierCheckpoint(ask, run.score, cfg.workflows.hybrid.scoring) });
+}
+
 /** Every slice is open at the launch HEAD: the baseline, or the hand-over. */
 function afterOpening(run: RunFacts, cfg: SdlcConfig): PhaseAdvance {
   const suite = run.plan?.suiteCheck ?? null;
@@ -200,8 +280,13 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
   if (!isSub(unchecked)) return finish(state, "failed", "plan phase: unknown sub-state");
   const { run } = state;
   const sub = unchecked;
-  if (!r.ok) return failedEffect(state, what(run, sub), r);
   const approved = approvedDesign(run);
+  if (sub.step === "score_tree" || sub.step === "score_surfaces" || sub.step === "score_refs") {
+    if (approved === null) return lost(state, "approved design");
+    const read = scoreRead(state, sub, r, cfg, approved.launchHead);
+    if (read !== null) return read;
+  }
+  if (!r.ok) return failedEffect(state, what(run, sub), r);
   switch (sub.step) {
     case "phase":
       return askPlan(run, cfg, 0, null);
@@ -246,8 +331,38 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const content = planEvidence(sub.plan, sub.warnings);
       return proceed(at(accepted, { step: "plan_evidence", content }), { kind: "evidence", label: "plan", content });
     }
-    case "plan_evidence":
-      return run.plan === null ? lost(state, "plan") : openSlice(withEvidence(run, "plan", sub.content), 0);
+    case "plan_evidence": {
+      if (run.plan === null) return lost(state, "plan");
+      if (approved === null) return lost(state, "approved design");
+      const score = scoreStart(run.plan, cfg.workflows.hybrid.scoring, cfg.review.testPathMarkers);
+      return proceed(at(withEvidence(run, "plan", sub.content), { step: "score_tree", score }), treeShell(approved.launchHead));
+    }
+    case "score_tree":
+    case "score_surfaces":
+    case "score_refs":
+      return unexpected(state, "a shell result");
+    case "score_evidence": {
+      if (approved === null) return lost(state, "approved design");
+      if (run.tier === null) return lost(state, "tier");
+      const score = scoreOf(sub.score, cfg.workflows.hybrid.scoring);
+      const scored: RunFacts = { ...withEvidence(run, "score", sub.content), score };
+      const decision = decideTier({ previous: run.tier, scored: score.tier, floor: run.input.tierFloor, designTier: approved.design.tier });
+      if (decision.kind === "keep") return openSlice({ ...scored, tier: decision.tier }, 0);
+      return askTier(scored, decision, cfg);
+    }
+    case "tier_question": {
+      const answer = checkpointValue(r.value);
+      if (answer === null) return unexpected(state, "an approval");
+      const question = { recommended: sub.recommended, previous: sub.previous, direction: sub.direction, approved: answer.approved };
+      const next: RunFacts = {
+        ...run,
+        tier: answer.approved ? sub.recommended : sub.previous,
+        tierQuestion: question,
+        ledgerEvents: [...run.ledgerEvents, { event: "tier_question", ...question }],
+        warnings: answer.viewWarning === null ? run.warnings : [...run.warnings, clip(answer.viewWarning)],
+      };
+      return openSlice(next, 0);
+    }
     case "open": {
       const slice = run.plan?.slices[sub.index];
       if (run.plan === null) return lost(state, "plan");

@@ -7,7 +7,9 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { userCheckCmd, GIT_TIMEOUT_MS } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
-import { findingValue, planValue, reviewValue, worktreeValue } from "../src/core/decode.ts";
+import { clip, findingValue, planValue, reviewValue, worktreeValue } from "../src/core/decode.ts";
+import { applyRefs, applySurfaces, applyTree, refsShell, scoreEvidence, scoreOf, scoreStart, surfacesShell, treeShell } from "../src/core/extract.ts";
+import type { ScoreState } from "../src/core/extract.ts";
 import { PHASES, createMachine } from "../src/core/machine.ts";
 import { phaseDesign } from "../src/core/phase-design.ts";
 import { phasePlan } from "../src/core/phase-plan.ts";
@@ -90,7 +92,9 @@ function respond(a: Answers, e: Effect): EffectResult {
       throw new Error(`the plan phase emitted an agent for step ${e.step}`);
     case "evidence": return a.evidence(e.label);
     case "openWorktree": return a.open(e.worktree);
-    case "shell": return e.cmd === "git rev-parse HEAD" ? a.head(e.worktree ?? "-") : a.baseline;
+    case "shell":
+      if (e.label.startsWith("score-")) return shell(0, "");
+      return e.cmd === "git rev-parse HEAD" ? a.head(e.worktree ?? "-") : a.baseline;
     case "usage": return a.usage;
     default: throw new Error(`the plan phase emitted a ${e.kind} effect`);
   }
@@ -177,6 +181,8 @@ const HAPPY_TRACE = [
   "agent plan_review:-:0",
   "evidence plan-review-1",
   "evidence plan",
+  "shell score-tree:-:0 @-",
+  "evidence score",
   "open slice-alpha",
   "shell slice-head:alpha:0 @slice-alpha",
   "open slice-beta",
@@ -564,7 +570,7 @@ describe("an invalid plan is a failed round (spec §3 R2, §5.3)", () => {
     const e = effects.find((x) => x.kind === "evidence" && x.label === "plan-invalid-1");
     assert.ok(e !== undefined && e.kind === "evidence");
     assert.deepEqual(JSON.parse(e.content), { round: 1, plan: invalid, errors });
-    assert.deepEqual(run.evidence.map((x) => x.label), ["plan-invalid-1", "plan-review-2", "plan"], "each label carries the round's own number: no plan-review-1 here");
+    assert.deepEqual(run.evidence.map((x) => x.label), ["plan-invalid-1", "plan-review-2", "plan", "score"], "each label carries the round's own number: no plan-review-1 here");
   });
 
   test("an invalid plan's evidence that fails fails the run", () => {
@@ -623,7 +629,7 @@ describe("what the approved plan leaves for the next phase", () => {
     const { run } = handedOver({ ...happy(), plan: () => ok(structuredClone(big)) });
     assert.deepEqual(run.plan, big);
     assert.equal(run.warnings.length, 1);
-    assert.deepEqual(run.evidence.map((e) => e.label), ["plan-review-1", "plan"]);
+    assert.deepEqual(run.evidence.map((e) => e.label), ["plan-review-1", "plan", "score"]);
     assert.equal(run.baseline, "skipped");
     assert.equal(run.tier, "standard");
     assert.equal(run.launchHead, HEAD);
@@ -734,7 +740,7 @@ describe("opening the slices (spec §9)", () => {
 
   test("a plan of one slice opens one", () => {
     const { trace } = handedOver({ ...happy(), plan: () => ok(structuredClone(PLAN_B)) });
-    assert.deepEqual(trace.slice(5), ["open slice-gamma", "shell slice-head:gamma:0 @slice-gamma"]);
+    assert.deepEqual(trace.slice(7), ["open slice-gamma", "shell slice-head:gamma:0 @slice-gamma"]);
   });
 
   test("a HEAD that differs from the launch HEAD fails the run: the checkout changed during the run", () => {
@@ -857,7 +863,7 @@ describe("the suite baseline (spec §9)", () => {
     const { result } = drive({ ...happy(), plan: () => ok(structuredClone(big)), baseline: shell(1, "red\n") });
     assert.equal(result.warnings.length, 1);
     assert.equal(result.tier, "standard");
-    assert.deepEqual(result.evidence, ["plan-review-1", "plan"]);
+    assert.deepEqual(result.evidence, ["plan-review-1", "plan", "score"]);
     assert.equal(result.launchDir, LAUNCH_DIR);
     assert.equal(result.overview, OVERVIEW.path);
   });
@@ -913,7 +919,7 @@ describe("hand-over to the slices phase", () => {
     assert.deepEqual(trace, HAPPY_TRACE);
     assert.equal(run.worktrees.length, 2);
     assert.equal(run.baseline, "green");
-    assert.deepEqual(run.evidence.map((e) => e.label), ["plan-review-1", "plan"]);
+    assert.deepEqual(run.evidence.map((e) => e.label), ["plan-review-1", "plan", "score"]);
   });
 
   test("a result that comes after the hand-over to a finished run revives nothing", () => {
@@ -956,7 +962,7 @@ describe("the real design phase into the plan phase (PHASES)", () => {
     assert.deepEqual(trace.slice(trace.indexOf("phase plan")), HAPPY_TRACE);
     assert.equal(seen[0].launchHead, HEAD);
     assert.equal(seen[0].tier, "standard");
-    assert.deepEqual(seen[0].evidence.map((e) => e.label), ["design", "overview-gate:0", "overview", "plan-review-1", "plan"]);
+    assert.deepEqual(seen[0].evidence.map((e) => e.label), ["design", "overview-gate:0", "overview", "plan-review-1", "plan", "score"]);
     assert.equal(openedPlan(seen[0])?.baseline, "green");
   });
 });
@@ -1154,5 +1160,254 @@ describe("requirement coverage is part of the plan's validity (X2)", () => {
     const { trace, effects } = drive({ ...happy(), plan: (n: number) => ok(structuredClone(n === 0 ? partial : PLAN)) });
     assert.deepEqual(trace.slice(0, 4), ["phase plan", "agent plan:-:0", "evidence plan-invalid-1", "agent plan:-:1"]);
     assert.ok(agentOf(effects, "plan", 1).prompt.includes('slices: requirement "AC-2" is covered by no slice'), "the next round is told");
+  });
+});
+
+/** Answers every effect; a score read gets `reads(label)` when it answers (else an empty listing), the checkpoint gets `tierAnswer`. */
+function scored(
+  facts: Partial<RunFacts>, tierAnswer: EffectResult = ok({ approved: true, viewWarning: null }), a: Answers = happy(),
+  reads: (label: string) => EffectResult | undefined = () => undefined, cfg: SdlcConfig = defaultConfig(), input: RunInput = INPUT,
+) {
+  const effects: Effect[] = [];
+  const seen: RunFacts[] = [];
+  const m = planMachine(seen, facts);
+  let adv: Advance = m.start(input, cfg);
+  while (adv.effect !== null) {
+    assert.ok(effects.length < 60, "the run does not end");
+    const e = adv.effect;
+    effects.push(e);
+    const r = e.kind === "checkpoint" ? tierAnswer : (e.kind === "shell" ? reads(e.label) : undefined) ?? respond(a, e);
+    adv = m.advance(adv.state, r, cfg);
+  }
+  return { effects, result: adv.result, run: seen[0], trace: effects.map(tag) };
+}
+
+describe("plan-time tier scoring (AC-1, AC-2, AC-5..AC-9)", () => {
+  test("AC-1: after the plan evidence: the tree read, then the score evidence, before any worktree", () => {
+    const { trace } = scored(approved("standard"));
+    const i = trace.indexOf("evidence plan");
+    assert.equal(trace[i + 1], "shell score-tree:-:0 @-");
+    assert.equal(trace[i + 2], "evidence score");
+    assert.equal(trace[i + 3], "open slice-alpha");
+  });
+
+  test("AC-5, AC-6: a keep decision records the score evidence and sets no question", () => {
+    const { run, trace } = scored(approved("standard"));
+    assert.equal(run.tier, "standard");
+    assert.equal(run.tierQuestion, null);
+    assert.ok(run.score !== null);
+    assert.ok(run.evidence.some((e) => e.label === "score"));
+    assert.ok(!trace.some((t) => t.startsWith("checkpoint")));
+  });
+
+  const critical = (): Partial<RunFacts> => ({ ...approved("critical"), design: { ...DESIGN, tier: "critical" } });
+
+  test("AC-7: critical design, nothing scored: one sdlc-confirm-tier; approval lowers the tier and is recorded", () => {
+    const { effects, run } = scored(critical());
+    const asked = effects.filter((e) => e.kind === "checkpoint");
+    assert.equal(asked.length, 1);
+    assert.equal(asked[0].kind === "checkpoint" && asked[0].name, "sdlc-confirm-tier");
+    assert.equal(run.tier, "low");
+    assert.deepEqual(run.tierQuestion, { recommended: "low", previous: "critical", direction: "lower", approved: true });
+    assert.equal(run.ledgerEvents.filter((e) => e.event === "tier_question").length, 1);
+  });
+
+  test("AC-7: a rejection keeps the previous tier", () => {
+    const { run } = scored(critical(), ok({ approved: false, viewWarning: null }));
+    assert.equal(run.tier, "critical");
+    assert.equal(run.tierQuestion?.approved, false);
+  });
+
+  test("AC-8: a malformed checkpoint answer fails the run", () => {
+    const { result } = scored(critical(), ok("yes"));
+    assert.equal(result.message, "C3: unexpected result (an approval)");
+  });
+
+  test("AC-2: a rejected plan scores nothing", () => {
+    const a = happy();
+    a.review = () => ok(structuredClone(FAIL));
+    const { trace, result } = scored(approved("standard"), undefined, a);
+    assert.equal(result.status, "plan_rejected");
+    assert.ok(!trace.some((t) => t.includes("score")));
+  });
+
+  test("AC-9: a malformed score sub-state is an unknown sub-state", () => {
+    const cfg = defaultConfig();
+    const state = { phase: "plan", run: { ...initialFacts(INPUT), ...approved() }, sub: { step: "score_refs", index: -1, score: {} } } as unknown as RunState<unknown>;
+    const adv = phasePlan.advance(state as never, shell(0, ""), cfg);
+    assert.equal(adv.result?.message, "plan phase: unknown sub-state");
+  });
+});
+
+describe("plan-time tier scoring: the reads, their failures and the decision (AC-1, AC-3..AC-9, NEG-1, NEG-2, NEG-4)", () => {
+  const MANIFEST = ".pi-sdlc/surfaces.json";
+  const TRACKED = ["src/alpha.ts", "src/beta.ts", MANIFEST].join("\0") + "\0";
+  const SURFACES = JSON.stringify({ version: 1, surfaces: [] });
+  /** The tree lists the plan's two sources and the manifest; the manifest is empty; nothing references them. */
+  const tracked = (over: Record<string, EffectResult> = {}) => (label: string): EffectResult | undefined =>
+    over[label] ?? (label === "score-tree:-:0" ? shell(0, TRACKED) : label === "score-surfaces:-:0" ? shell(0, SURFACES) : label.startsWith("score-refs:") ? shell(0, "") : undefined);
+  const designAt = (tier: Tier): Partial<RunFacts> => ({ ...approved(tier), design: { ...DESIGN, tier } });
+  const approve = ok({ approved: true, viewWarning: null });
+
+  function run(facts: Partial<RunFacts>, reads = tracked(), tierAnswer: EffectResult = approve) {
+    const r = scored(facts, tierAnswer, happy(), reads);
+    const seen: RunFacts | undefined = r.run;
+    return { ...r, run: seen };
+  }
+  /** The score state the reads above lead to, through the extractors themselves. */
+  function expectedState(cfg: SdlcConfig = defaultConfig()): ScoreState {
+    const s = cfg.workflows.hybrid.scoring;
+    const m = cfg.review.testPathMarkers;
+    let st = applyTree(scoreStart(PLAN, s, m), { exitCode: 0, stdout: TRACKED, stderr: "" }, m);
+    st = applySurfaces(st, { exitCode: 0, stdout: SURFACES, stderr: "" });
+    st = applyRefs(st, { exitCode: 0, stdout: "", stderr: "" }, HEAD, s, m);
+    return applyRefs(st, { exitCode: 0, stdout: "", stderr: "" }, HEAD, s, m);
+  }
+
+  test("AC-1: tree, surfaces, one refs read per basename in order, the score evidence, then the first worktree", () => {
+    const { effects, trace, run: r } = run(designAt("standard"));
+    const i = trace.indexOf("evidence plan");
+    assert.deepEqual(trace.slice(i + 1, i + 7), [
+      "shell score-tree:-:0 @-", "shell score-surfaces:-:0 @-", "shell score-refs:-:0 @-", "shell score-refs:-:1 @-", "evidence score", "open slice-alpha",
+    ]);
+    const shells = effects.filter((e) => e.kind === "shell" && e.label.startsWith("score-"));
+    assert.deepEqual(shells, [treeShell(HEAD), surfacesShell(HEAD), refsShell(HEAD, "alpha.ts", 0), refsShell(HEAD, "beta.ts", 1)]);
+    const cfg = defaultConfig();
+    const scoring = cfg.workflows.hybrid.scoring;
+    const want = scoreOf(expectedState(cfg), scoring);
+    const ev = effects.find((e) => e.kind === "evidence" && e.label === "score");
+    assert.deepEqual(ev, { kind: "evidence", label: "score", content: scoreEvidence(want, scoring) });
+    assert.deepEqual(r?.score, want, "AC-5: run.score is the final state's score");
+    assert.deepEqual(r?.evidence.find((e) => e.label === "score"), { label: "score", content: scoreEvidence(want, scoring) });
+  });
+
+  test("AC-1: a tree without the manifest reads no surfaces; a basename shared by two files is read once", () => {
+    const plan: TddPlan = { slices: [slice("alpha", { files: ["src/a/x.ts", "src/b/x.ts"] }), slice("beta")], suiteCheck: null };
+    const a = { ...happy(), plan: () => ok(structuredClone(plan)) };
+    const { trace } = scored(designAt("standard"), approve, a, (l) => (l === "score-tree:-:0" ? shell(0, "src/a/x.ts\0src/b/x.ts\0src/beta.ts\0") : undefined));
+    assert.deepEqual(trace.filter((t) => t.startsWith("shell score-")), ["shell score-tree:-:0 @-", "shell score-refs:-:0 @-", "shell score-refs:-:1 @-"]);
+  });
+
+  test("AC-3: a failed tree read undecides the score (first line of the message), skips the other reads and scores critical", () => {
+    const { trace, run: r, effects } = run(designAt("standard"), tracked({ "score-tree:-:0": err("EFFECT_FAILED", "boom\nsecond line") }));
+    assert.equal(r?.score?.undecided, "git ls-tree: EFFECT_FAILED: boom");
+    assert.equal(r?.score?.tier, "critical");
+    assert.deepEqual(trace.filter((t) => t.includes("score")), ["shell score-tree:-:0 @-", "evidence score"]);
+    assert.equal(effects.filter((e) => e.kind === "checkpoint" && e.name === "sdlc-confirm-tier").length, 1, "standard against critical: the one question");
+    assert.equal(r?.tier, "critical", "approved raise");
+  });
+
+  test("AC-3: a failed surfaces or refs read names its read; the later refs are skipped", () => {
+    const s = run(designAt("standard"), tracked({ "score-surfaces:-:0": err("EFFECT_FAILED", "no") }));
+    assert.equal(s.run?.score?.undecided, ".pi-sdlc/surfaces.json: EFFECT_FAILED: no");
+    assert.ok(!s.trace.some((t) => t.startsWith("shell score-refs")));
+    const r0 = run(designAt("standard"), tracked({ "score-refs:-:0": err("TIMEOUT", "slow") }));
+    assert.equal(r0.run?.score?.undecided, "git grep alpha.ts: TIMEOUT: slow");
+    assert.ok(!r0.trace.includes("shell score-refs:-:1 @-"));
+    assert.equal(r0.trace[r0.trace.indexOf("shell score-refs:-:0 @-") + 1], "evidence score");
+    const r1 = run(designAt("standard"), tracked({ "score-refs:-:1": err("TIMEOUT", "slow") }));
+    assert.equal(r1.run?.score?.undecided, "git grep beta.ts: TIMEOUT: slow");
+    assert.equal(r1.run?.score?.tier, "critical");
+  });
+
+  test("AC-3: a CANCELLED read ends the run failed, named by its read", () => {
+    const c = err("CANCELLED", "stop");
+    assert.equal(run(designAt("standard"), tracked({ "score-tree:-:0": c })).result.message, "score tree: CANCELLED: stop");
+    assert.equal(run(designAt("standard"), tracked({ "score-surfaces:-:0": c })).result.message, "score surfaces: CANCELLED: stop");
+    assert.equal(run(designAt("standard"), tracked({ "score-refs:-:1": c })).result.message, "score refs 1: CANCELLED: stop");
+    for (const label of ["score-tree:-:0", "score-surfaces:-:0", "score-refs:-:1"]) {
+      const { result, trace } = run(designAt("standard"), tracked({ [label]: c }));
+      assert.equal(result.status, "failed");
+      assert.ok(!trace.includes("evidence score") && !trace.some((t) => t.startsWith("open ")));
+    }
+  });
+
+  test("AC-4: a read that answers no shell result ends the run failed", () => {
+    const odd = ok("not a shell result");
+    assert.equal(run(designAt("standard"), tracked({ "score-tree:-:0": odd })).result.message, "score tree: unexpected result (a shell result)");
+    assert.equal(run(designAt("standard"), tracked({ "score-surfaces:-:0": odd })).result.message, "score surfaces: unexpected result (a shell result)");
+    assert.equal(run(designAt("standard"), tracked({ "score-refs:-:0": odd })).result.message, "score refs 0: unexpected result (a shell result)");
+  });
+
+  test("AC-5: a failed score evidence fails the run", () => {
+    const a = { ...happy(), evidence: (l: string) => (l === "score" ? err("EFFECT_FAILED", "disk") : ok(null)) };
+    const { result, trace } = scored(designAt("standard"), approve, a);
+    assert.equal(result.message, "evidence score: EFFECT_FAILED: disk");
+    assert.ok(!trace.some((t) => t.startsWith("open ") || t === "checkpoint"));
+  });
+
+  test("AC-6: design low, scored standard: the tier rises to standard, no question; design standard, scored low: stays standard", () => {
+    const up = run(designAt("low"));
+    assert.equal(up.run?.score?.tier, "standard");
+    assert.equal(up.run?.tier, "standard");
+    assert.equal(up.run?.tierQuestion, null);
+    assert.deepEqual(up.run?.ledgerEvents, []);
+    assert.equal(up.trace[up.trace.indexOf("evidence score") + 1], "open slice-alpha");
+    const down = scored(designAt("standard"));
+    assert.equal(down.run.score?.tier, "low");
+    assert.equal(down.run.tier, "standard");
+  });
+
+  test("AC-7: the question's answer: the tier question, one ledger event, the clipped view warning, then the first worktree", () => {
+    const warning = "w".repeat(100_000);
+    const { run: r, trace } = scored(designAt("critical"), ok({ approved: true, viewWarning: warning }));
+    const q = { recommended: "low", previous: "critical", direction: "lower", approved: true };
+    assert.deepEqual(r.tierQuestion, q);
+    assert.deepEqual(r.ledgerEvents, [{ event: "tier_question", ...q }]);
+    assert.ok(r.warnings.includes(clip(warning)));
+    assert.equal(trace[trace.indexOf("checkpoint") + 1], "open slice-alpha");
+  });
+
+  test("AC-8: a failed question fails the run with C3", () => {
+    const { result } = scored(designAt("critical"), err("EFFECT_FAILED", "no ui"));
+    assert.equal(result.message, "C3: EFFECT_FAILED: no ui");
+    assert.equal(scored(designAt("critical"), err("CANCELLED", "stop")).result.message, "C3: CANCELLED: stop");
+  });
+
+  test("AC-9: malformed score and question sub-states are unknown sub-states", () => {
+    const cfg = defaultConfig();
+    const good = expectedState();
+    const witness = { kind: "high_fan_in", level: 1, path: "src/a.ts", rule: "fan_in", detail: "5 referencing files" };
+    const subs: unknown[] = [
+      { step: "score_refs", index: 1.5, score: good },
+      { step: "score_refs", index: -1, score: good },
+      { step: "score_tree", score: { ...good, witnesses: undefined } },
+      { step: "score_surfaces", score: { ...good, witnesses: [{ ...witness, kind: "weird" }] } },
+      { step: "score_surfaces", score: { ...good, witnesses: [{ ...witness, rule: "guess" }] } },
+      { step: "score_evidence", score: good },
+      { step: "tier_question", recommended: "low", previous: "critical", direction: "sideways" },
+    ];
+    for (const sub of subs) {
+      const state = { phase: "plan", run: { ...initialFacts(INPUT), ...approved() }, sub } as unknown as RunState<unknown>;
+      assert.equal(phasePlan.advance(state as never, shell(0, ""), cfg).result?.message, "plan phase: unknown sub-state", JSON.stringify(sub));
+    }
+    const fine = { phase: "plan", run: { ...initialFacts(INPUT), ...approved() }, sub: { step: "score_refs", index: 0, score: { ...good, witnesses: [witness] } } } as unknown as RunState<unknown>;
+    assert.notEqual(phasePlan.advance(fine as never, shell(0, ""), cfg).result?.message, "plan phase: unknown sub-state");
+  });
+
+  test("NEG-1, NEG-2: a floor or a C2 raise keeps critical and asks nothing", () => {
+    const floored = scored(designAt("critical"), approve, happy(), undefined, defaultConfig(), { ...INPUT, tierFloor: "critical" });
+    assert.equal(floored.run.tier, "critical");
+    assert.ok(!floored.trace.includes("checkpoint"));
+    const c2 = scored({ ...approved("critical"), design: { ...DESIGN, tier: "standard" } });
+    assert.equal(c2.run.score?.tier, "low");
+    assert.equal(c2.run.tier, "critical", "never off critical after C2");
+    assert.ok(!c2.trace.includes("checkpoint"));
+    const low = scored(designAt("low"), approve, happy(), undefined, defaultConfig(), { ...INPUT, tierFloor: "standard" });
+    assert.equal(low.run.tier, "standard", "never below the floor");
+  });
+
+  test("NEG-4: the score evidence ignores the design's signals, tier, text and rationale", () => {
+    const contentOf = (facts: Partial<RunFacts>): string | undefined => {
+      const e = run(facts).effects.find((x) => x.kind === "evidence" && x.label === "score");
+      return e?.kind === "evidence" ? e.content : undefined;
+    };
+    const plain = contentOf(designAt("standard"));
+    const other: Design = {
+      ...DESIGN, tier: "low", design: "Something else entirely.", tierRationale: "Because.",
+      riskSignals: [{ signal: "auth_security_trust", path: "src/alpha.ts", why: "tokens" }],
+    };
+    assert.ok(plain !== undefined);
+    assert.equal(contentOf({ ...approved("low"), design: other }), plain);
   });
 });

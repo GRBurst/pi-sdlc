@@ -863,6 +863,28 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
     assert.deepEqual(bad.slice(0, 3), []);
   });
 
+  test("AC-10, AC-11, NEG-1, NEG-2: the score reads, the score evidence and at most one sdlc-confirm-tier come in the plan phase, before the first worktree; the tier is never below the floor", () => {
+    const rank = (t: Tier): number => TIERS.indexOf(t);
+    const bad = runs.flatMap(({ n, trace: t }) => {
+      const out: string[] = [];
+      const es = t.effects;
+      const planAt = es.findIndex((e) => e.kind === "phase" && e.name === "plan");
+      const firstOpen = es.findIndex((e) => e.kind === "openWorktree");
+      const end = firstOpen === -1 ? es.length : firstOpen;
+      const scoring = es.flatMap((e, i) => ((e.kind === "shell" && /^score-(tree|surfaces|refs):/.test(e.label)) || (e.kind === "evidence" && e.label === "score") || (e.kind === "checkpoint" && e.name === "sdlc-confirm-tier") ? [i] : []));
+      if (scoring.some((i) => i < planAt || i >= end)) out.push("a score effect outside the plan phase before the first worktree");
+      const asked = es.filter((e) => e.kind === "checkpoint" && e.name === "sdlc-confirm-tier");
+      if (asked.length > 1) out.push("two sdlc-confirm-tier checkpoints");
+      if (es.some((e) => e.kind === "checkpoint" && e.name !== "sdlc-confirm-tier" && firstOpen !== -1 && es.indexOf(e) > firstOpen && e.name.startsWith("sdlc-confirm-"))) out.push("a confirm checkpoint after the first worktree");
+      const floor = t.info.input.tierFloor;
+      const tier = t.result.tier;
+      if (tier !== null && floor !== undefined && rank(tier) < rank(floor)) out.push(`tier ${tier} below the floor ${floor}`);
+      if (asked.length === 0 && tier !== null && rank(tier) < rank(t.info.design.tier)) out.push(`tier ${tier} below the design's ${t.info.design.tier} without a question`);
+      return out.length === 0 ? [] : [`run #${n}: ${out.join("; ")}`];
+    });
+    assert.deepEqual(bad.slice(0, 3), []);
+  });
+
   test("the generator reaches every status, gates at attempt 1 and later, sampled gates both ways, runs that stop inside a slice", () => {
     const statuses = new Set(runs.map((r) => r.trace.result.status));
     for (const s of ["completed", "failed", "human_stop", "plan_rejected", "rejected"] as const) assert.ok(statuses.has(s), `no run ended ${s}`);
@@ -2013,5 +2035,58 @@ describe("M6.26: each consult property of every run (spec AC15, §5.6 Consult co
 
   test("every consult property has at least one mutant here", () => {
     assert.deepEqual(new Set([IN_SCOPE, ONE_ENTRY, LEDGER_AFTER, OWNER_OUTSIDE, COUNT, CONSERVED, ON_OFF]), new Set(Object.keys(CONSULT_PROPERTIES)));
+  });
+});
+
+describe("AC-10: the plan-time tier question, end to end on the simulator", () => {
+  const confirm = (approved: boolean): sim.Script => ({
+    "score-tree:-:0": shell(0, ""),
+    "checkpoint sdlc-confirm-tier": ok({ approved, viewWarning: null }),
+  });
+  const info = (): RunInfo => {
+    const cfg = defaultConfig();
+    cfg.artifacts.archiveDir = "/archive"; // report.md is written to the archive only
+    return { input: sim.baseInput(), cfg, design: sim.designOf("critical"), plan: PLAN };
+  };
+  const filesOf = (t: Trace): Record<string, string> =>
+    Object.assign({}, ...t.effects.flatMap((e) => (e.kind === "writeFiles" ? [e.files] : [])));
+
+  test("critical design, an empty tree: one question with the scored prompt; approval finishes at low, report and ledger show it", () => {
+    const t = sim.runScripted(info(), confirm(true));
+    assert.equal(t.result.status, "completed");
+    const asked = t.effects.filter((e) => e.kind === "checkpoint" && e.name === "sdlc-confirm-tier");
+    assert.equal(asked.length, 1);
+    const q = asked[0];
+    assert.equal(q.kind === "checkpoint" && q.prompt,
+      "Recommended tier low (lower from critical) because the score 0 is below the critical threshold 5 with no veto (no signal): accept?");
+    const first = t.effects.findIndex((e) => e.kind === "openWorktree");
+    assert.ok(t.effects.findIndex((e) => e === q) < first, "the question comes before the first worktree");
+    assert.equal(t.result.tier, "low");
+    const files = filesOf(t);
+    assert.ok((files["report.md"] ?? "").includes("- question: recommended low (lower from critical): approved"));
+    assert.ok((files["ledger.md"] ?? "").includes("tier question: recommended low (lower from critical)"));
+    const scoreReads = t.effects.filter((e) => e.kind === "shell" && e.label.startsWith("score-"));
+    assert.ok(scoreReads.every((e) => t.effects.indexOf(e) < first), "no score read after the first worktree");
+  });
+
+  test("NEG-3: two runs that differ only in the scoring weights, same decision and tier, send byte-identical agent prompts", () => {
+    const base = info();
+    const other = info();
+    for (const w of Object.values(other.cfg.workflows.hybrid.scoring.weights)) {
+      w.level1 += 1;
+      w.level2 += 1;
+    }
+    const a = sim.runScripted(base, confirm(true));
+    const b = sim.runScripted(other, confirm(true));
+    assert.equal(a.result.tier, b.result.tier);
+    const prompts = (t: Trace): string[] => t.effects.flatMap((e) => (e.kind === "agent" ? [e.prompt] : []));
+    assert.ok(prompts(a).length > 0);
+    assert.deepEqual(prompts(b), prompts(a));
+  });
+
+  test("a rejection keeps critical", () => {
+    const t = sim.runScripted(info(), confirm(false));
+    assert.equal(t.result.tier, "critical");
+    assert.ok((filesOf(t)["report.md"] ?? "").includes("- question: recommended low (lower from critical): rejected"));
   });
 });

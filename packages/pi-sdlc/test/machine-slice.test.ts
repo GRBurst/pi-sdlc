@@ -159,7 +159,8 @@ function respond(a: Answers, e: Effect, turns: Map<string, number>): EffectResul
         case "diff": return a.diff(id);
         case "commit": return a.commit(id);
         case "commit-id": return a.commitId(id);
-        case "partial": return shell(0);
+        case "partial":
+        case "score-tree": return shell(0);
         default: throw new Error(`the slices phase emitted a shell effect labelled ${e.label}`);
       }
     }
