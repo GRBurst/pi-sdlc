@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "surfaces": [
+    { "glob": "packages/pi-sdlc/src/core/commands.ts", "kind": "auth_security_trust", "level": 1 },
+    { "glob": "packages/pi-sdlc/src/core/prompts.ts", "kind": "auth_security_trust", "level": 1 },
+    { "glob": "packages/pi-sdlc/src/core/decode.ts", "kind": "auth_security_trust", "level": 1 },
+    { "glob": "packages/pi-sdlc/src/core/text.ts", "kind": "auth_security_trust", "level": 1 },
+    { "glob": "packages/pi-sdlc/src/core/extract.ts", "kind": "auth_security_trust", "level": 1 },
+    { "glob": "packages/pi-sdlc/src/core/surfaces.ts", "kind": "auth_security_trust", "level": 1 },
+    { "glob": "packages/pi-sdlc/src/core/config.ts", "kind": "public_or_wire_contract", "level": 1 },
+    { "glob": "packages/pi-sdlc/src/core/schemas.ts", "kind": "public_or_wire_contract", "level": 1 },
+    { "glob": "packages/pi-sdlc/src/core/report.ts", "kind": "public_or_wire_contract", "level": 1 },
+    { "glob": "modules/**", "kind": "public_or_wire_contract", "level": 1 },
+    { "glob": "packages/pi-sdlc/src/core/state.ts", "kind": "schema_serialization_migration", "level": 1 },
+    { "glob": "packages/pi-sdlc/src/core/ledger.ts", "kind": "schema_serialization_migration", "level": 1 },
+    { "glob": "packages/pi-sdlc/src/adapter/**", "kind": "concurrency_unsafe_ffi", "level": 1 },
+    { "glob": "packages/pi-sdlc/src/core/phase-finalize.ts", "kind": "destructive_irreversible", "level": 1 }
+  ]
+}

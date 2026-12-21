@@ -78,6 +78,8 @@
       }
       // args);
   configParse = configParseWith {};
+  # the repo's own .pi-sdlc/surfaces.json against parseSurfaces and globMatch, over a source `root`
+  surfacesManifest = root: import ./surfaces-manifest.nix {inherit pkgs root;};
 
   # A resolver mutant: models.nix with one literal piece of its text replaced (no regex; the
   # text holds no store path, so toFile takes it). A replacement that matches nothing fails loudly.
@@ -125,6 +127,7 @@ in {
     format = format root;
     module-eval = moduleEval {};
     config-parse = configParse homeModule;
+    surfaces-manifest = surfacesManifest root;
   };
   plants =
     {
@@ -281,6 +284,9 @@ in {
       pew-validation-prompt-cap = pewValidation (planted "pew-validation-prompt-cap" "sed -i 's/> 1024)/> 2048)/' packages/pi-sdlc/test/support/pew-validation.ts");
       pew-validation-json-value = pewValidation (planted "pew-validation-json-value" "sed -i 's/return Number.isFinite(value)/return true/' packages/pi-sdlc/test/support/pew-validation.ts");
       format-unformatted = format (planted "format-unformatted" "printf '{a=1;}\\n' > checks/unformatted.nix");
+      # AC-17: the manifest check's negative cases, over a planted copy of the source
+      surfaces-manifest-unmatched = surfacesManifest (planted "surfaces-manifest-unmatched" "sed -i 's|packages/pi-sdlc/src/core/commands.ts|packages/pi-sdlc/src/core/absent.ts|' .pi-sdlc/surfaces.json");
+      surfaces-manifest-invalid = surfacesManifest (planted "surfaces-manifest-invalid" "printf '{' > .pi-sdlc/surfaces.json");
     }
     // plantsOf corePurity.check corePurity.plants
     // plantsOf boundary.check boundary.plants;
