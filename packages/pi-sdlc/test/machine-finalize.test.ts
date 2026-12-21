@@ -1837,6 +1837,16 @@ function realRepo(box: GitSandbox, name: string): RealRepo {
   return { box, top, repo, git, wt, launch, beta, plan, facts };
 }
 
+/** A refused removal's git stderr as the result quotes it (spec §11): whole within 200 UTF-8 bytes, else its longest
+ * prefix of whole code points that fits with `…`. The guard's stderr names a sandbox path under tmpdir(), which is long
+ * enough to be clipped in a nix build (/nix/var/nix/builds/…). */
+const removalStderr = (why: string): string => {
+  if (utf8Bytes(why) <= 200) return why;
+  const cps = Array.from(why);
+  while (utf8Bytes(`${cps.join("")}…`) > 200) cps.pop();
+  return `${cps.join("")}…`;
+};
+
 interface RealOptions {
   /** What the cleanup agent does in its scope's directory (default: removes the debug line). */
   agent?: (cwd: string) => void;
@@ -2010,7 +2020,7 @@ describe("every git effect of the phase against a real repository (the commands,
         const { result } = driveReal(r, defaultConfig(), { facts: { worktrees } });
         assert.equal(result.status, "failed");
         const line = result.message.split("\n")[0];
-        assert.equal(line, `removing the worktree of slice beta failed: git exited 1: the worktree ${wrong} is not on ${branchOf("beta")}: nothing was removed`);
+        assert.equal(line, `removing the worktree of slice beta failed: git exited 1: ${removalStderr(`the worktree ${wrong} is not on ${branchOf("beta")}: nothing was removed`)}`);
         if (existsSync(wrong)) assert.equal(readFileSync(join(wrong, "work.txt"), "utf8") !== "", true);
         assert.equal(r.git("worktree", "list", "--porcelain").includes(`worktree ${r.wt("beta")}\n`), true, "beta's own worktree stays");
         assert.deepEqual(branches(r, "pi-extensible-workflows/*"), [branchOf("beta")], "alpha's branch went, beta's stays");
@@ -2520,7 +2530,7 @@ describe("M6.25 the moved-HEAD worktree against a real repository", () => {
       })();
       assert.equal(trace.includes("shell delete-branch:gamma:0 @-"), false);
       assert.equal(result.status, "failed");
-      assert.ok(result.message.startsWith(`removing the worktree of slice gamma failed: git exited 1: the worktree ${r.wt("gamma")} is not on ${EXTRA_BRANCH}: nothing was removed`), result.message);
+      assert.ok(result.message.startsWith(`removing the worktree of slice gamma failed: git exited 1: ${removalStderr(`the worktree ${r.wt("gamma")} is not on ${EXTRA_BRANCH}: nothing was removed`)}`), result.message);
       assert.deepEqual(result.worktrees, [{ name: "slice-gamma", path: r.wt("gamma"), branch: EXTRA_BRANCH }]);
       assert.deepEqual(branches(r, "pi-extensible-workflows/*"), [EXTRA_BRANCH]);
       assert.equal(existsSync(r.wt("gamma")), true);
