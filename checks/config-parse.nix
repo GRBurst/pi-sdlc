@@ -2,7 +2,7 @@
 # run by node in a derivation (config-parse.ts), and Home Manager's verdicts beside it:
 #   accepted:  fixtures whose assertions pass; parseConfig accepts their config.json (the fixture
 #              slots and neutral names, with and without the requirement {cloud = "auth-ext"},
-#              the second final gate at critical on finalReview2, every key set);
+#              the second final gate at critical on finalReview2, scoring at its bounds, every key set);
 #   rejected:  fixtures that an assertion rejects; parseConfig rejects their config.json too
 #              (the build-time mirrors of its rules);
 #   agreement: the option types that mirror a parseConfig rule give its verdict, value by value.
@@ -77,10 +77,24 @@
       };
     };
   lowGates = gs: on // {workflows.hybrid.reviews.low = gs;};
-  # v0.2.0 (spec §14.1): risk-floor rules, language guides, review markers
-  rule = when: tier: {inherit when tier;};
-  kinds = ["high_fan_in" "public_or_wire_contract" "auth_security_trust" "schema_serialization_migration" "concurrency_unsafe_ffi" "thin_or_missing_tests"];
-  floor = rs: on // {workflows.hybrid.riskFloor = rs;};
+  # v0.3.0: deterministic tier scoring, language guides, review markers
+  kinds = ["high_fan_in" "public_or_wire_contract" "auth_security_trust" "schema_serialization_migration" "concurrency_unsafe_ffi" "thin_or_missing_tests" "destructive_irreversible"];
+  w = level1: level2: {inherit level1 level2;};
+  # a scoring block valid under every rule: each weight 0..20 (the two largest level-1 points sum
+  # to 0, below critical), cap 0 below critical, standard 1 below critical 100, fanIn 1 ≤ 10000,
+  # one doc extension, no veto
+  scoringBounds = {
+    weights = lib.genAttrs kinds (k: w 0 20);
+    veto = [];
+    thresholds = {
+      standard = 1;
+      critical = 100;
+    };
+    thinTestsCap = 0;
+    fanIn = w 1 10000;
+    docExtensions = [".md"];
+  };
+  sc = s: on // {workflows.hybrid.scoring = s;};
   guides = gs: on // {languages.guides = gs;};
   markers = n: lib.genList (i: "m${toString i}") n;
   goGuide = {
@@ -119,11 +133,10 @@
           guides = [goGuide csGuide];
         };
       };
-    "no risk floor, no guides, no markers, no token rotation" =
+    "no guides, no markers, no token rotation" =
       on
       // {
         workflows.hybrid = {
-          riskFloor = [];
           guardian.rotateAtTokens = null;
         };
         languages = {
@@ -135,7 +148,8 @@
           skipMarkers = [];
         };
       };
-    "AC13: a second final gate at critical on finalReview2" =
+    "scoring at its bounds" = sc scoringBounds;
+    "a second final gate at critical on finalReview2" =
       on
       // {
         workflows.hybrid = {
@@ -203,7 +217,7 @@
           askRaiseToCritical = false;
           finalizeCleanup = false;
           startAtCloud = true;
-          riskFloor = lib.genList (_: rule kinds "critical") 16;
+          scoring = scoringBounds;
           guardian = {
             enable = false;
             humanAt = {
@@ -244,9 +258,31 @@
     # v0.2.0: spec §14.2 (d), (e) and the list bounds
     (reject "two guides named nix" "programs.piSdlc.languages.guides: guide name nix occurs more than once" "languages.guides.1.name" (guides [(goGuide // {name = "nix";}) (csGuide // {name = "nix";})]))
     (reject "a guide without manifest and extension" "programs.piSdlc.languages.guides.0: guide go has no manifest and no extension" "languages.guides.0.manifests" (guides [(removeAttrs goGuide ["manifests"])]))
-    (reject "a risk-floor rule without kinds" "${hybridAt}.riskFloor.0.when is empty" "workflows.hybrid.riskFloor.0.when" (floor [(rule [] "critical")]))
-    (reject "a risk-floor rule that repeats a kind" "${hybridAt}.riskFloor.1.when: kind high_fan_in occurs more than once" "workflows.hybrid.riskFloor.1.when" (floor [(rule ["high_fan_in"] "low") (rule ["high_fan_in" "auth_security_trust" "high_fan_in"] "critical")]))
-    (reject "17 risk-floor rules" "${hybridAt}.riskFloor: 17 rules, at most 16" "workflows.hybrid.riskFloor" (floor (lib.genList (_: rule ["high_fan_in"] "low") 17)))
+    # v0.3.0 (AC-13): one rejected fixture per scoring assertion, each naming a prefix of the HM
+    # message and the parseConfig path of the same rule
+    (reject "a weight's level2 below its level1" "${hybridAt}.scoring.weights.high_fan_in: level2 1 is below level1 2" "workflows.hybrid.scoring.weights.high_fan_in.level2" (sc {weights.high_fan_in = w 2 1;}))
+    (reject "critical not above standard" "${hybridAt}.scoring.thresholds: critical 6 is not above standard 6" "workflows.hybrid.scoring.thresholds.critical" (sc {
+      thresholds = {
+        standard = 6;
+        critical = 6;
+      };
+    }))
+    (reject "fanIn level2 below level1" "${hybridAt}.scoring.fanIn: level2 4 is below level1 5" "workflows.hybrid.scoring.fanIn.level2" (sc {fanIn = w 5 4;}))
+    (reject "thinTestsCap not below critical" "${hybridAt}.scoring: thinTestsCap 6 is not below thresholds.critical 6" "workflows.hybrid.scoring.thinTestsCap" (sc {
+      thresholds = {
+        standard = 2;
+        critical = 6;
+      };
+      thinTestsCap = 6;
+    }))
+    (reject "two level-1 signals reach critical" "${hybridAt}.scoring.weights: two level-1 signals reach the critical threshold: auth_security_trust (2) + schema_serialization_migration (2) ≥ 4" "workflows.hybrid.scoring.weights" (sc {
+      thresholds = {
+        standard = 2;
+        critical = 4;
+      };
+    }))
+    (reject "a veto kind twice" "${hybridAt}.scoring.veto: kind auth_security_trust occurs more than once" "workflows.hybrid.scoring.veto" (sc {veto = ["auth_security_trust" "auth_security_trust"];}))
+    (reject "33 doc extensions" "${hybridAt}.scoring.docExtensions: 33 extensions, at most 32" "workflows.hybrid.scoring.docExtensions" (sc {docExtensions = lib.genList (i: ".e${toString i}") 33;}))
     (reject "65 hygiene markers" "programs.piSdlc.review.hygieneMarkers: 65 markers, at most 64" "review.hygieneMarkers" (on // {review.hygieneMarkers = markers 65;}))
     (reject "65 skip markers" "programs.piSdlc.review.skipMarkers: 65 markers, at most 64" "review.skipMarkers" (on // {review.skipMarkers = markers 65;}))
   ];
@@ -265,7 +301,6 @@
   agree = path: agreeWith path (lib.attrByPath path null opts).type;
   # a list option's entries (a list's check reads only that it is a list), a submodule entry's fields
   elemOf = o: o.type.nestedTypes.elemType;
-  ruleOpts = (elemOf opts.workflows.hybrid.riskFloor).getSubOptions [];
   guideOpts = (elemOf opts.languages.guides).getSubOptions [];
   guardianAt = key: ["workflows" "hybrid" "guardian"] ++ key;
   humanAt = ["never" "low" "standard" "critical" "always" ""];
@@ -307,8 +342,19 @@
     (agree ["review" "tamper"] ["flag" "fail" "warn" ""])
     (agreeWith ["review" "hygieneMarkers" 0] (elemOf opts.review.hygieneMarkers) ["TODO" "a b" ""])
     (agreeWith ["review" "skipMarkers" 0] (elemOf opts.review.skipMarkers) [".skip(" ""])
-    (agreeWith ["workflows" "hybrid" "riskFloor" 0 "when" 0] (elemOf ruleOpts.when) (kinds ++ ["auth" ""]))
-    (agreeWith ["workflows" "hybrid" "riskFloor" 0 "tier"] ruleOpts.tier.type ["low" "standard" "critical" "never" "high"])
+    # v0.3.0 (AC-14): both edges of every scoring bound and one value beyond each. Four values are
+    # left out because a cross-field rule rejects them where the leaf type accepts (weights level2
+    # 0, thresholds critical 1, thinTestsCap 20, fanIn level2 1); those rules are pinned by the
+    # rejected fixtures above
+    (agree ["workflows" "hybrid" "scoring" "weights" "high_fan_in" "level1"] [(-1) 0 20 21])
+    (agree ["workflows" "hybrid" "scoring" "weights" "high_fan_in" "level2"] [(-1) 20 21])
+    (agree ["workflows" "hybrid" "scoring" "thresholds" "standard"] [0 1 100 101])
+    (agree ["workflows" "hybrid" "scoring" "thresholds" "critical"] [0 100 101])
+    (agree ["workflows" "hybrid" "scoring" "thinTestsCap"] [(-1) 0 21])
+    (agree ["workflows" "hybrid" "scoring" "fanIn" "level1"] [0 1 10000 10001])
+    (agree ["workflows" "hybrid" "scoring" "fanIn" "level2"] [0 10000 10001])
+    (agreeWith ["workflows" "hybrid" "scoring" "veto" 0] (elemOf opts.workflows.hybrid.scoring.veto) (kinds ++ ["auth" ""]))
+    (agreeWith ["workflows" "hybrid" "scoring" "docExtensions" 0] (elemOf opts.workflows.hybrid.scoring.docExtensions) [".md" "md" "." "" ".a.b" ".a/b"])
     # M6.5 review F4: manifests and extensions as parseConfig matches them
     (agreeWith ["languages" "guides" 0 "name"] guideOpts.name.type ["go" "c-sharp" "a1" "Rust" "1a" "-a" "c_sharp" ""])
     (agreeWith ["languages" "guides" 0 "guide"] guideOpts.guide.type ["/own/go.md" "own/go.md" ""])

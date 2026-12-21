@@ -183,7 +183,7 @@ in {
       module-eval-option-v2-rotate-tokens = optionMutant "v2-rotate-tokens" [(edit "types.nullOr (intAtLeast 10000)" "types.nullOr (intAtLeast 1000)")];
       module-eval-option-v2-human-at-never = optionMutant "v2-human-at-never" [(edit "humanAtValues = tiers ++ [\"never\"];" "humanAtValues = tiers;")];
       module-eval-option-v2-queue-max = optionMutant "v2-queue-max" [(edit "guardianInt 0 50 20" "guardianInt 0 51 20")];
-      module-eval-option-v2-risk-floor-tier = optionMutant "v2-risk-floor-tier" [(edit "(rule [\"public_or_wire_contract\"] \"standard\")" "(rule [\"public_or_wire_contract\"] \"critical\")")];
+      module-eval-option-v3-scoring-weight-default = optionMutant "v3-scoring-weight-default" [(edit "public_or_wire_contract = [1 4];" "public_or_wire_contract = [1 5];")];
       module-eval-option-v2-start-at-cloud = optionMutant "v2-start-at-cloud" [(edit "default = false;\n        description = \"Let the plan start" "default = true;\n        description = \"Let the plan start")];
       module-eval-option-v2-tamper-fail = optionMutant "v2-tamper-fail" [(edit "default = \"flag\";" "default = \"fail\";")];
       module-eval-option-v2-guardian-turns = optionMutant "v2-guardian-turns" [(edit "type = types.ints.between 1 100;" "type = types.ints.positive;")];
@@ -209,7 +209,7 @@ in {
       module-eval-render-provider-research = optionMutant "render-provider-research" [(edit "!(builtins.elem name cfg.childExtensions.base))" "!(builtins.elem name (cfg.childExtensions.base ++ cfg.childExtensions.research)))")];
       module-eval-render-gate-role-unasserted = optionMutant "render-gate-role-unasserted" [(edit "lib.optional (!(hybrid.models ? \${g.role}))" "lib.optional false")];
       module-eval-render-gate-count-nine = optionMutant "render-gate-count-nine" [(edit "lib.optional (count > maxGates)" "lib.optional (count > 9)")];
-      # `repeatedIn` is a helper shared by the gates, the guides and the risk floor: this plant breaks all three
+      # `repeatedIn` is a helper shared by the gates, the guides and the veto list: this plant breaks all three
       module-eval-render-gate-repeat-twice = optionMutant "render-gate-repeat-twice" [(edit "(y: y == x) xs) > 1)" "(y: y == x) xs) > 2)")];
       module-eval-render-gate-other-step-off = optionMutant "render-gate-other-step-off" [(edit "g.name != g.step)" "g.name != g.step && false)")];
       module-eval-render-local-providers-unasserted = optionMutant "render-local-providers-unasserted" [(edit "lib.optional (cfg.localProviders == [])" "lib.optional false")];
@@ -238,7 +238,7 @@ in {
       module-eval-render-v2-problems-unlisted = optionMutant "render-v2-problems-unlisted" [(edit " ++ scoringProblems ++ markerProblems ++ guideProblems" "")];
       # config-parse mutants: a rendering parseConfig rejects, an HM verdict that parts from it
       config-parse-ladder-physical = parseMutant "ladder-physical" [(edit "ladder = table.ladderAliases;" "ladder = lib.mapAttrs (_: map (a: table.aliases.\${a})) table.ladderAliases;")];
-      config-parse-no-version = parseMutant "no-version" [(edit "    version = 2;\n" "")];
+      config-parse-no-version = parseMutant "no-version" [(edit "    version = 3;\n" "")];
       config-parse-gate-role-unasserted = parseMutant "gate-role-unasserted" [(edit "lib.optional (!(hybrid.models ? \${g.role}))" "lib.optional false")];
       config-parse-agree-prefix = parseMutant "agree-prefix" [(edit "types.strMatching \"[a-z0-9][a-z0-9_-]*(/[a-z0-9_-]+)*/\"" "types.strMatching \"[a-z0-9][a-z0-9/_-]*/\"")];
       config-parse-agree-health-url = parseMutant "agree-health-url" [(edit "types.nullOr (types.strMatching \"https?://[^[:space:]/:][^[:space:]/]*/[^[:space:]]*\")" "types.nullOr types.str")];
@@ -249,8 +249,19 @@ in {
       config-parse-agree-check-ms = parseMutant "agree-check-ms" [(edit "types.ints.between 1 (maxTimerMs - checkGraceMs)" "types.ints.between 1 maxTimerMs")];
       config-parse-agree-chunk-lines = parseMutant "agree-chunk-lines" [(edit "type = intAtLeast 20;" "type = intAtLeast 19;")];
       # M6.36 config-parse mutants (v0.2.0; version 1 forced: plan, "the rendered default with version = 1")
-      config-parse-version-1 = parseMutant "version-1" [(edit "    version = 2;" "    version = 1;")];
-      config-parse-v2-no-risk-floor = parseMutant "v2-no-risk-floor" [(edit "finalizeCleanup startAtCloud riskFloor guardian;" "finalizeCleanup startAtCloud guardian;")];
+      config-parse-version-1 = parseMutant "version-1" [(edit "    version = 3;" "    version = 1;")];
+      # v0.3.0: the rendering parseConfig rejects at the version key and without the scoring block
+      config-parse-v3-version-2 = parseMutant "v3-version-2" [(edit "    version = 3;" "    version = 2;")];
+      config-parse-v3-no-scoring = parseMutant "v3-no-scoring" [(edit "finalizeCleanup startAtCloud scoring guardian;" "finalizeCleanup startAtCloud guardian;")];
+      # AC-13: one plant per scoring assertion, each turning that one off, so that the rejected
+      # fixture of checks/config-parse.nix for the same rule finds no HM message and fails
+      config-parse-v3-scoring-weights-off = parseMutant "v3-scoring-weights-off" [(edit "lib.optional (w.level2 < w.level1)" "lib.optional false")];
+      config-parse-v3-scoring-thresholds-off = parseMutant "v3-scoring-thresholds-off" [(edit "lib.optional (crit <= sc.thresholds.standard)" "lib.optional false")];
+      config-parse-v3-scoring-fan-in-off = parseMutant "v3-scoring-fan-in-off" [(edit "lib.optional (sc.fanIn.level2 < sc.fanIn.level1)" "lib.optional false")];
+      config-parse-v3-scoring-thin-cap-off = parseMutant "v3-scoring-thin-cap-off" [(edit "lib.optional (cap >= crit)" "lib.optional false")];
+      config-parse-v3-scoring-pair-off = parseMutant "v3-scoring-pair-off" [(edit "lib.optional (a.p + b.p >= crit)" "lib.optional false")];
+      config-parse-v3-scoring-veto-dup-off = parseMutant "v3-scoring-veto-dup-off" [(edit "(repeatedIn sc.veto)" "[]")];
+      config-parse-v3-scoring-doc-count-off = parseMutant "v3-scoring-doc-count-off" [(edit "lib.optional (nExt > maxDocExtensions)" "lib.optional false")];
       config-parse-v2-agree-manifest = parseMutant "v2-agree-manifest" [(edit "types.listOf (types.strMatching \"[^/]+\")" "types.listOf (types.strMatching \"[^/]*\")")];
       config-parse-v2-agree-extension = parseMutant "v2-agree-extension" [(edit "types.strMatching \"\\\\.[^./]+\"" "types.strMatching \"\\\\.[^/]+\"")];
       config-parse-v2-agree-in-force = parseMutant "v2-agree-in-force" [(edit "guardianInt 0 32768 8192" "guardianInt 0 32769 8192")];
