@@ -27,7 +27,8 @@
   tierMap = low: standard: critical: {inherit low standard critical;};
   # v0.2.0 (spec §5.1, §5.6, §6): the six risk-signal kinds, the guardian's owner thresholds, the
   # steps a default language guide applies to
-  riskKinds = ["high_fan_in" "public_or_wire_contract" "auth_security_trust" "schema_serialization_migration" "concurrency_unsafe_ffi" "thin_or_missing_tests"];
+  riskKinds = ["high_fan_in" "public_or_wire_contract" "auth_security_trust" "schema_serialization_migration" "concurrency_unsafe_ffi" "thin_or_missing_tests" "destructive_irreversible"];
+  vetoKinds = builtins.filter (k: k != "thin_or_missing_tests") riskKinds;
   humanAtValues = tiers ++ ["never"];
   langSteps = ["design" "plan" "plan_review" "implement" "fix" "pre_review" "final_review" "audit" "cleanup"];
   # parseConfig's timer bounds: setTimeout's maximum, less the grace pew adds to a check (spec §5.5)
@@ -97,20 +98,7 @@
       };
     };
   };
-  # v0.2.0: a risk-floor rule (X3) and a language guide (X7), as parseConfig's riskRule and languageGuide
-  riskRuleType = types.submodule {
-    options = {
-      when = mkOption {
-        type = types.listOf (types.enum riskKinds);
-        description = "The signal kinds that together raise the run's tier: 1..6, each once.";
-      };
-      tier = mkOption {
-        type = types.enum tiers;
-        description = "The tier the run is raised to at least.";
-      };
-    };
-  };
-  rule = when: tier: {inherit when tier;};
+  # v0.2.0: a language guide (X7), as parseConfig's languageGuide
   guideType = types.submodule {
     options = {
       name = mkOption {
@@ -213,13 +201,13 @@
   table = cfg.aliasTable;
   # <agentDir>/pi-sdlc/config.json: the config names aliases, its `aliases` give the physical refs
   configDocument = {
-    version = 2;
+    version = 3;
     inherit (table) aliases;
     inherit (cfg) localProviders maxSlices localHealthUrl gitDotDirs featureBranchPrefix artifacts slices review budget languages timeouts;
     workflows.hybrid = {
       models = table.roleAliases;
       ladder = table.ladderAliases;
-      inherit (hybrid) reviews localRetryCap planReviewRounds askRaiseToCritical finalizeCleanup startAtCloud riskFloor guardian;
+      inherit (hybrid) reviews localRetryCap planReviewRounds askRaiseToCritical finalizeCleanup startAtCloud scoring guardian;
     };
     # a path value is copied into the store by toJSON, as by interpolation
     inherit (cfg) steps;
@@ -276,19 +264,38 @@
         "${at}: gate ${g.name} names role ${g.role}, which is not a key of ${hybridPath}.models")
       gates)
     tiers;
-  # v0.2.0, spec §14.2 (e): 0..16 risk-floor rules, each `when` 1..6 kinds, each once (the type
-  # holds the kinds); the error paths are parseConfig's
-  maxRules = 16;
-  riskFloorProblems = let
-    count = builtins.length hybrid.riskFloor;
+  # AC-13: the build-time mirrors of parseConfig's scoringRule, plus the veto and docExtensions
+  # list rules no option type holds; the paths are parseConfig's
+  maxDocExtensions = 32;
+  scoringProblems = let
+    sc = hybrid.scoring;
+    p = "${hybridPath}.scoring";
+    cap = sc.thinTestsCap;
+    crit = sc.thresholds.critical;
+    pts = map (k: {
+      inherit k;
+      p =
+        if k == "thin_or_missing_tests"
+        then lib.min sc.weights.${k}.level1 cap
+        else sc.weights.${k}.level1;
+    })
+    riskKinds;
+    top = lib.sort (x: y: x.p > y.p) pts;
+    a = builtins.elemAt top 0;
+    b = builtins.elemAt top 1;
+    nExt = builtins.length sc.docExtensions;
   in
-    lib.optional (count > maxRules) "${hybridPath}.riskFloor: ${toString count} rules, at most ${toString maxRules}"
-    ++ lib.concatLists (lib.imap0 (i: r: let
-        at = "${hybridPath}.riskFloor.${toString i}.when";
-      in
-        lib.optional (r.when == []) "${at} is empty: a rule needs 1..6 signal kinds"
-        ++ map (k: "${at}: kind ${k} occurs more than once") (repeatedIn r.when))
-      hybrid.riskFloor);
+    lib.concatMap (k: let
+      w = sc.weights.${k};
+    in
+      lib.optional (w.level2 < w.level1) "${p}.weights.${k}: level2 ${toString w.level2} is below level1 ${toString w.level1}")
+    riskKinds
+    ++ lib.optional (crit <= sc.thresholds.standard) "${p}.thresholds: critical ${toString crit} is not above standard ${toString sc.thresholds.standard}"
+    ++ lib.optional (sc.fanIn.level2 < sc.fanIn.level1) "${p}.fanIn: level2 ${toString sc.fanIn.level2} is below level1 ${toString sc.fanIn.level1}"
+    ++ lib.optional (cap >= crit) "${p}: thinTestsCap ${toString cap} is not below thresholds.critical ${toString crit}"
+    ++ lib.optional (a.p + b.p >= crit) "${p}.weights: two level-1 signals reach the critical threshold: ${a.k} (${toString a.p}) + ${b.k} (${toString b.p}) ≥ ${toString crit}"
+    ++ map (k: "${p}.veto: kind ${k} occurs more than once") (repeatedIn sc.veto)
+    ++ lib.optional (nExt > maxDocExtensions) "${p}.docExtensions: ${toString nExt} extensions, at most ${toString maxDocExtensions}";
   # v0.2.0, spec §14.1: 0..64 markers of each kind
   maxMarkers = 64;
   markerProblems =
@@ -314,7 +321,7 @@
     lib.optional (!config.programs.pi.enable)
     "programs.piSdlc.enable needs programs.pi.enable: pi-setup links the extension registry, and with it pi-sdlc, only when pi is on";
   # one line per problem, however many rules name it
-  problems = lib.unique (piProblems ++ map resolverProblem table.errors ++ unnamedSlotProblems ++ providerProblems ++ gateProblems ++ riskFloorProblems ++ markerProblems ++ guideProblems ++ localProviderProblems);
+  problems = lib.unique (piProblems ++ map resolverProblem table.errors ++ unnamedSlotProblems ++ providerProblems ++ gateProblems ++ scoringProblems ++ markerProblems ++ guideProblems ++ localProviderProblems);
 in {
   options.programs.piSdlc = {
     enable = lib.mkEnableOption "pi-sdlc, the test-driven development workflow /sdlc-hybrid";
@@ -437,16 +444,59 @@ in {
         default = false;
         description = "Let the plan start a slice at the cloud rung (implementCloud) at tier critical; off, a plan that flags a slice is rejected.";
       };
-      riskFloor = mkOption {
-        type = types.listOf riskRuleType;
-        default = [
-          (rule ["auth_security_trust"] "critical")
-          (rule ["schema_serialization_migration"] "critical")
-          (rule ["concurrency_unsafe_ffi"] "critical")
-          (rule ["high_fan_in" "thin_or_missing_tests"] "critical")
-          (rule ["public_or_wire_contract"] "standard")
-        ];
-        description = "Floors on a run's tier, 0..16 rules: the design's risk signals of every kind in `when` raise the run to `tier` at least. A list given replaces the default rules; to extend them write `options.programs.piSdlc.workflows.hybrid.riskFloor.default ++ [ … ]`.";
+      scoring = let
+        int = lo: hi: types.ints.between lo hi;
+        pair = lo: hi: l1: l2: {
+          level1 = mkOption {
+            type = int lo hi;
+            default = l1;
+            description = "The points at level 1.";
+          };
+          level2 = mkOption {
+            type = int lo hi;
+            default = l2;
+            description = "The points at level 2; at least level1.";
+          };
+        };
+        defaults = {
+          high_fan_in = [1 3];
+          public_or_wire_contract = [1 4];
+          auth_security_trust = [2 5];
+          schema_serialization_migration = [2 5];
+          concurrency_unsafe_ffi = [1 4];
+          thin_or_missing_tests = [1 2];
+          destructive_irreversible = [2 5];
+        };
+      in {
+        weights = lib.genAttrs riskKinds (k: pair 0 20 (builtins.elemAt defaults.${k} 0) (builtins.elemAt defaults.${k} 1));
+        veto = mkOption {
+          type = types.listOf (types.enum vetoKinds);
+          default = ["auth_security_trust" "schema_serialization_migration" "destructive_irreversible"];
+          description = "Signal kinds whose level-2 witness alone makes the run critical; each once.";
+        };
+        thresholds = {
+          standard = mkOption {
+            type = int 1 100;
+            default = 2;
+            description = "The score at which a run is at least standard.";
+          };
+          critical = mkOption {
+            type = int 1 100;
+            default = 5;
+            description = "The score at which a run is critical; above thresholds.standard.";
+          };
+        };
+        thinTestsCap = mkOption {
+          type = int 0 20;
+          default = 2;
+          description = "The most points thin_or_missing_tests adds; below thresholds.critical.";
+        };
+        fanIn = pair 1 10000 5 10;
+        docExtensions = mkOption {
+          type = types.listOf (types.strMatching "\\.[^./]+");
+          default = [".md" ".markdown" ".txt" ".rst" ".adoc"];
+          description = "File extensions counted as documentation, at most 32.";
+        };
       };
       guardian = {
         enable = mkOption {

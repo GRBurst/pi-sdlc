@@ -43,14 +43,29 @@
       steps = langSteps;
     }
   ];
-  rule = when: tier: {inherit when tier;};
-  riskFloorDefault = [
-    (rule ["auth_security_trust"] "critical")
-    (rule ["schema_serialization_migration"] "critical")
-    (rule ["concurrency_unsafe_ffi"] "critical")
-    (rule ["high_fan_in" "thin_or_missing_tests"] "critical")
-    (rule ["public_or_wire_contract"] "standard")
-  ];
+  w = a: b: {
+    level1 = a;
+    level2 = b;
+  };
+  scoringDefault = {
+    weights = {
+      high_fan_in = w 1 3;
+      public_or_wire_contract = w 1 4;
+      auth_security_trust = w 2 5;
+      schema_serialization_migration = w 2 5;
+      concurrency_unsafe_ffi = w 1 4;
+      thin_or_missing_tests = w 1 2;
+      destructive_irreversible = w 2 5;
+    };
+    veto = ["auth_security_trust" "schema_serialization_migration" "destructive_irreversible"];
+    thresholds = {
+      standard = 2;
+      critical = 5;
+    };
+    thinTestsCap = 2;
+    fanIn = w 5 10;
+    docExtensions = [".md" ".markdown" ".txt" ".rst" ".adoc"];
+  };
   hygieneDefault = ["@ts-ignore" "@ts-expect-error" "eslint-disable" "#[allow(" ".unwrap()" "dbg!(" "console.log(" "TODO" "FIXME" "XXX" "noqa" "nolint" "builtins.trace"];
   skipDefault = [".skip(" ".only(" "xit(" "xdescribe(" "#[ignore]" "@Disabled" "mark.skip" "t.Skip(" "skip: true"];
 
@@ -156,8 +171,6 @@
   guidesWith = guides: accepts guidesPath {languages.guides = guides;};
   guideAccepts = fields: guidesWith [(rustGuide // fields)];
   guideWithout = field: guidesWith [(removeAttrs rustGuide [field])];
-  riskFloorPath = ["workflows" "hybrid" "riskFloor"];
-  ruleAccepts = r: accepts riskFloorPath {workflows.hybrid.riskFloor = [r];};
   guardianPath = ["workflows" "hybrid" "guardian"];
   # infix test without a regex (AGENTS.md); `what` is non-empty
   mentions = what: text: builtins.isString text && builtins.replaceStrings [what] [""] text != text;
@@ -276,7 +289,7 @@ in {
         askRaiseToCritical = true;
         startAtCloud = false;
         finalizeCleanup = true;
-        riskFloor = riskFloorDefault;
+        scoring = scoringDefault;
         guardian = {
           enable = true;
           humanAt = {
@@ -806,37 +819,44 @@ in {
     (boundCase (guardianPath ++ ["humanAt" s]) "always" false)
     (boundCase (guardianPath ++ ["humanAt" s]) null false)
   ]) ["shift1" "shift2"]);
-  "options: risk-floor rules: kinds and tiers from their lists, nothing else" = {
+  "options: scoring bounds are CT-4's" = let
+    sp = ["workflows" "hybrid" "scoring"];
+  in
+    bounds [
+      (boundCase (sp ++ ["weights" "high_fan_in" "level1"]) (-1) false)
+      (boundCase (sp ++ ["weights" "high_fan_in" "level1"]) 20 true)
+      (boundCase (sp ++ ["weights" "high_fan_in" "level2"]) 21 false)
+      (boundCase (sp ++ ["thresholds" "standard"]) 0 false)
+      (boundCase (sp ++ ["thresholds" "critical"]) 100 true)
+      (boundCase (sp ++ ["thinTestsCap"]) 21 false)
+      (boundCase (sp ++ ["fanIn" "level1"]) 10000 true)
+      (boundCase (sp ++ ["fanIn" "level2"]) 10001 false)
+    ];
+  "options: scoring list elements are CT-4's" = let
+    sc = k: v: accepts ["workflows" "hybrid" "scoring" k] {workflows.hybrid.scoring.${k} = v;};
+  in {
     expected = {
-      oneKind = true;
-      twoKinds = true;
-      none = true;
-      # rule (e)'s non-empty and unique `when` is an assertion (M6.36), not the type
-      emptyWhen = true;
-      unknownKind = false;
-      kindNotAList = false;
-      unknownTier = false;
-      missingTier = false;
-      # an undefined list option of a submodule reads as [] (pinned nixpkgs): rule (e)'s assertion, as emptyWhen
-      missingWhen = true;
-      unknownField = false;
+      vetoKind = true;
+      vetoThin = false;
+      vetoEmpty = false;
+      docMd = true;
+      docNoDot = false;
+      docDotA = false;
+      docEmpty = false;
+      docTwoDots = false;
+      docSlash = false;
     };
     actual = {
-      oneKind = ruleAccepts (rule ["auth_security_trust"] "critical");
-      twoKinds = ruleAccepts (rule ["high_fan_in" "thin_or_missing_tests"] "low");
-      none = accepts riskFloorPath {workflows.hybrid.riskFloor = [];};
-      emptyWhen = ruleAccepts (rule [] "critical");
-      unknownKind = ruleAccepts (rule ["auth"] "critical");
-      kindNotAList = ruleAccepts (rule "auth_security_trust" "critical");
-      unknownTier = ruleAccepts (rule ["auth_security_trust"] "high");
-      missingTier = ruleAccepts {when = ["auth_security_trust"];};
-      missingWhen = ruleAccepts {tier = "critical";};
-      unknownField = ruleAccepts (rule ["auth_security_trust"] "critical" // {floor = "critical";});
+      vetoKind = sc "veto" ["auth_security_trust"];
+      vetoThin = sc "veto" ["thin_or_missing_tests"];
+      vetoEmpty = sc "veto" [""];
+      docMd = sc "docExtensions" [".md"];
+      docNoDot = sc "docExtensions" ["md"];
+      docDotA = sc "docExtensions" ["."];
+      docEmpty = sc "docExtensions" [""];
+      docTwoDots = sc "docExtensions" [".a.b"];
+      docSlash = sc "docExtensions" [".a/b"];
     };
-  };
-  "options: a risk floor given replaces the default rules whole" = {
-    expected = [(rule ["public_or_wire_contract"] "critical")];
-    actual = valueOf riskFloorPath {workflows.hybrid.riskFloor = [(rule ["public_or_wire_contract"] "critical")];};
   };
   # stricter than parseConfig on purpose (it takes a whitespace-only marker): a build-time rejection, recorded here as a decision
   "options: review markers are non-empty strings" = {

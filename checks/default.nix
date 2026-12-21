@@ -220,18 +220,22 @@ in {
       module-eval-render-pi-unasserted = optionMutant "render-pi-unasserted" [(edit "lib.optional (!config.programs.pi.enable)" "lib.optional false")];
       module-eval-render-problems-repeat = optionMutant "render-problems-repeat" [(edit "problems = lib.unique (" "problems = (")];
       # M6.36 render mutants (v0.2.0): each drops one key of config.json or weakens one assertion
-      module-eval-render-v2-version-1 = optionMutant "render-v2-version-1" [(edit "    version = 2;" "    version = 1;")];
+      module-eval-render-v2-version-1 = optionMutant "render-v2-version-1" [(edit "    version = 3;" "    version = 1;")];
       module-eval-render-v2-no-languages = optionMutant "render-v2-no-languages" [(edit "slices review budget languages timeouts;" "slices review budget timeouts;")];
-      module-eval-render-v2-no-guardian = optionMutant "render-v2-no-guardian" [(edit "finalizeCleanup startAtCloud riskFloor guardian;" "finalizeCleanup startAtCloud riskFloor;")];
-      module-eval-render-v2-rules-17 = optionMutant "render-v2-rules-17" [(edit "lib.optional (count > maxRules)" "lib.optional (count > 17)")];
-      module-eval-render-v2-when-empty-off = optionMutant "render-v2-when-empty-off" [(edit "lib.optional (r.when == [])" "lib.optional false")];
-      module-eval-render-v2-when-repeat-off = optionMutant "render-v2-when-repeat-off" [(edit "(repeatedIn r.when)" "[]")];
+      module-eval-render-v2-no-guardian = optionMutant "render-v2-no-guardian" [(edit "finalizeCleanup startAtCloud scoring guardian;" "finalizeCleanup startAtCloud scoring;")];
+      module-eval-render-v3-scoring-weights-off = optionMutant "render-v3-scoring-weights-off" [(edit "lib.optional (w.level2 < w.level1)" "lib.optional false")];
+      module-eval-render-v3-scoring-thresholds-off = optionMutant "render-v3-scoring-thresholds-off" [(edit "lib.optional (crit <= sc.thresholds.standard)" "lib.optional false")];
+      module-eval-render-v3-scoring-fan-in-off = optionMutant "render-v3-scoring-fan-in-off" [(edit "lib.optional (sc.fanIn.level2 < sc.fanIn.level1)" "lib.optional false")];
+      module-eval-render-v3-scoring-thin-cap-off = optionMutant "render-v3-scoring-thin-cap-off" [(edit "lib.optional (cap >= crit)" "lib.optional false")];
+      module-eval-render-v3-scoring-pair-off = optionMutant "render-v3-scoring-pair-off" [(edit "lib.optional (a.p + b.p >= crit)" "lib.optional false")];
+      module-eval-render-v3-scoring-veto-dup-off = optionMutant "render-v3-scoring-veto-dup-off" [(edit "(repeatedIn sc.veto)" "[]")];
+      module-eval-render-v3-scoring-doc-count-off = optionMutant "render-v3-scoring-doc-count-off" [(edit "lib.optional (nExt > maxDocExtensions)" "lib.optional false")];
       module-eval-render-v2-markers-hygiene-only = optionMutant "render-v2-markers-hygiene-only" [(edit "[\"hygieneMarkers\" \"skipMarkers\"];" "[\"hygieneMarkers\"];")];
       module-eval-render-v2-markers-65 = optionMutant "render-v2-markers-65" [(edit "lib.optional (count > maxMarkers)" "lib.optional (count > 65)")];
       module-eval-render-v2-guide-unique-off = optionMutant "render-v2-guide-unique-off" [(edit "(repeatedIn (map (g: g.name) cfg.languages.guides))" "[]")];
       module-eval-render-v2-guide-or = optionMutant "render-v2-guide-or" [(edit "(g.manifests == [] && g.extensions == [])" "(g.manifests == [] || g.extensions == [])")];
       module-eval-render-v2-gate-guardian = optionMutant "render-v2-gate-guardian" [(edit "lib.optional (builtins.elem g.name stepNames && g.name != g.step)" "lib.optional (builtins.elem g.name (lib.remove \"guardian\" stepNames) && g.name != g.step)")];
-      module-eval-render-v2-problems-unlisted = optionMutant "render-v2-problems-unlisted" [(edit " ++ riskFloorProblems ++ markerProblems ++ guideProblems" "")];
+      module-eval-render-v2-problems-unlisted = optionMutant "render-v2-problems-unlisted" [(edit " ++ scoringProblems ++ markerProblems ++ guideProblems" "")];
       # config-parse mutants: a rendering parseConfig rejects, an HM verdict that parts from it
       config-parse-ladder-physical = parseMutant "ladder-physical" [(edit "ladder = table.ladderAliases;" "ladder = lib.mapAttrs (_: map (a: table.aliases.\${a})) table.ladderAliases;")];
       config-parse-no-version = parseMutant "no-version" [(edit "    version = 2;\n" "")];
@@ -252,7 +256,6 @@ in {
       config-parse-v2-agree-in-force = parseMutant "v2-agree-in-force" [(edit "guardianInt 0 32768 8192" "guardianInt 0 32769 8192")];
       config-parse-v2-agree-guide-name = parseMutant "v2-agree-guide-name" [(edit "types.strMatching \"[a-z][a-z0-9-]*\"" "types.strMatching \"[a-z][a-z0-9_-]*\"")];
       config-parse-v2-agree-tamper = parseMutant "v2-agree-tamper" [(edit "types.enum [\"flag\" \"fail\"]" "types.enum [\"flag\" \"fail\" \"warn\"]")];
-      config-parse-v2-when-unasserted = parseMutant "v2-when-unasserted" [(edit "lib.optional (r.when == [])" "lib.optional false")];
       config-parse-v2-guide-dup-unasserted = parseMutant "v2-guide-dup-unasserted" [(edit "(repeatedIn (map (g: g.name) cfg.languages.guides))" "[]")];
       config-parse-v2-markers-unasserted = parseMutant "v2-markers-unasserted" [(edit "lib.optional (count > maxMarkers)" "lib.optional false")];
       config-parse-v2-gate-guardian = parseMutant "v2-gate-guardian" [(edit "lib.optional (builtins.elem g.name stepNames && g.name != g.step)" "lib.optional (builtins.elem g.name (lib.remove \"guardian\" stepNames) && g.name != g.step)")];

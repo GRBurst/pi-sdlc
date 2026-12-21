@@ -154,14 +154,51 @@
   hygieneDefault = ["@ts-ignore" "@ts-expect-error" "eslint-disable" "#[allow(" ".unwrap()" "dbg!(" "console.log(" "TODO" "FIXME" "XXX" "noqa" "nolint" "builtins.trace"];
   skipDefault = [".skip(" ".only(" "xit(" "xdescribe(" "#[ignore]" "@Disabled" "mark.skip" "t.Skip(" "skip: true"];
   # spec §14.1's v0.2.0 defaults: the risk floor (X3), the guardian (§5.6) and the language guides (X7)
-  rule = when: tier: {inherit when tier;};
-  riskFloorDefault = [
-    (rule ["auth_security_trust"] "critical")
-    (rule ["schema_serialization_migration"] "critical")
-    (rule ["concurrency_unsafe_ffi"] "critical")
-    (rule ["high_fan_in" "thin_or_missing_tests"] "critical")
-    (rule ["public_or_wire_contract"] "standard")
-  ];
+  w = a: b: {
+    level1 = a;
+    level2 = b;
+  };
+  scoringDefault = {
+    weights = {
+      high_fan_in = w 1 3;
+      public_or_wire_contract = w 1 4;
+      auth_security_trust = w 2 5;
+      schema_serialization_migration = w 2 5;
+      concurrency_unsafe_ffi = w 1 4;
+      thin_or_missing_tests = w 1 2;
+      destructive_irreversible = w 2 5;
+    };
+    veto = ["auth_security_trust" "schema_serialization_migration" "destructive_irreversible"];
+    thresholds = {
+      standard = 2;
+      critical = 5;
+    };
+    thinTestsCap = 2;
+    fanIn = w 5 10;
+    docExtensions = [".md" ".markdown" ".txt" ".rst" ".adoc"];
+  };
+  scoringSet = {
+    weights.high_fan_in = w 2 6;
+    veto = ["auth_security_trust"];
+    thresholds = {
+      standard = 3;
+      critical = 7;
+    };
+    thinTestsCap = 1;
+    fanIn = w 6 12;
+    docExtensions = [".md"];
+  };
+  scoringSetRendered = scoringDefault // {
+    weights = scoringDefault.weights // {high_fan_in = w 2 6;};
+    veto = ["auth_security_trust"];
+    thresholds = {
+      standard = 3;
+      critical = 7;
+    };
+    thinTestsCap = 1;
+    fanIn = w 6 12;
+    docExtensions = [".md"];
+  };
   guardianDefault = {
     enable = true;
     humanAt = {
@@ -207,7 +244,7 @@
   };
   # config.json of the fixture slots with every other default (spec §14.1)
   defaultDocument = {
-    version = 2;
+    version = 3;
     aliases = defaultAliases;
     localProviders = ["local"];
     workflows.hybrid = {
@@ -223,7 +260,7 @@
       askRaiseToCritical = true;
       finalizeCleanup = true;
       startAtCloud = false;
-      riskFloor = riskFloorDefault;
+      scoring = scoringDefault;
       guardian = guardianDefault;
     };
     languages = {
@@ -503,7 +540,7 @@ in {
           critical = [preGate finalGate];
         };
         startAtCloud = true;
-        riskFloor = [(rule ["high_fan_in" "public_or_wire_contract"] "low")];
+        scoring = scoringSetRendered;
         guardian = guardianSet;
       };
       languages = {
@@ -574,7 +611,7 @@ in {
             finalizeCleanup = false;
             reviews.low = [];
             startAtCloud = true;
-            riskFloor = [(rule ["high_fan_in" "public_or_wire_contract"] "low")];
+            scoring = scoringSet;
             guardian = guardianSet;
           };
           languages = {
@@ -592,7 +629,7 @@ in {
       h = get ["workflows" "hybrid"] d;
     in {
       inherit (getAll ["localHealthUrl" "gitDotDirs" "featureBranchPrefix" "artifacts" "maxSlices" "slices" "review" "budget" "timeouts" "localProviders" "steps" "languages"] d) localHealthUrl gitDotDirs featureBranchPrefix artifacts maxSlices slices review budget timeouts localProviders steps languages;
-      hybrid = getAll ["ladder" "localRetryCap" "planReviewRounds" "askRaiseToCritical" "finalizeCleanup" "reviews" "startAtCloud" "riskFloor" "guardian"] h;
+      hybrid = getAll ["ladder" "localRetryCap" "planReviewRounds" "askRaiseToCritical" "finalizeCleanup" "reviews" "startAtCloud" "scoring" "guardian"] h;
       rungs = withPrefix "sdlc-hybrid-fix" (get ["aliases"] d);
     });
   };
@@ -829,32 +866,27 @@ in {
         3);
     };
   };
-  "render: assertions: the risk floor (0..16 rules; when 1..6 kinds, each once; spec §14.2 (e))" = let
-    floor = rs: failedOf (on // {workflows.hybrid.riskFloor = rs;});
-    kinds = ["high_fan_in" "public_or_wire_contract" "auth_security_trust" "schema_serialization_migration" "concurrency_unsafe_ffi" "thin_or_missing_tests"];
+  "render: assertions: scoring rules (AC-13)" = let
+    p = "${at}.scoring";
+    sc = v: failedOf (on // {workflows.hybrid.scoring = v;});
   in {
     expected = {
-      emptyWhen = ["${at}.riskFloor.0.when is empty: a rule needs 1..6 signal kinds"];
-      missingWhen = ["${at}.riskFloor.1.when is empty: a rule needs 1..6 signal kinds"];
-      repeated = ["${at}.riskFloor.0.when: kind high_fan_in occurs more than once"];
-      twoRepeated = sorted [
-        "${at}.riskFloor.2.when: kind high_fan_in occurs more than once"
-        "${at}.riskFloor.2.when: kind thin_or_missing_tests occurs more than once"
-      ];
-      sixKinds = [];
-      none = [];
-      sixteen = [];
-      seventeen = ["${at}.riskFloor: 17 rules, at most 16"];
+      thresholds = ["${p}.thresholds: critical 6 is not above standard 6"];
+      fanIn = ["${p}.fanIn: level2 4 is below level1 5"];
+      veto = ["${p}.veto: kind auth_security_trust occurs more than once"];
+      weight = ["${p}.weights.high_fan_in: level2 1 is below level1 2"];
+      cap = ["${p}: thinTestsCap 6 is not below thresholds.critical 6"];
+      pair = ["${p}.weights: two level-1 signals reach the critical threshold: auth_security_trust (2) + schema_serialization_migration (2) ≥ 4"];
+      docs = ["${p}.docExtensions: 33 extensions, at most 32"];
     };
     actual = {
-      emptyWhen = floor [(rule [] "critical")];
-      missingWhen = floor [(rule ["high_fan_in"] "low") {tier = "critical";}];
-      repeated = floor [(rule ["high_fan_in" "auth_security_trust" "high_fan_in" "high_fan_in"] "critical")];
-      twoRepeated = floor [(rule ["high_fan_in"] "low") (rule ["high_fan_in"] "low") (rule ["high_fan_in" "thin_or_missing_tests" "high_fan_in" "thin_or_missing_tests"] "standard")];
-      sixKinds = floor [(rule kinds "critical")];
-      none = floor [];
-      sixteen = floor (lib.genList (_: rule kinds "critical") 16);
-      seventeen = floor (lib.genList (_: rule ["high_fan_in"] "low") 17);
+      thresholds = sc {thresholds = {standard = 6; critical = 6;};};
+      fanIn = sc {fanIn = {level1 = 5; level2 = 4;};};
+      veto = sc {veto = ["auth_security_trust" "auth_security_trust"];};
+      weight = sc {weights.high_fan_in = {level1 = 2; level2 = 1;};};
+      cap = sc {thresholds = {standard = 2; critical = 6;}; thinTestsCap = 6;};
+      pair = sc {thresholds = {standard = 2; critical = 4;};};
+      docs = sc {docExtensions = lib.genList (i: ".e${toString i}") 33;};
     };
   };
   "render: assertions: review markers (0..64 each)" = let
