@@ -24,8 +24,20 @@ export const RETRY_REASON = "sdlc-hybrid runs are relaunched with /sdlc-hybrid, 
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const block = (reason: string): ToolCallVerdict => ({ block: true, reason });
+/** The nonce of a workflow call's `args`: an object's, or a JSON string's that parses to one. pew types `args` as
+ * unknown (no JSON schema type), so models may send it as a string; the recorded call replaces the input either way. */
+function nonceOf(args: unknown): unknown {
+  if (typeof args === "string") {
+    try {
+      args = JSON.parse(args);
+    } catch {
+      return undefined;
+    }
+  }
+  return isRecord(args) ? args.nonce : undefined;
+}
 
-/** One handler for every tool call. G1 (`workflow`): a pending `args.nonce` → `event.input` becomes a
+/** One handler for every tool call. G1 (`workflow`): a pending `args.nonce` (`args` an object or its JSON string) → `event.input` becomes a
  * copy of the recorded call, in place (every own key deleted, then assigned; identity kept); otherwise
  * a call named `sdlc-hybrid` (trimmed, as pew trims it) → blocked, whatever its script (G2 accepts only
  * that name, so no obfuscated spelling of `sdlcHybrid` can run under it), and under another name a
@@ -39,7 +51,7 @@ export function makeToolCallGuard(deps: GuardDeps): (event: ToolCallEvent) => To
     if (!isRecord(input)) return undefined;
     switch (event.toolName) {
       case "workflow": {
-        const nonce = isRecord(input.args) ? input.args.nonce : undefined;
+        const nonce = nonceOf(input.args);
         const call = typeof nonce === "string" ? deps.store.pending(nonce) : undefined;
         if (call !== undefined) {
           for (const k of Reflect.ownKeys(input)) Reflect.deleteProperty(input, k);

@@ -503,7 +503,9 @@ test("G1: a workflow script naming sdlcHybrid without a pending nonce is blocked
   const cases: Record<string, unknown>[] = [
     { name: "sdlc-hybrid", script: "return await sdlcHybrid(args)", args: { task: "x" } }, // no nonce
     { name: "sdlc-hybrid", script: "return await sdlcHybrid(args)" }, // no args
-    { name: "sdlc-hybrid", script: "return await sdlcHybrid(args)", args: "{\"nonce\":\"" + NONCE + "\"}" }, // args as a string
+    { name: "sdlc-hybrid", script: "return await sdlcHybrid(args)", args: "{\"nonce\":\"" + NONCE2 + "\"}" }, // args as a string, unknown nonce
+    { name: "sdlc-hybrid", script: "return await sdlcHybrid(args)", args: "{\"nonce\":" }, // args as a string, not JSON
+    { name: "sdlc-hybrid", script: "return await sdlcHybrid(args)", args: JSON.stringify(NONCE) }, // args as a string, JSON but no object
     { name: "mine", script: "const r = await sdlcHybrid({task: 'x'}); return r;", args: { nonce: NONCE2 } }, // unknown nonce
     { name: "mine", script: "return sdlcHybrid(args)", args: { nonce: 42 } },
   ];
@@ -519,6 +521,22 @@ test("G1: a workflow script naming sdlcHybrid without a pending nonce is blocked
   const again = { name: "sdlc-hybrid", script: "return await sdlcHybrid(args)", args: clone(c.args) };
   const verdict = await guard({ toolName: "workflow", input: again });
   assert.ok(verdict && verdict.block === true);
+});
+
+test("G1: `args` sent as a JSON string (models stringify pew's untyped `args`) with a pending nonce is rewritten to the recorded call", async () => {
+  const { guard, store, c } = await setup();
+  const input: Record<string, unknown> = {
+    name: "sdlc-hybrid",
+    script: "return await sdlcHybrid(args)",
+    args: JSON.stringify({ ...clone(c.args), task: "retyped" }),
+    foreground: true,
+    concurrency: 1,
+  };
+  const verdict = await guard({ toolName: "workflow", input });
+  assert.equal(verdict, undefined);
+  assert.deepEqual(input, c);
+  assert.equal(typeof input.args, "object");
+  assert.equal((await store.consume(clone(c.args), "run-1")).status, "ok");
 });
 
 test("G1: every call named sdlc-hybrid without a pending nonce is blocked, obfuscated scripts and scriptPath included (M2.3 review F1)", async () => {
