@@ -205,6 +205,7 @@ export function makeWorld(o: WorldOptions): World {
       case "usage": return "usage";
       case "phase": return `phase ${e.name}`;
       case "checkpoint": return `checkpoint ${e.name}`;
+      case "runWave": return `runWave ${e.waveIndex}`;
       default: return `${e.kind} ${e.label}`;
     }
   };

@@ -17,12 +17,13 @@ import {
   STEPS,
   TIERS,
   VERDICTS,
+  WAVE_ALLOWED_EFFECT_KINDS,
   WRITE_TARGETS,
   effectKind,
   tierRank,
 } from "../src/core/types.ts";
 import * as types from "../src/core/types.ts";
-import type { Design, Effect } from "../src/core/types.ts";
+import type { Design, Effect, WaveAllowedEffect, WaveBranchOutcome, WaveBranchSpec } from "../src/core/types.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import { designValue, implValue, planValue, reviewValue } from "../src/core/decode.ts";
 import { SUPPORTED_KEYWORDS, schemaErrors } from "./support/schema-validate.ts";
@@ -364,8 +365,38 @@ test("effectKind covers every Effect kind (checkpoint view/context, writeFiles l
     { kind: "evidence", label: "design", content: "{}" },
     { kind: "writeFiles", target: "launch", worktree: null, files: { "overview.md": "# x" } },
     { kind: "usage" },
+    { kind: "runWave", waveIndex: 0, branches: [] },
   ];
   assert.deepEqual(samples.map(effectKind), EFFECT_KINDS);
+});
+
+test("a wave branch may ask for five effect kinds, none of them a dialog, the usage, a phase or another wave", () => {
+  assert.deepEqual(WAVE_ALLOWED_EFFECT_KINDS, ["openWorktree", "agent", "shell", "evidence", "writeFiles"]);
+  for (const kind of WAVE_ALLOWED_EFFECT_KINDS) assert.ok((EFFECT_KINDS as readonly string[]).includes(kind), kind);
+  const allowed: WaveAllowedEffect["kind"][] = [...WAVE_ALLOWED_EFFECT_KINDS];
+  assert.equal(allowed.length, 5);
+});
+
+test("the wave types fit without a cast: a typed branch in a wave, an outcome as mutable JSON (pew's JsonValue)", () => {
+  type PewJson = null | boolean | number | string | PewJson[] | { [key: string]: PewJson };
+  const counting: WaveBranchSpec<{ n: number }> = {
+    id: "s1",
+    worktree: "slice-s1",
+    start: () => ({ done: false, state: { n: 1 }, effect: { kind: "openWorktree", worktree: "slice-s1" } }),
+    advance: (state, result) => ({ done: true, outcome: { status: "completed", payload: { n: state.n, ok: result.ok } } }),
+  };
+  const wave: Effect = { kind: "runWave", waveIndex: 0, branches: [counting] };
+  const first = wave.branches[0].start();
+  assert.ok(!first.done);
+  const last = wave.branches[0].advance(first.state, { ok: true, value: null });
+  assert.ok(last.done);
+  const outcome: WaveBranchOutcome = {
+    id: "s1", status: "completed", payload: last.outcome.payload,
+    worktree: { id: "s1", name: "slice-s1", path: "/runs/r1/slice-s1", branch: "pi-extensible-workflows/r1/0123456789abcdef" },
+  };
+  const json: PewJson = outcome;
+  assert.deepEqual(JSON.parse(JSON.stringify(json)), outcome);
+  assert.deepEqual(outcome.payload, { n: 1, ok: true });
 });
 
 // --- v0.2.0 (X2, X3): requirements, assumptions, alternatives, risk signals, covers (spec §14.3, AC17) ---

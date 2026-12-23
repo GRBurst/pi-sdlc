@@ -13,7 +13,7 @@ import { createLaneScheduler } from "../src/adapter/lanes.ts";
 import type { LaneAcquireOptions, LaneScheduler } from "../src/adapter/lanes.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import { SCHEMA_NAMES, STEPS } from "../src/core/types.ts";
-import type { Effect, EffectResult, Step } from "../src/core/types.ts";
+import type { Effect, EffectResult, RunWaveEffect, Step } from "../src/core/types.ts";
 import { makeFakeCtx, workflowError } from "./support/fake-ctx.ts";
 import type { FakeCall, Respond } from "./support/fake-ctx.ts";
 
@@ -293,6 +293,29 @@ test("openWorktree is the run loop's: the interpreter answers it with a failure,
   const r = await interpret({ kind: "openWorktree", worktree: "slice-a" });
   assert.equal(r.ok, false);
   assert.deepEqual(ctx.calls, []);
+});
+
+test("runWave is the run loop's: the interpreter answers it with a failure, no ctx call, no branch started", async () => {
+  const { ctx, interpret } = setup();
+  let started = 0;
+  const wave: RunWaveEffect = {
+    kind: "runWave",
+    waveIndex: 0,
+    branches: [{
+      id: "s1",
+      worktree: "slice-s1",
+      start: () => {
+        started += 1;
+        return { done: true, outcome: { status: "completed", payload: null } };
+      },
+      advance: () => ({ done: true, outcome: { status: "completed", payload: null } }),
+    }],
+  };
+  assert.deepEqual(await interpret(wave), {
+    ok: false, code: "INTERNAL_ERROR", message: "runWave is answered by the run loop, not the interpreter",
+  });
+  assert.deepEqual(ctx.calls, []);
+  assert.equal(started, 0);
 });
 
 // --- the turn budget (spec §5.3) -----------------------------------------------------------------

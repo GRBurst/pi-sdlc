@@ -94,6 +94,7 @@ function placement(e: Effect): string | null | undefined {
       return undefined;
     case "checkpoint":
     case "usage":
+    case "runWave":
       return null;
     default:
       return e.worktree;

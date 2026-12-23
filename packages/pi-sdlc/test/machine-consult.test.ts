@@ -174,6 +174,7 @@ function tag(e: Effect): string {
     case "writeFiles": return `write ${e.target} ${Object.keys(e.files).join(",")}`;
     case "checkpoint": return `checkpoint ${e.name}`;
     case "openWorktree": return `open ${e.worktree}`;
+    case "runWave": return `runWave ${e.waveIndex}`;
   }
 }
 

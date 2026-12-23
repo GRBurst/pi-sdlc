@@ -32,15 +32,16 @@ export function describe(e: Effect): string {
     case "writeFiles": return `writeFiles ${e.target} @${e.worktree ?? "-"}`;
     case "openWorktree": return `openWorktree ${e.worktree}`;
     case "usage": return "usage";
+    case "runWave": return `runWave ${e.waveIndex}`;
   }
 }
 
 const labelOf = (e: Effect): string => (e.kind === "agent" || e.kind === "shell" ? e.label : "");
-/** The `worktree` an effect names, or undefined when it has none (`phase`, `evidence`, `checkpoint`, `usage`). */
+/** The `worktree` an effect names, or undefined when it has none (`phase`, `evidence`, `checkpoint`, `usage`, `runWave`). */
 function named(e: Effect): string | null | undefined {
   return e.kind === "openWorktree" || e.kind === "agent" || e.kind === "shell" || e.kind === "writeFiles" ? e.worktree : undefined;
 }
-const outsideOnly = (e: Effect): boolean => e.kind === "checkpoint" || e.kind === "usage";
+const outsideOnly = (e: Effect): boolean => e.kind === "checkpoint" || e.kind === "usage" || e.kind === "runWave";
 const isSlice = (w: string | null | undefined): w is string => typeof w === "string";
 
 /** Spec §9: the scope after `e`, given the scope before it. */

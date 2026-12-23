@@ -406,7 +406,7 @@ export interface ShiftCounts {
 }
 
 export const EFFECT_KINDS = [
-  "phase", "openWorktree", "agent", "shell", "checkpoint", "evidence", "writeFiles", "usage",
+  "phase", "openWorktree", "agent", "shell", "checkpoint", "evidence", "writeFiles", "usage", "runWave",
 ] as const;
 export type EffectKind = (typeof EFFECT_KINDS)[number];
 
@@ -436,7 +436,8 @@ export type Effect =
   }
   | { kind: "evidence"; label: string; content: string }
   | { kind: "writeFiles"; target: WriteTarget; worktree: string | null; files: Record<string, string> }
-  | { kind: "usage" };
+  | { kind: "usage" }
+  | RunWaveEffect;
 
 /** Exhaustive over Effect["kind"]: a new kind without a case fails the type check. */
 export function effectKind(e: Effect): EffectKind {
@@ -449,6 +450,7 @@ export function effectKind(e: Effect): EffectKind {
     case "evidence":
     case "writeFiles":
     case "usage":
+    case "runWave":
       return e.kind;
     default:
       return e satisfies never;
@@ -460,6 +462,62 @@ export function effectKind(e: Effect): EffectKind {
  * persisted value, rev 6.2), or null when unseen; absent for every other effect. The consult reads it into
  * `RunFacts.guardian.lastContextTokens` (a value that is no finite count ≥ 0 is null), from which rotation decides. */
 export type EffectResult = { ok: true; value: unknown; contextTokens?: number | null } | { ok: false; code: string; message: string };
+
+/** The effects a wave branch may ask for; the wave runner refuses every other kind. */
+export const WAVE_ALLOWED_EFFECT_KINDS = ["openWorktree", "agent", "shell", "evidence", "writeFiles"] as const;
+export type WaveAllowedEffectKind = (typeof WAVE_ALLOWED_EFFECT_KINDS)[number];
+export type WaveAllowedEffect = Extract<Effect, { readonly kind: WaveAllowedEffectKind }>;
+
+/** JSON as pew's `JsonValue` has it: mutable arrays and objects, so that a branch's outcome is assignable without a cast. */
+export type WaveJsonPrimitive = string | number | boolean | null;
+export type WaveJsonValue = WaveJsonPrimitive | WaveJsonValue[] | { [key: string]: WaveJsonValue };
+
+/** The worktree of a branch. A type alias, not an interface: only an alias is assignable to a JSON object type. */
+export type WaveWorktreeInfo = {
+  id: string; // the branch id
+  name: string; // the worktree's scope name
+  path: string;
+  branch: string; // the git branch
+};
+
+/** How a branch machine ends. */
+export type WaveBranchFinish =
+  | { status: "completed"; payload: WaveJsonValue }
+  | { status: "paused"; reason: string; payload: WaveJsonValue }
+  | { status: "failed"; code: string; message: string; payload: WaveJsonValue };
+
+/** `effect` is any `Effect`: the runner checks its kind, so that a bad branch fails closed at run time. */
+export type WaveBranchStep<S = unknown> =
+  | { readonly done: false; readonly state: S; readonly effect: Effect }
+  | { readonly done: true; readonly outcome: WaveBranchFinish };
+
+/** One branch of a wave: a pure machine of its own, in a worktree of its own. */
+export interface WaveBranchSpec<S = unknown> {
+  readonly id: string;
+  readonly worktree: string;
+  readonly priority?: number; // for the branch's agents that name none
+  readonly start: () => WaveBranchStep<S>;
+  /** Method syntax: with a function property a `WaveBranchSpec<S>` would not be assignable to `WaveBranchSpec`. */
+  advance(state: S, result: EffectResult): WaveBranchStep<S>;
+}
+
+/** Runs the branches in parallel; its answer's value is a `WaveRunResult`. */
+export interface RunWaveEffect {
+  readonly kind: "runWave";
+  readonly waveIndex: number;
+  readonly branches: readonly WaveBranchSpec[];
+}
+
+/** A branch's finish with its worktree, null when the branch opened none. */
+export type WaveBranchOutcome =
+  | { id: string; status: "completed"; payload: WaveJsonValue; worktree: WaveWorktreeInfo | null }
+  | { id: string; status: "paused"; reason: string; payload: WaveJsonValue; worktree: WaveWorktreeInfo | null }
+  | { id: string; status: "failed"; code: string; message: string; payload: WaveJsonValue; worktree: WaveWorktreeInfo | null };
+
+export interface WaveRunResult {
+  readonly waveIndex: number;
+  readonly outcomes: readonly WaveBranchOutcome[]; // by ascending branch id
+}
 
 /** The token and cost sums of a set of agents (spec §11); `agents` counts the records summed. */
 export interface UsageTotals {

@@ -279,6 +279,8 @@ export function makeInterpreter(ctx: PewContext, deps: InterpreterDeps): Interpr
         return ok(await deps.readUsage());
       case "openWorktree":
         return refused("openWorktree is answered by the run loop, not the interpreter");
+      case "runWave":
+        return refused("runWave is answered by the run loop, not the interpreter");
       case "checkpoint":
         return checkpoint(e);
       case "writeFiles":

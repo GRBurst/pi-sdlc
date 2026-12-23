@@ -59,7 +59,7 @@ export const baseInput = (over: Partial<RunInput> = {}): RunInput => ({
 
 export type Answer = EffectResult | ((nth: number) => EffectResult);
 /** Overrides by key: an agent or shell effect's label, else `phase <name>`, `evidence <label>`, `checkpoint <name>`,
- * `write <target>`, `open <worktree>`, `usage`. `nth` counts the effect's earlier appearances (0-based). */
+ * `write <target>`, `open <worktree>`, `usage`, `runWave <index>`. `nth` counts the effect's earlier appearances (0-based). */
 export type Script = Record<string, Answer>;
 /** A policy asked before the happy answer: a result, or undefined to leave the effect to the happy world. */
 export type Policy = (e: Effect, key: string, nth: number) => EffectResult | undefined;
@@ -74,6 +74,7 @@ export function keyOf(e: Effect): string {
     case "writeFiles": return `write ${e.target}`;
     case "openWorktree": return `open ${e.worktree}`;
     case "usage": return "usage";
+    case "runWave": return `runWave ${e.waveIndex}`;
   }
 }
 
@@ -136,6 +137,7 @@ export function happyWorld(info: { plan: TddPlan; design: Design }, turns: Map<s
       case "phase":
       case "evidence": return ok(null);
       case "usage": return ok({ usage: USAGE, usageError: null });
+      case "runWave": throw new Error("the happy world has no answer for runWave: no phase asks for a wave");
       case "checkpoint": return ok({ approved: e.name === "sdlc-approve-design" || e.name.startsWith("sdlc-shift-"), viewWarning: null });
       case "openWorktree": return ok({ path: `/runs/r1/${e.worktree}`, branch: `pi-extensible-workflows/r1/${e.worktree}` });
       case "writeFiles": {
