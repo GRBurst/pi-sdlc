@@ -708,7 +708,7 @@ describe("a wave in the run loop (Package 2A spec §3.3)", () => {
       throw workflowError("CANCELLED", "Workflow cancelled");
     };
     const s = setup({ ctx: { respond, run: { signal: stopper.signal } }, deps: { machine: m.machine } });
-    await assert.rejects(s.run());
+    await assert.rejects(s.run(), { message: "This operation was aborted" });
     assert.deepEqual(m.seen, []);
     assert.deepEqual([agentsOf(s.ctx), shellsOf(s.ctx)], [["a"], []]);
   });

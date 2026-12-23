@@ -452,7 +452,8 @@ activation. Do not use it; change slots and cells in Nix.
 `settings.json` (local + cloud) is the default of every pew workflow you start,
 not only of `/sdlc-hybrid`; a launch can name its own, as `/sdlc-hybrid` does, and
 a trusted project can set another default. The local and the cloud limit hold per
-run: two runs at once can each use both in full.
+run: two runs at once can each use both in full (pew runs at most 16 agents at once
+per pi process).
 
 ## Artifacts
 
