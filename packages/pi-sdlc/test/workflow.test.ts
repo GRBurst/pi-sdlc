@@ -5,11 +5,13 @@
 // and the owner's checkpoints run outside every scope between the slice-scope effects; the answer re-enters the asker's scope at
 // the recorded path and goes to the same handle; a handle lives only inside its function invocation (a second invocation, a cold
 // resume, creates it again by name). The expected windows of effects and handle calls are written from the spec.
+// M3.C (Package 2A spec §3.3): a `runWave` between them, with what the loop lends it: its lanes, worktrees and prefix guard.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as tick } from "node:timers/promises";
 import { makeContextTokenEntries } from "../src/adapter/context-tokens.ts";
 import { makeInterpreter } from "../src/adapter/interpreter.ts";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
@@ -22,7 +24,7 @@ import { PEW_BRANCH_ROOT } from "../src/core/phase-finalize.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import { initialFacts, resultOf } from "../src/core/state.ts";
 import type { Advance } from "../src/core/state.ts";
-import type { Effect, EffectResult, RunInput, SdlcResult } from "../src/core/types.ts";
+import type { Effect, EffectResult, RunInput, SdlcResult, WaveBranchSpec, WaveBranchStep, WaveRunResult } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { makeFakeCtx, workflowError } from "./support/fake-ctx.ts";
 import type { FakeCall, FakeCtx, FakeCtxOptions, WorktreeRef } from "./support/fake-ctx.ts";
@@ -555,6 +557,161 @@ describe("per-run bindings: write directories and the overview's delivery probe"
       assert.deepEqual(s.store.made, [["/repo", "s1", "r1"]]);
     });
   }
+});
+
+/** The aliases of the default config at a local and at a cloud model. */
+const LOCAL = "sdlc-hybrid-implement";
+const CLOUD = "sdlc-hybrid-implementCloud";
+const agentIn = (label: string, model: string, worktree: string | null): Effect => ({
+  kind: "agent", label, step: "recon", model, prompt: label, schema: null, worktree, session: null, retries: 0, guides: [],
+});
+const agentsOf = (ctx: FakeCtx): string[] => ctx.calls.flatMap((c) => (c.op === "agent" ? [c.prompt] : []));
+const shellsOf = (ctx: FakeCtx): string[] => ctx.calls.flatMap((c) => (c.op === "shell" ? [c.command] : []));
+
+/** A branch that asks for `effects` in order; its payload says how each was answered. */
+function branchOf(id: string, worktree: string, effects: readonly Effect[]): WaveBranchSpec {
+  const at = (answers: string[]): WaveBranchStep<string[]> =>
+    answers.length < effects.length ? { done: false, state: answers, effect: effects[answers.length] } : { done: true, outcome: { status: "completed", payload: answers } };
+  const spec: WaveBranchSpec<string[]> = { id, worktree, start: () => at([]), advance: (answers, r) => at([...answers, r.ok ? "ok" : r.code]) };
+  return spec;
+}
+
+/** Agent answers held back until `release(prompt)`; `settle` lets everything run that needs none. */
+function heldAgents() {
+  const waiting = new Map<string, () => void>();
+  const respond = async (call: FakeCall): Promise<unknown> => {
+    if (call.op === "agent") await new Promise<void>((go) => void waiting.set(call.prompt, go));
+    return null;
+  };
+  const release = (prompt: string): void => {
+    const go = waiting.get(prompt);
+    assert.ok(go, `${prompt} has not reached pew`);
+    go();
+  };
+  const settle = async (): Promise<void> => {
+    for (let i = 0; i < 10; i++) await tick();
+  };
+  return { respond, release, settle };
+}
+
+describe("a wave in the run loop (Package 2A spec §3.3)", () => {
+  test("it runs outside every scope, also after an effect in one; its branches use the run's worktrees and leave theirs to the run", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "sdlc-wave-"));
+    try {
+      const m = scripted([
+        { kind: "openWorktree", worktree: A },
+        sh("before", A),
+        {
+          kind: "runWave",
+          waveIndex: 2,
+          branches: [
+            branchOf("beta", B, [{ kind: "openWorktree", worktree: B }, sh("in-beta", B), { kind: "writeFiles", target: "worktree", worktree: B, files: { "x.md": "from beta\n" } }]),
+            branchOf("alpha", A, [sh("in-alpha", A)]),
+          ],
+        },
+        sh("after", B),
+        sh("out", null),
+      ]);
+      const s = setup({ ctx: { worktreeRoot: join(tmp, "wt") }, deps: { machine: m.machine } });
+      await s.run();
+      const ref = (n: number): WorktreeRef => ({ ...refOf(n), path: join(tmp, "wt", n.toString(16).padStart(16, "0")) });
+      assert.deepEqual(m.seen[2].result, {
+        ok: true,
+        value: {
+          waveIndex: 2,
+          outcomes: [
+            { id: "alpha", status: "completed", payload: ["ok"], worktree: { id: "alpha", name: A, ...ref(1) } },
+            { id: "beta", status: "completed", payload: ["ok", "ok", "ok"], worktree: { id: "beta", name: B, ...ref(2) } },
+          ],
+        },
+      });
+      const { trace } = s.ctx;
+      assert.deepEqual(trace.slice(0, 3), [`withWorktree ${A} @-`, `shell @${A}`, "parallel wave-2 @-"]);
+      assert.deepEqual(trace.slice(3, -3).sort(), [`shell @${A}`, `shell @${B}`, `withWorktree ${A} @-`, `withWorktree ${B} @-`]);
+      assert.deepEqual(trace.slice(-3), [`withWorktree ${B} @-`, `shell @${B}`, "shell @-"], "the run enters the worktree the wave opened");
+      assert.deepEqual(m.seen.map((x) => x.result.ok), [true, true, true, true, true]);
+      assert.equal(await readFile(join(ref(2).path, "x.md"), "utf8"), "from beta\n");
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("a branch whose worktree is on a git branch outside the run's namespace fails alone; the worktree is not the run's", async () => {
+    const foreign = { path: "/runs/r2/worktrees/x", branch: `${PEW_BRANCH_ROOT}/r2/x` };
+    const m = scripted([
+      {
+        kind: "runWave",
+        waveIndex: 0,
+        branches: [
+          branchOf("alpha", A, [{ kind: "openWorktree", worktree: A }, sh("in-alpha", A)]),
+          branchOf("beta", B, [{ kind: "openWorktree", worktree: B }, sh("in-beta", B)]),
+        ],
+      },
+      sh("after-beta", B),
+      sh("after-alpha", A),
+    ]);
+    const s = setup({ ctx: { respond: (c) => (c.op === "withWorktree" && c.name === B ? foreign : null) }, deps: { machine: m.machine } });
+    await s.run();
+    const [wave, afterBeta, afterAlpha] = m.seen.map((x) => x.result);
+    assert.ok(wave.ok, JSON.stringify(wave));
+    const [alpha, beta] = (wave.value as WaveRunResult).outcomes;
+    assert.equal(alpha.status, "completed");
+    assert.ok(beta.status === "failed" && beta.code === "WORKTREE_FAILED", JSON.stringify(beta));
+    assert.ok(beta.message.includes(foreign.branch) && beta.message.includes(`${PEW_BRANCH_ROOT}/r1/`), beta.message);
+    assert.equal(beta.worktree, null);
+    assert.ok(!afterBeta.ok && afterBeta.message.includes("was not opened by this run"), JSON.stringify(afterBeta));
+    assert.equal(afterAlpha.ok, true);
+    assert.deepEqual(shellsOf(s.ctx), ["echo in-alpha", "echo after-alpha"], "nothing ran in the foreign worktree");
+  });
+
+  test("its agents share the config's lanes: a local alias waits for a local slot, a cloud one and one the config does not name for a cloud slot", async () => {
+    const cfg = defaultConfig();
+    Object.assign(cfg.workflows.hybrid, { concurrency: { local: 1, cloud: 2 } });
+    const models = { a: LOCAL, b: CLOUD, c: LOCAL, d: "no-such-alias", e: CLOUD };
+    const branches = Object.entries(models).map(([id, model]) => branchOf(id, `slice-${id}`, [{ kind: "openWorktree", worktree: `slice-${id}` }, agentIn(id, model, `slice-${id}`)]));
+    const h = heldAgents();
+    const s = setup({ cfg, ctx: { respond: h.respond }, deps: { machine: scripted([{ kind: "runWave", waveIndex: 0, branches }]).machine } });
+    const run = s.run();
+    await h.settle();
+    assert.deepEqual(agentsOf(s.ctx), ["a", "b", "d"]);
+    h.release("d");
+    await h.settle();
+    assert.deepEqual(agentsOf(s.ctx), ["a", "b", "d", "e"], "the cloud slot goes to the cloud agent");
+    h.release("a");
+    await h.settle();
+    assert.deepEqual(agentsOf(s.ctx), ["a", "b", "d", "e", "c"]);
+    for (const id of ["b", "c", "e"]) h.release(id);
+    await run;
+  });
+
+  test("the lanes are the run's own: another run does not wait for its slots", async () => {
+    const [one, two] = [heldAgents(), heldAgents()];
+    const s = setup({ ctx: { respond: one.respond }, deps: { machine: scripted([agentIn("a", LOCAL, null)]).machine } }); // the config has one local slot
+    const other = makeFakeCtx({ respond: two.respond, run: { runId: "r2", args: structuredClone(INPUT) } });
+    const runs = [s.run(), s.fn.run(structuredClone(INPUT), other)];
+    await one.settle();
+    assert.deepEqual([agentsOf(s.ctx), agentsOf(other)], [["a"], ["a"]]);
+    one.release("a");
+    two.release("a");
+    await Promise.all(runs);
+  });
+
+  test("a stopped run: the wave throws and so does the run; the machine gets no answer and nothing else starts", async () => {
+    const stopper = new AbortController();
+    const m = scripted([
+      { kind: "runWave", waveIndex: 0, branches: [branchOf("alpha", A, [{ kind: "openWorktree", worktree: A }, agentIn("a", CLOUD, A), sh("never", A)])] },
+      sh("never", null),
+    ]);
+    const respond = (call: FakeCall): unknown => {
+      if (call.op !== "agent") return null;
+      stopper.abort();
+      throw workflowError("CANCELLED", "Workflow cancelled");
+    };
+    const s = setup({ ctx: { respond, run: { signal: stopper.signal } }, deps: { machine: m.machine } });
+    await assert.rejects(s.run());
+    assert.deepEqual(m.seen, []);
+    assert.deepEqual([agentsOf(s.ctx), shellsOf(s.ctx)], [["a"], []]);
+  });
 });
 
 describe("two runs on one instance", () => {

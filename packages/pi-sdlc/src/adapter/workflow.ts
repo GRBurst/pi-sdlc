@@ -10,6 +10,8 @@
 // the slice again and the re-entry finds the worktree at the path it was opened (pew reuses it, U6). The agent handles are the
 // interpreter's, one map per invocation of this function: pew refuses a send on a handle after its invocation returned
 // (`host-runtime.ts:384,428`) and a resumed invocation makes every handle again by name.
+// A `runWave` runs outside every scope as `null` does (`wave-runner.ts`), its branches over the same interpreter, worktrees and
+// prefix guard; it rejects only when the run was stopped, and then so does this function.
 // Adapter: no pew or typebox import; `WorkflowContext` is the structural part of pew's function context it touches
 // (pi-extensible-workflows 6.4.0, `src/types.ts:243-246`).
 import { join } from "node:path";
@@ -17,21 +19,24 @@ import { LAUNCH_NAME, sameCall } from "../core/launch.ts";
 import { PHASES, createMachine } from "../core/machine.ts";
 import type { Machine } from "../core/machine.ts";
 import { PEW_BRANCH_ROOT } from "../core/phase-finalize.ts";
+import { aliasIsLocal } from "../core/routing.ts";
 import { SCHEMAS } from "../core/schemas.ts";
 import { initialFacts, resultOf } from "../core/state.ts";
 import type { Advance } from "../core/state.ts";
-import type { Effect, EffectResult, RunInput, SdlcResult } from "../core/types.ts";
+import type { Effect, EffectResult, RunInput, SdlcResult, WaveBranchOutcome } from "../core/types.ts";
 import { loadConfig } from "./config-io.ts";
 import type { IoDeps } from "./config-io.ts";
 import type { ContextTokenEntries } from "./context-tokens.ts";
 import { failure, makeInterpreter } from "./interpreter.ts";
 import type { BudgetMarks, PewContext } from "./interpreter.ts";
+import { createLaneScheduler } from "./lanes.ts";
 import { launchDirPath } from "./launch-dir.ts";
 import type { ConsumeResult, LaunchStore } from "./launch-store.ts";
 import { makeShowOverview } from "./overview-view.ts";
 import type { OverviewDelivery, ShowOverviewDeps } from "./overview-view.ts";
 import { readUsage, usageEffectValue } from "./usage.ts";
 import type { RunStoreClass } from "./usage.ts";
+import { executeWave } from "./wave-runner.ts";
 
 export interface WorktreeRef {
   readonly path: string;
@@ -45,7 +50,9 @@ export interface WorkflowContext extends PewContext {
     readonly runId: string;
     readonly workflow: { readonly name: string };
     readonly args: unknown;
+    readonly signal?: AbortSignal;
   };
+  parallel(name: string, tasks: Record<string, () => Promise<WaveBranchOutcome>>): Promise<Record<string, WaveBranchOutcome>>;
   withWorktree(name: string, callback: (ref: WorktreeRef) => Promise<null>): Promise<unknown>;
 }
 
@@ -136,6 +143,10 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
         archive: () => (cfg.artifacts.archiveDir === null ? "" : join(cfg.artifacts.archiveDir, `${args.slug}-${runId}`)),
         worktree: (name) => opened.get(name),
       },
+      lanes: {
+        scheduler: createLaneScheduler(cfg.workflows.hybrid.concurrency),
+        laneOf: (alias) => (aliasIsLocal(cfg, alias) === true ? "local" : "cloud"), // an alias the config does not name: cloud
+      },
     });
 
     /** pew's answer, if its branch is this run's (U6: `pi-extensible-workflows/<runId>/<16 hex>`): finalize removes a
@@ -161,6 +172,10 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
 
     let step: Advance = machine.start(args, cfg);
     while (step.effect !== null) {
+      if (step.effect.kind === "runWave") {
+        step = machine.advance(step.state, await executeWave(step.effect, { ctx, interpret, opened, openAnswer }), cfg);
+        continue;
+      }
       const scope = placement(step.effect);
       if (typeof scope !== "string") {
         step = machine.advance(step.state, await interpret(step.effect), cfg);
