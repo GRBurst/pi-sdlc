@@ -205,6 +205,24 @@ test("aborting a waiter removes it from the queue; the others still run and no l
   assert.deepEqual(lanes.stats().local, { active: 0, queued: 0, limit: 1 });
 });
 
+test("aborting a waiter in the middle of the queue removes that one: those before and after it still run", async () => {
+  const lanes = createLaneScheduler({ local: 1, cloud: 1 });
+  const holder = hold(lanes, "cloud");
+  const abort = new AbortController();
+  const reason = new Error("stopped");
+  const ran: string[] = [];
+  const run = (key: string, signal?: AbortSignal) => lanes.run({ lane: "cloud", key, signal }, async () => void ran.push(key));
+  void run("a");
+  const middle = run("b", abort.signal);
+  void run("c");
+  abort.abort(reason);
+  await assert.rejects(middle, reason);
+  holder.release();
+  await tick(); // not the runs themselves: a waiter dropped by mistake would never settle
+  assert.deepEqual(ran, ["a", "c"]);
+  assert.deepEqual(lanes.stats().cloud, { active: 0, queued: 0, limit: 1 });
+});
+
 test("once granted, the abort listener is gone and the abort is fn's business", async () => {
   const lanes = createLaneScheduler({ local: 1, cloud: 1 });
   const holder = hold(lanes, "local");
