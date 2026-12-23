@@ -393,7 +393,7 @@ test("packWaves: a width-capped hub slice gets no hubSerialized note", () => {
 });
 
 test("AC-15: the exact a/b/c hub example, and any two of the four other hub files", () => {
-  const own = (id: string, files: readonly string[]): Slice =>
+  const own = (id: string, files: string[]): Slice =>
     slice(id, { files, tests: [`test/${id}.test.ts`] });
   const expectPacked = (pa: string, pb: string): void => {
     const packed = packWaves([own("a", [pa]), own("b", [pb]), own("c", ["src/c.ts"])]);

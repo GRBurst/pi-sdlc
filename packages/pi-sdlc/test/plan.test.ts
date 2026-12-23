@@ -274,8 +274,8 @@ describe("validatePlan: the slice graph (spec §3.2; AC-18, AC-19, NEG-2)", () =
 
   test("AC-19: omitted dependsOn, `[]` and a valid dependency are all accepted", () => {
     assert.deepEqual(check(pair()), { ok: true, errors: [], warnings: [] });
-    assert.deepEqual(check(pair({ b: { dependsOn: [] } })), { ok: true, errors: [], warnings: [] });
-    assert.deepEqual(check(pair({ b: { dependsOn: ["a"] } })), { ok: true, errors: [], warnings: [] });
+    assert.deepEqual(check(pair({}, { dependsOn: [] })), { ok: true, errors: [], warnings: [] });
+    assert.deepEqual(check(pair({}, { dependsOn: ["a"] })), { ok: true, errors: [], warnings: [] });
   });
 
   test("AC-19: the transitive c → b → a case, all three sharing one file, is valid", () => {
