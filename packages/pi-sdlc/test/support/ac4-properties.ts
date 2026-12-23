@@ -693,7 +693,7 @@ export const queueConservation: Check = ({ effects, run, info, steps }) => {
   return out;
 };
 
-const fieldsOf = (e: Effect): unknown => {
+const fieldsOf = (e: Effect): unknown[] => {
   switch (e.kind) {
     case "agent": return [e.kind, e.label, e.step, e.model, e.schema, e.worktree, e.session, e.guides];
     case "shell": return [e.kind, e.label, e.cmd, e.worktree];
@@ -703,6 +703,7 @@ const fieldsOf = (e: Effect): unknown => {
     case "phase": return [e.kind, e.name];
     case "openWorktree": return [e.kind, e.worktree];
     case "usage": return [e.kind];
+    case "runWave": return [e.kind, e.waveIndex, e.branches.map((b) => [b.id, b.worktree, b.priority])];
   }
 };
 /** A result of an agent that carries a question (a worker's report, a review's). */
