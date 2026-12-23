@@ -429,7 +429,8 @@ pi-sdlc Home Manager module. Every v0.2 option has a default; two change behavio
 on, and `startAtCloud` is off (v0.1 allowed the slice flag at `critical`).
 
 **Concurrency.** `workflows.hybrid.concurrency.local` (default 1, for
-`localProviders`) and `.cloud` (default 3) are each 1..16, together at most 16.
+`localProviders`) and `.cloud` (default 3) limit the agents running at once per
+lane; each is 1..16, together at most 16.
 Their sum is the `concurrency` of pew's `settings.json`.
 
 **Other options.** `workflows.hybrid.*` (models, ladder, reviews, caps,

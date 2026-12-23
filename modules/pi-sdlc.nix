@@ -429,12 +429,12 @@ in {
       concurrency = let
         lane = default: description:
           mkOption {
-            type = types.ints.between 1 16;
+            type = types.ints.between 1 maxConcurrency;
             inherit default description;
           };
       in {
-        local = lane 1 "The most agents of the local providers at once; local and cloud together at most 16.";
-        cloud = lane 3 "The most agents of all other providers at once; local and cloud together at most 16.";
+        local = lane 1 "The most agents of the local providers at once; local and cloud together at most ${toString maxConcurrency}.";
+        cloud = lane 3 "The most agents of all other providers at once; local and cloud together at most ${toString maxConcurrency}.";
       };
       localRetryCap = mkOption {
         type = types.ints.between 1 8;
@@ -752,7 +752,7 @@ in {
         # pew's package root, linked whole: the stable path of `pewPackageEntry`
         ${pewLink}.source = cfg.pew.package;
         "${agentDir}/pi-extensible-workflows/settings.json".text = builtins.toJSON {
-          # pew has one cap for all agents of a run: both lanes together
+          # both lanes together. The default of every pew workflow, not only of /sdlc-hybrid (a run may name its own)
           concurrency = agents;
           modelAliases = table.aliases;
         };
