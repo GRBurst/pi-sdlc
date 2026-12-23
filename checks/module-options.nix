@@ -289,6 +289,10 @@ in {
         askRaiseToCritical = true;
         startAtCloud = false;
         finalizeCleanup = true;
+        concurrency = {
+          local = 1;
+          cloud = 3;
+        };
         scoring = scoringDefault;
         guardian = {
           enable = true;
@@ -569,6 +573,23 @@ in {
     };
   };
 
+  "options: a lane given keeps the other lane's default" = {
+    expected = {
+      local = {
+        local = 2;
+        cloud = 3;
+      };
+      cloud = {
+        local = 1;
+        cloud = 5;
+      };
+    };
+    actual = {
+      local = valueOf ["workflows" "hybrid" "concurrency"] {workflows.hybrid.concurrency.local = 2;};
+      cloud = valueOf ["workflows" "hybrid" "concurrency"] {workflows.hybrid.concurrency.cloud = 5;};
+    };
+  };
+
   # the bounds of parseConfig (packages/pi-sdlc/src/core/config.ts), on the option types
   "options: scalar bounds are parseConfig's" = bounds [
     (boundCase ["workflows" "hybrid" "localRetryCap"] 0 false)
@@ -581,6 +602,16 @@ in {
     (boundCase ["workflows" "hybrid" "planReviewRounds"] 6 false)
     (boundCase ["workflows" "hybrid" "askRaiseToCritical"] "yes" false)
     (boundCase ["workflows" "hybrid" "finalizeCleanup"] false true)
+    (boundCase ["workflows" "hybrid" "concurrency" "local"] 0 false)
+    (boundCase ["workflows" "hybrid" "concurrency" "local"] 1 true)
+    (boundCase ["workflows" "hybrid" "concurrency" "local"] 16 true)
+    (boundCase ["workflows" "hybrid" "concurrency" "local"] 17 false)
+    (boundCase ["workflows" "hybrid" "concurrency" "local"] 2.0 false)
+    (boundCase ["workflows" "hybrid" "concurrency" "cloud"] 0 false)
+    (boundCase ["workflows" "hybrid" "concurrency" "cloud"] 1 true)
+    (boundCase ["workflows" "hybrid" "concurrency" "cloud"] 16 true)
+    (boundCase ["workflows" "hybrid" "concurrency" "cloud"] 17 false)
+    (boundCase ["workflows" "hybrid" "concurrency" "cloud"] 2.0 false)
     (boundCase ["maxSlices"] 0 false)
     (boundCase ["maxSlices"] 1 true)
     (boundCase ["maxSlices"] 50 true)

@@ -197,7 +197,7 @@ in {
       module-eval-option-v2-guide-path-str = optionMutant "v2-guide-path-str" [(edit "type = types.path;\n        description = \"The guide's file" "type = types.str;\n        description = \"The guide's file")];
       module-eval-option-v2-guides-default-two = optionMutant "v2-guides-default-two" [(edit "          (langGuide \"typescript\" [\"tsconfig.json\"] [\".ts\" \".tsx\" \".mts\" \".cts\"])\n" "")];
       # M3.4 render mutants: each breaks one rule of the rendering or one assertion
-      module-eval-render-retention = optionMutant "render-retention" [(edit "concurrency = 1;" "concurrency = 1;\n          retention.olderThanDays = 30;")];
+      module-eval-render-retention = optionMutant "render-retention" [(edit "concurrency = agents;" "concurrency = agents;\n          retention.olderThanDays = 30;")];
       module-eval-render-pi-sdlc-dir = optionMutant "render-pi-sdlc-dir" [(edit "\${pewLink}.source = cfg.pew.package;" "\${pewLink}.source = cfg.pew.package;\n        \"\${agentDir}/pi-sdlc\".source = cfg.package;")];
       module-eval-render-recursive-link = optionMutant "render-recursive-link" [(edit "\${pewLink}.source = cfg.pew.package;" "\${pewLink} = {\n          source = cfg.pew.package;\n          recursive = true;\n        };")];
       module-eval-render-registry-for-children = optionMutant "render-registry-for-children" [(edit "forChildren = false;" "forChildren = true;")];
@@ -223,7 +223,7 @@ in {
       module-eval-render-pi-unasserted = optionMutant "render-pi-unasserted" [(edit "lib.optional (!config.programs.pi.enable)" "lib.optional false")];
       module-eval-render-problems-repeat = optionMutant "render-problems-repeat" [(edit "problems = lib.unique (" "problems = (")];
       # M6.36 render mutants (v0.2.0): each drops one key of config.json or weakens one assertion
-      module-eval-render-v2-version-1 = optionMutant "render-v2-version-1" [(edit "    version = 3;" "    version = 1;")];
+      module-eval-render-v2-version-1 = optionMutant "render-v2-version-1" [(edit "    version = 4;" "    version = 1;")];
       module-eval-render-v2-no-languages = optionMutant "render-v2-no-languages" [(edit "slices review budget languages timeouts;" "slices review budget timeouts;")];
       module-eval-render-v2-no-guardian = optionMutant "render-v2-no-guardian" [(edit "finalizeCleanup startAtCloud scoring guardian;" "finalizeCleanup startAtCloud scoring;")];
       module-eval-render-v3-scoring-weights-off = optionMutant "render-v3-scoring-weights-off" [(edit "lib.optional (w.level2 < w.level1)" "lib.optional false")];
@@ -239,9 +239,14 @@ in {
       module-eval-render-v2-guide-or = optionMutant "render-v2-guide-or" [(edit "(g.manifests == [] && g.extensions == [])" "(g.manifests == [] || g.extensions == [])")];
       module-eval-render-v2-gate-guardian = optionMutant "render-v2-gate-guardian" [(edit "lib.optional (builtins.elem g.name stepNames && g.name != g.step)" "lib.optional (builtins.elem g.name (lib.remove \"guardian\" stepNames) && g.name != g.step)")];
       module-eval-render-v2-problems-unlisted = optionMutant "render-v2-problems-unlisted" [(edit " ++ scoringProblems ++ markerProblems ++ guideProblems" "")];
+      # v4 lanes: the sum rule, pew's cap and the rendered key
+      module-eval-render-v4-concurrency-sum-off = optionMutant "render-v4-concurrency-sum-off" [(edit "lib.optional (agents > maxConcurrency)" "lib.optional false")];
+      module-eval-render-v4-pew-concurrency-fixed = optionMutant "render-v4-pew-concurrency-fixed" [(edit "concurrency = agents;" "concurrency = 4;")];
+      config-parse-v4-concurrency-sum-off = parseMutant "v4-concurrency-sum-off" [(edit "lib.optional (agents > maxConcurrency)" "lib.optional false")];
+      config-parse-v4-no-concurrency = parseMutant "v4-no-concurrency" [(edit "askRaiseToCritical concurrency finalizeCleanup" "askRaiseToCritical finalizeCleanup")];
       # config-parse mutants: a rendering parseConfig rejects, an HM verdict that parts from it
       config-parse-ladder-physical = parseMutant "ladder-physical" [(edit "ladder = table.ladderAliases;" "ladder = lib.mapAttrs (_: map (a: table.aliases.\${a})) table.ladderAliases;")];
-      config-parse-no-version = parseMutant "no-version" [(edit "    version = 3;\n" "")];
+      config-parse-no-version = parseMutant "no-version" [(edit "    version = 4;\n" "")];
       config-parse-gate-role-unasserted = parseMutant "gate-role-unasserted" [(edit "lib.optional (!(hybrid.models ? \${g.role}))" "lib.optional false")];
       config-parse-agree-prefix = parseMutant "agree-prefix" [(edit "types.strMatching \"[a-z0-9][a-z0-9_-]*(/[a-z0-9_-]+)*/\"" "types.strMatching \"[a-z0-9][a-z0-9/_-]*/\"")];
       config-parse-agree-health-url = parseMutant "agree-health-url" [(edit "types.nullOr (types.strMatching \"https?://[^[:space:]/:][^[:space:]/]*/[^[:space:]]*\")" "types.nullOr types.str")];
@@ -252,9 +257,9 @@ in {
       config-parse-agree-check-ms = parseMutant "agree-check-ms" [(edit "types.ints.between 1 (maxTimerMs - checkGraceMs)" "types.ints.between 1 maxTimerMs")];
       config-parse-agree-chunk-lines = parseMutant "agree-chunk-lines" [(edit "type = intAtLeast 20;" "type = intAtLeast 19;")];
       # M6.36 config-parse mutants (v0.2.0; version 1 forced: plan, "the rendered default with version = 1")
-      config-parse-version-1 = parseMutant "version-1" [(edit "    version = 3;" "    version = 1;")];
+      config-parse-version-1 = parseMutant "version-1" [(edit "    version = 4;" "    version = 1;")];
       # v0.3.0: the rendering parseConfig rejects at the version key and without the scoring block
-      config-parse-v3-version-2 = parseMutant "v3-version-2" [(edit "    version = 3;" "    version = 2;")];
+      config-parse-v3-version-2 = parseMutant "v3-version-2" [(edit "    version = 4;" "    version = 2;")];
       config-parse-v3-no-scoring = parseMutant "v3-no-scoring" [(edit "finalizeCleanup startAtCloud scoring guardian;" "finalizeCleanup startAtCloud guardian;")];
       # AC-13: one plant per scoring assertion, each turning that one off, so that the rejected
       # fixture of checks/config-parse.nix for the same rule finds no HM message and fails

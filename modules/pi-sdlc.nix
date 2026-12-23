@@ -201,13 +201,13 @@
   table = cfg.aliasTable;
   # <agentDir>/pi-sdlc/config.json: the config names aliases, its `aliases` give the physical refs
   configDocument = {
-    version = 3;
+    version = 4;
     inherit (table) aliases;
     inherit (cfg) localProviders maxSlices localHealthUrl gitDotDirs featureBranchPrefix artifacts slices review budget languages timeouts;
     workflows.hybrid = {
       models = table.roleAliases;
       ladder = table.ladderAliases;
-      inherit (hybrid) reviews localRetryCap planReviewRounds askRaiseToCritical finalizeCleanup startAtCloud scoring guardian;
+      inherit (hybrid) reviews localRetryCap planReviewRounds askRaiseToCritical concurrency finalizeCleanup startAtCloud scoring guardian;
     };
     # a path value is copied into the store by toJSON, as by interpolation
     inherit (cfg) steps;
@@ -264,6 +264,12 @@
         "${at}: gate ${g.name} names role ${g.role}, which is not a key of ${hybridPath}.models")
       gates)
     tiers;
+  # both lanes together: pew's cap, and parseConfig's cross-field rule (at most MAX_CONCURRENCY)
+  maxConcurrency = 16;
+  agents = hybrid.concurrency.local + hybrid.concurrency.cloud;
+  concurrencyProblems =
+    lib.optional (agents > maxConcurrency)
+    "${hybridPath}.concurrency: local ${toString hybrid.concurrency.local} + cloud ${toString hybrid.concurrency.cloud} = ${toString agents} agents, at most ${toString maxConcurrency}";
   # AC-13: the build-time mirrors of parseConfig's scoringRule, plus the veto and docExtensions
   # list rules no option type holds; the paths are parseConfig's
   maxDocExtensions = 32;
@@ -322,7 +328,7 @@
     lib.optional (!config.programs.pi.enable)
     "programs.piSdlc.enable needs programs.pi.enable: pi-setup links the extension registry, and with it pi-sdlc, only when pi is on";
   # one line per problem, however many rules name it
-  problems = lib.unique (piProblems ++ map resolverProblem table.errors ++ unnamedSlotProblems ++ providerProblems ++ gateProblems ++ scoringProblems ++ markerProblems ++ guideProblems ++ localProviderProblems);
+  problems = lib.unique (piProblems ++ map resolverProblem table.errors ++ unnamedSlotProblems ++ providerProblems ++ gateProblems ++ concurrencyProblems ++ scoringProblems ++ markerProblems ++ guideProblems ++ localProviderProblems);
 in {
   options.programs.piSdlc = {
     enable = lib.mkEnableOption "pi-sdlc, the test-driven development workflow /sdlc-hybrid";
@@ -420,6 +426,16 @@ in {
           default = defaultGates.${t};
           description = "The review gates of tier ${t}, run in list order.";
         });
+      concurrency = let
+        lane = default: description:
+          mkOption {
+            type = types.ints.between 1 16;
+            inherit default description;
+          };
+      in {
+        local = lane 1 "The most agents of the local providers at once; local and cloud together at most 16.";
+        cloud = lane 3 "The most agents of all other providers at once; local and cloud together at most 16.";
+      };
       localRetryCap = mkOption {
         type = types.ints.between 1 8;
         default = 2;
@@ -736,8 +752,8 @@ in {
         # pew's package root, linked whole: the stable path of `pewPackageEntry`
         ${pewLink}.source = cfg.pew.package;
         "${agentDir}/pi-extensible-workflows/settings.json".text = builtins.toJSON {
-          # one agent at a time: the local server holds one model
-          concurrency = 1;
+          # pew has one cap for all agents of a run: both lanes together
+          concurrency = agents;
           modelAliases = table.aliases;
         };
       };
