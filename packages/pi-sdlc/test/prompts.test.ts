@@ -240,14 +240,31 @@ describe("every prompt carries its inputs", () => {
     );
   });
 
-  test("plan: a path is listed once within one slice's list, not plan-wide (M1.10 spot S3, S6c)", () => {
+  test("plan: a path is listed once within one slice's list, not plan-wide (M1.10 spot S3, S6c; AC-26)", () => {
     for (const tier of ["standard", "critical"] as const) {
       const p = planPrompt(INPUT, DESIGN, cfg, tier);
-      assert.ok(p.includes("a path is listed once within one slice's `files` or `tests`"), tier);
-      assert.ok(p.includes("two slices may list the same path"), tier);
+      const rule = p.split("\n").find((l) => l.startsWith("- Every path is toplevel-relative"));
+      assert.ok(rule !== undefined, tier);
+      assert.ok(rule.endsWith("a path is listed once within one slice's `files` or `tests`."), tier);
+      assert.ok(!rule.includes("two slices may list the same path"), tier);
       assert.ok(!p.includes("a path is listed once."), tier);
       assert.ok(p.includes('"mechanical" (optional boolean)'), tier);
     }
+  });
+
+  test("AC-26: the dependsOn plan rule, the answer-line entry and the adjustment slice's sharing sentence", () => {
+    const dependsRule =
+      "`dependsOn` (optional) lists the ids of the slices this slice builds on: each the id of another slice of the " +
+      "plan, at most once, and no cycle; two slices may list the same path only when one depends on the other, " +
+      "directly or through other slices.";
+    for (const tier of ["standard", "critical"] as const) {
+      const p = planPrompt(INPUT, DESIGN, cfg, tier);
+      assert.ok(p.includes(dependsRule), tier);
+      assert.ok(p.includes('"dependsOn" (optional array of slice ids)'), tier);
+    }
+    const adjFacts: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], lastWorktree: "/runs/r1/last" };
+    const adj = adjustmentPlanPrompt(INPUT, DESIGN, cfg, "standard", adjFacts);
+    assert.ok(adj.includes("The adjustment slice may list paths of the accepted slices: it runs after all of them."));
   });
 
   test("plan: the size numbers come from the config, not from literals (T3)", () => {

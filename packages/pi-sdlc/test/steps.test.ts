@@ -216,6 +216,12 @@ describe("steps/*.md", () => {
     duty1("plan", /contract types/i, /slice 1/);
     duty1("plan", /black-box/i, /public interface/i);
     test("plan.md: never names the optional cloud-start flag (M6)", () => assert.ok(!text("plan").includes("startAtCloud")));
+    test("plan.md: the dependsOn bullets — ordering, path-disjoint independent slices, no shared-manifest spread (AC-27)", () => {
+      const t = text("plan");
+      assert.ok(t.includes("dependsOn"));
+      assert.ok(t.includes("disjoint"));
+      assert.ok(t.includes("lockfile"));
+    });
   });
 
   describe("plan.md, guardian.md: a scope path is one line of plain text (v0.2.2, AC-9)", () => {

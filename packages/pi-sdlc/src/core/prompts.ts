@@ -261,8 +261,12 @@ const PATH_RULE =
   'Every path is toplevel-relative and canonical: not absolute, no leading "./", no "..", no empty segment ' +
   '(`a//b`, `a/`), no "." segment, no control, line-separator or bidirectional character (U+0000–U+001F, ' +
   "U+007F–U+009F, U+2028, U+2029, U+202A–U+202E, U+2066–U+2069: a path is one line of plain text); a path is listed " +
-  "once within one slice's `files` or `tests` (two slices may list the same path).";
+  "once within one slice's `files` or `tests`.";
 const LISTS_RULE = "`files` holds the non-test files and `tests` the test files; each list is non-empty and the two are disjoint.";
+const DEPENDS_RULE =
+  "`dependsOn` (optional) lists the ids of the slices this slice builds on: each the id of another slice of the " +
+  "plan, at most once, and no cycle; two slices may list the same path only when one depends on the other, " +
+  "directly or through other slices.";
 const CHECK_RULE =
   "`check` is one non-empty shell command, run from the repository's top level in a fresh worktree: it runs the " +
   "slice's own tests, it must fail before the slice's code exists (a check that already passes is not red) and " +
@@ -278,6 +282,7 @@ function planRules(cfg: SdlcConfig, tier: Tier, design: Design): string {
   return bullets([
     `A plan has 1 to ${cfg.maxSlices} slices; each slice id matches ${SLICE_ID.source} and is unique.`,
     PATH_RULE,
+    DEPENDS_RULE,
     LISTS_RULE,
     CHECK_RULE,
     "`suiteCheck` is the whole-suite command, or null (never an empty string).",
@@ -320,7 +325,8 @@ export function planPrompt(
           `That plan was rejected; fix these findings:\n${bullets(rejected.findings.map(findingLine))}`,
         ]),
     'Answer with the plan JSON: {"slices": [{"id", "goal", "files", "tests", "check", "estImplLines", "covers" ' +
-      '(the ids of the requirements that the slice\'s tests cover), "mechanical" (optional boolean)' +
+      '(the ids of the requirements that the slice\'s tests cover), "dependsOn" (optional array of slice ids), ' +
+      '"mechanical" (optional boolean)' +
       (startAtCloudInvited(cfg, tier) ? ', "startAtCloud" (optional boolean)' : "") + '}], "suiteCheck"}.',
   );
 }
@@ -398,6 +404,7 @@ export function adjustmentPlanPrompt(input: TaskOnly, design: Design, cfg: SdlcC
     `Plan rules:\n${bullets([
       `Plan exactly one slice, the adjustment slice: it runs after the accepted slices, on top of their commits, and does the adjustment's goal; its id matches ${SLICE_ID.source} and differs from the accepted slices' ids (${accepted}).`,
       PATH_RULE,
+      "The adjustment slice may list paths of the accepted slices: it runs after all of them.",
       LISTS_RULE,
       CHECK_RULE,
       EST_RULE,
