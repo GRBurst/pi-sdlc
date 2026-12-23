@@ -448,6 +448,13 @@ The resolved alias table is read-only as `programs.piSdlc.aliases`.
 replaces its read-only settings link with a regular file and breaks the next
 activation. Do not use it; change slots and cells in Nix.
 
+**pew's `concurrency` is global.** The value the module writes to pew's
+`settings.json` (local + cloud) is the default of every pew workflow you start,
+not only of `/sdlc-hybrid`; a launch can name its own, as `/sdlc-hybrid` does, and
+a trusted project can set another default. The local and the cloud limit hold per
+run: two runs at once can each use both in full (pew runs at most 16 agents at once
+per pi process).
+
 ## Artifacts
 
 - Each run's **launch directory** `<agentDir>/pi-sdlc/launch/<nonce>/` (the
