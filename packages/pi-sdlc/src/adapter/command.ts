@@ -11,6 +11,8 @@
 // config read, `contextFacts`, `createLaunchDir`, `removeLaunchDir`, the launch store, `random`). `CommandPi`/`CommandContext` are the structural parts of pi's
 // `ExtensionAPI` and `ExtensionCommandContext` it touches (pi 1.10.0, docs/extensions.md).
 import { resolve } from "node:path";
+import { launchConcurrency } from "../core/config.ts";
+import type { SdlcConfig } from "../core/config.ts";
 import { LAUNCH_ENTRY, START_NOTICE, buildLaunchCall, buildLaunchEntry, buildLaunchMessage } from "../core/launch.ts";
 import { parseCommandArgs } from "../core/launch-args.ts";
 import { featureBranchRef, slugify } from "../core/plan.ts";
@@ -191,8 +193,18 @@ async function branchFact(deps: FactDeps, cwd: string, ref: string): Promise<Bra
   return { ref, exists: false, error: gitFailure("git show-ref", r) };
 }
 
+/** The facts and the config they were judged with (null: P2 fails), so that a launch reads the config once. */
+interface Gathered {
+  readonly facts: PrecheckFacts;
+  readonly cfg: SdlcConfig | null;
+}
+
 /** Activate the read tools (P11), then gather P0–P12's facts. `text` is the command's argument text. */
 export async function gatherFacts(deps: FactDeps, text: string, ctx: CommandContext): Promise<PrecheckFacts> {
+  return (await gather(deps, text, ctx)).facts;
+}
+
+async function gather(deps: FactDeps, text: string, ctx: CommandContext): Promise<Gathered> {
   activateReadTools(deps, ctx);
   const idle = ctx.isIdle();
   const pewLoaded = deps.pi.getAllTools().some((t) => t.name === "workflow");
@@ -216,7 +228,7 @@ export async function gatherFacts(deps: FactDeps, text: string, ctx: CommandCont
   const contextFiles = args.ok ? await deps.contextFacts(args.context, ctx.cwd) : [];
   const now = deps.pi.getActiveTools();
 
-  return {
+  const facts: PrecheckFacts = {
     pewLoaded,
     idle,
     config: loaded.ok ? { ok: true } : { ok: false, errors: [loaded.error] },
@@ -232,6 +244,7 @@ export async function gatherFacts(deps: FactDeps, text: string, ctx: CommandCont
     readToolsActive: READ_TOOLS.every((t) => now.includes(t)),
     contextFiles,
   };
+  return { facts, cfg };
 }
 
 /** Best effort: "" when the dir is gone, else the clause that names the failed removal. */
@@ -247,10 +260,10 @@ async function removeLaunchDir(deps: LaunchDeps, dir: string): Promise<string> {
 /** The command `{description, handler}` for `pi.registerCommand(COMMAND_NAME, …)`. */
 export function makeCommand(deps: CommandDeps) {
   async function launch(text: string, ctx: CommandContext): Promise<void> {
-    const facts = await gatherFacts(deps, text, ctx);
+    const { facts, cfg } = await gather(deps, text, ctx);
     const verdict = evaluatePrechecks(facts);
     const args = facts.args;
-    if (!verdict.ok || !args.ok) {
+    if (!verdict.ok || !args.ok || cfg === null) {
       ctx.ui.notify(formatPrecheckFailure(verdict.errors), "error");
       return;
     }
@@ -264,10 +277,10 @@ export function makeCommand(deps: CommandDeps) {
       return;
     }
     const tier = args.tier === undefined ? {} : { tierFloor: args.tier };
-    const call = buildLaunchCall({ task: args.task, ...tier, seed, nonce, startContext: dir.startContext });
     let recorded = false;
     let why: string;
     try {
+      const call = buildLaunchCall({ task: args.task, ...tier, seed, nonce, startContext: dir.startContext }, launchConcurrency(cfg));
       const r = await deps.launches.record(call);
       recorded = r.ok;
       if (!r.ok) why = r.reason;

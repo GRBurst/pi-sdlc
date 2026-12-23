@@ -12,6 +12,7 @@ import { constants } from "node:fs";
 import { lstat, open, rename, rm } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { MAX_CONCURRENCY } from "../core/config.ts";
 import { LAUNCH_NAME, LAUNCH_SCRIPT } from "../core/launch.ts";
 import type { LaunchCall } from "../core/launch.ts";
 import { launchDirPath } from "./launch-dir.ts";
@@ -102,6 +103,9 @@ async function readPrivate(fs: RecordFs, path: string, uid: number, label: strin
   }
 }
 
+/** A concurrency `buildLaunchCall` can have written: an integer in 1..MAX_CONCURRENCY. */
+const isConcurrency = (v: unknown): boolean => typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= MAX_CONCURRENCY;
+
 /** The record's call and runId, or why the text is not exactly `{call, runId}` of a launch call of `nonce`. */
 function parseRecord(bytes: Buffer, label: string, nonce: string): { call: LaunchCall; runId: string | null } | { fault: string } {
   let raw: unknown;
@@ -116,7 +120,7 @@ function parseRecord(bytes: Buffer, label: string, nonce: string): { call: Launc
   if (runId !== null && (typeof runId !== "string" || runId === "")) return { fault: `${label}: runId is neither null nor a run id` };
   if (
     !isRecord(call) || !hasKeys(call, CALL_KEYS) || call.name !== LAUNCH_NAME || call.script !== LAUNCH_SCRIPT ||
-    call.foreground !== true || call.concurrency !== 1 || !isRecord(call.args)
+    call.foreground !== true || !isConcurrency(call.concurrency) || !isRecord(call.args)
   ) {
     return { fault: `${label}: call is not the /sdlc-hybrid launch call` };
   }

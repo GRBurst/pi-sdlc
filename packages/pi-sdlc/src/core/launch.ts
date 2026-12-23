@@ -2,6 +2,7 @@
 // The call is a strict JSON value (pew's `jsonValue`): an absent optional key is omitted, never
 // `undefined`, because G1's `structuredClone` would keep an `undefined` key the model never sent, pew's
 // input check rejects it, and G2's deep equality would differ between the memory copy and the file.
+import { MAX_CONCURRENCY } from "./config.ts";
 import { slugify } from "./plan.ts";
 import { oneLine } from "./text.ts";
 import type { RunInput, StartContextItem, Tier } from "./types.ts";
@@ -23,18 +24,23 @@ export interface LaunchCall {
   script: typeof LAUNCH_SCRIPT;
   args: RunInput;
   foreground: true;
-  concurrency: 1;
+  /** Agents at once, both lanes together: an integer in 1..MAX_CONCURRENCY. */
+  concurrency: number;
 }
 
 /** `{task, slug, tierFloor?, seed, nonce, startContext}` in this key order; `slug = slugify(task)`;
- * `startContext` always present (`[]` without context) and copied item by item. */
-export function buildLaunchCall(p: LaunchParams): LaunchCall {
+ * `startContext` always present (`[]` without context) and copied item by item. Throws a RangeError for a
+ * `concurrency` outside the integers 1..MAX_CONCURRENCY: the parsed config never gives one. */
+export function buildLaunchCall(p: LaunchParams, concurrency = 1): LaunchCall {
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > MAX_CONCURRENCY) {
+    throw new RangeError(`concurrency must be an integer in 1..${MAX_CONCURRENCY} (is ${String(concurrency)})`);
+  }
   const startContext: StartContextItem[] = p.startContext.map((c) => ({ path: c.path, bytes: c.bytes }));
   const args: RunInput =
     p.tierFloor === undefined
       ? { task: p.task, slug: slugify(p.task), seed: p.seed, nonce: p.nonce, startContext }
       : { task: p.task, slug: slugify(p.task), tierFloor: p.tierFloor, seed: p.seed, nonce: p.nonce, startContext };
-  return { name: LAUNCH_NAME, script: LAUNCH_SCRIPT, args, foreground: true, concurrency: 1 };
+  return { name: LAUNCH_NAME, script: LAUNCH_SCRIPT, args, foreground: true, concurrency };
 }
 
 /** The user message that makes the main model call the tool: the instruction line, then the call as
