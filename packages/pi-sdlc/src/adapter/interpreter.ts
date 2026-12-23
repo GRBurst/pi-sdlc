@@ -12,6 +12,7 @@ import { SCHEMAS } from "../core/schemas.ts";
 import type { Effect, EffectResult, UsageReport } from "../core/types.ts";
 import { makeContextTokenEntries, readRecorded, RECORD_FILE, writeRecorded } from "./context-tokens.ts";
 import type { ContextTokenEntries } from "./context-tokens.ts";
+import type { LaneKind, LaneScheduler } from "./lanes.ts";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Options = { [key: string]: Json };
@@ -21,8 +22,9 @@ export interface PewHandle {
 }
 
 export interface PewContext {
-  /** pew's `ctx.run`: the run id makes a send's turn token unique across concurrent runs of one process. */
-  readonly run: { readonly runId: string };
+  /** pew's `ctx.run`: the run id makes a send's turn token unique across concurrent runs of one process; the signal aborts
+   * when the run is stopped. */
+  readonly run: { readonly runId: string; readonly signal?: AbortSignal };
   agent: ((prompt: string, options?: Options) => Promise<unknown>) & { create(options: Options): PewHandle };
   shell(command: string, options?: Options): Promise<unknown>;
   phase(name: string): void;
@@ -49,6 +51,8 @@ export interface InterpreterDeps {
   showOverview?: (path: string) => Promise<void>;
   /** Absent → every `writeFiles` is refused. */
   dirs?: WriteDirs;
+  /** Every agent call waits for a slot of its model alias's lane (a shell never does); absent → pew is called at once. */
+  lanes?: { scheduler: LaneScheduler; laneOf(alias: string): LaneKind };
 }
 
 /** The absolute directories a `writeFiles` effect lands in (M2.5 binds them per run). */
@@ -155,23 +159,45 @@ export function makeInterpreter(ctx: PewContext, deps: InterpreterDeps): Interpr
     return known.handle;
   }
 
+  /** Runs `call` in a slot of the effect's lane. A run stopped before `call` began is `CANCELLED`, as pew answers it (the
+   * signal's own reason carries no pew code); once it began, pew's answer stands. */
+  async function inLane(e: AgentEffect, call: () => Promise<unknown>): Promise<unknown> {
+    const lanes = deps.lanes;
+    if (lanes === undefined) return call();
+    const signal = ctx.run.signal;
+    let began = false;
+    try {
+      return await lanes.scheduler.run({ lane: lanes.laneOf(e.model), key: e.worktree ?? e.session ?? e.step, priority: e.priority, signal }, async () => {
+        signal?.throwIfAborted(); // the scheduler stops watching the signal at the grant
+        began = true;
+        return call();
+      });
+    } catch (err) {
+      if (!began && signal?.aborted) throw fault("CANCELLED", "Workflow cancelled");
+      throw err;
+    }
+  }
+
   async function agent(e: AgentEffect): Promise<EffectResult> {
     const token = `${ctx.run.runId}:${e.session ?? e.label}`; // the marks are one store per extension, shared by runs
     const timeoutMs = e.step === "implement" || e.step === "fix" ? deps.timeouts.implementMs : deps.timeouts.agentMs;
     const meta: Options = { label: e.label, model: e.model, sdlcStep: e.step, sdlcTurnToken: token, sdlcGuides: [...e.guides], retries: e.retries };
     const answer: Options = e.schema === null ? { timeoutMs } : { outputSchema: SCHEMAS[e.schema], timeoutMs };
     const guardian = e.step === "guardian";
-    const k = e.session === null ? 0 : (sends.get(e.session) ?? 0) + 1;
+    let k = 0;
     if (guardian) entries.clear(token); // an entry of an earlier send is never this send's
+    // The handle and the count belong to the call, not to the wait for a slot: a send that never reached pew is no turn.
+    const call = async (): Promise<unknown> => {
+      // `handle.send` takes only outputSchema and timeoutMs (pew: INVALID_METADATA); the rest is the create config.
+      if (e.session === null) return ctx.agent(e.prompt, { ...meta, ...answer });
+      const handle = handleFor(e.session, meta, e.worktree);
+      k = (sends.get(e.session) ?? 0) + 1;
+      sends.set(e.session, k);
+      return handle.send(e.prompt, answer);
+    };
     let outcome: EffectResult;
     try {
-      // `handle.send` takes only outputSchema and timeoutMs (pew: INVALID_METADATA); the rest is the create config.
-      if (e.session === null) outcome = ok(await ctx.agent(e.prompt, { ...meta, ...answer }));
-      else {
-        const handle = handleFor(e.session, meta, e.worktree);
-        sends.set(e.session, k);
-        outcome = ok(await handle.send(e.prompt, answer));
-      }
+      outcome = ok(await inLane(e, call));
     } catch (err) {
       outcome = failure(err);
     }

@@ -424,6 +424,7 @@ export type Effect =
     session: string | null;
     retries: 0 | 1;
     guides: string[]; // language names for the hook (spec §6): `guidesFor(step, languages)`, the slice's languages for the slices' agents
+    readonly priority?: number; // the local lane runs the smallest first (absent: last); the cloud lane ignores it
   }
   | { kind: "shell"; label: string; cmd: string; worktree: string | null; timeoutMs: number }
   | {

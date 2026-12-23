@@ -3,7 +3,14 @@
 // spec, independent of the interpreter. `checkpoint` and `writeFiles` are M2.2b's.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { makeContextTokenEntries, RECORD_FILE } from "../src/adapter/context-tokens.ts";
 import { makeInterpreter } from "../src/adapter/interpreter.ts";
+import type { InterpreterDeps } from "../src/adapter/interpreter.ts";
+import { createLaneScheduler } from "../src/adapter/lanes.ts";
+import type { LaneAcquireOptions, LaneScheduler } from "../src/adapter/lanes.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import { SCHEMA_NAMES, STEPS } from "../src/core/types.ts";
 import type { Effect, EffectResult, Step } from "../src/core/types.ts";
@@ -342,6 +349,199 @@ test("the mark is per call: used up by one failure, cleared by a success, ignore
   // another code keeps its code: the mark does not turn AGENT_TIMEOUT into a budget stop
   const b = setup({ respond: failing("AGENT_TIMEOUT", "slow"), marks: { "r1:t": 7 } });
   assert.deepEqual(await b.interpret(e), { ok: false, code: "AGENT_TIMEOUT", message: "slow" });
+});
+
+// --- the lanes (Package 2A spec §3.2) ---------------------------------------------------------------
+
+const LOCAL = "alias-local";
+const CLOUD = "alias-cloud";
+const CANCELLED: EffectResult = { ok: false, code: "CANCELLED", message: "Workflow cancelled" };
+
+/** An interpreter whose agents go through `scheduler` (default: one slot per lane), and pew's run signal behind `stop`. */
+function laned(opts: { respond?: Respond; scheduler?: LaneScheduler; deps?: Partial<InterpreterDeps> } = {}) {
+  const scheduler = opts.scheduler ?? createLaneScheduler({ local: 1, cloud: 1 });
+  const acquired: LaneAcquireOptions[] = [];
+  const recording: LaneScheduler = {
+    run(o, fn) {
+      acquired.push(o);
+      return scheduler.run(o, fn);
+    },
+    stats: () => scheduler.stats(),
+  };
+  const run = new AbortController();
+  const fake = makeFakeCtx({ respond: opts.respond });
+  const ctx = Object.assign(fake, { run: { ...fake.run, signal: run.signal } });
+  const interpret = makeInterpreter(ctx, {
+    timeouts: TIMEOUTS,
+    budgetMarks: makeMarks(),
+    readUsage: async () => ({ usage: null, usageError: "x" }),
+    lanes: { scheduler: recording, laneOf: (alias) => (alias === LOCAL ? "local" : "cloud") },
+    ...opts.deps,
+  });
+  return { ctx, interpret, scheduler, acquired, signal: run.signal, stop: () => run.abort() };
+}
+
+/** Agent answers held back until `open(prompt)`. */
+function heldAnswers(answer: (call: FakeCall) => unknown = () => "answer") {
+  const waiting = new Map<string, () => void>();
+  const respond: Respond = async (call) => {
+    if (call.op === "agent" || call.op === "send") await new Promise<void>((resolve) => void waiting.set(call.prompt, resolve));
+    return answer(call);
+  };
+  const open = (prompt: string): void => {
+    const resolve = waiting.get(prompt);
+    assert.ok(resolve, `${prompt} has not reached pew`);
+    resolve();
+  };
+  return { respond, open };
+}
+const settle = (): Promise<void> => new Promise((resolve) => void setImmediate(resolve));
+const prompts = (calls: readonly FakeCall[]): string[] => calls.flatMap((c) => (c.op === "agent" || c.op === "send" ? [c.prompt] : []));
+
+test("lanes: the alias picks the lane; key is the worktree, else the session, else the step; priority and the run's signal go along", async () => {
+  const { interpret, acquired, signal } = laned();
+  await interpret(agentEffect({ model: LOCAL, worktree: "slice-a", session: "s-a", priority: 40 }));
+  await interpret(agentEffect({ model: CLOUD, session: "s-b" }));
+  await interpret(agentEffect({ model: CLOUD, step: "recon" }));
+  assert.deepEqual(acquired, [
+    { lane: "local", key: "slice-a", priority: 40, signal },
+    { lane: "cloud", key: "s-b", priority: undefined, signal },
+    { lane: "cloud", key: "recon", priority: undefined, signal },
+  ]);
+});
+
+test("lanes: pew's calls are the same with and without lanes; priority never reaches pew", async () => {
+  const plain = setup();
+  const { ctx, interpret, acquired } = laned();
+  for (const e of [agentEffect({ priority: 7 }), agentEffect({ priority: 7, session: "s", schema: null })]) {
+    assert.deepEqual(await interpret(e), await plain.interpret(e));
+  }
+  assert.equal(acquired.length, 2);
+  assert.deepEqual(ctx.calls, plain.ctx.calls);
+  assert.equal(JSON.stringify(ctx.calls).includes("priority"), false);
+});
+
+test("lanes: a full local lane holds a local agent back, not a cloud one; a shell runs while both lanes are full", async () => {
+  const { respond, open } = heldAnswers((c) => (c.op === "shell" ? { exitCode: 0, stdout: "", stderr: "" } : "answer"));
+  const { ctx, interpret, scheduler, acquired } = laned({ respond });
+  const running = ["l1", "l2", "c1"].map((prompt) => interpret(agentEffect({ prompt, label: prompt, model: prompt === "c1" ? CLOUD : LOCAL })));
+  await settle();
+  assert.deepEqual(prompts(ctx.calls), ["l1", "c1"]);
+
+  assert.equal((await interpret(SHELL)).ok, true);
+  assert.deepEqual(scheduler.stats(), { local: { active: 1, queued: 1, limit: 1 }, cloud: { active: 1, queued: 0, limit: 1 } });
+  assert.equal(acquired.length, 3, "the shell asked for no slot");
+
+  open("l1");
+  await running[0];
+  await settle();
+  assert.deepEqual(prompts(ctx.calls), ["l1", "c1", "l2"]);
+  open("l2");
+  open("c1");
+  assert.deepEqual((await Promise.all(running)).map((r) => r.ok), [true, true, true]);
+});
+
+test("lanes: a session is created and its send counted when the slot is granted, so k stays pew's turn", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "interpreter-lanes-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const contextTokens = makeContextTokenEntries();
+  const { respond, open } = heldAnswers((c) => {
+    if (c.op !== "send") return "answer";
+    const token = String(c.merged.sdlcTurnToken);
+    contextTokens.open(token); // the setup hook's part of a live send
+    contextTokens.update(token, c.prompt === "first" ? 1_000 : 2_000);
+    return { rulings: [] };
+  });
+  const { ctx, interpret } = laned({ respond, deps: { contextTokens, dirs: { launch: () => dir, archive: () => dir, worktree: () => undefined } } });
+  const guardian = agentEffect({ step: "guardian", label: "guardian:-:1", session: "g1", schema: "ruling", model: LOCAL });
+  const holder = interpret(agentEffect({ prompt: "holder", model: LOCAL }));
+  const first = interpret({ ...guardian, prompt: "first" });
+  const second = interpret({ ...guardian, prompt: "second" });
+  await settle();
+  assert.deepEqual(ctx.calls.map((c) => c.op), ["agent"], "no handle before the slot");
+
+  open("holder");
+  await holder;
+  await settle();
+  open("first");
+  assert.deepEqual(await first, { ok: true, value: { rulings: [] }, contextTokens: 1_000 });
+  await settle();
+  open("second");
+  assert.deepEqual(await second, { ok: true, value: { rulings: [] }, contextTokens: 2_000 });
+  assert.deepEqual(JSON.parse(await readFile(join(dir, RECORD_FILE), "utf8")), { runId: "r1", entries: { g1: { 1: 1_000, 2: 2_000 } } });
+});
+
+test("lanes: a run stopped while an agent waits for its slot: CANCELLED, no pew call, the queue is empty", async () => {
+  const { respond, open } = heldAnswers();
+  const { ctx, interpret, scheduler, stop } = laned({ respond });
+  const holder = interpret(agentEffect({ prompt: "holder", model: LOCAL }));
+  const waiting = interpret(agentEffect({ prompt: "waiting", model: LOCAL, session: "s" }));
+  await settle();
+  assert.deepEqual(prompts(ctx.calls), ["holder"]);
+  stop();
+  assert.deepEqual(await waiting, CANCELLED);
+  assert.equal(scheduler.stats().local.queued, 0);
+  open("holder");
+  await holder;
+  assert.deepEqual(ctx.calls.map((c) => c.op), ["agent"]);
+});
+
+test("lanes: a run already stopped: CANCELLED without a pew call", async () => {
+  const { ctx, interpret, stop } = laned();
+  stop();
+  assert.deepEqual(await interpret(agentEffect()), CANCELLED);
+  assert.deepEqual(ctx.calls, []);
+});
+
+test("lanes: a run stopped between the grant of the slot and the call: CANCELLED without a pew call", async () => {
+  const real = createLaneScheduler({ local: 1, cloud: 1 });
+  let stop = (): void => {};
+  const scheduler: LaneScheduler = {
+    run: (o, fn) =>
+      real.run(o, () => {
+        stop();
+        return fn();
+      }),
+    stats: () => real.stats(),
+  };
+  const rig = laned({ scheduler });
+  stop = rig.stop;
+  assert.deepEqual(await rig.interpret(agentEffect({ session: "s" })), CANCELLED);
+  assert.deepEqual(rig.ctx.calls, []);
+  assert.equal(real.stats().cloud.active, 0);
+});
+
+test("lanes: pew's own error keeps its code, also when the run was stopped meanwhile; the slot is free again", async () => {
+  let stop = (): void => {};
+  const rig = laned({
+    respond: () => {
+      stop();
+      throw workflowError("AGENT_FAILED", "provider down");
+    },
+  });
+  const failed: EffectResult = { ok: false, code: "AGENT_FAILED", message: "provider down" };
+  assert.deepEqual(await rig.interpret(agentEffect()), failed);
+  stop = rig.stop;
+  assert.deepEqual(await rig.interpret(agentEffect()), failed);
+  assert.equal(rig.acquired.length, 2);
+  assert.equal(rig.scheduler.stats().cloud.active, 0);
+});
+
+test("lanes: a lane fault in a run that was not stopped is a failed effect, not CANCELLED", async () => {
+  const scheduler: LaneScheduler = {
+    run: async () => {
+      throw new Error("lane broke");
+    },
+    stats: createLaneScheduler({ local: 1, cloud: 1 }).stats,
+  };
+  assert.deepEqual(await laned({ scheduler }).interpret(agentEffect()), { ok: false, code: "INTERNAL_ERROR", message: "lane broke" });
+});
+
+test("without lanes a stopped run still reaches pew, which answers for itself", async () => {
+  const { ctx, interpret, stop } = laned({ deps: { lanes: undefined } });
+  stop();
+  assert.deepEqual(await interpret(agentEffect()), { ok: true, value: "answer" });
+  assert.equal(ctx.calls.length, 1);
 });
 
 // --- the fake ctx is as strict as pew (what the interpreter relies on being caught) -------------------
