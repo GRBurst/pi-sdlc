@@ -149,6 +149,14 @@
         };
       };
     "scoring at its bounds" = sc scoringBounds;
+    "both lanes together at 16" =
+      on
+      // {
+        workflows.hybrid.concurrency = {
+          local = 1;
+          cloud = 15;
+        };
+      };
     "a second final gate at critical on finalReview2" =
       on
       // {
@@ -216,6 +224,10 @@
           planReviewRounds = 5;
           askRaiseToCritical = false;
           finalizeCleanup = false;
+          concurrency = {
+            local = 15;
+            cloud = 1;
+          };
           startAtCloud = true;
           scoring = scoringBounds;
           guardian = {
@@ -285,6 +297,13 @@
     (reject "33 doc extensions" "${hybridAt}.scoring.docExtensions: 33 extensions, at most 32" "workflows.hybrid.scoring.docExtensions" (sc {docExtensions = lib.genList (i: ".e${toString i}") 33;}))
     (reject "65 hygiene markers" "programs.piSdlc.review.hygieneMarkers: 65 markers, at most 64" "review.hygieneMarkers" (on // {review.hygieneMarkers = markers 65;}))
     (reject "65 skip markers" "programs.piSdlc.review.skipMarkers: 65 markers, at most 64" "review.skipMarkers" (on // {review.skipMarkers = markers 65;}))
+    (reject "both lanes together at 17" "${hybridAt}.concurrency: local 10 + cloud 7 = 17 agents, at most 16" "workflows.hybrid.concurrency" (on
+      // {
+        workflows.hybrid.concurrency = {
+          local = 10;
+          cloud = 7;
+        };
+      }))
   ];
 
   # the option types' verdicts on values that parseConfig judges at the same path
@@ -314,6 +333,9 @@
     (agree ["maxSlices"] [0 1 50 51])
     (agree ["workflows" "hybrid" "localRetryCap"] [0 1 8 9])
     (agree ["workflows" "hybrid" "planReviewRounds"] [0 1 5 6])
+    # 16 in one lane breaks only the sum rule, which parseConfig reports at concurrency, not at the lane
+    (agree ["workflows" "hybrid" "concurrency" "local"] [0 1 16 17])
+    (agree ["workflows" "hybrid" "concurrency" "cloud"] [0 1 16 17])
     (agree ["slices" "maxFiles"] [0 1])
     (agree ["slices" "maxImplLines"] [0 1])
     (agree ["slices" "mechanicalFactor"] [0 0.99 1 1.5])

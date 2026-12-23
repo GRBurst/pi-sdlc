@@ -423,10 +423,15 @@ Without the entry `/sdlc-hybrid` stops at its first check, "pew loaded".
 (`timeouts.checkMs`), agent 20 min (`agentMs`), implement/fix 45 min
 (`implementMs`), 40 turns per implement attempt (`budget.implementTurns`).
 
-**Config version 3.** `config.json` has `version = 3`; a version 1 file from
-0.1.x or a version 2 file from 0.2.x is rejected with one error: re-render it
-with the pi-sdlc 0.3 Home Manager module. Every v0.2 option has a default; two change behaviour: the guardian is
+**Config version 4.** `config.json` has `version = 4`; a file of an earlier
+version (1, 2 or 3) is rejected with one error: re-render it with the current
+pi-sdlc Home Manager module. Every v0.2 option has a default; two change behaviour: the guardian is
 on, and `startAtCloud` is off (v0.1 allowed the slice flag at `critical`).
+
+**Concurrency.** `workflows.hybrid.concurrency.local` (default 1, for
+`localProviders`) and `.cloud` (default 3) limit the agents running at once per
+lane; each is 1..16, together at most 16.
+Their sum is the `concurrency` of pew's `settings.json`.
 
 **Other options.** `workflows.hybrid.*` (models, ladder, reviews, caps,
 `askRaiseToCritical`, `finalizeCleanup`, `startAtCloud`, `scoring.*`,
@@ -503,7 +508,7 @@ pi 1.10.0 and pew 6.4.0 (this flake pins pew), `git`, and coreutils (`timeout`,
 - F6: a labelled corpus of real tasks as a regression harness.
 
 - Normal git repositories only: no dotfile repositories, none without a commit.
-- One agent at a time (concurrency 1); parallel cloud agents are a follow-up.
+- A run's phases start one agent at a time; parallel slices are a follow-up.
 - Starting context is files only. A chat export, starting from a given plan, and
   context for review and fix prompts are not supported yet.
 - A free-text note channel at a proposal's checkpoint (an ask tool) and design

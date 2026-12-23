@@ -109,6 +109,7 @@
     };
 
   gate = name: step: role: when: sample: {inherit name step role when sample;};
+  lanes = local: cloud: {inherit local cloud;};
   preGate = gate "pre_review" "pre_review" "preReview" "first_attempt" 1;
   finalGate = gate "final_review" "final_review" "finalReview" "every_attempt" 1;
   auditGate = gate "audit" "audit" "audit" "every_attempt" 0.125;
@@ -246,7 +247,7 @@
   };
   # config.json of the fixture slots with every other default (spec §14.1)
   defaultDocument = {
-    version = 3;
+    version = 4;
     aliases = defaultAliases;
     localProviders = ["local"];
     workflows.hybrid = {
@@ -260,6 +261,10 @@
       localRetryCap = 2;
       planReviewRounds = 2;
       askRaiseToCritical = true;
+      concurrency = {
+        local = 1;
+        cloud = 3;
+      };
       finalizeCleanup = true;
       startAtCloud = false;
       scoring = scoringDefault;
@@ -384,10 +389,10 @@ in {
     expected = defaultDocument;
     actual = configOf on;
   };
-  "render: on: pew's settings: concurrency 1, the 22 aliases, no retention" = {
+  "render: on: pew's settings: concurrency 4, the 22 aliases, no retention" = {
     expected = {
       settings = {
-        concurrency = 1;
+        concurrency = 4;
         modelAliases = defaultAliases;
       };
       retention = false;
@@ -397,6 +402,23 @@ in {
     in {
       settings = s;
       retention = s ? retention;
+    });
+  };
+  "render: on: the lanes given render into config.json, pew's concurrency is their sum" = {
+    expected = {
+      lanes = {
+        local = 2;
+        cloud = 4;
+      };
+      pew = 6;
+      failed = [];
+    };
+    actual = try (let
+      s = on // {workflows.hybrid.concurrency = lanes 2 4;};
+    in {
+      lanes = get ["workflows" "hybrid" "concurrency"] (configOf s);
+      pew = get ["concurrency"] (pewSettingsOf s);
+      failed = failedOf s;
     });
   };
   "render: AC13: a second final gate at critical on finalReview2 adds its 3 aliases and renders the gate" = {
@@ -915,6 +937,20 @@ in {
         };
       };
       docs = sc {docExtensions = lib.genList (i: ".e${toString i}") 33;};
+    };
+  };
+  "render: assertions: concurrency, both lanes together at most 16" = let
+    conc = l: c: failedOf (on // {workflows.hybrid.concurrency = lanes l c;});
+  in {
+    expected = {
+      at16 = [];
+      at17 = ["${at}.concurrency: local 10 + cloud 7 = 17 agents, at most 16"];
+      both16 = ["${at}.concurrency: local 16 + cloud 16 = 32 agents, at most 16"];
+    };
+    actual = {
+      at16 = conc 13 3;
+      at17 = conc 10 7;
+      both16 = conc 16 16;
     };
   };
   "render: assertions: review markers (0..64 each)" = let
