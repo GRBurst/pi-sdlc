@@ -63,8 +63,9 @@ export interface FakeCtx {
   readonly calls: FakeCall[];
   run: FakeRun;
   /** pew's `withWorktree` (U6): one `{path, branch}` per name (`<worktreeRoot>/<16 hex>`, branch
-   * `pi-extensible-workflows/<runId>/<16 hex>`), the same on re-entry; the callback runs in that scope. A nested entry
-   * throws (the run loop never nests); `respond` may throw for it, or answer another `{path, branch}`. */
+   * `pi-extensible-workflows/<runId>/<16 hex>`), the same on re-entry; the callback runs in that scope. The name is
+   * trimmed, a blank one refused. A nested entry throws (the run loop never nests); `respond` may throw for it, or answer another
+   * `{path, branch}`. */
   withWorktree<T>(name: string, callback: (ref: WorktreeRef) => T | Promise<T>): Promise<T>;
   /** pew's `parallel`: every task at once, each at the structural path `[...path, name, task]`. A result that is no JSON is
    * `RESULT_INVALID`, a throw without a pew code `INTERNAL_ERROR`; the first failure in task order is thrown when every task
@@ -76,8 +77,9 @@ export interface FakeCtx {
   readonly trace: string[];
   /** Every handle create and send that reached pew, as `<create|send> <handle> @<scope, - outside>`, in order. */
   readonly handleTrace: string[];
-  /** Every agent and shell call as `<op> <structural path, joined by /> #<n>`, in order: what pew's journal replays it by
-   * (`host-runtime.ts:360-364`; agents are counted per path, shells per path and worktree). */
+  /** Every agent call as `agent <structural path, joined by /> #<n>` and every shell as `shell <path> @<worktree, - outside> #<n>`,
+   * in order: what pew's journal replays it by (`host-runtime.ts:360-364,404-409`; agents are counted per path, shells per path
+   * and worktree). */
   readonly identities: string[];
   /** The function invocation ends (pew: `closed = true` when the function returns, `host-runtime.ts:428`): every send on a handle
    * this ctx made is refused from now on. A new invocation has a new ctx, and its handles are made again by name. */
@@ -161,11 +163,11 @@ export function makeFakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
   const identities: string[] = [];
   const occurrences = new Map<string, number>();
   const identify = (op: "agent" | "shell"): void => {
-    const { path, worktree } = place();
-    const key = JSON.stringify(op === "agent" ? [op, path] : [op, path, worktree]);
-    const n = (occurrences.get(key) ?? 0) + 1;
-    occurrences.set(key, n);
-    identities.push(`${op} ${path.join("/")} #${n}`);
+    const path = place().path.join("/");
+    const counted = op === "agent" ? `agent ${path}` : `shell ${path} @${scopeName()}`;
+    const n = (occurrences.get(counted) ?? 0) + 1;
+    occurrences.set(counted, n);
+    identities.push(`${counted} #${n}`);
   };
   const record = (call: FakeCall): void => {
     calls.push(call);
@@ -236,7 +238,9 @@ export function makeFakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
     },
     calls,
     run,
-    async withWorktree(name, callback) {
+    async withWorktree(given, callback) {
+      if (typeof given !== "string" || !given.trim()) fail("INVALID_METADATA", "withWorktree name must be a non-empty string"); // host-runtime.ts:212
+      const name = given.trim(); // :215
       const { path, worktree: scope } = place();
       if (scope !== null) throw new Error(`programming error: withWorktree(${name}) inside the scope ${scope}`);
       const answered = await answer({ op: "withWorktree", name });

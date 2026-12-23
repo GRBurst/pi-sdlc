@@ -88,7 +88,9 @@ async function runBranch(branch: WaveBranchSpec, { ctx, interpret, opened, openA
     return failed("RESULT_INVALID", `the branch ended as ${said}, but its outcome is no JSON`);
   }
 
-  /** The interpreter never throws, and a stopped run's `CANCELLED` is no answer for the machine: checked around every effect. */
+  /** The interpreter never throws, and a stopped run's `CANCELLED` is no answer for the machine: the signal is checked around every
+   * effect. pew marks the run stopped before it aborts the signal (`host.ts:878-879`): a branch whose effect is answered `CANCELLED`
+   * in between takes it as any failed effect and can still end `failed`. */
   async function answer(e: WaveAllowedEffect): Promise<EffectResult> {
     signal?.throwIfAborted();
     const result = await execute(e);

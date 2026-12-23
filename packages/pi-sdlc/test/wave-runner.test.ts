@@ -60,8 +60,32 @@ describe("fake ctx: parallel as pew's (host-runtime.ts:226-248)", () => {
     await ctx.parallel("w", { a: twice(settle()), b: twice(Promise.resolve()) });
     await ctx.agent("p");
     assert.deepEqual(ctx.identities, [
-      "agent  #1", "agent w/b #1", "shell w/b #1", "agent w/b #2", "agent w/a #1", "shell w/a #1", "agent w/a #2", "agent  #2",
+      "agent  #1", "agent w/b #1", "shell w/b @- #1", "agent w/b #2", "agent w/a #1", "shell w/a @- #1", "agent w/a #2", "agent  #2",
     ]);
+  });
+
+  test("the shells of one path are counted per worktree, the agents are not", async () => {
+    const ctx = makeFakeCtx();
+    const both = async () => {
+      await ctx.agent("p");
+      await ctx.shell("c");
+      return null;
+    };
+    await both();
+    await ctx.withWorktree("wa", both);
+    await ctx.withWorktree("wa", both);
+    assert.deepEqual(ctx.identities, ["agent  #1", "shell  @- #1", "agent  #2", "shell  @wa #1", "agent  #3", "shell  @wa #2"]);
+  });
+
+  test("a worktree's name is taken without the spaces around it; a blank one is INVALID_METADATA", async () => {
+    const ctx = makeFakeCtx();
+    const enter = (name: string) => ctx.withWorktree(name, async (ref) => [String(ctx.scope), ref.path]);
+    const [scope, path] = await enter("w");
+    assert.equal(scope, "w");
+    assert.deepEqual(await enter(" w\t"), [scope, path]);
+    assert.deepEqual(ctx.trace, ["withWorktree w @-", "withWorktree w @-"]);
+    for (const blank of ["", " \t"]) await assert.rejects(enter(blank), { code: "INVALID_METADATA", message: "withWorktree name must be a non-empty string" });
+    assert.equal(ctx.calls.length, 2, "a blank name does not reach the bridge");
   });
 
   test("a handle belongs to its task: another task has the name for itself and cannot send on it", async () => {
@@ -296,7 +320,7 @@ describe("the branches of a wave", () => {
     assert.deepEqual(entries(s.ctx), ["withWorktree slice-a @-", "withWorktree slice-b @-"]);
     assert.deepEqual(s.ctx.trace.filter((t) => t.endsWith("@slice-a")), ["agent @slice-a", "shell @slice-a", "evidence @slice-a"]);
     assert.deepEqual(s.ctx.trace.filter((t) => t.endsWith("@slice-b")), ["agent @slice-b", "shell @slice-b", "evidence @slice-b"]);
-    assert.deepEqual(new Set(s.ctx.identities), new Set(["agent wave-3/a #1", "shell wave-3/a #1", "agent wave-3/b #1", "shell wave-3/b #1"]));
+    assert.deepEqual(new Set(s.ctx.identities), new Set(["agent wave-3/a #1", "shell wave-3/a @slice-a #1", "agent wave-3/b #1", "shell wave-3/b @slice-b #1"]));
   });
 
   test("they start, and their outcomes are, in code unit order of the ids: not the given, the locale's or an object's key order", async () => {
@@ -451,18 +475,22 @@ describe("the firewall: an effect a branch may not ask for ends that branch, uns
     });
   }
 
-  test("an agent label is one branch's alone (the turn budget marks are kept by it): both branches fail, whichever ran first; a third completes", async () => {
+  test("an agent label is one branch's alone (the turn budget marks are kept by it): both branches fail, the same whichever used it first; a third completes", async () => {
+    const results: EffectResult[] = [];
     for (const order of [["a", "b"], ["b", "a"]]) {
       const h = held();
       const s = rig({ respond: h.respond });
-      const work = (id: string) => branch(id, [open(`slice-${id}`), agent(`slice-${id}`, "impl", { prompt: id })]);
+      const work = (id: string) => branch(id, [open(`slice-${id}`), agent(`slice-${id}`, `own:${id}`, { prompt: id }), agent(`slice-${id}`, "impl", { prompt: `impl ${id}` })]);
       const wave = s.wave([work("a"), work("b"), sibling("c")]);
       await settle();
       for (const id of order) {
         h.release(id);
         await settle();
       }
+      assert.deepEqual(prompts(s.ctx).slice(2), order.map((id) => `impl ${id}`), "the order in which they used it");
+      for (const id of order) h.release(`impl ${id}`);
       const r = await wave;
+      results.push(r);
       assert.deepEqual(verdicts(r), ["a: failed INVALID_WAVE_EFFECT", "b: failed INVALID_WAVE_EFFECT", "c: completed"]);
       for (const o of outcomesOf(r).slice(0, 2)) {
         assert.ok(o.status === "failed");
@@ -470,19 +498,20 @@ describe("the firewall: an effect a branch may not ask for ends that branch, uns
         assert.deepEqual([o.payload, o.worktree?.name], [null, `slice-${o.id}`]);
       }
     }
+    assert.deepEqual(results[1], results[0]);
   });
 
   test("one branch may use an agent label again: its agents never run at the same time", async () => {
     assert.deepEqual(verdicts(await rig().wave([branch("a", [open(inA), agent(inA, "impl"), agent(inA, "impl")])])), ["a: completed"]);
   });
 
-  test("an agent without a priority gets the branch's; its own stays; without either there is none", async () => {
+  test("an agent without a priority gets the branch's; its own stays, 0 too; without either there is none", async () => {
     const s = rig();
     const w = (id: string, over: Partial<WaveBranchSpec<EffectResult[]>>) =>
-      branch(id, [open(`slice-${id}`), agent(`slice-${id}`, `${id}1`), agent(`slice-${id}`, `${id}2`, { priority: 7 })], over);
+      branch(id, [open(`slice-${id}`), agent(`slice-${id}`, `${id}1`), agent(`slice-${id}`, `${id}2`, { priority: 7 }), agent(`slice-${id}`, `${id}3`, { priority: 0 })], over);
     await s.wave([w("a", { priority: 40 }), w("b", {}), w("c", { priority: 0 })]);
     const priorities = Object.fromEntries(s.interpreted.flatMap((e) => (e.kind === "agent" ? [[e.label, e.priority]] : [])));
-    assert.deepEqual(priorities, { a1: 40, a2: 7, b1: undefined, b2: 7, c1: 0, c2: 7 });
+    assert.deepEqual(priorities, { a1: 40, a2: 7, a3: 0, b1: undefined, b2: 7, b3: 0, c1: 0, c2: 7, c3: 0 });
   });
 });
 
