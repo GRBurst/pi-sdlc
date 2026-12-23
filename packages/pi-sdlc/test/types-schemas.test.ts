@@ -189,8 +189,12 @@ test("plan: slices, Slice fields, files and tests ≥ 1, id pattern", () => {
   assert.equal(slice.additionalProperties, false);
   assert.deepEqual(slice.required, ["id", "goal", "files", "tests", "check", "estImplLines", "covers"]);
   assert.deepEqual(Object.keys(slice.properties).sort(), [
-    "check", "covers", "estImplLines", "files", "goal", "id", "mechanical", "startAtCloud", "tests",
+    "check", "covers", "dependsOn", "estImplLines", "files", "goal", "id", "mechanical", "startAtCloud", "tests",
   ]);
+  // CT-4: optional dependsOn, the slice-id pattern, unique items; `required` and `additionalProperties` stay as above
+  assert.deepEqual(slice.properties.dependsOn, {
+    type: "array", items: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,23}$" }, uniqueItems: true,
+  });
   assert.deepEqual(slice.properties.covers, { type: "array", minItems: 1, maxItems: 32, items: { type: "string" } });
   assert.equal(slice.properties.id.pattern, "^[a-z0-9][a-z0-9-]{0,23}$");
   for (const k of ["files", "tests"]) {
@@ -342,6 +346,16 @@ describe("the schema mirror of the tests covers every keyword of SCHEMAS", () =>
     }
   });
 
+  test("the mirror enforces uniqueItems (CT-6)", () => {
+    assert.ok(SUPPORTED_KEYWORDS.includes("uniqueItems"), "SUPPORTED_KEYWORDS lists uniqueItems");
+    const unique = { type: "array", uniqueItems: true, items: { type: "string" } };
+    assert.deepEqual(schemaErrors(unique, ["x", "y"]), []);
+    assert.deepEqual(schemaErrors(unique, []), []);
+    assert.deepEqual(schemaErrors(unique, ["x", "X", "x1"]), [], "different strings are different items");
+    assert.notDeepEqual(schemaErrors(unique, ["x", "x"]), [], "a repeated item");
+    assert.deepEqual(schemaErrors({ type: "array", items: { type: "string" } }, ["x", "x"]), [], "without the keyword, duplicates pass");
+  });
+
   test("the mirror enforces pattern, minItems and maxItems", () => {
     assert.deepEqual(schemaErrors({ type: "string", pattern: "^a[0-9]$" }, "a1"), []);
     assert.notDeepEqual(schemaErrors({ type: "string", pattern: "^a[0-9]$" }, "a12"), []);
@@ -374,6 +388,26 @@ describe("the schema mirror of the tests covers every keyword of SCHEMAS", () =>
     for (const [name, m] of mutants) {
       const v = Object.fromEntries(Object.entries(m).filter(([, x]) => x !== undefined));
       assert.notDeepEqual(schemaErrors(SCHEMAS.design, v), [], name);
+    }
+  });
+
+  test("plan: dependsOn omitted, [] or unique ids pass; a duplicate, a bad pattern or a non-string fails (AC-22, plan side)", () => {
+    const s = { id: "a", goal: "g", files: ["f"], tests: ["t"], check: "c", estImplLines: 1, covers: ["AC-1"] };
+    const planOf = (slice: Record<string, unknown>) => ({ slices: [slice], suiteCheck: null });
+    for (const [name, dependsOn] of [["omitted", null], ["empty", []], ["two ids", ["b", "c"]]] as [string, unknown[] | null][]) {
+      const slice: Record<string, unknown> = { ...s };
+      if (dependsOn !== null) slice.dependsOn = dependsOn;
+      assert.deepEqual(schemaErrors(SCHEMAS.plan, planOf(slice)), [], name);
+    }
+    for (const [name, dependsOn] of [
+      ["a duplicate id", ["a", "a"]],
+      ["an upper-case id", ["A"]],
+      ["an id of 25 chars", ["a".repeat(25)]],
+      ["an id with an underscore", ["a_b"]],
+      ["a number", [1]],
+      ["dependsOn a string", "b"],
+    ] as [string, unknown][]) {
+      assert.notDeepEqual(schemaErrors(SCHEMAS.plan, planOf({ ...s, dependsOn })), [], name);
     }
   });
 

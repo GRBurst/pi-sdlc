@@ -85,6 +85,10 @@ const slice = {
     covers: { type: "array", minItems: 1, maxItems: MAX_COVERS, items: str },
     mechanical: { type: "boolean" },
     startAtCloud: { type: "boolean" },
+    // optional ordering edge to another slice's id; `validateSliceGraph` checks uniqueness, integrity and acyclicity
+    dependsOn: {
+      type: "array", items: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,23}$" }, uniqueItems: true,
+    },
   },
 };
 

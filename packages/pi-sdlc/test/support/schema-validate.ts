@@ -8,7 +8,7 @@ type Schema = Record<string, unknown>;
 /** The keywords this mirror implements (`additionalProperties` only as `false`). */
 export const SUPPORTED_KEYWORDS: readonly string[] = [
   "type", "enum", "required", "properties", "additionalProperties", "items", "minimum", "minLength", "maxLength",
-  "pattern", "minItems", "maxItems",
+  "pattern", "minItems", "maxItems", "uniqueItems",
 ];
 
 const typeOk = (t: string, v: unknown): boolean => {
@@ -39,6 +39,14 @@ export function schemaErrors(schema: unknown, value: unknown, at = "$"): string[
   if (Array.isArray(value)) {
     if (typeof s.minItems === "number" && value.length < s.minItems) errs.push(`${at}: fewer than ${s.minItems} items`);
     if (typeof s.maxItems === "number" && value.length > s.maxItems) errs.push(`${at}: more than ${s.maxItems} items`);
+    if (s.uniqueItems === true) {
+      const seen = new Set<string>();
+      for (const x of value) {
+        const k = JSON.stringify(x);
+        if (seen.has(k)) errs.push(`${at}: duplicate item ${k}`);
+        seen.add(k);
+      }
+    }
   }
   if (Array.isArray(value) && s.items !== undefined) value.forEach((x, i) => errs.push(...schemaErrors(s.items, x, `${at}[${i}]`)));
   if (typeof value === "object" && value !== null && !Array.isArray(value)) {
