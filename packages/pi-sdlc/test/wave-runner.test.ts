@@ -1,0 +1,695 @@
+// The parallel wave runner (Package 2A spec §3.3, §4; amendments §3.3) on the fake ctx of `support/fake-ctx.ts`, whose
+// `parallel` and scopes follow pew's: the first block pins that. The effects go through the real interpreter and lanes.
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setImmediate as tick } from "node:timers/promises";
+import { makeInterpreter } from "../src/adapter/interpreter.ts";
+import { createLaneScheduler } from "../src/adapter/lanes.ts";
+import { executeWave } from "../src/adapter/wave-runner.ts";
+import type { WaveContext, WaveDeps } from "../src/adapter/wave-runner.ts";
+import type { ConcurrencyConfig } from "../src/core/config.ts";
+import { PEW_BRANCH_ROOT } from "../src/core/phase-finalize.ts";
+import type {
+  Effect, EffectResult, WaveBranchFinish, WaveBranchOutcome, WaveBranchSpec, WaveBranchStep, WaveJsonValue, WaveRunResult,
+} from "../src/core/types.ts";
+import { makeFakeCtx, workflowError } from "./support/fake-ctx.ts";
+import type { FakeCall, FakeCtx, Respond } from "./support/fake-ctx.ts";
+
+/** Lets everything that can run without an answer from outside run. */
+const settle = async (): Promise<void> => {
+  for (let i = 0; i < 5; i++) await tick();
+};
+
+// --- the fake ctx: pew's `parallel` and async-local scopes ------------------------------------------------
+
+describe("fake ctx: parallel as pew's (host-runtime.ts:226-248)", () => {
+  test("the tasks run at the same time, each in its own worktree; outside there is still none", async () => {
+    const ctx = makeFakeCtx();
+    const gates: (() => void)[] = [];
+    const task = (name: string) => () =>
+      ctx.withWorktree(name, async (ref) => {
+        await new Promise<void>((open) => void gates.push(open));
+        await ctx.shell(`in ${name}`);
+        return [name, String(ctx.scope), ref.path];
+      });
+    const wave = ctx.parallel("p", { a: task("wa"), b: task("wb") });
+    await settle();
+    assert.equal(gates.length, 2, "both are inside their worktree at once");
+    assert.equal(ctx.scope, null);
+    gates[1]();
+    gates[0]();
+    const { a, b } = await wave;
+    assert.deepEqual([a.slice(0, 2), b.slice(0, 2)], [["wa", "wa"], ["wb", "wb"]]);
+    assert.notEqual(a[2], b[2]);
+    assert.deepEqual(ctx.trace, ["parallel p @-", "withWorktree wa @-", "withWorktree wb @-", "shell @wb", "shell @wa"]);
+    assert.equal(ctx.scope, null);
+  });
+
+  test("calls are numbered per structural path, whatever the order between the tasks", async () => {
+    const ctx = makeFakeCtx();
+    const twice = (first: Promise<unknown>) => async () => {
+      await first;
+      await ctx.agent("p");
+      await ctx.shell("c");
+      return ctx.agent("p");
+    };
+    await ctx.agent("p");
+    await ctx.parallel("w", { a: twice(settle()), b: twice(Promise.resolve()) });
+    await ctx.agent("p");
+    assert.deepEqual(ctx.identities, [
+      "agent  #1", "agent w/b #1", "shell w/b #1", "agent w/b #2", "agent w/a #1", "shell w/a #1", "agent w/a #2", "agent  #2",
+    ]);
+  });
+
+  test("a handle belongs to its task: another task has the name for itself and cannot send on it", async () => {
+    const ctx = makeFakeCtx();
+    const made = ctx.agent.create({ name: "h" });
+    await ctx.parallel("w", {
+      a: async () => ctx.agent.create({ name: "h" }).send("p"),
+      b: async () => {
+        await assert.rejects(made.send("p"), { code: "INVALID_METADATA" });
+        return ctx.agent.create({ name: "h" }).send("p");
+      },
+    });
+    await made.send("p");
+  });
+
+  test("a failed task: the others settle first, then the first failure in task order is thrown; a foreign error is INTERNAL_ERROR", async () => {
+    const ctx = makeFakeCtx();
+    const settled: string[] = [];
+    const tasks = {
+      a: async () => {
+        await settle();
+        settled.push("a");
+        throw new Error("a broke");
+      },
+      b: async (): Promise<string> => {
+        throw workflowError("AGENT_FAILED", "b broke");
+      },
+      c: async () => {
+        await settle();
+        settled.push("c");
+        return "c";
+      },
+    };
+    await assert.rejects(ctx.parallel("w", tasks), { code: "INTERNAL_ERROR", message: "a broke" });
+    assert.deepEqual(settled, ["a", "c"]);
+  });
+
+  test("CANCELLED is thrown at once", async () => {
+    const ctx = makeFakeCtx();
+    const never = new Promise<string>(() => undefined);
+    const cancelled = async (): Promise<string> => {
+      throw workflowError("CANCELLED", "Workflow cancelled");
+    };
+    await assert.rejects(ctx.parallel("w", { a: () => never, b: cancelled }), { code: "CANCELLED" });
+  });
+
+  test("a result that is no JSON fails the whole call with RESULT_INVALID; blank names are INVALID_METADATA", async () => {
+    const ctx = makeFakeCtx();
+    const good = async (): Promise<unknown> => 1;
+    await assert.rejects(ctx.parallel("w", { a: async () => ({ x: undefined }), b: good }), { code: "RESULT_INVALID" });
+    await assert.rejects(ctx.parallel(" ", { a: good }), { code: "INVALID_METADATA" });
+    await assert.rejects(ctx.parallel("w", { " ": good }), { code: "INVALID_METADATA" });
+  });
+
+  test("respond never sees a parallel; the run carries the signal it was given", async () => {
+    const seen: FakeCall["op"][] = [];
+    const { signal } = new AbortController();
+    const ctx = makeFakeCtx({ run: { signal }, respond: (c) => void seen.push(c.op) });
+    await ctx.parallel("w", { a: async () => null });
+    assert.deepEqual(seen, []);
+    assert.equal(ctx.run.signal, signal);
+  });
+});
+
+// --- the rig ----------------------------------------------------------------------------------------------
+
+const LOCAL = "alias-local";
+const CLOUD = "alias-cloud";
+
+type AgentEffect = Extract<Effect, { kind: "agent" }>;
+const agent = (worktree: string | null, label: string, over: Partial<AgentEffect> = {}): AgentEffect => ({
+  kind: "agent", label, step: "implement", model: CLOUD, prompt: label, schema: null, worktree, session: null, retries: 0, guides: [], ...over,
+});
+const shell = (worktree: string | null, cmd = "true"): Effect => ({ kind: "shell", label: cmd, cmd, worktree, timeoutMs: 1_000 });
+const open = (worktree: string): Effect => ({ kind: "openWorktree", worktree });
+const evidence = (label: string): Effect => ({ kind: "evidence", label, content: "c" });
+const write = (worktree: string | null, over: Partial<Extract<Effect, { kind: "writeFiles" }>> = {}): Effect => ({
+  kind: "writeFiles", target: "worktree", worktree, files: { "notes.md": "n" }, ...over,
+});
+
+const completed = (payload: WaveJsonValue = null): WaveBranchFinish => ({ status: "completed", payload });
+
+/** The branch `id` in the worktree `slice-<id>`: it asks for `effects` in order, then ends with `finish` of the answers. */
+function branch(
+  id: string,
+  effects: readonly Effect[],
+  over: Partial<WaveBranchSpec<EffectResult[]>> & { readonly finish?: (answers: EffectResult[]) => WaveBranchFinish } = {},
+): WaveBranchSpec {
+  const { finish = () => completed(), ...spec } = over;
+  const at = (answers: EffectResult[]): WaveBranchStep<EffectResult[]> =>
+    answers.length < effects.length ? { done: false, state: answers, effect: effects[answers.length] } : { done: true, outcome: finish(answers) };
+  const machine: WaveBranchSpec<EffectResult[]> = {
+    id,
+    worktree: `slice-${id}`,
+    start: () => at([]),
+    advance: (answers, answer) => at([...answers, answer]),
+    ...spec,
+  };
+  return machine;
+}
+
+/** A branch that opens its worktree and runs one shell in it. */
+const sibling = (id: string): WaveBranchSpec => branch(id, [open(`slice-${id}`), shell(`slice-${id}`, `sibling ${id}`)]);
+
+interface RigOptions {
+  readonly respond?: Respond;
+  readonly opened?: Record<string, string>;
+  readonly worktreeRoot?: string;
+  readonly lanes?: ConcurrencyConfig;
+  /** Replaces a function of pew's context. */
+  readonly ctx?: Partial<WaveContext>;
+}
+
+/** The wave as the run loop runs it: one interpreter, one `opened` map and the loop's own answer to `openWorktree`. */
+function rig(o: RigOptions = {}) {
+  const stopper = new AbortController();
+  const ctx = makeFakeCtx({ respond: o.respond, run: { signal: stopper.signal }, worktreeRoot: o.worktreeRoot });
+  const opened = new Map(Object.entries(o.opened ?? {}));
+  const interpreted: Effect[] = [];
+  const interpret = makeInterpreter(ctx, {
+    timeouts: { agentMs: 1, implementMs: 2 },
+    budgetMarks: { take: () => undefined },
+    readUsage: async () => ({ usage: null, usageError: "none" }),
+    dirs: { launch: () => "/launch", archive: () => "/archive", worktree: (name) => opened.get(name) },
+    ...(o.lanes === undefined ? {} : { lanes: { scheduler: createLaneScheduler(o.lanes), laneOf: (alias: string) => (alias === LOCAL ? "local" as const : "cloud" as const) } }),
+  });
+  const deps: WaveDeps = {
+    ctx: { run: ctx.run, parallel: (name, tasks) => ctx.parallel(name, tasks), withWorktree: (name, cb) => ctx.withWorktree(name, cb), ...o.ctx },
+    interpret: (e) => {
+      interpreted.push(e);
+      return interpret(e);
+    },
+    opened,
+    // as workflow.ts binds it: a branch of the run's namespace only, and the path recorded
+    openAnswer: (name, ref) => {
+      if (!ref.branch.startsWith(`${PEW_BRANCH_ROOT}/${ctx.run.runId}/`)) return { ok: false, code: "WORKTREE_FAILED", message: `${name} is on ${ref.branch}` };
+      opened.set(name, ref.path);
+      return { ok: true, value: { path: ref.path, branch: ref.branch } };
+    },
+  };
+  const wave = (branches: readonly WaveBranchSpec[], waveIndex = 0): Promise<EffectResult> => executeWave({ kind: "runWave", waveIndex, branches }, deps);
+  return { ctx, opened, interpreted, wave, stop: () => stopper.abort() };
+}
+
+/** The outcomes of a wave that was answered, by branch id and in order. */
+function outcomesOf(r: EffectResult): readonly WaveBranchOutcome[] {
+  assert.ok(r.ok, JSON.stringify(r));
+  return (r.value as WaveRunResult).outcomes;
+}
+async function outcomes(r: Promise<EffectResult>): Promise<Record<string, WaveBranchOutcome>> {
+  return Object.fromEntries(outcomesOf(await r).map((o) => [o.id, o]));
+}
+
+/** `<status>`, for a failed one `failed <code>`. */
+const verdict = (o: WaveBranchOutcome): string => (o.status === "failed" ? `failed ${o.code}` : o.status);
+const verdicts = (r: EffectResult): string[] => outcomesOf(r).map((o) => `${o.id}: ${verdict(o)}`);
+
+const entries = (ctx: FakeCtx): string[] => ctx.trace.filter((t) => t.startsWith("withWorktree"));
+const prompts = (ctx: FakeCtx): string[] => ctx.calls.flatMap((c) => (c.op === "agent" ? [c.prompt] : []));
+
+/** Agent answers held back until `release(prompt)`; every other call is answered at once. */
+function held(others: Respond = (c) => (c.op === "shell" ? { exitCode: 0, stdout: "", stderr: "" } : null)) {
+  const waiting = new Map<string, () => void>();
+  const respond: Respond = async (call) => {
+    if (call.op !== "agent") return others(call);
+    await new Promise<void>((go) => void waiting.set(call.prompt, go));
+    return `answer to ${call.prompt}`;
+  };
+  const release = (prompt: string): void => {
+    const go = waiting.get(prompt);
+    assert.ok(go, `${prompt} has not reached pew`);
+    go();
+  };
+  return { respond, release };
+}
+
+async function scratch(body: (dir: string) => Promise<void>): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), "wave-"));
+  try {
+    await body(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+// --- the wave ---------------------------------------------------------------------------------------------
+
+describe("a wave that may not start: INVALID_WAVE, pew and the branches see nothing", () => {
+  const cases: Record<string, { readonly branches: readonly WaveBranchSpec[]; readonly waveIndex?: number }> = {
+    "a negative index": { branches: [sibling("a")], waveIndex: -1 },
+    "a fractional index": { branches: [sibling("a")], waveIndex: 0.5 },
+    "an index that is no number": { branches: [sibling("a")], waveIndex: Number.NaN },
+    "no branches": { branches: [] },
+    "a blank id": { branches: [sibling("a"), branch(" ", [])] },
+    "a blank worktree": { branches: [sibling("a"), branch("b", [], { worktree: "\t" })] },
+    "an id twice": { branches: [sibling("a"), branch("a", [], { worktree: "slice-b" })] },
+    "a worktree twice": { branches: [sibling("a"), branch("b", [], { worktree: "slice-a" })] },
+    "a worktree twice but for the spaces, which pew trims": { branches: [sibling("a"), branch("b", [], { worktree: " slice-a " })] },
+  };
+  for (const [name, { branches, waveIndex }] of Object.entries(cases)) {
+    test(name, async () => {
+      const s = rig();
+      let started = 0;
+      const counted = branches.map((b) => ({ ...b, start: () => (started++, b.start()) }));
+      const r = await s.wave(counted, waveIndex);
+      assert.ok(!r.ok);
+      assert.equal(r.code, "INVALID_WAVE");
+      assert.notEqual(r.message, "");
+      assert.deepEqual([s.ctx.trace, s.interpreted, started], [[], [], 0]);
+    });
+  }
+});
+
+describe("the branches of a wave", () => {
+  test("they run in ctx.parallel(\"wave-<index>\"), each in its own worktree, entered once; openWorktree is answered with the branch's WaveWorktreeInfo", async () => {
+    const s = rig();
+    const work = (id: string): WaveBranchSpec =>
+      branch(id, [open(`slice-${id}`), agent(`slice-${id}`, `impl:${id}`), shell(`slice-${id}`, `check ${id}`), evidence(id)], {
+        finish: (answers) => completed(answers.map((a) => (a.ok ? (a.value as WaveJsonValue) : a.code))),
+      });
+    const r = await s.wave([work("b"), work("a")], 3);
+    const info = (id: string) => {
+      const path = s.opened.get(`slice-${id}`);
+      assert.ok(path);
+      return { id, name: `slice-${id}`, path, branch: `${PEW_BRANCH_ROOT}/r1/${path.slice(-16)}` };
+    };
+    const outcome = (id: string) => ({
+      id, status: "completed", worktree: info(id), payload: [info(id), "answer", { exitCode: 0, stdout: "", stderr: "" }, null],
+    });
+    assert.deepEqual(r, { ok: true, value: { waveIndex: 3, outcomes: [outcome("a"), outcome("b")] } });
+    assert.equal(s.ctx.trace[0], "parallel wave-3 @-");
+    assert.deepEqual(entries(s.ctx), ["withWorktree slice-a @-", "withWorktree slice-b @-"]);
+    assert.deepEqual(s.ctx.trace.filter((t) => t.endsWith("@slice-a")), ["agent @slice-a", "shell @slice-a", "evidence @slice-a"]);
+    assert.deepEqual(s.ctx.trace.filter((t) => t.endsWith("@slice-b")), ["agent @slice-b", "shell @slice-b", "evidence @slice-b"]);
+    assert.deepEqual(new Set(s.ctx.identities), new Set(["agent wave-3/a #1", "shell wave-3/a #1", "agent wave-3/b #1", "shell wave-3/b #1"]));
+  });
+
+  test("they start, and their outcomes are, in code unit order of the ids: not the given, the locale's or an object's key order", async () => {
+    const ids = ["b", "a", "B", "9", "10", "__proto__"];
+    const s = rig();
+    const started: string[] = [];
+    const r = await s.wave(ids.map((id) => branch(id, [], { finish: () => (started.push(id), completed(id)) })));
+    const order = ["10", "9", "B", "__proto__", "a", "b"];
+    assert.deepEqual(outcomesOf(r).map((o) => [o.id, o.payload]), order.map((id) => [id, id]));
+    // pew starts the tasks in the key order of the record, integer-like keys first: always the same one
+    assert.deepEqual(started, ["9", "10", "B", "__proto__", "a", "b"]);
+  });
+
+  test("a branch that ends first does not come first; paused, completed and failed are the machine's own", async () => {
+    const h = held();
+    const s = rig({ respond: h.respond });
+    const finishes: Record<string, WaveBranchFinish> = {
+      a: { status: "completed", payload: { commit: "abc" } },
+      b: { status: "paused", reason: "an owner question", payload: ["q1"] },
+      c: { status: "failed", code: "BUDGET", message: "too many attempts", payload: 3 },
+    };
+    const ended: string[] = [];
+    const wave = s.wave(["a", "b", "c"].map((id) => branch(id, [open(`slice-${id}`), agent(`slice-${id}`, id)], { finish: () => (ended.push(id), finishes[id]) })));
+    await settle();
+    for (const id of ["c", "b", "a"]) {
+      h.release(id);
+      await settle();
+    }
+    const outcomes = outcomesOf(await wave);
+    assert.deepEqual(ended, ["c", "b", "a"]);
+    assert.deepEqual(outcomes.map(({ worktree, ...o }) => o), [{ id: "a", ...finishes.a }, { id: "b", ...finishes.b }, { id: "c", ...finishes.c }]);
+    assert.deepEqual(outcomes.map((o) => o.worktree?.name), ["slice-a", "slice-b", "slice-c"]);
+  });
+
+  test("inside a branch one effect follows the other: the next agent is called when the last has answered", async () => {
+    const h = held();
+    const s = rig({ respond: h.respond });
+    const wave = s.wave([branch("a", [open("slice-a"), agent("slice-a", "one"), agent("slice-a", "two")])]);
+    await settle();
+    assert.deepEqual(prompts(s.ctx), ["one"]);
+    h.release("one");
+    await settle();
+    assert.deepEqual(prompts(s.ctx), ["one", "two"]);
+    h.release("two");
+    assert.deepEqual(verdicts(await wave), ["a: completed"]);
+  });
+
+  test("replay: every call has the same identity whatever the timing, with one slot for all", async () => {
+    const run = async (order: readonly string[]): Promise<Set<string>> => {
+      const answered = new Set<string>();
+      const respond: Respond = async (c) => {
+        if (c.op !== "agent") return c.op === "shell" ? { exitCode: 0, stdout: "", stderr: "" } : null;
+        for (let i = 0; i < 4 * order.indexOf(c.prompt.slice(0, 1)); i++) await tick();
+        answered.add(c.prompt);
+        return c.prompt;
+      };
+      const s = rig({ respond, lanes: { local: 1, cloud: 1 } });
+      const b = (id: string) => {
+        const w = `slice-${id}`;
+        return branch(id, [open(w), agent(w, `${id}1`), shell(w), agent(w, `${id}2`), agent(w, `${id}3`)]);
+      };
+      assert.deepEqual(verdicts(await s.wave(["a", "b", "c"].map(b))), ["a: completed", "b: completed", "c: completed"]);
+      const calls = s.ctx.calls.flatMap((c) => (c.op === "agent" ? [c.prompt] : c.op === "shell" ? ["shell"] : []));
+      return new Set(calls.map((prompt, i) => `${prompt} = ${s.ctx.identities[i]}`));
+    };
+    const first = await run(["a", "b", "c"]);
+    assert.ok(first.has("b3 = agent wave-0/b #3"), [...first].join("\n"));
+    assert.deepEqual(await run(["c", "b", "a"]), first);
+    assert.deepEqual(await run(["b", "a", "c"]), first);
+  });
+
+  test("a payload that is no JSON fails its branch alone, with its worktree and what it reported", async () => {
+    const loop: Record<string, unknown> = {};
+    loop.self = loop;
+    const bad: Record<string, unknown> = {
+      undefined: undefined, NaN: Number.NaN, "a nested undefined": { x: [{ y: undefined }] }, "a Map": new Map(), "a function": () => 1, "a cycle": loop, "a symbol key": { [Symbol("s")]: 1 },
+      "a symbol key on a list": Object.assign([1], { [Symbol("s")]: 1 }),
+      "a hole": new Array(1),
+    };
+    for (const [name, payload] of Object.entries(bad)) {
+      const s = rig();
+      const finish = (): WaveBranchFinish => ({ status: "failed", code: "BUDGET", message: "too many attempts", payload: payload as WaveJsonValue });
+      const r = await outcomes(s.wave([branch("a", [open("slice-a")], { finish }), sibling("b")]));
+      assert.ok(r.a.status === "failed", name);
+      assert.deepEqual([r.a.code, r.a.payload, r.a.worktree?.name], ["RESULT_INVALID", null, "slice-a"], name);
+      assert.match(r.a.message, /BUDGET.*too many attempts/, name);
+      assert.equal(verdict(r.b), "completed", name);
+    }
+  });
+
+  test("JSON of every kind is a payload, the same object twice included", async () => {
+    const shared = { n: 1 };
+    const payload: WaveJsonValue = { a: [shared, shared], b: null, c: true, d: "", e: Object.assign(Object.create(null) as Record<string, number>, { x: 0 }) };
+    const r = await outcomes(rig().wave([branch("a", [], { finish: () => completed(payload) })]));
+    assert.deepEqual([r.a.status, r.a.payload], ["completed", payload]);
+  });
+
+  test("a machine that throws fails its branch alone: BRANCH_THROWN, with the worktree it had", async () => {
+    const boom = (): never => {
+      throw new Error("boom");
+    };
+    const s = rig();
+    const r = await outcomes(s.wave([branch("a", [], { start: boom }), branch("b", [open("slice-b")], { finish: boom }), sibling("c")]));
+    const thrown = (id: string) => ({ id, status: "failed", code: "BRANCH_THROWN", message: "boom", payload: null });
+    assert.deepEqual(r.a, { ...thrown("a"), worktree: null });
+    assert.ok(r.b.worktree);
+    assert.deepEqual(r.b, { ...thrown("b"), worktree: { ...r.b.worktree, name: "slice-b", path: s.opened.get("slice-b") } });
+    assert.equal(verdict(r.c), "completed");
+  });
+
+  test("pew failing the parallel call itself is a failed effect with pew's code", async () => {
+    const parallel = async (): Promise<never> => {
+      throw workflowError("RESULT_INVALID", "parallel task result must be JSON-compatible");
+    };
+    assert.deepEqual(await rig({ ctx: { parallel } }).wave([sibling("a")]), { ok: false, code: "RESULT_INVALID", message: "parallel task result must be JSON-compatible" });
+  });
+});
+
+describe("the firewall: an effect a branch may not ask for ends that branch, unseen by the interpreter and pew", () => {
+  const inA = "slice-a";
+  const forbidden: Record<string, Effect> = {
+    "a checkpoint": { kind: "checkpoint", name: "c", prompt: "p", context: [], view: null },
+    "a usage read": { kind: "usage" },
+    "a phase": { kind: "phase", name: "p" },
+    "a nested wave": { kind: "runWave", waveIndex: 1, branches: [sibling("x")] },
+    "a kind nobody knows": { kind: "reboot", worktree: inA } as unknown as Effect,
+    "an agent with a session": agent(inA, "l", { session: "guardian-g1" }),
+    "an agent in another branch's worktree": agent("slice-b", "l"),
+    "an agent outside every worktree": agent(null, "l"),
+    "a shell in another branch's worktree": shell("slice-b"),
+    "a shell outside every worktree": shell(null),
+    "files for another branch's worktree": write("slice-b"),
+    "files for no worktree": write(null),
+    "files for the launch directory": write(inA, { target: "launch" }),
+    "files for the archive": write(inA, { target: "archive" }),
+    "opening another worktree": open("slice-b"),
+  };
+  for (const [name, effect] of Object.entries(forbidden)) {
+    test(`${name}: INVALID_WAVE_EFFECT; the sibling completes`, async () => {
+      for (const before of [[], [open(inA)]]) {
+        const s = rig();
+        const r = await outcomes(s.wave([branch("a", [...before, effect, shell(inA, "never")]), sibling("b")]));
+        assert.ok(r.a.status === "failed");
+        assert.equal(r.a.code, "INVALID_WAVE_EFFECT");
+        assert.notEqual(r.a.message, "");
+        assert.equal(r.a.payload, null);
+        assert.equal(r.a.worktree?.name ?? null, before.length === 0 ? null : inA, "a worktree it had opened stays named");
+        assert.equal(verdict(r.b), "completed");
+        assert.deepEqual(s.interpreted.map((e) => (e.kind === "shell" ? e.cmd : e.kind)), ["sibling b"]);
+        assert.deepEqual(entries(s.ctx), before.length === 0 ? ["withWorktree slice-b @-"] : ["withWorktree slice-a @-", "withWorktree slice-b @-"]);
+      }
+    });
+  }
+
+  test("an agent label is one branch's alone (the turn budget marks are kept by it): both branches fail, whichever ran first; a third completes", async () => {
+    for (const order of [["a", "b"], ["b", "a"]]) {
+      const h = held();
+      const s = rig({ respond: h.respond });
+      const work = (id: string) => branch(id, [open(`slice-${id}`), agent(`slice-${id}`, "impl", { prompt: id })]);
+      const wave = s.wave([work("a"), work("b"), sibling("c")]);
+      await settle();
+      for (const id of order) {
+        h.release(id);
+        await settle();
+      }
+      const r = await wave;
+      assert.deepEqual(verdicts(r), ["a: failed INVALID_WAVE_EFFECT", "b: failed INVALID_WAVE_EFFECT", "c: completed"]);
+      for (const o of outcomesOf(r).slice(0, 2)) {
+        assert.ok(o.status === "failed");
+        assert.match(o.message, /impl/);
+        assert.deepEqual([o.payload, o.worktree?.name], [null, `slice-${o.id}`]);
+      }
+    }
+  });
+
+  test("one branch may use an agent label again: its agents never run at the same time", async () => {
+    assert.deepEqual(verdicts(await rig().wave([branch("a", [open(inA), agent(inA, "impl"), agent(inA, "impl")])])), ["a: completed"]);
+  });
+
+  test("an agent without a priority gets the branch's; its own stays; without either there is none", async () => {
+    const s = rig();
+    const w = (id: string, over: Partial<WaveBranchSpec<EffectResult[]>>) =>
+      branch(id, [open(`slice-${id}`), agent(`slice-${id}`, `${id}1`), agent(`slice-${id}`, `${id}2`, { priority: 7 })], over);
+    await s.wave([w("a", { priority: 40 }), w("b", {}), w("c", { priority: 0 })]);
+    const priorities = Object.fromEntries(s.interpreted.flatMap((e) => (e.kind === "agent" ? [[e.label, e.priority]] : [])));
+    assert.deepEqual(priorities, { a1: 40, a2: 7, b1: undefined, b2: 7, c1: 0, c2: 7 });
+  });
+});
+
+describe("the worktree of a branch", () => {
+  const W = "slice-a";
+  const REF = { path: "/w/a", branch: `${PEW_BRANCH_ROOT}/r1/00000000000000aa` };
+  const answering = (ref: { path: string; branch: string }): Respond => (c) =>
+    c.op === "withWorktree" && c.name === W ? ref : c.op === "shell" ? { exitCode: 0, stdout: "", stderr: "" } : null;
+
+  test("not opened by this run: the first effect in it must be openWorktree, else WORKTREE_NOT_OPENED and pew makes none", async () => {
+    for (const first of [agent(W, "l"), shell(W), write(W)]) {
+      const s = rig();
+      const r = await s.wave([branch("a", [evidence("e"), first, open(W)]), sibling("b")]);
+      assert.deepEqual(verdicts(r), ["a: failed WORKTREE_NOT_OPENED", "b: completed"], first.kind);
+      assert.equal(outcomesOf(r)[0].worktree, null);
+      assert.deepEqual(entries(s.ctx), ["withWorktree slice-b @-"]);
+    }
+  });
+
+  test("evidence before it runs outside; a branch that never needs one ends with worktree null", async () => {
+    const s = rig();
+    const r = await outcomes(s.wave([branch("a", [evidence("e1"), open(W), evidence("e2")]), branch("b", [evidence("e3")]), branch("c", [])]));
+    assert.deepEqual(s.ctx.trace.filter((t) => t.startsWith("evidence")), ["evidence @-", "evidence @-", "evidence @slice-a"]);
+    assert.deepEqual([r.a, r.b, r.c].map((o) => [o.status, o.worktree?.name]), [["completed", W], ["completed", undefined], ["completed", undefined]]);
+    assert.deepEqual([r.b.worktree, r.c.worktree], [null, null]);
+  });
+
+  test("opened before the wave: a branch may skip openWorktree or ask again, also twice; it is entered once and named either way", async () => {
+    for (const effects of [[shell(W)], [open(W), shell(W)], [shell(W), open(W), open(W), shell(W)]]) {
+      const s = rig({ opened: { [W]: REF.path }, respond: answering(REF) });
+      const r = await outcomes(s.wave([branch("a", effects, { finish: (answers) => completed(answers.every((x) => x.ok)) })]));
+      assert.deepEqual(r.a, { id: "a", status: "completed", payload: true, worktree: { id: "a", name: W, ...REF } });
+      assert.deepEqual(entries(s.ctx), [`withWorktree ${W} @-`]);
+      assert.deepEqual([...s.opened], [[W, REF.path]]);
+    }
+  });
+
+  test("opened before the wave at another path: WORKTREE_PATH_MISMATCH, nothing runs there and the recorded path stays", async () => {
+    for (const first of [shell(W), open(W)]) {
+      const s = rig({ opened: { [W]: "/w/before" }, respond: answering(REF) });
+      const r = await s.wave([branch("a", [first, shell(W)]), sibling("b")]);
+      assert.deepEqual(verdicts(r), ["a: failed WORKTREE_PATH_MISMATCH", "b: completed"], first.kind);
+      assert.equal(outcomesOf(r)[0].worktree, null);
+      assert.equal(s.opened.get(W), "/w/before");
+      assert.deepEqual(s.interpreted.map((e) => (e.kind === "shell" ? e.cmd : e.kind)), ["sibling b"]);
+    }
+  });
+
+  test("on a branch outside the run's namespace: WORKTREE_FAILED without a worktree, not recorded, nothing runs there", async () => {
+    const s = rig({ respond: answering({ path: "/w/a", branch: "main" }) });
+    const r = await s.wave([branch("a", [open(W), shell(W)]), sibling("b")]);
+    assert.deepEqual(verdicts(r), ["a: failed WORKTREE_FAILED", "b: completed"]);
+    const [a] = outcomesOf(r);
+    assert.ok(a.status === "failed");
+    assert.match(a.message, /main/);
+    assert.equal(a.worktree, null);
+    assert.equal(s.opened.has(W), false);
+    assert.deepEqual(s.interpreted.map((e) => (e.kind === "shell" ? e.cmd : e.kind)), ["sibling b"]);
+  });
+
+  test("pew cannot make it: pew's own code; a withWorktree that never enters is WORKTREE_FAILED", async () => {
+    const dirty: Respond = (c) => {
+      if (c.op === "withWorktree" && c.name === W) throw workflowError("RUN_BUDGET", "no more worktrees");
+      return null;
+    };
+    const s = rig({ respond: dirty });
+    const r = await s.wave([branch("a", [open(W), shell(W)]), sibling("b")]);
+    assert.deepEqual(outcomesOf(r)[0], { id: "a", status: "failed", code: "RUN_BUDGET", message: "no more worktrees", payload: null, worktree: null });
+    assert.deepEqual(verdicts(r), ["a: failed RUN_BUDGET", "b: completed"]);
+
+    const skipped = await rig({ ctx: { withWorktree: async () => null } }).wave([branch("a", [open(W), shell(W)])]);
+    assert.deepEqual(verdicts(skipped), ["a: failed WORKTREE_FAILED"]);
+    assert.equal(outcomesOf(skipped)[0].worktree, null);
+  });
+
+  test("a withWorktree that fails after the branch's work is BRANCH_THROWN, not an entry failure", async () => {
+    const s = rig({
+      ctx: {
+        withWorktree: async (_name, cb) => {
+          await cb(REF);
+          throw workflowError("WORKTREE_FAILED", "late");
+        },
+      },
+    });
+    const [a] = outcomesOf(await s.wave([branch("a", [open(W)])]));
+    assert.deepEqual(a, { id: "a", status: "failed", code: "BRANCH_THROWN", message: "late", payload: null, worktree: { id: "a", name: W, ...REF } });
+  });
+
+  test("files are written into the worktree the branch has just opened", async () => {
+    await scratch(async (dir) => {
+      const s = rig({ worktreeRoot: dir });
+      const files = (text: string): Effect => write(W, { files: { "notes/a.md": text } });
+      const r = await s.wave([branch("a", [open(W), files("from a")], { finish: ([, answer]) => completed(answer.ok ? "written" : answer.message) }), sibling("b")]);
+      const [a] = outcomesOf(r);
+      assert.equal(a.payload, "written");
+      assert.ok(a.worktree);
+      assert.equal(s.opened.get(W), a.worktree.path);
+      assert.equal(await readFile(join(a.worktree.path, "notes/a.md"), "utf8"), "from a");
+    });
+  });
+
+  test("names are the same but for the spaces around them, as pew has it: the branch works in the trimmed one", async () => {
+    await scratch(async (dir) => {
+      const s = rig({ worktreeRoot: dir });
+      const finish = (answers: EffectResult[]) => completed(answers.map((x) => x.ok));
+      const [a] = outcomesOf(await s.wave([branch("a", [open(W), shell(` ${W}`), write(`${W} `), agent(` ${W} `, "l")], { worktree: ` ${W} `, finish })]));
+      assert.deepEqual([a.status, a.payload, a.worktree?.name], ["completed", [true, true, true, true], W]);
+      assert.deepEqual(s.interpreted.map((e) => "worktree" in e && e.worktree), [W, W, W]);
+      assert.deepEqual([...s.opened.keys()], [W]);
+      assert.deepEqual(entries(s.ctx), [`withWorktree ${W} @-`]);
+    });
+  });
+});
+
+describe("a stopped run: the wave throws, no branch goes on", () => {
+  test("stopped before the wave: no effect runs and no worktree is entered", async () => {
+    const s = rig();
+    s.stop();
+    await assert.rejects(s.wave([sibling("a"), branch("b", [evidence("e")])]));
+    assert.deepEqual([s.interpreted, entries(s.ctx)], [[], []]);
+  });
+
+  test("stopped during an agent: the interpreter's CANCELLED never reaches the machine, although it would go on", async () => {
+    const answers: EffectResult[] = [];
+    const s = rig({
+      respond: (c) => {
+        if (c.op !== "agent") return null;
+        s.stop();
+        throw workflowError("CANCELLED", "Workflow cancelled");
+      },
+    });
+    const b = branch("a", [open("slice-a"), agent("slice-a", "l"), shell("slice-a", "never")]);
+    await assert.rejects(s.wave([{ ...b, advance: (state, r) => (answers.push(r), b.advance(state, r)) }]));
+    assert.deepEqual(answers.map((r) => r.ok), [true], "the openWorktree answer alone");
+    assert.deepEqual(s.interpreted.map((e) => e.kind), ["agent"]);
+  });
+
+  test("stopped while its worktree was made: it is not opened", async () => {
+    const s = rig({ respond: (c) => (c.op === "withWorktree" ? s.stop() : null) });
+    await assert.rejects(s.wave([sibling("a")]));
+    assert.deepEqual([[...s.opened], s.interpreted], [[], []]);
+  });
+
+  test("pew's own CANCELLED passes as it is, a throw of the machine too: neither is an outcome", async () => {
+    const cancelled = workflowError("CANCELLED", "Workflow cancelled");
+    const s = rig({
+      respond: () => {
+        s.stop();
+        throw cancelled;
+      },
+    });
+    await assert.rejects(s.wave([sibling("a")]), (err) => err === cancelled);
+
+    const late = rig();
+    const finish = (): never => {
+      late.stop();
+      throw new Error("boom");
+    };
+    await assert.rejects(late.wave([branch("a", [open("slice-a")], { finish })]), { message: "boom" });
+  });
+
+  test("stopped while a branch waits for a slot: every branch stops, no other agent reaches pew", async () => {
+    const h = held();
+    const s = rig({ respond: h.respond, lanes: { local: 1, cloud: 1 } });
+    const work = (id: string) => branch(id, [open(`slice-${id}`), agent(`slice-${id}`, id), shell(`slice-${id}`, "never")]);
+    const wave = assert.rejects(s.wave([work("a"), work("b")]));
+    await settle();
+    assert.deepEqual(prompts(s.ctx), ["a"]);
+    s.stop();
+    h.release("a");
+    await wave;
+    assert.deepEqual(prompts(s.ctx), ["a"]);
+    assert.ok(!s.ctx.calls.some((c) => c.op === "shell"));
+  });
+});
+
+describe("the lanes in a wave", () => {
+  test("a local and a cloud agent of two branches run at once, a second local one waits, a shell never does", async () => {
+    const h = held();
+    const s = rig({ respond: h.respond, lanes: { local: 1, cloud: 1 } });
+    const work = (id: string, model: string) => branch(id, [open(`slice-${id}`), agent(`slice-${id}`, id, { model })]);
+    const wave = s.wave([work("a", LOCAL), work("b", CLOUD), work("c", LOCAL), work("d", CLOUD), sibling("e")]);
+    await settle();
+    assert.deepEqual(prompts(s.ctx), ["a", "b"], "both lanes are full");
+    assert.ok(s.ctx.trace.includes("shell @slice-e"), "the shell ran all the same");
+    h.release("b");
+    await settle();
+    assert.deepEqual(prompts(s.ctx), ["a", "b", "d"], "a cloud slot is for a cloud agent");
+    h.release("a");
+    await settle();
+    assert.deepEqual(prompts(s.ctx), ["a", "b", "d", "c"]);
+    assert.deepEqual(s.ctx.trace.filter((t) => t.startsWith("agent")), ["agent @slice-a", "agent @slice-b", "agent @slice-d", "agent @slice-c"], "each in its own worktree, whoever freed the slot");
+    h.release("c");
+    h.release("d");
+    assert.deepEqual(verdicts(await wave), ["a: completed", "b: completed", "c: completed", "d: completed", "e: completed"]);
+  });
+
+  test("the local lane takes the waiting branch with the smallest priority first", async () => {
+    const h = held();
+    const s = rig({ respond: h.respond, lanes: { local: 1, cloud: 1 } });
+    const work = (id: string, priority?: number) => branch(id, [open(`slice-${id}`), agent(`slice-${id}`, id, { model: LOCAL })], priority === undefined ? {} : { priority });
+    const wave = s.wave([work("a"), work("b"), work("c", 300), work("d", 50)]);
+    for (const id of ["a", "d", "c", "b"]) {
+      await settle();
+      h.release(id);
+    }
+    await wave;
+    assert.deepEqual(prompts(s.ctx), ["a", "d", "c", "b"]);
+  });
+});
