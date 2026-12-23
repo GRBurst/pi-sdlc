@@ -5,7 +5,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import type { Slice, WavePackResult } from "../src/core/types.ts";
+import type { PackWavesOptions, Slice, WavePackResult } from "../src/core/types.ts";
+import { globMatch } from "../src/core/surfaces.ts";
 import { DEFAULT_SHARED_HUB_GLOBS, normalizeOwnedPath, packWaves, validateSliceGraph } from "../src/core/waves.ts";
 
 /** A slice with distinct default paths per id; `over` replaces fields wholesale. */
@@ -288,6 +289,27 @@ test("packWaves: an invalid maxWaveWidth (0, -1, 1.5) fails closed", () => {
   }
 });
 
+test("AC-13: invalid maxWaveWidth (0, -1, 1.5, NaN, Infinity) fails with the exact `got` message", () => {
+  for (const w of [0, -1, 1.5, NaN, Infinity]) {
+    const result = packWaves([slice("a")], { maxWaveWidth: w });
+    assert.deepEqual(result, {
+      ok: false,
+      errors: [`maxWaveWidth must be a safe integer >= 1 (got ${String(w)})`],
+    }, `maxWaveWidth ${String(w)}`);
+  }
+});
+
+test("AC-13: validation order — the empty list beats a bad width, a bad width beats graph errors", () => {
+  // 1. `slices.length === 0` comes first: the bad width never surfaces.
+  assert.deepEqual(packWaves([], { maxWaveWidth: 0 }), packWaves([], {}));
+  assert.deepEqual(packWaves([], { maxWaveWidth: 0 }), { ok: false, errors: ["slices must be non-empty"] });
+  // 2. The width error does not depend on the slices: it precedes the graph check.
+  const cyclic = [slice("a", { dependsOn: ["b"] }), slice("b", { dependsOn: ["a"] })];
+  assert.deepEqual(packWaves(cyclic, { maxWaveWidth: 0 }), packWaves([slice("a")], { maxWaveWidth: 0 }));
+  // 3. A valid width falls through to the graph check, with exactly validateSliceGraph's errors.
+  assert.deepEqual(packWaves(cyclic, { maxWaveWidth: 2 }), { ok: false, errors: validateSliceGraph(cyclic) });
+});
+
 test("packWaves: an invalid graph fails with exactly validateSliceGraph's errors", () => {
   const slices = [
     slice("a", { dependsOn: ["b"] }),
@@ -370,6 +392,90 @@ test("packWaves: a width-capped hub slice gets no hubSerialized note", () => {
   }
 });
 
+test("AC-15: the exact a/b/c hub example, and any two of the four other hub files", () => {
+  const own = (id: string, files: readonly string[]): Slice =>
+    slice(id, { files, tests: [`test/${id}.test.ts`] });
+  const expectPacked = (pa: string, pb: string): void => {
+    const packed = packWaves([own("a", [pa]), own("b", [pb]), own("c", ["src/c.ts"])]);
+    assert.equal(packed.ok, true, `${pa} / ${pb}`);
+    if (packed.ok) {
+      assert.deepEqual(packed.value.waves, [
+        { index: 0, sliceIds: ["a", "c"] },
+        { index: 1, sliceIds: ["b"] },
+      ], `${pa} / ${pb}`);
+      assert.deepEqual(packed.value.hubSerialized, [
+        { sliceId: "b", matchedHubs: [pb], deferredFromWave: 0, assignedWave: 1 },
+      ], `${pa} / ${pb}`);
+    }
+  };
+  expectPacked("Cargo.toml", "crates/x/Cargo.toml");
+  // The same holds for any two of flake.nix, package.json, a/pnpm-lock.yaml and a/package-lock.json.
+  expectPacked("flake.nix", "package.json");
+  expectPacked("a/pnpm-lock.yaml", "a/package-lock.json");
+  expectPacked("package.json", "a/pnpm-lock.yaml");
+});
+
+test("AC-14: matchedHubs are unique and ASCII-sorted; notes follow admission order of first deferral", () => {
+  // A deferred hub owns two matching paths (one listed twice under a different spelling): the note
+  // lists the unique normalized paths, ASCII-sorted.
+  const sorted = packWaves(
+    [
+      slice("hub1", { files: ["pkg/root.json"] }),
+      slice("x", { files: ["pkg/two.json", "pkg/./one.json", "pkg/two.json"] }),
+    ],
+    { sharedHubGlobs: ["**/*.json"] },
+  );
+  assert.equal(sorted.ok, true);
+  if (sorted.ok) {
+    assert.deepEqual(sorted.value.waves, [
+      { index: 0, sliceIds: ["hub1"] },
+      { index: 1, sliceIds: ["x"] },
+    ]);
+    assert.deepEqual(sorted.value.hubSerialized, [
+      { sliceId: "x", matchedHubs: ["pkg/./one.json", "pkg/two.json"], deferredFromWave: 0, assignedWave: 1 },
+    ]);
+  }
+  // Four hub slices, one hub admitted per wave: each note records the FIRST deferral wave (0) and
+  // the admission wave, appended in admission order.
+  const four = packWaves(
+    [
+      slice("hubA", { files: ["hub-a.toml"] }),
+      slice("hubB", { files: ["hub-b.toml"] }),
+      slice("hubC", { files: ["hub-c.toml"] }),
+      slice("hubD", { files: ["hub-d.toml"] }),
+    ],
+    { sharedHubGlobs: ["*.toml"] },
+  );
+  assert.equal(four.ok, true);
+  if (four.ok) {
+    assert.deepEqual(four.value.waves, [
+      { index: 0, sliceIds: ["hubA"] },
+      { index: 1, sliceIds: ["hubB"] },
+      { index: 2, sliceIds: ["hubC"] },
+      { index: 3, sliceIds: ["hubD"] },
+    ]);
+    assert.deepEqual(four.value.hubSerialized, [
+      { sliceId: "hubB", matchedHubs: ["hub-b.toml"], deferredFromWave: 0, assignedWave: 1 },
+      { sliceId: "hubC", matchedHubs: ["hub-c.toml"], deferredFromWave: 0, assignedWave: 2 },
+      { sliceId: "hubD", matchedHubs: ["hub-d.toml"], deferredFromWave: 0, assignedWave: 3 },
+    ]);
+  }
+});
+
+test("AC-17: width 1 with the hub first and a non-hub second splits across waves, no note", () => {
+  const packed = packWaves([slice("a", { files: ["flake.nix"] }), slice("b", { files: ["src/b.ts"] })], {
+    maxWaveWidth: 1,
+  });
+  assert.equal(packed.ok, true);
+  if (packed.ok) {
+    assert.deepEqual(packed.value.waves, [
+      { index: 0, sliceIds: ["a"] },
+      { index: 1, sliceIds: ["b"] },
+    ]);
+    assert.deepEqual(packed.value.hubSerialized, []);
+  }
+});
+
 // ---------------------------------------------------------------- NEG-1: message safety
 
 /** Raw characters no message may hold: C0, DEL, C1, the separators, the bidi controls. */
@@ -435,6 +541,97 @@ test("NEG-5: waves.ts imports only globMatch from ./surfaces.ts and never names 
   assert.ok(specifiers.length > 0, "waves.ts must import something to check");
   for (const spec of specifiers) {
     assert.ok(spec === "./types.ts" || spec === "./surfaces.ts", `unexpected import ${spec}`);
+  }
+});
+
+// ---------------------------------------------------------------- INV-2: the packing invariants
+
+// A graph-valid random slice list: distinct ids, backward-only dependsOn (so acyclic), and
+// per-slice disjoint paths. ~30% of the slices own a `hub-x.ts` file that the `**/hub-*` glob
+// matches (the glob is spelled without the closing comment hazard here).
+function genGraph(rnd: () => number): Slice[] {
+  const n = 3 + Math.floor(rnd() * 6);
+  const slices: Slice[] = [];
+  for (let i = 0; i < n; i++) {
+    const deps: string[] = [];
+    for (let j = 0; j < i; j++) if (rnd() < 0.3) deps.push(`s${String(j).padStart(2, "0")}`);
+    const hubFile = rnd() < 0.3;
+    slices.push(
+      slice(`s${String(i).padStart(2, "0")}`, {
+        files: [`src/dir${String(i)}/${hubFile ? "hub-x.ts" : "code.ts"}`],
+        tests: [`test/dir${String(i)}/code.test.ts`],
+        ...(deps.length > 0 ? { dependsOn: deps } : {}),
+      }),
+    );
+  }
+  return slices;
+}
+
+/** The re-derived matchedHubs of a slice for a glob set, mirroring spec §3.2.4. */
+function matchedHubsOf(s: Slice, globs: readonly string[]): string[] {
+  const owned = [...new Set([...s.files, ...s.tests].map(normalizeOwnedPath))];
+  return owned.filter((p) => globs.some((g) => globMatch(g, p))).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+test("INV-2: every packed plan holds the wave invariants, over seeded graphs and option sets", () => {
+  const rnd = prng(0x5eed1234);
+  const optionSets: readonly (PackWavesOptions | undefined)[] = [
+    undefined,
+    {},
+    { sharedHubGlobs: [] },
+    { maxWaveWidth: 1 },
+    { maxWaveWidth: 2 },
+    { sharedHubGlobs: ["**/hub-*"] },
+    { maxWaveWidth: 3, sharedHubGlobs: ["**/hub-*"] },
+  ];
+  for (let run = 0; run < 40; run++) {
+    const slices = genGraph(rnd);
+    for (const opts of optionSets) {
+      const label = `run ${run}, opts ${JSON.stringify(opts ?? null)}`;
+      const result = packWaves(slices, opts);
+      assert.equal(result.ok, true, label);
+      if (!result.ok) continue;
+      const { waves, hubSerialized } = result.value;
+      const hubGlobs = opts?.sharedHubGlobs ?? DEFAULT_SHARED_HUB_GLOBS;
+      const waveOf = new Map<string, number>();
+      for (let i = 0; i < waves.length; i++) {
+        const wave = waves[i];
+        assert.equal(wave.index, i, label);
+        assert.ok(wave.sliceIds.length > 0, label);
+        for (let k = 1; k < wave.sliceIds.length; k++) {
+          assert.ok(wave.sliceIds[k - 1] < wave.sliceIds[k], `${label}: not ASCII-sorted`);
+        }
+        if (opts?.maxWaveWidth !== undefined) {
+          assert.ok(wave.sliceIds.length <= opts.maxWaveWidth, label);
+        }
+        let hubsInWave = 0;
+        for (const id of wave.sliceIds) {
+          assert.ok(!waveOf.has(id), `${label}: ${id} occurs twice`);
+          waveOf.set(id, i);
+          if (hubGlobs.length > 0) {
+            const s = slices.find((x) => x.id === id);
+            assert.ok(s !== undefined, label);
+            if (s !== undefined && matchedHubsOf(s, hubGlobs).length > 0) hubsInWave++;
+          }
+        }
+        if (hubGlobs.length > 0) {
+          assert.ok(hubsInWave <= 1, `${label}: ${hubsInWave} hub slices in wave ${i}`);
+        }
+      }
+      assert.equal(waveOf.size, slices.length, `${label}: not every slice packed`);
+      for (const s of slices) {
+        for (const dep of s.dependsOn ?? []) {
+          assert.ok(
+            (waveOf.get(dep) ?? -1) < (waveOf.get(s.id) ?? -1),
+            `${label}: ${s.id} (wave ${waveOf.get(s.id)}) must follow ${dep} (wave ${waveOf.get(dep)})`,
+          );
+        }
+      }
+      for (const note of hubSerialized) {
+        assert.ok(note.deferredFromWave < note.assignedWave, `${label}: bad deferral window`);
+        assert.ok(waveOf.get(note.sliceId) === note.assignedWave, `${label}: note's assignedWave is wrong`);
+      }
+    }
   }
 });
 

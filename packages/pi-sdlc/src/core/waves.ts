@@ -181,7 +181,7 @@ export function packWaves(slices: readonly Slice[], opts?: PackWavesOptions): Wa
   if (opts?.maxWaveWidth !== undefined) {
     const w = opts.maxWaveWidth;
     if (!Number.isSafeInteger(w) || w < 1) {
-      return { ok: false, errors: ["maxWaveWidth must be a safe integer >= 1"] };
+      return { ok: false, errors: [`maxWaveWidth must be a safe integer >= 1 (got ${String(w)})`] };
     }
   }
   const graphErrors = validateSliceGraph(slices);
