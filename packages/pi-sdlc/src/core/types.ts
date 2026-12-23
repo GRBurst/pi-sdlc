@@ -144,12 +144,93 @@ export interface Slice {
   covers: string[]; // 1..32 requirement ids of the design (validatePlan: known, every id covered)
   mechanical?: boolean;
   startAtCloud?: boolean;
+  /** Slice ids this slice runs after (spec §2.1); omitted or `[]` means no dependencies. */
+  dependsOn?: string[];
 }
 
 export interface TddPlan {
   slices: Slice[];
   suiteCheck: string | null;
 }
+
+/** One wave of the mechanical packer (spec §2.2): slices with no unmet dependency, ASCII-sorted by id. */
+export interface Wave {
+  readonly index: number;
+  readonly sliceIds: readonly string[];
+}
+
+/** A hub slice the packer deferred to a later wave because another hub already occupies one (spec §2.2). */
+export interface HubSerializationNote {
+  readonly sliceId: string;
+  readonly matchedHubs: readonly string[];
+  readonly deferredFromWave: number;
+  readonly assignedWave: number;
+}
+
+export interface WavePlan {
+  readonly waves: readonly Wave[];
+  readonly hubSerialized: readonly HubSerializationNote[];
+}
+
+export interface PackWavesOptions {
+  /** Hub globs matched with `globMatch` (surfaces.ts); an explicit `[]` disables hub serialization. */
+  readonly sharedHubGlobs?: readonly string[];
+  readonly maxWaveWidth?: number;
+}
+
+export type WavePackResult =
+  | { readonly ok: true; readonly value: WavePlan }
+  | { readonly ok: false; readonly errors: readonly string[] };
+
+/** The 10 check statuses (spec §2.3); this array's order is the key order of `CheckSummary.countsByStatus`. */
+export const CHECK_STATUSES = [
+  "PASS",
+  "SKIPPED_BY_RULE",
+  "FAIL_CODE",
+  "FAIL_POLICY",
+  "FAIL_MERGE_CONFLICT",
+  "FAIL_INTEGRATION",
+  "BLOCKED_UPSTREAM",
+  "NOT_RUN",
+  "INFRA_ERROR",
+  "TIMED_OUT",
+] as const;
+export type CheckStatus = (typeof CHECK_STATUSES)[number];
+
+export const CHECK_SCOPES = [
+  "slice_gate",
+  "post_merge",
+  "final_gate",
+  "extra_gate",
+] as const;
+export type CheckScope = (typeof CHECK_SCOPES)[number];
+
+/** One verification record of one gate run (spec §2.3); built only through `makeCheckRecord`. */
+export interface CheckRecord {
+  readonly gateId: string;
+  readonly scope: CheckScope;
+  readonly status: CheckStatus;
+  readonly exitCode: number | null;
+  readonly durationMs: number;
+  readonly command: string | null;
+  readonly skipReason: string | null;
+  readonly artifactSha256: string | null;
+  readonly failureSignature: string | null;
+}
+
+export interface CheckSummary {
+  readonly total: number;
+  readonly passed: number;
+  readonly skippedByRule: number;
+  readonly failed: number;
+  readonly allPassed: boolean;
+  readonly firstBlockingStatus: CheckStatus | null;
+  readonly countsByStatus: Readonly<Record<CheckStatus, number>>;
+}
+
+export type CheckRecordResult =
+  | { readonly ok: true; readonly value: CheckRecord }
+  | { readonly ok: false; readonly error: string };
 
 export interface Finding {
   severity: Severity;
