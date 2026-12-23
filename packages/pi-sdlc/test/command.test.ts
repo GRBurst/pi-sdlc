@@ -45,10 +45,23 @@ test("success: START_NOTICE, the launch dir, the record, then exactly one launch
       { path: `${DIR}/context/1-a.md`, bytes: 10 },
       { path: `${DIR}/context/2-b c.md`, bytes: 20 },
     ],
-  });
+  }, 4);
   assert.deepEqual(w.log.records, [call]);
   assert.deepEqual(w.log.sent, [buildLaunchMessage(call)]);
   assert.deepEqual(sentCall(w.log.sent[0]).args.startContext.map((c) => c.path), [`${DIR}/context/1-a.md`, `${DIR}/context/2-b c.md`]);
+});
+
+test("the call's concurrency is the config's local + cloud, in the record and in the message; the config is read once", async () => {
+  const worlds: [WorldOptions, number][] = [
+    [{}, 4], // the fixture's 1 + 3
+    [{ config: (c) => void Object.assign(c.workflows.hybrid, { concurrency: { local: 2, cloud: 5 } }) }, 7],
+  ];
+  for (const [o, concurrency] of worlds) {
+    const w = await launch("fix the bug", o);
+    assert.deepEqual(w.log.records.map((c) => c.concurrency), [concurrency]);
+    assert.deepEqual(w.log.sent.map((m) => sentCall(m).concurrency), [concurrency]);
+    assert.equal(w.log.reads.length, 1);
+  }
 });
 
 test("v0.2.1: a `--context ~/x` is copied from the home, not from `<cwd>/~/x` (the paths P12 stat'ed)", async () => {
@@ -260,7 +273,7 @@ test("v0.2.2: without --tier the entry has no tierFloor key; the message is byte
   const w = await launch("fix the bug");
   assert.deepEqual(w.log.entries, [{ type: LAUNCH_ENTRY, data: { task: "fix the bug", contextFiles: 0, nonce: NONCE } }]);
   assert.equal("tierFloor" in (w.log.entries[0].data as object), false);
-  const call = buildLaunchCall({ task: "fix the bug", seed: "deadbeef", nonce: NONCE, startContext: [] });
+  const call = buildLaunchCall({ task: "fix the bug", seed: "deadbeef", nonce: NONCE, startContext: [] }, 4);
   assert.deepEqual(w.log.sent, [buildLaunchMessage(call)]);
 });
 
