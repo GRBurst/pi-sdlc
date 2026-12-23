@@ -24,7 +24,7 @@ import {
   formatLaunchLine,
   sameCall,
 } from "../src/core/launch.ts";
-import type { LaunchCall } from "../src/core/launch.ts";
+import type { LaunchCall, LaunchParams } from "../src/core/launch.ts";
 import { parseCommandArgs } from "../src/core/launch-args.ts";
 import { featureBranch, featureBranchRef, slugify } from "../src/core/plan.ts";
 import type { StartContextItem, Tier } from "../src/core/types.ts";
@@ -572,8 +572,9 @@ const CALL_SEED = "0123abcd";
 const NONCE = "123e4567-e89b-12d3-a456-426614174000";
 const sc = (n: number): StartContextItem[] =>
   Array.from({ length: n }, (_, i) => ({ path: `/agent/pi-sdlc/launch/${NONCE}/context/${i + 1}-n${i}.md`, bytes: 10 * (i + 1) }));
+const params: LaunchParams = { task: "Add the Thing!", seed: CALL_SEED, nonce: NONCE, startContext: [] };
 const call = (over: Partial<{ task: string; tierFloor: Tier | undefined; startContext: StartContextItem[] }> = {}): LaunchCall =>
-  buildLaunchCall({ task: "Add the Thing!", seed: CALL_SEED, nonce: NONCE, startContext: [], ...over });
+  buildLaunchCall({ ...params, ...over });
 
 describe("buildLaunchCall", () => {
   test("exactly name, script, args, foreground, concurrency", () => {
@@ -587,6 +588,18 @@ describe("buildLaunchCall", () => {
     assert.equal(LAUNCH_SCRIPT, c.script);
     assert.equal(c.foreground, true);
     assert.equal(c.concurrency, 1);
+  });
+  test("concurrency: 1, 4 and 16 are kept, with exactly the five keys", () => {
+    for (const concurrency of [1, 4, 16]) {
+      const c = buildLaunchCall(params, concurrency);
+      assert.deepEqual(c, { ...call(), concurrency });
+      assert.deepEqual(Object.keys(c), ["name", "script", "args", "foreground", "concurrency"]);
+    }
+  });
+  test("concurrency outside the integers 1..16 is a RangeError", () => {
+    for (const bad of [0, -1, 1.5, 17, Number.NaN, Infinity, "2" as never, null as never]) {
+      assert.throws(() => buildLaunchCall(params, bad), { name: "RangeError", message: /concurrency.*1\.\.16/ }, String(bad));
+    }
   });
   test("args: task, slug, seed, nonce, startContext in that order, no tierFloor key without a floor", () => {
     const a = call().args;
@@ -759,6 +772,10 @@ describe("sameCall", () => {
       assert.equal(sameCall(other, base()), false);
     });
   }
+  test("two built calls that differ only in concurrency (1 and 2) differ", () => {
+    assert.equal(sameCall(buildLaunchCall(params, 1), buildLaunchCall(params, 2)), false);
+    assert.ok(sameCall(buildLaunchCall(params, 2), buildLaunchCall(params, 2)));
+  });
   test("a call without a floor differs from one with it, either way", () => {
     assert.equal(sameCall(call(), call({ tierFloor: "low" })), false);
   });
