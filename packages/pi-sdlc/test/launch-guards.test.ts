@@ -669,3 +669,13 @@ test("other tools are untouched, also with sdlc-looking input", async () => {
     assert.deepEqual(input, before, toolName);
   }
 });
+
+test("G1: the recorded concurrency replaces the model's", async () => {
+  const store = createLaunchStore({ agentDir: AGENT, writeFile: fakeFs().writeFile });
+  const guard = makeToolCallGuard({ store, runs: new Set<string>() });
+  const c = { ...call(), concurrency: 4 };
+  assert.equal((await store.record(c)).ok, true);
+  const input: Record<string, unknown> = { ...clone(c), concurrency: 16 };
+  assert.equal(await guard({ toolName: "workflow", input }), undefined);
+  assert.equal(input.concurrency, 4);
+});
