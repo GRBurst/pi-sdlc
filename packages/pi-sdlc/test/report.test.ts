@@ -1,6 +1,7 @@
 // The usage report and the run report (plan M1.16; spec §11, §9, §14.3, §15).
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { clip, usageValue } from "../src/core/decode.ts";
 import { isUsageReport, labelKey, renderReport, reportFacts, summarizeUsage } from "../src/core/report.ts";
 import type { ReportFacts, UsageRecord } from "../src/core/report.ts";
@@ -238,8 +239,8 @@ const RESULT: SdlcResult = {
   status: "completed", tier: "standard", featureBranch: "sdlc/flag", partialBranch: null,
   checks: ["npm test", "node --test a.test.ts"],
   slices: [
-    { id: "alpha", attempts: 1, finalModel: LOCAL, audited: false, implLines: 42 },
-    { id: "beta", attempts: 3, finalModel: CLOUD, audited: true, implLines: 7 },
+    { id: "alpha", attempts: 1, finalModel: LOCAL, audited: false, implLines: 42, checks: [] },
+    { id: "beta", attempts: 3, finalModel: CLOUD, audited: true, implLines: 7, checks: [] },
   ],
   worktrees: [], warnings: ["size guidance exceeded in alpha"], cleanup: "committed", usage: summarizeUsage(cfg, SAMPLE),
   usageError: null, evidence: ["design", "plan"], archive: null, overview: "/agent/pi-sdlc/launch/n-1/overview.md",
@@ -483,7 +484,7 @@ describe("renderReport: untrusted strings stay inert (review F4, F5)", () => {
     const l = withR({
       evidence: ["e\n## X1"], featureBranch: "b\n## X2", partialBranch: "p`q",
       worktrees: [{ name: "n\n## X3", path: "/p\r## X4", branch: "x`y" }],
-      slices: [{ id: "i\n## X5", attempts: 1, finalModel: "m\n## X6", audited: true, implLines: 1 }],
+      slices: [{ id: "i\n## X5", attempts: 1, finalModel: "m\n## X6", audited: true, implLines: 1, checks: [] }],
       overview: "/o\n## X7", launchDir: "/l\n## X8", archive: "/a\n## X9",
     });
     for (const h of ["## X1", "## X2", "## X3", "## X4", "## X5", "## X6", "## X7", "## X8", "## X9"]) noHeading(l, h);
@@ -634,7 +635,7 @@ describe("renderReport: the Conceptual Shift Overview (D22, GD §8)", () => {
     assert.deepEqual(sectionOf(v2Lines(V2, NONE), "Conceptual Shift Overview"), ["No questions were asked."]);
   });
   test("the drift rate has two decimals, half-up: 1 shift over 3 accepted slices is 0.33, 2 over 3 is 0.67", () => {
-    const three = { ...V2, slices: [...V2.slices, { id: "adj", attempts: 1, finalModel: CLOUD, audited: false, implLines: 1 }] };
+    const three = { ...V2, slices: [...V2.slices, { id: "adj", attempts: 1, finalModel: CLOUD, audited: false, implLines: 1, checks: [] }] };
     const drift = (ledger: LedgerEntry[]): string | undefined => sectionOf(v2Lines(three, { ...FACTS, ledger }), "Conceptual Shift Overview").find((l) => l.startsWith("- drift rate:"));
     assert.equal(drift(LEDGER), "- drift rate: 0.67 (2 shifts over 3 accepted slices)");
     assert.equal(drift(LEDGER.filter((e) => e.qid !== "q6")), "- drift rate: 0.33 (1 shift over 3 accepted slices)");
@@ -757,7 +758,7 @@ describe("AC22: SdlcResult ≤ 50 KiB with queueMax questions of maximal length 
   function atAllowance(run: RunFacts): SdlcResult {
     const withFields: RunFacts = {
       ...run, launchDir: path(300), ledgerFile: path(300), proposal: path(300), overview: { path: path(300), text: "" },
-      slices: Array.from({ length: 51 }, (_, i) => ({ id: sliceId(i), commit: "c", implLines: 999999999, audited: false, attempts: 999999999, finalModel: "m".repeat(64) })),
+      slices: Array.from({ length: 51 }, (_, i) => ({ id: sliceId(i), commit: "c", implLines: 999999999, audited: false, attempts: 999999999, finalModel: "m".repeat(64), checks: [] })),
       worktrees: Array.from({ length: 51 }, (_, i) => ({ id: sliceId(i), name: `slice-${sliceId(i)}`.slice(0, 30), path: path(96), branch: "b".repeat(48) })),
       evidence: Array.from({ length: 51 }, (_, i) => ({ label: `e${i}`.padEnd(37, "l"), content: "" })),
     };
@@ -770,9 +771,19 @@ describe("AC22: SdlcResult ≤ 50 KiB with queueMax questions of maximal length 
   test("the other fields at their allowances leave the warnings' 8 KiB: the arithmetic of WARNINGS_MAX_BYTES", () => {
     const rest = atAllowance(initialFacts({ task: "t", slug: "s", seed: "ab12cd34", nonce: "n", startContext: [] }, true));
     assert.equal(rest.warnings.length, 0);
+    assert.deepEqual(rest.slices[0], { id: sliceId(0), attempts: 999999999, finalModel: "m".repeat(64), audited: false, implLines: 999999999, checks: [] });
     const bytes = utf8Bytes(JSON.stringify(rest));
     assert.ok(bytes <= RESULT_MAX_BYTES - WARNINGS_MAX_BYTES, `${bytes} bytes without warnings, ${RESULT_MAX_BYTES - WARNINGS_MAX_BYTES} allowed`);
     assert.deepEqual(schemaErrors(SCHEMAS.sdlcResult, rest), []);
+  });
+
+  test("the allowance comment in state.ts reads the new budget: slices 51 × 185 = 9435, total 41035, 41035 + 8192 = 49227 ≤ 51200, headroom 1973 (AC-24)", () => {
+    const src = readFileSync(new URL("../src/core/state.ts", import.meta.url), "utf8");
+    assert.ok(src.includes("51 × 185"), "the slices allowance reads 51 × 185");
+    assert.ok(src.includes("9435"), "the slices total reads 9435");
+    assert.ok(src.includes("41035"), "the fields total reads 41035");
+    assert.ok(src.includes("49227"), "the sum with the warnings share reads 49227");
+    assert.ok(src.includes("1973"), "the headroom reads 1973");
   });
 
   test("random runs (seeded): queueMax questions of maximal length, up to 300 warnings of every kind, every other field at its allowance: ≤ 51200 bytes", () => {

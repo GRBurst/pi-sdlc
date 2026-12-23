@@ -1,7 +1,7 @@
 // JSON Schemas (draft-07 style, plain JSON) for the core's typed inputs and outputs (spec §14.3).
 import {
-  CLEANUP_OUTCOMES, DISPOSITION_KINDS, MAX_COVERS, PATH_ROLES, QUESTION_ID, QUESTION_KINDS, REQUIREMENT_ID, REQUIREMENT_KINDS,
-  REVERSIBILITIES, RISK_SIGNAL_KINDS, RULING_FLAGS, SEVERITIES, SHIFT_TIERS, STATUSES, TIERS, VERDICTS,
+  CHECK_SCOPES, CHECK_STATUSES, CLEANUP_OUTCOMES, DISPOSITION_KINDS, MAX_COVERS, PATH_ROLES, QUESTION_ID, QUESTION_KINDS,
+  REQUIREMENT_ID, REQUIREMENT_KINDS, REVERSIBILITIES, RISK_SIGNAL_KINDS, RULING_FLAGS, SEVERITIES, SHIFT_TIERS, STATUSES, TIERS, VERDICTS,
 } from "./types.ts";
 
 const str = { type: "string" } as const;
@@ -299,6 +299,24 @@ const shiftCounts = {
   properties: Object.fromEntries(SHIFT_COUNTS.map((k) => [k, k === "adjustment" ? nullableStr : count])),
 };
 
+/** One verification record of one gate run (spec §2.3): closed, every property required, in this order. */
+const checkRecord = {
+  type: "object",
+  additionalProperties: false,
+  required: ["gateId", "scope", "status", "exitCode", "durationMs", "command", "skipReason", "failureSignature", "artifactSha256"],
+  properties: {
+    gateId: { type: "string", minLength: 1 },
+    scope: { type: "string", enum: [...CHECK_SCOPES] },
+    status: { type: "string", enum: [...CHECK_STATUSES] },
+    exitCode: { type: ["integer", "null"] },
+    durationMs: { type: "integer", minimum: 0 },
+    command: nullableStr,
+    skipReason: nullableStr,
+    failureSignature: nullableStr,
+    artifactSha256: { type: ["string", "null"], pattern: "^[0-9a-f]{64}$" },
+  },
+};
+
 const sdlcResult = {
   type: "object",
   additionalProperties: false,
@@ -317,13 +335,14 @@ const sdlcResult = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["id", "attempts", "finalModel", "audited", "implLines"],
+        required: ["id", "attempts", "finalModel", "audited", "implLines", "checks"],
         properties: {
           id: str,
           attempts: { type: "integer", minimum: 0 },
           finalModel: str,
           audited: { type: "boolean" },
           implLines: { type: "integer", minimum: 0 },
+          checks: { type: "array", items: checkRecord },
         },
       },
     },

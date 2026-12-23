@@ -1,6 +1,8 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  CHECK_SCOPES,
+  CHECK_STATUSES,
   CLEANUP_OUTCOMES,
   EFFECT_KINDS,
   FAILURE_KINDS,
@@ -251,7 +253,7 @@ test("sdlcResult: required fields, overview and launchDir, enums from the consts
   assert.deepEqual(s.properties.usage.type, ["object", "null"]);
   const sl = s.properties.slices.items;
   assert.equal(sl.additionalProperties, false);
-  assert.deepEqual(sl.required, ["id", "attempts", "finalModel", "audited", "implLines"]);
+  assert.deepEqual(sl.required, ["id", "attempts", "finalModel", "audited", "implLines", "checks"]);
   const wt = s.properties.worktrees;
   assert.equal(wt.type, "array");
   assert.equal(wt.items.additionalProperties, false);
@@ -291,6 +293,62 @@ test("sdlcResult (v0.2.0, spec §11, §14.3): ledger and proposal nullable strin
   ] as [string, unknown][]) {
     assert.notDeepEqual(schemaErrors(SCHEMAS.sdlcResult, bad), [], what);
   }
+});
+
+test("sdlcResult (Package 1): slices[].checks is a closed checkRecord array (CT-5, AC-22 result side)", () => {
+  const s = SCHEMAS.sdlcResult as Json;
+  const sl = s.properties.slices.items;
+  assert.deepEqual(sl.required, ["id", "attempts", "finalModel", "audited", "implLines", "checks"]);
+  const ck = sl.properties.checks;
+  assert.equal(ck.type, "array");
+  const cr = ck.items;
+  assert.equal(cr.type, "object");
+  assert.equal(cr.additionalProperties, false);
+  assert.deepEqual(Object.keys(cr.properties), [
+    "gateId", "scope", "status", "exitCode", "durationMs", "command", "skipReason", "failureSignature", "artifactSha256",
+  ]);
+  assert.deepEqual(cr.required, Object.keys(cr.properties));
+  assert.deepEqual(cr.properties.gateId, { type: "string", minLength: 1 });
+  assert.deepEqual(cr.properties.scope, { type: "string", enum: [...CHECK_SCOPES] });
+  assert.deepEqual(cr.properties.status, { type: "string", enum: [...CHECK_STATUSES] });
+  assert.deepEqual(cr.properties.exitCode, { type: ["integer", "null"] });
+  assert.deepEqual(cr.properties.durationMs, { type: "integer", minimum: 0 });
+  for (const k of ["command", "skipReason", "failureSignature"]) assert.deepEqual(cr.properties[k], { type: ["string", "null"] }, k);
+  assert.deepEqual(cr.properties.artifactSha256, { type: ["string", "null"], pattern: "^[0-9a-f]{64}$" });
+
+  const base = {
+    status: "human_stop", tier: "standard", featureBranch: null, partialBranch: null, checks: [],
+    worktrees: [], warnings: [], cleanup: null, usage: null, usageError: null, evidence: [], archive: null,
+    overview: null, launchDir: null, message: "m", ledger: null, proposal: null,
+    shifts: { questions: 2, blocking: 1, consults: 1, s1: 1, s2: 0, s3: 0, owner: 0, adjustment: null, backlog: 1 },
+  };
+  const sliceOf = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+    id: "alpha", attempts: 1, finalModel: "local/fast:high", audited: false, implLines: 3, ...over,
+  });
+  const recordOf = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+    gateId: "suite", scope: "slice_gate", status: "PASS", exitCode: 0, durationMs: 12,
+    command: "npm test", skipReason: null, failureSignature: null, artifactSha256: null, ...over,
+  });
+  const resultWith = (slices: Record<string, unknown>[]): Record<string, unknown> => ({ ...base, slices });
+
+  assert.deepEqual(schemaErrors(SCHEMAS.sdlcResult, resultWith([sliceOf({ checks: [] })])), [], "empty checks");
+  assert.deepEqual(schemaErrors(SCHEMAS.sdlcResult, resultWith([
+    sliceOf({ checks: [recordOf()] }),
+    sliceOf({ id: "beta", checks: [recordOf({ artifactSha256: "0123456789abcdef".repeat(4) })] }),
+  ])), [], "a null and a 64-hex artifactSha256");
+
+  for (const [what, rec] of [
+    ["an extra key", recordOf({ extra: 1 })],
+    ["a missing key", (({ gateId: _, ...r }) => r)(recordOf())],
+    ["an upper-case artifactSha256", recordOf({ artifactSha256: "A".repeat(64) })],
+    ["a 63-char artifactSha256", recordOf({ artifactSha256: "a".repeat(63) })],
+    ["durationMs -1", recordOf({ durationMs: -1 })],
+    ["exitCode 1.5", recordOf({ exitCode: 1.5 })],
+    ["status OK", recordOf({ status: "OK" })],
+  ] as [string, Record<string, unknown>][]) {
+    assert.notDeepEqual(schemaErrors(SCHEMAS.sdlcResult, resultWith([sliceOf({ checks: [rec] })])), [], what);
+  }
+  assert.notDeepEqual(schemaErrors(SCHEMAS.sdlcResult, resultWith([sliceOf()])), [], "a slice entry without checks");
 });
 
 test("effectKind covers every Effect kind (checkpoint view/context, writeFiles launch)", () => {

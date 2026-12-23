@@ -355,8 +355,8 @@ describe("the phase", () => {
   test("the hand-over: finalize is started once with every accepted slice, in plan order", () => {
     const { run } = finalized();
     assert.deepEqual(run.slices, [
-      { id: "alpha", commit: shaOf("alpha"), implLines: 3, audited: false, attempts: 1, finalModel: "local/fast:high" },
-      { id: "beta", commit: shaOf("beta"), implLines: 3, audited: false, attempts: 1, finalModel: "local/fast:high" },
+      { id: "alpha", commit: shaOf("alpha"), implLines: 3, audited: false, attempts: 1, finalModel: "local/fast:high", checks: [] },
+      { id: "beta", commit: shaOf("beta"), implLines: 3, audited: false, attempts: 1, finalModel: "local/fast:high", checks: [] },
     ]);
     assert.equal(openedPlan(run)?.plan, PLAN);
   });
@@ -1415,7 +1415,7 @@ describe("the commit (spec §3 R3 (e), §5.5)", () => {
 
   test("the accepted slice's facts: id, commit, measured implLines, audited, attempts, the physical model of its rung", () => {
     const { run } = finalized(happy(), { plan: { slices: [slice("one")], suiteCheck: null }, tier: "low" });
-    assert.deepEqual(run.slices, [{ id: "one", commit: shaOf("one"), implLines: 3, audited: true, attempts: 1, finalModel: "local/fast:high" }]);
+    assert.deepEqual(run.slices, [{ id: "one", commit: shaOf("one"), implLines: 3, audited: true, attempts: 1, finalModel: "local/fast:high", checks: [] }]);
   });
 });
 
@@ -1426,7 +1426,7 @@ describe("an attempt that fails with no rung left ends its slice (the ladder its
     assert.equal(result.partialBranch, "sdlc/context-flag-partial");
     assert.equal(trace.at(-2), "shell partial:beta:0 @-");
     assert.equal(result.message, "slice beta: attempt 0 failed with check_failed; the ladder ends here\nred");
-    assert.deepEqual(result.slices, [{ id: "alpha", attempts: 1, finalModel: "local/fast:high", audited: false, implLines: 3 }]);
+    assert.deepEqual(result.slices, [{ id: "alpha", attempts: 1, finalModel: "local/fast:high", audited: false, implLines: 3, checks: [] }]);
     assert.deepEqual(result.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta"]);
     assert.equal(trace.at(-1), "usage");
     assert.deepEqual(result.usage, USAGE);

@@ -72,7 +72,7 @@ const accepted = (plan: TddPlan = PLAN, tier: Tier = "standard"): Partial<RunFac
   launchHead: HEAD, launchDir: LAUNCH_DIR, overview: OVERVIEW, design: DESIGN, tier, plan,
   worktrees: plan.slices.map((s) => ({ id: s.id, name: `slice-${s.id}`, path: pathOf(s.id), branch: branchOf(s.id) })),
   baseline: plan.suiteCheck === null ? "skipped" : "green",
-  slices: plan.slices.map((s) => ({ id: s.id, commit: shaOf(s.id), implLines: 3, audited: false, attempts: 1, finalModel: "local/fast:high" })),
+  slices: plan.slices.map((s) => ({ id: s.id, commit: shaOf(s.id), implLines: 3, audited: false, attempts: 1, finalModel: "local/fast:high", checks: [] })),
   warnings: [DISPLAY_WARNING, SIZE_WARNING],
   evidence: EVIDENCE,
 });
@@ -268,8 +268,8 @@ const HAPPY_RESULT: SdlcResult = {
   partialBranch: null,
   checks: CHECKS,
   slices: [
-    { id: "alpha", attempts: 1, finalModel: "local/fast:high", audited: false, implLines: 3 },
-    { id: "beta", attempts: 1, finalModel: "local/fast:high", audited: false, implLines: 3 },
+    { id: "alpha", attempts: 1, finalModel: "local/fast:high", audited: false, implLines: 3, checks: [] },
+    { id: "beta", attempts: 1, finalModel: "local/fast:high", audited: false, implLines: 3, checks: [] },
   ],
   worktrees: [],
   warnings: [DISPLAY_WARNING, SIZE_WARNING],
@@ -1830,8 +1830,8 @@ function realRepo(box: GitSandbox, name: string): RealRepo {
     launchHead: launch,
     worktrees: ["alpha", "beta"].map((id) => ({ id, name: `slice-${id}`, path: wt(id), branch: branchOf(id) })),
     slices: [
-      { id: "alpha", commit: inA("rev-parse", "HEAD"), implLines: 2, audited: false, attempts: 1, finalModel: "local/fast:high" },
-      { id: "beta", commit: beta, implLines: 1, audited: false, attempts: 1, finalModel: "local/fast:high" },
+      { id: "alpha", commit: inA("rev-parse", "HEAD"), implLines: 2, audited: false, attempts: 1, finalModel: "local/fast:high", checks: [] },
+      { id: "beta", commit: beta, implLines: 1, audited: false, attempts: 1, finalModel: "local/fast:high", checks: [] },
     ],
   };
   return { box, top, repo, git, wt, launch, beta, plan, facts };

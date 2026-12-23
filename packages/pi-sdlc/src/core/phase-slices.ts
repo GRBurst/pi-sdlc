@@ -985,7 +985,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       if (!COMMIT_ID.test(commit)) return unexpected("a commit id");
       const model = physical(cfg, w.rungs[w.rung]);
       if (model === undefined) throw new TypeError(`config.aliases has no alias ${JSON.stringify(w.rungs[w.rung])}`);
-      const outcome: SliceOutcome = { id: c.slice.id, commit, implLines: sub.implLines, audited: sub.audited, attempts: w.a + 1, finalModel: model };
+      const outcome: SliceOutcome = { id: c.slice.id, commit, implLines: sub.implLines, audited: sub.audited, attempts: w.a + 1, finalModel: model, checks: [] };
       return nextSlice({ ...run, slices: [...run.slices, outcome] }, cfg, w.index + 1);
     }
   }

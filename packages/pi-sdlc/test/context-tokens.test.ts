@@ -561,7 +561,7 @@ const PLAN: TddPlan = {
 };
 const FACTS: RunFacts = {
   ...initialFacts(INPUT, true), launchHead: "0123abcd", launchDir: LAUNCH, overview: { path: `${LAUNCH}overview.md`, text: "The overview.\n" },
-  design: DESIGN, tier: "standard", plan: PLAN, baseline: "skipped", slices: [{ id: "s1", commit: "c0ffee1", implLines: 9, audited: false, attempts: 1, finalModel: "m" }],
+  design: DESIGN, tier: "standard", plan: PLAN, baseline: "skipped", slices: [{ id: "s1", commit: "c0ffee1", implLines: 9, audited: false, attempts: 1, finalModel: "m", checks: [] }],
   worktrees: [{ id: "s1", name: "slice-s1", path: "/wt/s1", branch: "b/s1" }, { id: "s2", name: "slice-s2", path: "/wt/s2", branch: "b/s2" }],
 };
 const SRC: LedgerSource = { step: "implement", sliceId: "s2", attempt: 1, turn: "green", gate: null, chunk: null };

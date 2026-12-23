@@ -249,7 +249,7 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
       "phase slices", ...redGreen("alpha", 0), sh("head:alpha:0"), sh("status:alpha:0"), sh("check:alpha:0"),
       ...fixTo("alpha", 1, "check").slice(0, 2), ...accepted("alpha", 1),
     ]);
-    assert.deepEqual(run.slices, [{ id: "alpha", commit: shaOf("alpha"), implLines: 3, audited: false, attempts: 2, finalModel: "local/deep:xhigh" }]);
+    assert.deepEqual(run.slices, [{ id: "alpha", commit: shaOf("alpha"), implLines: 3, audited: false, attempts: 2, finalModel: "local/deep:xhigh", checks: [] }]);
   });
 
   test("the fix agent: the §5.2 prompt (kind, check tail, diff as read), the rung's model, the handle <id>-f<attempt>, the slice's scope", () => {

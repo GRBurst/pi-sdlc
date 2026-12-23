@@ -1321,7 +1321,7 @@ describe("M6.22 review: survivors", () => {
     assert.deepEqual(last.files, { "ledger.json": ledgerJson(d.run.ledger, d.run.ledgerEvents), "ledger.md": ledgerMarkdown(d.run.ledger, d.run.ledgerEvents) });
   });
 
-  const accepted = (id: string, attempts = 1) => ({ id, commit: "c".repeat(40), implLines: 3, audited: false, attempts, finalModel: "m" });
+  const accepted = (id: string, attempts = 1) => ({ id, commit: "c".repeat(40), implLines: 3, audited: false, attempts, finalModel: "m", checks: [] });
   const stopping = (over: Partial<RunFacts>): RunState => ({
     phase: "adjust",
     run: { ...initialFacts(INPUT, true), ...opened(), ...withQueue(1), slices: [accepted("alpha"), accepted("beta")], ...over },

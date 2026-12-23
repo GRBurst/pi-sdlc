@@ -11,7 +11,7 @@ import { roleAlias } from "./routing.ts";
 import { stepRetries, stepSchema } from "./steps.ts";
 import { utf8Bytes } from "./text.ts";
 import type {
-  Design, Effect, EffectResult, LedgerEntry, LedgerEvent, Role, RunInput, SdlcResult, Status, Step, TddPlan, Tier, TierQuestion, TierScore,
+  CheckRecord, Design, Effect, EffectResult, LedgerEntry, LedgerEvent, Role, RunInput, SdlcResult, Status, Step, TddPlan, Tier, TierQuestion, TierScore,
 } from "./types.ts";
 
 /** The phase modules of spec §13, in run order. */
@@ -56,6 +56,7 @@ export interface SliceOutcome {
   readonly audited: boolean;
   readonly attempts: number;
   readonly finalModel: string;
+  readonly checks: readonly CheckRecord[];
 }
 
 /** The guardian's counters (spec §5.6): a `GuardianGen` (generation, sends, last context tokens) and the run's `consults`,
@@ -302,15 +303,15 @@ export const RESULT_MAX_BYTES = 50 * 1024;
  * config (at most 50 slices and the adjustment slice, ids of 24 bytes: `SLICE_ID`) and by `clip` (1024 bytes) or by their own
  * line caps (a removal's stderr, 200); the allowances (JSON bytes, 51 slices; the usage and message ones are design
  * limits, `AC22`'s test builds a result at each):
- *   slices      51 × 173            8823   (id 24, finalModel 64, two 9-digit counts)
+ *   slices      51 × 185            9435   (id 24, finalModel 64, two 9-digit counts, `checks` 12 bytes)
  *   worktrees   51 × 208           10608   (name 30, path 96, branch 48; kept: a run that does not complete, a removal that failed)
  *   message                         6144   (a finalize failure lists one clipped line per slice that failed)
  *   usage                           6656   (26 rows of 212 bytes and three totals; `usageError` ≤ 1024 excludes it)
  *   checks                          3072   (51 plan checks of 56 bytes)
  *   evidence                        2048   (51 labels of 37 bytes)
  *   the paths, branches, the rest   3072   (status, tier, shifts, 5 paths of 300 bytes, 2 branches of 100)
- *                                  40423
- * and 40423 + 8192 = 48615 ≤ 51200 leaves 2585 bytes of headroom. The bytes of a warning are those of its JSON string (an
+ *                                  41035
+ * and 41035 + 8192 = 49227 ≤ 51200 leaves 1973 bytes of headroom. The bytes of a warning are those of its JSON string (an
  * escape costs its bytes: a control character 6) and a comma. The caller that appends a warning to an ended result
  * (the end flush) builds the list again with `capWarnings`. */
 export const WARNINGS_MAX_BYTES = 8192;
@@ -347,7 +348,7 @@ export function resultOf(run: RunFacts, status: Status, message: string): SdlcRe
     featureBranch: null,
     partialBranch: null,
     checks: [],
-    slices: run.slices.map(({ id, attempts, finalModel, audited, implLines }) => ({ id, attempts, finalModel, audited, implLines })),
+    slices: run.slices.map(({ id, attempts, finalModel, audited, implLines, checks }) => ({ id, attempts, finalModel, audited, implLines, checks: [...checks] })),
     worktrees: status === "completed" ? [] : run.worktrees.map(({ name, path, branch }) => ({ name, path, branch })),
     warnings: capWarnings(run.warnings),
     cleanup: null,

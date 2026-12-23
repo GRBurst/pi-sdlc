@@ -490,6 +490,7 @@ export interface SliceResult {
   finalModel: string; // physical
   audited: boolean;
   implLines: number;
+  readonly checks: readonly CheckRecord[];
 }
 
 /** A worktree the run leaves in place (spec §9): its scope name, directory and branch. */
