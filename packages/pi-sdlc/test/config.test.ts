@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseConfig } from "../src/core/config.ts";
+import { CONFIG_VERSION, MAX_CONCURRENCY, launchConcurrency, parseConfig } from "../src/core/config.ts";
 import type { ConfigResult } from "../src/core/config.ts";
 import { DEFAULT_CELLS, DEFAULT_LADDER, FIXTURE_SLOTS, defaultConfig } from "./support/config-fixture.ts";
 
@@ -48,7 +48,8 @@ test("the fixture has the shape of HM's default rendering over the fixture slots
   const h = c.workflows.hybrid;
   assert.equal(Object.keys(ALIASES_22).length, 22);
   assert.deepEqual(c.aliases, ALIASES_22);
-  assert.equal(c.version, 3);
+  assert.equal(c.version, 4);
+  assert.deepEqual(h.concurrency, { local: 1, cloud: 3 });
   assert.deepEqual(h.models.guardian, {
     low: "sdlc-hybrid-guardian", standard: "sdlc-hybrid-guardian", critical: "sdlc-hybrid-guardian",
   });
@@ -342,8 +343,9 @@ test("the guardian section is required, every key of it too", () => {
 
 // --- version (spec §14.1, §14.2 (c); GD §9: a v0.1.0 rendering fails with one clear version error) ---
 
-const V1_MESSAGE = "config version 1 is from pi-sdlc 0.1.x: re-render it with the pi-sdlc 0.3 module (version 3)";
-const V2_MESSAGE = "config version 2 is from pi-sdlc 0.2.x: re-render it with the pi-sdlc 0.3 module (version 3)";
+const V1_MESSAGE = "config version 1 is from pi-sdlc 0.1.x: re-render it with the current pi-sdlc module (version 4)";
+const V2_MESSAGE = "config version 2 is from pi-sdlc 0.2.x: re-render it with the current pi-sdlc module (version 4)";
+const V3_MESSAGE = "config version 3 is from pi-sdlc 0.3.x: re-render it with the current pi-sdlc module (version 4)";
 
 /** The shape of pi-sdlc 0.1.x's rendering: version 1, no guardian role, step, section or turn budget. */
 function v1Rendering(): Json {
@@ -369,8 +371,8 @@ test("version 1: exactly one error, the re-render message, also for a whole 0.1.
   assert.deepEqual(parseConfig(broken), want, "other errors of a 0.1.x document are not listed");
 });
 
-test("any version but 3: one error at version, never the 0.1.x or 0.2.x message", () => {
-  for (const v of [4, 0, "2", null, 2.5, [2], undefined]) {
+test("any unknown version: one error at version, never a re-render message of an older one", () => {
+  for (const v of [5, 0, "2", null, 2.5, [2], undefined]) {
     const c: Json = defaultConfig();
     if (v === undefined) delete c.version;
     else c.version = v;
@@ -381,11 +383,12 @@ test("any version but 3: one error at version, never the 0.1.x or 0.2.x message"
     assert.equal(r.errors[0]!.path, "version", String(v));
     assert.notEqual(r.errors[0]!.message, V1_MESSAGE, String(v));
     assert.notEqual(r.errors[0]!.message, V2_MESSAGE, String(v));
-    assert.equal(r.errors[0]!.message, v === undefined ? "missing" : "must be 3", String(v));
+    assert.notEqual(r.errors[0]!.message, V3_MESSAGE, String(v));
+    assert.equal(r.errors[0]!.message, v === undefined ? "missing" : "must be 4", String(v));
   }
 });
 
-test("version 2 with field errors lists those errors, no version error", () => {
+test("the current version with field errors lists those errors, no version error", () => {
   const c: Json = defaultConfig();
   c.maxSlices = 0;
   assert.deepEqual(errorPaths(parseConfig(c)), ["maxSlices"]);
@@ -507,15 +510,80 @@ test("the fixture's v0.2.0 defaults are spec §14.1's, written out", () => {
 });
 
 
-test("version 2 is one clear error, any other value says must be 3", () => {
+test("version 2 is one clear error, any other value says must be 4", () => {
   const c: Json = defaultConfig();
   c.version = 2;
   assert.deepEqual(parseConfig(c), { ok: false, errors: [{ path: "version", message: V2_MESSAGE }] });
-  c.version = 4;
-  assert.deepEqual(parseConfig(c), { ok: false, errors: [{ path: "version", message: "must be 3" }] });
+  c.version = 5;
+  assert.deepEqual(parseConfig(c), { ok: false, errors: [{ path: "version", message: "must be 4" }] });
 });
 
-test("riskFloor is an unknown key in v3", () => {
+test("version 3: exactly one error, the re-render message, also for a whole 0.3.x rendering", () => {
+  const c: Json = defaultConfig();
+  c.version = 3;
+  delete hy(c).concurrency;
+  c.maxSlices = 0; // a second error that the version error hides
+  assert.deepEqual(parseConfig(c), { ok: false, errors: [{ path: "version", message: V3_MESSAGE }] });
+});
+
+// --- version 4: workflows.hybrid.concurrency (Package 2A spec §2.1) ---
+
+const CONCURRENCY = "workflows.hybrid.concurrency";
+const LANE_RANGE = "must be an integer in 1..16";
+
+test("the config version is 4 and pew runs at most 16 agents at once", () => {
+  assert.equal(CONFIG_VERSION, 4);
+  assert.equal(MAX_CONCURRENCY, 16);
+});
+
+/** [name, the concurrency value, its exact errors as [path, message]]. */
+const CONCURRENCY_ERRORS: [string, unknown, [string, string][]][] = [
+  ["not an object", 4, [[CONCURRENCY, "must be an object"]]],
+  ["local missing", { cloud: 3 }, [[`${CONCURRENCY}.local`, "missing"]]],
+  ["cloud missing", { local: 1 }, [[`${CONCURRENCY}.cloud`, "missing"]]],
+  ["unknown key", { local: 1, cloud: 3, gpu: 1 }, [[`${CONCURRENCY}.gpu`, "unknown key"]]],
+  ...["local", "cloud"].flatMap((lane) =>
+    [0, -1, 1.5, 17, "2", null].map((v): [string, unknown, [string, string][]] => [
+      `${lane} ${JSON.stringify(v)}`, { local: 1, cloud: 1, [lane]: v }, [[`${CONCURRENCY}.${lane}`, LANE_RANGE]],
+    ])
+  ),
+  ["10 + 7 above the sum", { local: 10, cloud: 7 }, [[CONCURRENCY, "local + cloud must be at most 16 (is 17)"]]],
+  ["1 + 16 above the sum", { local: 1, cloud: 16 }, [[CONCURRENCY, "local + cloud must be at most 16 (is 17)"]]],
+  ["both lanes out of range: no sum error", { local: 17, cloud: 17 }, [
+    [`${CONCURRENCY}.local`, LANE_RANGE], [`${CONCURRENCY}.cloud`, LANE_RANGE],
+  ]],
+];
+
+for (const [name, value, errors] of CONCURRENCY_ERRORS) {
+  test(`concurrency: ${name} fails`, () => {
+    const c: Json = defaultConfig();
+    hy(c).concurrency = value;
+    assert.deepEqual(parseConfig(c), { ok: false, errors: errors.map(([path, message]) => ({ path, message })) });
+  });
+}
+
+test("concurrency is required", () => {
+  const c: Json = defaultConfig();
+  delete hy(c).concurrency;
+  assert.deepEqual(parseConfig(c), { ok: false, errors: [{ path: CONCURRENCY, message: "missing" }] });
+});
+
+test("concurrency: the edges of both lanes and of the sum parse", () => {
+  for (const value of [{ local: 1, cloud: 1 }, { local: 1, cloud: 15 }, { local: 15, cloud: 1 }, { local: 8, cloud: 8 }]) {
+    const c: Json = defaultConfig();
+    hy(c).concurrency = value;
+    assert.ok(parseConfig(c).ok, JSON.stringify(value));
+  }
+});
+
+test("launchConcurrency is the sum of both lanes", () => {
+  const c: Json = defaultConfig();
+  assert.equal(launchConcurrency(c), 4);
+  hy(c).concurrency = { local: 2, cloud: 5 };
+  assert.equal(launchConcurrency(c), 7);
+});
+
+test("riskFloor is an unknown key", () => {
   const c: Json = defaultConfig();
   c.workflows.hybrid.riskFloor = [];
   assert.deepEqual(parseConfig(c), { ok: false, errors: [{ path: "workflows.hybrid.riskFloor", message: "unknown key" }] });

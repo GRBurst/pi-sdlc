@@ -1,5 +1,5 @@
 // Config parsing (spec §14.1, §14.2): the strict validator of `<agentDir>/pi-sdlc/config.json`,
-// rendered by Home Manager. Every error is collected with its dot-joined path (a version other than 2 is the one exception: the only error), nothing is
+// rendered by Home Manager. Every error is collected with its dot-joined path (a version other than 4 is the one exception: the only error), nothing is
 // defaulted or rewritten. Pure: no node, pi or pew imports.
 import { GATE_STEPS, GATE_WHEN, RISK_SIGNAL_KINDS, ROLES, STEPS, TIERS } from "./types.ts";
 import type { ReviewGate, Step, TierMap } from "./types.ts";
@@ -13,8 +13,11 @@ export type ContextScope = (typeof CONTEXT_SCOPES)[number];
 
 export const ON_EXCEED = ["warn", "reject"] as const;
 
-/** The config version this core reads (v0.2.0, GD §9); any other is one error (spec §14.2 (c)). */
-export const CONFIG_VERSION = 3;
+/** The config version this core reads (GD §9); any other is one error (spec §14.2 (c)). */
+export const CONFIG_VERSION = 4;
+
+/** The most agents one pew launch may run at once (pew 6.4.0's upper bound). */
+export const MAX_CONCURRENCY = 16;
 
 /** The lowest tier at which a shift goes to the owner, or never (spec §5.6, §14.1). */
 export const HUMAN_AT = [...TIERS, "never"] as const;
@@ -38,7 +41,7 @@ export interface GuardianConfig {
 /** What a tamper finding does to a review (spec §5.4, X10). */
 export const TAMPER = ["flag", "fail"] as const;
 
-/** Deterministic tier scoring: weights per kind and level, vetoes, thresholds (config version 3). */
+/** Deterministic tier scoring: weights per kind and level, vetoes, thresholds (since config version 3). */
 export interface ScoringConfig {
   weights: Record<(typeof RISK_SIGNAL_KINDS)[number], { level1: number; level2: number }>;
   veto: (typeof RISK_SIGNAL_KINDS)[number][];
@@ -63,6 +66,12 @@ export interface StepConfig {
   contextFiles: ContextScope[];
 }
 
+/** How many agents run at once per lane; each 1..16, together at most MAX_CONCURRENCY. */
+export interface ConcurrencyConfig {
+  readonly local: number;
+  readonly cloud: number;
+}
+
 export interface HybridConfig {
   models: Record<string, TierMap<string>>; // role → alias per tier
   ladder: TierMap<string[]>;
@@ -72,6 +81,7 @@ export interface HybridConfig {
   askRaiseToCritical: boolean;
   startAtCloud: boolean; // v0.2.0 (D24 Q8, spec §5.2): a slice may start at the cloud rung only with this on
   finalizeCleanup: boolean;
+  readonly concurrency: ConcurrencyConfig;
   scoring: ScoringConfig;
   guardian: GuardianConfig;
 }
@@ -106,6 +116,11 @@ export interface SdlcConfig {
   childExtensions: { base: string[]; research: string[] };
   providerRequirements: Record<string, string>; // provider → selector
   timeouts: { agentMs: number; implementMs: number; checkMs: number };
+}
+
+/** The concurrency of a launch: both lanes together. */
+export function launchConcurrency(cfg: SdlcConfig): number {
+  return cfg.workflows.hybrid.concurrency.local + cfg.workflows.hybrid.concurrency.cloud;
 }
 
 /** The path of the document itself. */
@@ -201,11 +216,15 @@ const gate = strict({
   sample: holds((v) => isNum(v) && v >= 0 && v <= 1, "must be a number in [0, 1]"),
 });
 
-/** A 0.1.x rendering is one clear error: re-render, never migrate (spec §14.1, GD §9). */
-const V1_MESSAGE = "config version 1 is from pi-sdlc 0.1.x: re-render it with the pi-sdlc 0.3 module (version 3)";
-const V2_MESSAGE = "config version 2 is from pi-sdlc 0.2.x: re-render it with the pi-sdlc 0.3 module (version 3)";
-const version: Check = (v, p) =>
-  v === CONFIG_VERSION ? [] : fail(p, v === 1 ? V1_MESSAGE : v === 2 ? V2_MESSAGE : `must be ${CONFIG_VERSION}`);
+/** An older rendering is one clear error: re-render, never migrate (spec §14.1, GD §9). */
+const OLDER_RENDERINGS: ReadonlyMap<unknown, string> = new Map([[1, "0.1.x"], [2, "0.2.x"], [3, "0.3.x"]]);
+const version: Check = (v, p) => {
+  if (v === CONFIG_VERSION) return [];
+  const release = OLDER_RENDERINGS.get(v);
+  return fail(p, release === undefined
+    ? `must be ${CONFIG_VERSION}`
+    : `config version ${v} is from pi-sdlc ${release}: re-render it with the current pi-sdlc module (version ${CONFIG_VERSION})`);
+};
 
 const guardian = strict({
   enable: bool,
@@ -278,6 +297,7 @@ function fields(known: Set<string> | null): Check {
         askRaiseToCritical: bool,
         startAtCloud: bool,
         finalizeCleanup: bool,
+        concurrency: strict({ local: int(1, MAX_CONCURRENCY), cloud: int(1, MAX_CONCURRENCY) }), // sum: cross-field rule (f)
         scoring,
         guardian,
       }),
@@ -424,6 +444,16 @@ function scoringRule(raw: unknown, errors: ConfigError[]): ConfigError[] {
   return out;
 }
 
+/** (f) concurrency: both lanes together at most MAX_CONCURRENCY, read once both lanes passed. */
+function concurrencyRule(raw: unknown, errors: ConfigError[]): ConfigError[] {
+  const base = "workflows.hybrid.concurrency";
+  const local = get(raw, ...base.split("."), "local");
+  const cloud = get(raw, ...base.split("."), "cloud");
+  if (!isNum(local) || !isNum(cloud) || !passed(errors, at(base, "local")) || !passed(errors, at(base, "cloud"))) return [];
+  const sum = local + cloud;
+  return sum > MAX_CONCURRENCY ? fail(base, `local + cloud must be at most ${MAX_CONCURRENCY} (is ${sum})`) : [];
+}
+
 /** (d) languages.guides: names unique, each guide with a manifest or an extension. */
 function languageRule(raw: unknown, errors: ConfigError[]): ConfigError[] {
   const guides = get(raw, "languages", "guides");
@@ -445,13 +475,13 @@ function languageRule(raw: unknown, errors: ConfigError[]): ConfigError[] {
 
 /**
  * Parse `<agentDir>/pi-sdlc/config.json` (spec §14.2): all errors at once, or the value as given.
- * A version other than 3 is the only error (rule (c)): the rest of the document is another shape.
+ * A version other than 4 is the only error (rule (c)): the rest of the document is another shape.
  */
 export function parseConfig(raw: unknown): ConfigResult {
   const aliases = isRecord(raw) && isRecord(raw.aliases) ? new Set(Object.keys(raw.aliases)) : null;
   const fieldErrors = fields(aliases)(raw, ROOT);
   const versionErrors = fieldErrors.filter((e) => e.path === "version");
   if (versionErrors.length > 0) return { ok: false, errors: versionErrors };
-  const errors = [...fieldErrors, ...providerRule(raw, fieldErrors), ...gateRule(raw, fieldErrors), ...languageRule(raw, fieldErrors), ...scoringRule(raw, fieldErrors)];
+  const errors = [...fieldErrors, ...providerRule(raw, fieldErrors), ...gateRule(raw, fieldErrors), ...languageRule(raw, fieldErrors), ...scoringRule(raw, fieldErrors), ...concurrencyRule(raw, fieldErrors)];
   return errors.length === 0 ? { ok: true, value: raw as SdlcConfig } : { ok: false, errors };
 }

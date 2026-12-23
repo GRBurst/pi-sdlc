@@ -96,7 +96,7 @@ test("loadConfig: missing file, bad JSON and parse errors are results, not throw
     assert.equal(invalid.ok, false);
     assert.equal(
       invalid.ok ? "" : invalid.error,
-      `${join(e.dir, "config.json")} is invalid: version: config version 1 is from pi-sdlc 0.1.x: re-render it with the pi-sdlc 0.3 module (version 3)`,
+      `${join(e.dir, "config.json")} is invalid: version: config version 1 is from pi-sdlc 0.1.x: re-render it with the current pi-sdlc module (version 4)`,
     );
 
     const cfg = writeConfig(e);

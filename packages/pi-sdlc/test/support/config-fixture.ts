@@ -88,7 +88,7 @@ export function defaultConfig(): SdlcConfig {
     ]),
   ) as Record<Step, StepConfig>;
   return {
-    version: 3,
+    version: 4,
     aliases,
     localProviders: ["local"],
     workflows: {
@@ -101,6 +101,7 @@ export function defaultConfig(): SdlcConfig {
         askRaiseToCritical: true,
         startAtCloud: false,
         finalizeCleanup: true,
+        concurrency: { local: 1, cloud: 3 },
         scoring: {
           weights: {
             high_fan_in: { level1: 1, level2: 3 },
