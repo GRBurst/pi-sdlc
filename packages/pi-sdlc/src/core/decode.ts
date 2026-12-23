@@ -146,6 +146,7 @@ function sliceValue(v: unknown): Slice | null {
   const { mechanical, startAtCloud } = v;
   if (mechanical !== undefined && typeof mechanical !== "boolean") return null;
   if (startAtCloud !== undefined && typeof startAtCloud !== "boolean") return null;
+  if (v.dependsOn !== undefined && !isStrs(v.dependsOn)) return null;
   return {
     id: v.id,
     goal: v.goal,
@@ -156,6 +157,7 @@ function sliceValue(v: unknown): Slice | null {
     covers: [...v.covers],
     ...(mechanical === undefined ? {} : { mechanical }),
     ...(startAtCloud === undefined ? {} : { startAtCloud }),
+    ...(v.dependsOn === undefined ? {} : { dependsOn: [...v.dependsOn] }),
   };
 }
 

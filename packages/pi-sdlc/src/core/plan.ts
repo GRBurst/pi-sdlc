@@ -1,5 +1,6 @@
 // Plan validation and slice sizing (spec §5.3, §14.1 TddPlan, R2). Pure: no node, pi or pew imports.
 import { utf8Encode } from "./text.ts";
+import { validateSliceGraph } from "./waves.ts";
 import type { SdlcConfig } from "./config.ts";
 import { MAX_COVERS } from "./types.ts";
 import type { Slice, TddPlan, Tier } from "./types.ts";
@@ -97,7 +98,9 @@ function coverProblems(at: string, covers: readonly string[], ids: readonly stri
 /** Spec §5.3 / R2: the structural rules are errors; the size limits (`files.length ≤ maxFiles`, ×
  * `mechanicalFactor` for a `mechanical` slice, `tests` not counted; `estImplLines ≤ maxImplLines`,
  * never relaxed; no lower bound) are warnings under `onExceed = warn` and errors under `reject`.
- * Every message names the slice id and the field. */
+ * Every message names the slice id and the field. When the slice ids are pairwise distinct, the errors
+ * of `validateSliceGraph` (spec §3.2) are appended after them, errors and never warnings; a duplicate
+ * slice id suppresses them, so plan.ts's own duplicate-id messages stand alone (NEG-2). */
 export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: readonly string[]): PlanVerdict {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -116,11 +119,15 @@ export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: reado
   }
 
   const seen = new Set<string>();
+  let sawDuplicateId = false;
   for (const [i, s] of plan.slices.entries()) {
     // an id that is no slice id is model text: named as quoteJson writes it (v0.2.2 review L8); a slice id needs no quoting
     const at = `slice #${i + 1} (${SLICE_ID.test(s.id) ? s.id : quoteJson(s.id)})`;
     if (!SLICE_ID.test(s.id)) errors.push(`${at}: id: ${quoteJson(s.id)} does not match ${SLICE_ID.source}`);
-    if (seen.has(s.id)) errors.push(`${at}: id: duplicate slice id`);
+    if (seen.has(s.id)) {
+      errors.push(`${at}: id: duplicate slice id`);
+      sawDuplicateId = true;
+    }
     seen.add(s.id);
 
     if (s.files.length === 0) errors.push(`${at}: files: is empty (need ≥ 1)`);
@@ -169,6 +176,7 @@ export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: reado
   for (const id of ids) {
     if (!covered.has(id)) errors.push(`slices: requirement ${quoteJson(id)} is covered by no slice`);
   }
+  if (!sawDuplicateId) errors.push(...validateSliceGraph(plan.slices));
   return { ok: errors.length === 0, errors, warnings };
 }
 

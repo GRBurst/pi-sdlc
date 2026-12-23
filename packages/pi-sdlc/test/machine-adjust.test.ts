@@ -676,6 +676,26 @@ describe("the adjustment slice: planned, reviewed, opened, run from |planned| (s
     assert.ok(d.trace.includes(GAMMA_COMMIT));
   });
 
+  test("the adjustment slice may list a planned slice's path: it runs after all accepted slices, so the merged plan validates with the slice depending on all of them; the stored plan, the proposal and the review prompt keep the slice as planned", () => {
+    const OVERLAP = sim.slice("gamma", { goal: "Copy symlinks too", covers: ["AC-1"], files: ["src/alpha.ts"], tests: ["test/alpha.test.ts"] });
+    // the happy world's status and diff reads are keyed by the slice id; gamma edits alpha's paths, so they answer for them
+    const d = drive(adjusting({
+      "plan:-:adj": ok({ slices: [OVERLAP], suiteCheck: "npm test" }),
+      "status:gamma:0": shell(0, "?? src/alpha.ts\u0000?? test/alpha.test.ts\u0000"),
+      "diff:gamma:0": shell(0, sim.staged(sim.fileDiff("src/alpha.ts", 3) + sim.fileDiff("test/alpha.test.ts", 3))),
+    }), defaultConfig(), withQueue(3));
+    assert.deepEqual(afterSlices(d).slice(0, PLANNED.length), PLANNED);
+    assert.ok(d.trace.includes(GAMMA_COMMIT), d.trace.join("\n"));
+    assert.deepEqual(d.run.plan, { slices: [...PLAN.slices, OVERLAP], suiteCheck: "npm test" });
+    assert.deepEqual(evidenceOf(d, "plan:adjust"), {
+      adjustment: ADJUSTMENT, plan: { slices: [OVERLAP], suiteCheck: "npm test" }, sizeWarnings: [], review: { verdict: "pass", findings: [] },
+    });
+    assert.ok(agentOf(d, "plan_review:-:adj").prompt.includes(`Adjustment slice (JSON): ${JSON.stringify(OVERLAP)}`));
+    assert.deepEqual(d.run.warnings, []);
+    assert.ok(d.reachedFinalize);
+    assert.equal(d.result.status, "completed");
+  });
+
   test("the adjustment slice counts toward maxSlices: allowed at |planned| = maxSlices − 1, the merged plan at maxSlices", () => {
     const cfg = defaultConfig();
     cfg.maxSlices = 3;

@@ -258,9 +258,15 @@ function planned(state: RunState<Sub>, cfg: SdlcConfig, adjustment: Adjustment, 
   const plan: TddPlan = { slices: [...approved.slices, ...proposal.slices], suiteCheck: approved.suiteCheck };
   const n = proposal.slices.length;
   const slice = proposal.slices[0];
+  // The adjustment slice runs after every accepted slice, on top of their commits, so the validation copy
+  // depends on all of them and may list their paths; the stored `plan`, `proposed` and the review prompt
+  // keep the slice exactly as the planner wrote it.
   const verdict = n !== 1 || slice === undefined
     ? { ok: false, errors: [`the adjustment plan has ${n} slices (need exactly 1)`], warnings: [] }
-    : validatePlan(plan, cfg, f.opened.tier, f.opened.design.requirements.map((q) => q.id));
+    : validatePlan(
+        { slices: [...approved.slices, { ...slice, dependsOn: approved.slices.map((s) => s.id) }], suiteCheck: approved.suiteCheck },
+        cfg, f.opened.tier, f.opened.design.requirements.map((q) => q.id),
+      );
   if (!verdict.ok || slice === undefined) {
     const content = JSON.stringify({ adjustment, plan: proposal, errors: verdict.errors }, null, 2);
     return evidence(state.run, { step: "evidence", adjustment, plan, why: `adjustment slice plan invalid: ${verdict.errors.join("; ")}`, warnings: [], content });

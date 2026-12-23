@@ -43,7 +43,9 @@ describe("validatePlan: structure", () => {
   });
 
   test("maxSlices (8) is fine, 9 is an error", () => {
-    const mk = (n: number) => planOf(Array.from({ length: n }, (_, i) => slice({ id: `s${i}` })));
+    // per-slice distinct owned paths: independent slices must not share a path (spec §3.2)
+    const mk = (n: number) =>
+      planOf(Array.from({ length: n }, (_, i) => slice({ id: `s${i}`, files: [`src/s${i}.ts`], tests: [`test/s${i}.test.ts`] })));
     assert.equal(check(mk(8)).ok, true);
     const v = check(mk(9));
     assert.equal(v.ok, false);
@@ -53,7 +55,11 @@ describe("validatePlan: structure", () => {
   test("maxSlices follows the config", () => {
     const cfg = defaultConfig();
     cfg.maxSlices = 2;
-    const p = planOf([slice({ id: "a" }), slice({ id: "b" }), slice({ id: "c" })]);
+    const p = planOf([
+      slice({ id: "a", files: ["src/a.ts"], tests: ["test/a.test.ts"] }),
+      slice({ id: "b", files: ["src/b.ts"], tests: ["test/b.test.ts"] }),
+      slice({ id: "c", files: ["src/c.ts"], tests: ["test/c.test.ts"] }),
+    ]);
     assert.equal(validatePlan(p, cfg, "standard", IDS).ok, false);
   });
 
@@ -219,6 +225,125 @@ describe("validatePlan: structure", () => {
   test("errors are collected over all slices, not just the first", () => {
     const v = check(planOf([slice({ id: "a", files: [] }), slice({ id: "b", tests: [] })]));
     assert.equal(v.errors.length, 2);
+  });
+});
+
+// ---- the slice graph (spec §3.2, wired into validatePlan): AC-18, AC-19, NEG-2 ----
+
+describe("validatePlan: the slice graph (spec §3.2; AC-18, AC-19, NEG-2)", () => {
+  /** A two-slice plan whose slices own distinct paths, so only the injected `dependsOn` or paths decide. */
+  const pair = (a: Partial<Slice> = {}, b: Partial<Slice> = {}): TddPlan =>
+    planOf([
+      slice({ id: "a", files: ["src/a.ts"], tests: ["test/a.test.ts"], ...a }),
+      slice({ id: "b", files: ["src/b.ts"], tests: ["test/b.test.ts"], ...b }),
+    ]);
+
+  test("AC-18: validatePlan keeps its four-argument signature", () => {
+    assert.equal(validatePlan.length, 4);
+  });
+
+  test("AC-18: the graph errors are appended after every existing error, the requirement-coverage errors included", () => {
+    const v = validatePlan(
+      planOf([
+        slice({ id: "a", covers: ["AC-1"], files: ["src/shared.ts"], tests: ["test/a.test.ts"] }),
+        slice({ id: "b", covers: ["AC-1"], files: ["src/shared.ts"], tests: ["test/b.test.ts"] }),
+      ]),
+      defaultConfig(), "standard", ["AC-1", "AC-2"],
+    );
+    assert.equal(v.ok, false);
+    assert.deepEqual(v.errors, [
+      'slices: requirement "AC-2" is covered by no slice',
+      'slices: "a" and "b" both list "src/shared.ts" (neither depends on the other)',
+    ]);
+  });
+
+  test("AC-18: a graph error is an error, never a warning: ok is false with it under either onExceed", () => {
+    for (const mode of ["warn", "reject"] as const) {
+      const v = check(
+        planOf([
+          slice({ id: "a", files: ["src/same.ts"], tests: ["test/a.test.ts"], estImplLines: 999 }),
+          slice({ id: "b", files: ["src/same.ts"], tests: ["test/b.test.ts"] }),
+        ]),
+        "standard", cfgWith(mode),
+      );
+      assert.equal(v.ok, false, mode);
+      assert.ok(v.errors.includes('slices: "a" and "b" both list "src/same.ts" (neither depends on the other)'), mode);
+      assert.deepEqual(v.warnings, mode === "warn" ? ["slice #1 (a): estImplLines: 999 exceeds maxImplLines 400"] : [], mode);
+    }
+  });
+
+  test("AC-19: omitted dependsOn, `[]` and a valid dependency are all accepted", () => {
+    assert.deepEqual(check(pair()), { ok: true, errors: [], warnings: [] });
+    assert.deepEqual(check(pair({ b: { dependsOn: [] } })), { ok: true, errors: [], warnings: [] });
+    assert.deepEqual(check(pair({ b: { dependsOn: ["a"] } })), { ok: true, errors: [], warnings: [] });
+  });
+
+  test("AC-19: the transitive c → b → a case, all three sharing one file, is valid", () => {
+    const shared = (id: string, over: Partial<Slice> = {}): Slice =>
+      slice({ id, files: ["src/shared.ts"], tests: [`test/${id}.test.ts`], ...over });
+    const v = check(planOf([shared("a"), shared("b", { dependsOn: ["a"] }), shared("c", { dependsOn: ["b"] })]));
+    assert.deepEqual(v, { ok: true, errors: [], warnings: [] });
+  });
+
+  test("AC-19: an unknown dependency: the graph's message, verbatim", () => {
+    const v = check(pair({}, { dependsOn: ["zz"] }));
+    assert.equal(v.ok, false);
+    assert.deepEqual(v.errors, ['slices: dependsOn of "b": unknown slice id "zz"']);
+  });
+
+  test("AC-19: a duplicated dependency: `is listed twice`", () => {
+    assert.deepEqual(check(pair({}, { dependsOn: ["a", "a"] })).errors, ['slices: dependsOn of "b": "a" is listed twice']);
+  });
+
+  test("AC-19: a self dependency: `is the slice itself`, and never a cycle error", () => {
+    assert.deepEqual(check(pair({}, { dependsOn: ["b"] })).errors, ['slices: dependsOn of "b": "b" is the slice itself']);
+  });
+
+  test("AC-19: a 2-cycle names both ids, ASCII-sorted", () => {
+    assert.deepEqual(check(pair({ dependsOn: ["b"] }, { dependsOn: ["a"] })).errors, ['slices: dependsOn has a cycle through "a", "b"']);
+  });
+
+  test("AC-19: a 3-cycle names all three ids", () => {
+    const v = check(planOf([
+      slice({ id: "a", files: ["src/a.ts"], tests: ["test/a.test.ts"], dependsOn: ["b"] }),
+      slice({ id: "b", files: ["src/b.ts"], tests: ["test/b.test.ts"], dependsOn: ["c"] }),
+      slice({ id: "c", files: ["src/c.ts"], tests: ["test/c.test.ts"], dependsOn: ["a"] }),
+    ]));
+    assert.deepEqual(v.errors, ['slices: dependsOn has a cycle through "a", "b", "c"']);
+  });
+
+  test("AC-19: unordered files/files and files/tests overlaps are rejected", () => {
+    const both = 'slices: "a" and "b" both list "src/a.ts" (neither depends on the other)';
+    assert.deepEqual(check(pair({ files: ["src/a.ts"] }, { files: ["src/a.ts"] })).errors, [both]);
+    assert.deepEqual(check(pair({ files: ["src/a.ts"] }, { tests: ["src/a.ts"] })).errors, [both]);
+  });
+
+  test("AC-19: `./src/a.ts` and `src//a.ts` collide as `src/a.ts`: the overlap error stands beside the non-canonical path errors", () => {
+    const v = check(planOf([
+      slice({ id: "a", files: ["./src/a.ts"], tests: ["test/a.test.ts"] }),
+      slice({ id: "b", files: ["src//a.ts"], tests: ["test/b.test.ts"] }),
+    ]));
+    assert.equal(v.ok, false);
+    assert.deepEqual(v.errors, [
+      'slice #1 (a): files: path "./src/a.ts" starts with "./": write "src/a.ts", without "./"',
+      'slice #2 (b): files: path "src//a.ts" is not canonical (an empty or "." segment): write "src/a.ts"',
+      'slices: "a" and "b" both list "src/a.ts" (neither depends on the other)',
+    ]);
+  });
+
+  test("NEG-2: a duplicate slice id stands alone: one `<at>: id: duplicate slice id` per repeated occurrence, no `slices: duplicate slice id`", () => {
+    const v = check(planOf([slice({ id: "x" }), slice({ id: "x" }), slice({ id: "x" })]));
+    assert.equal(v.ok, false);
+    assert.deepEqual(v.errors, ["slice #2 (x): id: duplicate slice id", "slice #3 (x): id: duplicate slice id"]);
+    assert.ok(!v.errors.some((e) => e.startsWith("slices: duplicate slice id")), v.errors.join("\n"));
+  });
+
+  test("NEG-2: with a duplicate id the graph is not validated at all: no dependency or overlap error appears", () => {
+    const v = check(planOf([
+      slice({ id: "x", files: ["src/s.ts"], dependsOn: ["zz"] }),
+      slice({ id: "x", files: ["src/s.ts"], dependsOn: ["x"] }),
+    ]));
+    assert.deepEqual(v.errors, ["slice #2 (x): id: duplicate slice id"]);
   });
 });
 
@@ -1171,7 +1296,10 @@ describe("validatePlan: requirement coverage (X2)", () => {
   const run = (p: TddPlan, design: readonly string[] = ids) => validatePlan(p, defaultConfig(), "standard", design);
 
   test("every id known and covered: ok", () => {
-    const v = run(planOf([slice({ id: "a", covers: ["AC-1", "AC-2"] }), slice({ id: "b", covers: ["NEG-1"] })]));
+    const v = run(planOf([
+      slice({ id: "a", covers: ["AC-1", "AC-2"], files: ["src/a.ts"], tests: ["test/a.test.ts"] }),
+      slice({ id: "b", covers: ["NEG-1"], files: ["src/b.ts"], tests: ["test/b.test.ts"] }),
+    ]));
     assert.deepEqual(v, { ok: true, errors: [], warnings: [] });
   });
 
@@ -1197,7 +1325,10 @@ describe("validatePlan: requirement coverage (X2)", () => {
   });
 
   test("two slices may cover one id; a repeated id in one list and an empty list are errors", () => {
-    assert.deepEqual(run(planOf([all({ id: "a" }), all({ id: "b" })])).errors, []);
+    assert.deepEqual(
+      run(planOf([all({ id: "a", files: ["src/a.ts"], tests: ["test/a.test.ts"] }), all({ id: "b", files: ["src/b.ts"], tests: ["test/b.test.ts"] })])).errors,
+      [],
+    );
     assert.deepEqual(run(planOf([all({ covers: [...ids, "AC-1"] })])).errors, ['slice #1 (s1): covers: id "AC-1" is listed twice']);
     assert.ok(run(planOf([all({ covers: [] })])).errors.includes("slice #1 (s1): covers: is empty (need ≥ 1)"));
   });

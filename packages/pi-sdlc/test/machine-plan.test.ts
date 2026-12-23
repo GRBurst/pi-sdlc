@@ -1117,6 +1117,22 @@ describe("decoders of the plan phase (spec §14.3)", () => {
       { slices: [slice("a", { mechanical: true, startAtCloud: false })], suiteCheck: "t" });
   });
 
+  test("planValue copies `dependsOn` as a new array after `startAtCloud`; an absent `dependsOn` stays absent; `[]` stays `[]`", () => {
+    const s = slice("alpha");
+    const raw = { ...s, dependsOn: ["beta"] };
+    const plan = planValue({ slices: [raw], suiteCheck: null });
+    assert.ok(plan !== null);
+    assert.deepEqual(plan.slices[0], raw);
+    assert.deepEqual(Object.keys(plan.slices[0]), ["id", "goal", "files", "tests", "check", "estImplLines", "covers", "dependsOn"]);
+    plan.slices[0].dependsOn?.push("gamma");
+    assert.deepEqual(raw.dependsOn, ["beta"], "a copy");
+    const full = planValue({ slices: [{ ...s, mechanical: true, startAtCloud: false, dependsOn: ["beta"] }], suiteCheck: null });
+    assert.deepEqual(Object.keys(full?.slices[0] ?? {}), ["id", "goal", "files", "tests", "check", "estImplLines", "covers", "mechanical", "startAtCloud", "dependsOn"]);
+    const absent = planValue({ slices: [{ ...s, mechanical: true, startAtCloud: false }], suiteCheck: null });
+    assert.deepEqual(Object.keys(absent?.slices[0] ?? {}), ["id", "goal", "files", "tests", "check", "estImplLines", "covers", "mechanical", "startAtCloud"]);
+    assert.deepEqual(planValue({ slices: [{ ...s, dependsOn: [] }], suiteCheck: null })?.slices[0].dependsOn, []);
+  });
+
   test("planValue gives null for anything with a field of the wrong type, and takes shape only: constraints are validatePlan's", () => {
     const s = slice("alpha");
     const bad: unknown[] = [
@@ -1125,6 +1141,8 @@ describe("decoders of the plan phase (spec §14.3)", () => {
       { slices: [{ ...s, tests: "t" }], suiteCheck: null }, { slices: [{ ...s, estImplLines: "40" }], suiteCheck: null },
       { slices: [{ ...s, estImplLines: Number.NaN }], suiteCheck: null }, { slices: [{ ...s, mechanical: "yes" }], suiteCheck: null },
       { slices: [{ ...s, startAtCloud: null }], suiteCheck: null }, { slices: [{ ...s, check: undefined }], suiteCheck: null },
+      { slices: [{ ...s, dependsOn: null }], suiteCheck: null }, { slices: [{ ...s, dependsOn: "a" }], suiteCheck: null },
+      { slices: [{ ...s, dependsOn: [1] }], suiteCheck: null },
     ];
     for (const v of bad) assert.equal(planValue(v), null, JSON.stringify(v));
     assert.deepEqual(planValue({ slices: [], suiteCheck: "" }), { slices: [], suiteCheck: "" });
