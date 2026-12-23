@@ -267,11 +267,20 @@ describe("recallCall: the file", () => {
     ["call of another name", text({ ...call(), name: "other" }, "run-1")],
     ["call of another script", text({ ...call(), script: "return 1" }, "run-1")],
     ["foreground false", text({ ...call(), foreground: false }, "run-1")],
-    ["concurrency 2", text({ ...call(), concurrency: 2 }, "run-1")],
+    ...[0, -1, 1.5, 17, "2", null, [4]].map((c): [string, string] => [`concurrency ${JSON.stringify(c)}`, text({ ...call(), concurrency: c }, "run-1")]),
+    ["call without concurrency", text((({ concurrency: _c, ...rest }) => rest)(call()), "run-1")],
     ["args not an object", text({ ...call(), args: [] }, "run-1")],
     ["args of another nonce", text(call("11111111-2222-4333-8444-555555555555"), "run-1")],
     ["args without a nonce", text({ ...call(), args: (({ nonce: _n, ...rest }) => rest)(call().args) }, "run-1")],
   ];
+  for (const concurrency of [1, 2, 4, 16]) {
+    test(`a record with concurrency ${concurrency}: recalled with it`, withTemp(async (base) => {
+      const recorded = { ...call(), concurrency };
+      const b = await box(base, text(recorded, "run-1"));
+      assert.deepEqual(await recallCall(b.agent, NONCE, UID), { ok: true, path: b.file, call: recorded, runId: "run-1" });
+    }));
+  }
+
   test("strict UTF-8: a record that is valid JSON but for one 0xFF byte inside a string is refused", withTemp(async (base) => {
     const b = await box(base, null);
     const whole = Buffer.from(text(call(), "run-1"));
