@@ -84,9 +84,11 @@ Written after the pre-flight checks and corrected after the plan review (Opus, a
   The ladder decides: a next rung, or the slice stops the run.
 - **C7 The post-merge gate is `slice.check`, then `suiteCheck` when the plan has one.** One `post_merge` record: of the gate that failed, else of
   the last. Verdicts come from `classifyCheck`: `fail` and `timeout` evict, `error` (125 to 127) and an effect that failed are infrastructure.
-- **C8 The landing** (each step safe to run twice): `merge-tree` of the tip and the candidate's **commit OID** (not its branch); `commit-tree`; `git checkout --force
-  --detach <candidate>`; the gate; again `git checkout --force --detach <candidate>` and `git clean -fdq`, pass or fail (never `reset --hard`: a check may have switched to a
-  branch); on a pass the CAS, which also succeeds when the ref already is the new OID; then the re-attach, which prints HEAD and its two parents, and these are checked.
+- **C8 The landing** (each step safe to run twice): `merge-tree` of the tip and the candidate's **commit OID** (not its branch); `commit-tree`; the gates,
+  each one shell that first does `git checkout --force --detach <candidate>` and `git clean -ffdq` (exit 125 when that fails) and then runs the check: a gate that was
+  cut and runs again must not judge a tree its check has changed; on a pass the CAS, which also succeeds when the ref already is the new OID; then the forced re-attach,
+  which cleans too and prints the branch, HEAD and its two parents, and these are checked. `-ff` because `-f` keeps an untracked nested repository.
+  `ffIntegrationCmd` has no user left and goes.
   **The slice has landed once the CAS succeeded**: a re-attach that fails afterwards stops the run, but the slice stays in `run.slices` and in `integration.commit`.
   `SliceOutcome.commit` is the slice's own commit (it has a diff to show); `integration.commit` is the merge.
 - **C9 Barrier.** In this order: (1) each branch's facts in ASCII order: questions registered, then warnings, evidence, flags; (2) iff no branch failed, the
