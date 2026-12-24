@@ -74,7 +74,7 @@ Written after the pre-flight checks and corrected after the plan review (Opus, a
   | start | when | in the slice's worktree |
   |---|---|---|
   | fresh | first dispatch | guarded reset to the tip, then the red turn |
-  | resume | its questions were answered | carry, then the same turn's prompt with each question's text and its answer (and the red output for a green turn), fresh session, same attempt |
+  | resume | its questions were answered | carry, then the same turn's prompt with each question of the turn, its evidence, its proposed default and its answer (none: go on with the default), (and the red output for a green turn), fresh session, same attempt |
   | rework | the merged tree failed the gate | carry, then the fix path (staged diff, fix turn) on the next rung |
   | restart | merge conflict, invalidated, or a carry that conflicts | guarded reset to the tip, red-first, next attempt number, same rung, no failure recorded |
   **Guarded reset:** the checkout is on the slice's branch, else refused; `git reset -q --hard <tip> && git clean -fdq`.
@@ -84,6 +84,8 @@ Written after the pre-flight checks and corrected after the plan review (Opus, a
   slice's branch and descends from the old base, else the slice is `stopped`. A restart is not the model's fault, so it costs no rung. It ends: the first
   candidate of a batch always merges cleanly, so every batch lands a slice, records a failure or uses a consult (bounded by `maxConsults`: a
   restart begins a turn's rounds again).
+  A run that ends in a wave names every slice that has begun and is in no branch of the run's: stopped, unfinished (it waits for an answer), or
+  finished but not landed, in whichever batch it finished, as long as its worktree still holds the work.
 - **C6 Post-merge failure** is a `regression` in the slice's history (label: failed after the merge with the accepted slices, then the output's tail).
   The ladder decides: a next rung, or the slice stops the run.
 - **C7 The post-merge gate is `slice.check`, then `suiteCheck` when the plan has one.** One `post_merge` record: of the gate that failed, else of
