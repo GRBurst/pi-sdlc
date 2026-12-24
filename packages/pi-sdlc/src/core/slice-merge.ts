@@ -2,17 +2,18 @@
 // worktree. One landing is `merge-tree` of the tip and the slice's commit, the merge commit, the slice's check and the suite
 // check on a detached, clean checkout of that commit, a clean checkout once more, the compare-and-swap of the integration
 // branch, and the re-attach. A conflict or a failing gate evicts the slice and the queue goes on; anything else that goes wrong
-// is infrastructure and ends it. The slice has landed once the branch has moved, whatever follows.
-// Every end but an infraError leaves the integration worktree on its branch, clean, at `integration.commit`; an infraError
-// before the branch has moved puts the checkout back first. All effects are shells in the integration worktree, and each may
-// run twice (`merge-queue.ts`). Pure: no node, pi or pew imports; the state is plain data.
+// is infrastructure and ends it. The slice has landed once the branch has moved, whatever follows: when the answer of the move
+// is lost, the branch is read.
+// Every end but an infraError leaves the integration worktree on its branch, clean, at `integration.commit`, and each switch
+// proves it (`CLEAN`, `merge-queue.ts`); an infraError before the branch has moved puts the checkout back first. All effects are
+// shells in the integration worktree, and each may run twice. Pure: no node, pi or pew imports; the state is plain data.
 import { classifyCheck, userCheckCmd } from "./commands.ts";
 import type { ShellCommand, ShellOutput } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
 import { clip, isObj, isStr, isStrs, shellValue } from "./decode.ts";
 import {
   casUpdateRefCmd, checkoutBranchCmd, classifyMergeTreeCheck, classifyShellGateCheck, commitTreeCmd, detachCheckoutCmd, gateCmd, isGitOid,
-  isSafeBranch, mergeTreeCmd, parseCheckout, parseMergeTreeResult,
+  isSafeBranch, mergeTreeCmd, parseCheckout, parseMergeTreeResult, readRefCmd,
 } from "./merge-queue.ts";
 import type { MergeTreeOutcome } from "./merge-queue.ts";
 import { quotePath } from "./plan.ts";
@@ -58,13 +59,15 @@ interface Verified {
   readonly record: CheckRecord;
 }
 
-/** The shell that is awaited. `attach` follows a landing (`parents`: what the merge must have) or an eviction (null);
- * `abandon` is the same command before the queue ends with `why`, `tried` the merge the branch may have moved to. */
+/** The shell that is awaited. `attach` follows a landing (`parents`: what the merge must have) or an eviction (null). `look`
+ * reads the branch after a move that failed with `why`. `abandon` is the re-attach before the queue ends with `why`; `tried` is
+ * the merge the branch may have moved to, as long as nothing has told. */
 type Step =
   | { readonly at: "tree" | "commit" }
   | { readonly at: "check" | "suite"; readonly merge: string }
   | ({ readonly at: "clean" | "ref" } & Verified)
   | { readonly at: "attach"; readonly parents: readonly string[] | null }
+  | ({ readonly at: "look"; readonly why: string } & Verified)
   | { readonly at: "abandon"; readonly why: string; readonly tried: Verified | null };
 
 /** `candidates` in the order they are tried, `index` the one that is landing. */
@@ -118,6 +121,8 @@ function isStep(x: unknown): x is Step {
     case "clean":
     case "ref":
       return isVerified(x);
+    case "look":
+      return isStr(x.why) && isVerified(x);
     case "attach":
       return x.parents === null || isListOf(x.parents, isOid);
     case "abandon":
@@ -145,6 +150,7 @@ function whatOf(s: MergeQueueState): string {
     case "suite": return `suiteCheck after the merge of slice ${id}`;
     case "clean": return `clean checkout of the merge of slice ${id}`;
     case "ref": return `move of the integration branch to slice ${id}`;
+    case "look": return `read of the integration branch after slice ${id}`;
     case "attach":
     case "abandon": return `checkout of the integration branch after slice ${id}`;
   }
@@ -178,16 +184,21 @@ function fail(s: MergeQueueState, why: string): MergeQueueAdvance {
     case "attach": // nothing is left to try
       return ended(s, why);
     case "abandon":
-      return ended(s, `${step.why}; ${why}`);
+      return ended(s, `${step.why}; ${why}${step.tried === null ? "" : `; it is not known whether slice ${current(s).id} has landed`}`);
     case "check":
     case "suite":
     case "clean":
-    case "ref": {
-      const tried = step.at === "ref" ? { merge: step.merge, record: step.record } : null;
-      return ask(s, { at: "abandon", why, tried }, () => checkoutBranchCmd(s.integration.worktree.branch));
-    }
+      return abandon(s, why, null);
+    case "ref":
+      return ask(s, { ...step, at: "look", why }, () => readRefCmd(refOf(s)));
+    case "look":
+      return abandon(s, `${step.why}; ${why}`, { merge: step.merge, record: step.record });
   }
 }
+
+const refOf = (s: MergeQueueState): string => `refs/heads/${s.integration.worktree.branch}`;
+const abandon = (s: MergeQueueState, why: string, tried: Verified | null): MergeQueueAdvance =>
+  ask(s, { at: "abandon", why, tried }, () => checkoutBranchCmd(s.integration.worktree.branch));
 
 function tryNext(s: MergeQueueState, ctx: MergeQueueContext): MergeQueueAdvance {
   if (s.index >= s.candidates.length) return ended(s, null);
@@ -219,7 +230,7 @@ function misplaced(s: MergeQueueState, out: ShellOutput, parents: readonly strin
   const read = parseCheckout(out.stdout);
   if (read === null) return "unexpected result (the branch, HEAD and its parents)";
   const { branch } = s.integration.worktree;
-  if (read.ref !== `refs/heads/${branch}`) return `HEAD is on ${read.ref}, not on ${branch}`;
+  if (read.ref !== refOf(s)) return `HEAD is on ${read.ref}, not on ${branch}`;
   if (read.head !== s.integration.commit) return `${branch} is at ${read.head}, not at ${s.integration.commit}`;
   if (parents !== null && read.parents.join(" ") !== parents.join(" ")) return `the parents of ${read.head} are not ${parents.join(" and ")}`;
   return null;
@@ -299,6 +310,8 @@ export function advanceMergeQueue(s: MergeQueueState, r: EffectResult, ctx: Merg
     }
     case "check":
     case "suite": {
+      // the check's own signals are exit codes of its wrapper: here the wrapper was killed, and nothing was judged
+      if (out.exitCode === null) return exitFailed();
       const { at, merge } = step;
       const verdict = classifyCheck(out, ctx.cfg.timeouts.checkMs);
       if (verdict.outcome === "error") {
@@ -319,7 +332,7 @@ export function advanceMergeQueue(s: MergeQueueState, r: EffectResult, ctx: Merg
     case "clean": {
       if (out.exitCode !== 0) return exitFailed();
       const { merge, record } = step;
-      const move = { ref: `refs/heads/${s.integration.worktree.branch}`, newOid: merge, expectedOldOid: s.integration.commit };
+      const move = { ref: refOf(s), newOid: merge, expectedOldOid: s.integration.commit };
       return ask(s, { at: "ref", merge, record }, () => casUpdateRefCmd(move));
     }
     case "ref":
@@ -329,12 +342,20 @@ export function advanceMergeQueue(s: MergeQueueState, r: EffectResult, ctx: Merg
       const wrong = misplaced(s, out, step.parents);
       return wrong === null ? afterCurrent(s, ctx) : failed(wrong);
     }
-    case "abandon": {
+    case "look": {
       if (out.exitCode !== 0) return exitFailed();
-      // the answer of the move may be lost and the move not: the branch tells
-      const moved = step.tried !== null && parseCheckout(out.stdout)?.head === step.tried.merge ? land(s, step.tried) : s;
-      const wrong = misplaced(moved, out, null);
-      return ended(moved, wrong === null ? step.why : `${step.why}; ${whatOf(s)}: ${wrong}`);
+      const tip = out.stdout.trim();
+      if (!isGitOid(tip)) return failed("unexpected result (a commit id)");
+      return abandon(tip === step.merge ? land(s, step) : s, step.why, null);
+    }
+    case "abandon": {
+      const { why, tried } = step;
+      // HEAD is printed before the clean, which may fail
+      const head = parseCheckout(out.stdout)?.head;
+      if (tried !== null && head !== undefined) return advanceMergeQueue({ ...(head === tried.merge ? land(s, tried) : s), step: { at: "abandon", why, tried: null } }, r, ctx);
+      if (out.exitCode !== 0) return exitFailed();
+      const wrong = misplaced(s, out, null);
+      return wrong === null ? ended(s, why) : failed(wrong);
     }
     default:
       return step satisfies never;

@@ -1,9 +1,9 @@
 // The serial merge queue (amendments C7, C8): what it asks for, and what it leaves on a real git: the landing, the two
-// evictions, the checks that leave a mess, a lost ref, and every command run twice or cut and run again (F13: pew runs the
-// shell that was in flight a second time after a stop and a resume).
+// evictions, the checks that leave a mess, a lost ref, the user's hooks, and every command run twice or cut and run again (F13:
+// pew runs the shell that was in flight a second time after a stop and a resume).
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { q, userCheckCmd } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
@@ -62,6 +62,7 @@ describe("the queue as a machine", () => {
       if (step === "merge-ref") tip = MERGE;
       const good: Record<string, EffectResult> = {
         "merge-tree": shell(0, `${TREE}\u0000\u0000`), "merge-commit": shell(0, `${MERGE}\n`),
+        "merge-look": shell(0, `${BASE}\n`),
         "merge-attach": shell(0, `${REF}\n${tip}${tip === MERGE ? ` ${BASE} ${commits[id] ?? OTHER}` : ""}\n`),
       };
       s = advanceMergeQueue(s.state, answers[e.label] ?? answers[step] ?? good[step] ?? shell(0), ctx);
@@ -127,9 +128,26 @@ describe("the queue as a machine", () => {
     });
   }
 
+  test("a gate whose shell was ended by a signal judged nothing: an infraError, no eviction", () => {
+    for (const step of ["merge-check", "merge-suite"]) {
+      const { result, labels } = script(plan([slice("a")], "npm test"), { [step]: shell(null) });
+      assert.match(result.infraError ?? "", /after (its|the) merge.* ended by a signal$/);
+      assert.deepEqual([result.landed, result.evicted, labels.at(-1)], [[], [], "merge-attach:a:0"]);
+    }
+  });
+
+  test("a conflict's detail: git's lines within 8 KiB; the paths, each on one line, when git tells none", () => {
+    const conflict = (stdout: string): string => script(plan([slice("a")]), { "merge-tree": shell(1, stdout) }).result.evicted[0]?.detail ?? "";
+    const told = Array.from({ length: 400 }, (_, i) => `1\u0000f${i}\u0000CONFLICT (contents)\u0000CONFLICT (content): Merge conflict in f${i}\n\u0000`).join("");
+    const long = conflict(`${TREE}\u0000f0\u0000\u0000${told}`);
+    assert.ok(long.startsWith("the slice does not merge with the accepted slices:\nCONFLICT (content): Merge conflict in f0\nCONFLICT (content): Merge conflict in f1\n"));
+    assert.ok(Buffer.byteLength(long) <= 8192 && Buffer.byteLength(long) > 8000, String(Buffer.byteLength(long)));
+    assert.equal(conflict(`${TREE}\u0000b\ny\u0000a\u0000\u0000`), 'the slice does not merge with the accepted slices:\n"a"\n"b\\ny"');
+  });
+
   test("a git command that fails, an answer that is no shell result and an effect that failed are infrastructure at every step", () => {
     const ctx = plan([slice("a"), slice("b")], "npm test");
-    const bad: EffectResult[] = [err("SHELL_FAILED", "timed out"), { ok: true, value: null }, shell(128, "", "fatal: x"), shell(null)];
+    const bad: EffectResult[] = [err("SHELL_FAILED", "timed out"), { ok: true, value: null }, shell(128, `${MERGE}\n`, "fatal: x"), shell(null)];
     for (const step of ["merge-tree", "merge-commit", "merge-clean", "merge-ref"]) {
       for (const answer of bad) {
         const { result, labels } = script(ctx, { [`${step}:a:0`]: answer, "merge-attach": shell(0, `${REF}\n${BASE}\n`) });
@@ -141,6 +159,31 @@ describe("the queue as a machine", () => {
     }
     assert.match(script(ctx, { "merge-tree": bad[2] }).result.infraError ?? "", /merge of slice a with the accepted slices: .*fatal: x/);
     assert.match(script(ctx, { "merge-commit": shell(0, "no id") }).result.infraError ?? "", /merge commit of slice a: unexpected result \(a commit id\)/);
+  });
+
+  test("the ref update's answer is lost: the ref says whether the slice has landed; when it cannot be read, HEAD does; else the end says it is not known", () => {
+    const ctx = plan([slice("a"), slice("b")]);
+    const lost = err("SHELL_FAILED", "journal");
+    const moved = shell(0, `${REF}\n${MERGE} ${BASE} ${commits.a}\n`);
+    const cases: [look: EffectResult, attach: EffectResult, landed: boolean, unknown: boolean][] = [
+      [shell(0, `${MERGE}\n`), lost, true, false],
+      [shell(0, `${MERGE}\n`), shell(128, "", "index.lock"), true, false],
+      [shell(0, `${MERGE}\n`), moved, true, false],
+      [shell(0, `${BASE}\n`), lost, false, false],
+      [lost, moved, true, false],
+      [lost, shell(1, `${REF}\n${MERGE} ${BASE} ${commits.a}\n`, "not clean:"), true, false],
+      [shell(1), shell(0, `${REF}\n${BASE}\n`), false, false],
+      [lost, lost, false, true],
+      [shell(0, "?"), shell(128), false, true],
+    ];
+    for (const [look, attach, landed, unknown] of cases) {
+      const { result, labels } = script(ctx, { "merge-ref": lost, "merge-look": look, "merge-attach": attach });
+      const what = JSON.stringify([look, attach]);
+      assert.deepEqual(labels.slice(-3), ["merge-ref:a:0", "merge-look:a:0", "merge-attach:a:0"], what);
+      assert.deepEqual([result.landed.map((o) => o.checks.length), result.integration.commit], landed ? [[2], MERGE] : [[], BASE], what);
+      assert.match(result.infraError ?? "", /^move of the integration branch to slice a: SHELL_FAILED: journal/);
+      assert.equal((result.infraError ?? "").endsWith("; it is not known whether slice a has landed"), unknown, what);
+    }
   });
 
   test("once the ref has moved the slice has landed, whatever the re-attach says; the queue stops there", () => {
@@ -170,8 +213,9 @@ describe("the queue as a machine", () => {
 
   test("the guard takes every state the queue gives, copied as JSON, and no other value", () => {
     const answers = { "merge-check:b:0": shell(1), "merge-tree:c:0": shell(1, `${TREE}\u0000f\u0000\u0000`), "merge-clean:d:0": shell(1) };
-    const { states } = script(plan([slice("a"), slice("b"), slice("c"), slice("d")], "npm test"), answers);
-    assert.equal(states.length, 7 + 4 + 1 + 6);
+    const lost = { "merge-ref": shell(1), "merge-look": shell(1) };
+    const states = [answers, lost].flatMap((x) => script(plan([slice("a"), slice("b"), slice("c"), slice("d")], "npm test"), x).states);
+    assert.equal(states.length, 7 + 4 + 1 + 6 + 8);
     for (const s of states) {
       const copy = JSON.parse(JSON.stringify(s)) as Record<string, unknown>;
       assert.deepEqual(copy, s, "plain data");
@@ -221,19 +265,25 @@ const write = (dir: string, files: Record<string, string | null>): void => {
 };
 
 /** A repository with one commit, one branch per slice with the slice's commit on it, and the integration worktree. */
-async function withWorld(work: Record<string, Work>, over: { suite?: string; checkMs?: number; base?: Record<string, string> }, body: (w: World) => Promise<void>): Promise<void> {
+async function withWorld(work: Record<string, Work>, over: { suite?: string; checkMs?: number; base?: Record<string, string>; hooks?: Record<string, string>; setup?: (sb: GitSandbox) => void }, body: (w: World) => Promise<void>): Promise<void> {
   const sb = gitSandbox("sdlc-merge-");
   try {
     const main = sb.git();
     main("init", "-q", "-b", "main");
     write(sb.dir, { "base.txt": "1\n2\n3\n4\n5\n", ".gitignore": "*.log\n", ...over.base });
+    over.setup?.(sb);
     main("add", "-A");
     main("commit", "-q", "-m", "base");
     const base = main("rev-parse", "HEAD");
+    // the sandbox turns hooks off; the shells of the queue get the user's back
+    const hooks = join(sb.base, "hooks");
+    mkdirSync(hooks);
+    for (const [name, text] of Object.entries(over.hooks ?? {})) writeFileSync(join(hooks, name), `#!/bin/sh\n${text}\n`, { mode: 0o755 });
     const commits: Record<string, string> = {};
     for (const [id, { files }] of Object.entries(work)) {
       main("checkout", "-q", "-b", `pi-extensible-workflows/r1/slice-${id}`, base);
       write(sb.dir, files);
+      over.setup?.(sb);
       main("add", "-A");
       main("commit", "-q", "-m", `slice ${id}`);
       commits[id] = main("rev-parse", "HEAD");
@@ -245,7 +295,7 @@ async function withWorld(work: Record<string, Work>, over: { suite?: string; che
     const slices = Object.entries(work).map(([id, { files, check }]) => slice(id, { files: Object.keys(files), tests: [], check: check ?? `test -f ${id}.txt` }));
     const exec = async (cmd: string, options: ExecOptions = {}): Promise<EffectResult> => {
       try {
-        return { ok: true, value: await sb.exec(cmd, { cwd: dir, ...options, env: { TMPDIR: join(sb.base, "tmp"), ...options.env } }) };
+        return { ok: true, value: await sb.exec(cmd, { cwd: dir, ...options, env: { TMPDIR: join(sb.base, "tmp"), GIT_CONFIG_VALUE_0: hooks, ...options.env } }) };
       } catch (e) {
         if (!(e instanceof ShellError)) throw e;
         return err(e.code, e.message);
@@ -447,7 +497,7 @@ describe("a check that leaves a mess", () => {
     ] as const) {
       await withWorld({ a: { ...THREE.a, check: `git checkout -q ${INTEG} && git commit -q --allow-empty -m intruder; exit ${code}` }, c: THREE.c }, {}, async (w) => {
         const { result, labels } = await land(w);
-        assert.deepEqual(labels.slice(-2), [last, "merge-attach:a:0"]);
+        assert.deepEqual(labels.filter((l) => l !== "merge-look:a:0").slice(-2), [last, "merge-attach:a:0"]);
         assert.match(result.infraError ?? "", why);
         assertMerges(w, result, []);
         assert.equal(result.evicted.length, code);
@@ -470,6 +520,8 @@ describe("a check that leaves a mess", () => {
 });
 
 describe("infrastructure failures on real git", () => {
+  const lockOf = (w: World): string => w.git("rev-parse", "--path-format=absolute", "--git-path", "index.lock");
+
   test("the ref lost to another writer: its commit is kept, what landed before stays, the checkout is clean on the branch", async () => {
     await withWorld(THREE, {}, async (w) => {
       const { result, labels } = await land(w, (e, run) => {
@@ -499,6 +551,36 @@ describe("infrastructure failures on real git", () => {
     });
   });
 
+  test("the same when the re-attach then fails, in its checkout or in its clean: the ref is asked, and HEAD only when that answer is lost too", async () => {
+    const readOnly = (w: World): string => join(w.dir, "ro");
+    const spoilClean = (w: World): void => {
+      write(readOnly(w), { x: "" });
+      chmodSync(readOnly(w), 0o555);
+    };
+    const breaks: [lost: string[], (w: World) => void, RegExp][] = [
+      [["merge-ref:b:0"], (w) => writeFileSync(lockOf(w), ""), /exited 128: .*index\.lock/s],
+      [["merge-ref:b:0"], spoilClean, /exited 1: .*ro/s],
+      [["merge-ref:b:0", "merge-look:b:0"], spoilClean, /exited 1: .*ro/s],
+    ];
+    for (const [lost, spoil, why] of breaks) {
+      await withWorld(THREE, {}, async (w) => {
+        try {
+          const { result } = await land(w, async (e, run) => {
+            if (e.label === "merge-attach:b:0") spoil(w);
+            const r = await run();
+            return lost.includes(e.label) ? err("SHELL_FAILED", "ENOSPC") : r;
+          });
+          assert.match(result.infraError ?? "", why);
+          assert.match(result.infraError ?? "", /^move of the integration branch to slice b: SHELL_FAILED: ENOSPC; .*checkout of the integration branch after slice b: /);
+          assertMerges(w, result, ["a", "b"]);
+          assert.equal(w.git("rev-parse", REF), result.integration.commit);
+        } finally {
+          if (existsSync(readOnly(w))) chmodSync(readOnly(w), 0o755);
+        }
+      });
+    }
+  });
+
   test("the ref update that never ran: the slice has not landed, and the checkout is back at the tip", async () => {
     await withWorld(THREE, {}, async (w) => {
       const { result } = await land(w, async (e, run) => (e.label === "merge-ref:b:0" ? err("SHELL_FAILED", "spawn") : run()));
@@ -507,8 +589,6 @@ describe("infrastructure failures on real git", () => {
       assertTip(w, result, ["a.txt"]);
     });
   });
-
-  const lockOf = (w: World): string => w.git("rev-parse", "--path-format=absolute", "--git-path", "index.lock");
 
   test("a re-attach that fails after the ref has moved: the slice has landed all the same", async () => {
     await withWorld(THREE, {}, async (w) => {
@@ -561,6 +641,129 @@ describe("infrastructure failures on real git", () => {
   });
 });
 
+describe("an end without an infraError is clean, which is read and not assumed", () => {
+  /** A submodule `vendor/sub`, at v1 in the base and at v2 in the slices whose files name `v2`; its files are in no fresh worktree. */
+  const withSub = (sb: GitSandbox): void => {
+    const lib = join(sb.base, "lib");
+    const git = sb.git(lib.replace(/lib$/, ""));
+    if (!existsSync(lib)) {
+      git("init", "-q", "-b", "main", lib);
+      for (const v of ["v1", "v2"]) {
+        write(lib, { s: `${v}\n` });
+        git("-C", lib, "add", "-A");
+        git("-C", lib, "commit", "-q", "-m", v);
+        git("-C", lib, "tag", v);
+      }
+      write(sb.dir, { ".gitmodules": `[submodule "vendor/sub"]\n\tpath = vendor/sub\n\turl = ${lib}\n` });
+    }
+    const v = existsSync(join(sb.dir, "v2")) ? "v2" : "v1";
+    sb.git()("update-index", "--add", "--cacheinfo", `160000,${git("-C", lib, "rev-parse", v)},vendor/sub`);
+    // `git add -A` would drop a gitlink without a directory
+    mkdirSync(join(sb.dir, "vendor/sub"), { recursive: true });
+  };
+  const INIT = "git -c protocol.file.allow=always submodule --quiet update --init";
+  const empty = "test -d vendor/sub && test -z \"$(ls -A vendor/sub)\" && test -z \"$(git status --porcelain)\"";
+  const assertClean = (w: World, result: MergeQueueResult): void => {
+    assert.equal(result.infraError, null);
+    assert.deepEqual([w.git("symbolic-ref", "HEAD"), w.git("rev-parse", "HEAD"), w.git("status", "--porcelain", "--ignore-submodules=none")], [REF, result.integration.commit, ""]);
+    w.git("add", "-A");
+    assert.equal(w.git("diff", "--cached", "--name-only"), "");
+  };
+
+  for (const code of [0, 1]) {
+    test(`a submodule the check has populated ${code === 0 ? "and changed" : "at an evicted slice's commit"} is as empty as in a fresh worktree again`, async () => {
+      const b: Work = code === 0
+        ? { files: { "b.txt": "b\n" }, check: `${INIT} && echo junk >vendor/sub/junk && echo x >>vendor/sub/s` }
+        : { files: { "b.txt": "b\n", v2: "" }, check: `${INIT} && grep -qx v2 vendor/sub/s && exit 1; exit 3` };
+      await withWorld({ ...THREE, b, c: { ...THREE.c, check: `${empty} && ${INIT} && grep -qx v1 vendor/sub/s` } }, { setup: withSub }, async (w) => {
+        const config = readFileSync(join(w.sb.dir, ".git/config"), "utf8");
+        const { result } = await land(w, async (e, run) => {
+          const r = await run();
+          if (e.label === "merge-check:b:0") assert.equal(existsSync(join(w.dir, "vendor/sub/s")), true, "populated");
+          return r;
+        });
+        assert.deepEqual(result.evicted.map((e) => [e.sliceId, e.record.exitCode]), code === 0 ? [] : [["b", 1]]);
+        assertMerges(w, result, code === 0 ? ["a", "b", "c"] : ["a", "c"]);
+        assertClean(w, result);
+        assert.ok(readFileSync(join(w.sb.dir, ".git/config"), "utf8").startsWith(config), "nothing is taken from the shared config");
+      });
+    });
+  }
+
+  test("a submodule at the commit of the merge is clean, and stays for the suite check", async () => {
+    await withWorld({ a: { ...THREE.a, check: INIT } }, { setup: withSub, suite: "grep -qx v1 vendor/sub/s" }, async (w) => {
+      const { result } = await land(w);
+      assertMerges(w, result, ["a"]);
+      assertClean(w, result);
+    });
+  });
+
+  test("a link to outside in the place of a submodule's directory: nothing outside is touched, and what git cannot restore is an infraError", async () => {
+    await withWorld({ a: THREE.a, b: { ...THREE.b, check: 'rm -rf vendor && ln -s "$OUT" vendor' } }, { setup: withSub }, async (w) => {
+      const out = join(w.sb.base, "out");
+      write(out, { "sub/keep": "keep\n" });
+      w.ctx.plan.slices[1].check = `rm -rf vendor && ln -s ${q(out)} vendor`;
+      const { result } = await land(w);
+      assert.equal(readFileSync(join(out, "sub/keep"), "utf8"), "keep\n");
+      assert.match(result.infraError ?? "", /^clean checkout of the merge of slice b: exited 1: not clean:\n D vendor\/sub/);
+      assertMerges(w, result, ["a"]);
+    });
+  });
+
+  // a process of the check that goes on writing: here git itself writes once it has cleaned
+  for (const [label, ids, evicted, why] of [
+    ["merge-check:b:0", ["a"], [], /^check of slice b after its merge: check could not run \(exit 125\): not clean: \?\? junk1 \?\? junk2/],
+    ["merge-clean:b:0", ["a"], [], /^clean checkout of the merge of slice b: exited 1: not clean:\n\?\? junk1\n/],
+    ["merge-attach:b:0", ["a", "b"], [], /^checkout of the integration branch after slice b: exited 1: not clean:\n\?\? junk1\n/],
+    ["merge-attach:c:0", ["a", "b"], ["c"], /^checkout of the integration branch after slice c: exited 1: not clean:\n\?\? junk1\n/],
+  ] as const) {
+    test(`files that come back after the clean of ${label} are an infraError that names the first ones; what has landed stays`, async () => {
+      await withWorld({ ...THREE, c: { ...THREE.c, check: "exit 1" } }, {}, async (w) => {
+        w.git("config", "status.showUntrackedFiles", "no"); // the user's own setting does not hide them
+        const real = w.sb.sh("command -v git").stdout.trim();
+        const bin = join(w.sb.base, "bin");
+        mkdirSync(bin);
+        const junk = Array.from({ length: 9 }, (_, i) => `junk${i + 1}`).join(" ");
+        writeFileSync(join(bin, "git"), `#!/bin/sh\n${q(real)} "$@"; c=$?\ncase " $* " in *" clean "*) touch ${junk};; esac\nexit $c\n`, { mode: 0o755 });
+        const { result } = await land(w, (e, run) => (e.label === label ? w.exec(e.cmd, { timeoutMs: e.timeoutMs, env: { PATH: `${bin}:${process.env.PATH ?? ""}` } }) : run()));
+        assert.match(result.infraError ?? "", why);
+        assert.doesNotMatch(result.infraError ?? "", /junk9/, "the first ones");
+        assertMerges(w, result, ids);
+        assert.deepEqual(result.evicted.map((e) => e.sliceId), evicted);
+      });
+    });
+  }
+});
+
+describe("the user's hooks", () => {
+  const HOOKS: Record<string, string> = {
+    "post-checkout": "exit 1",
+    "post-checkout that edits a tracked file": "echo stamp >>base.txt",
+    "reference-transaction": "while read -r old new ref; do case $ref in refs/heads/pi-*) exit 1;; esac; done",
+    "post-index-change": "echo stamp >>base.txt",
+  };
+  for (const [what, body] of Object.entries(HOOKS)) {
+    test(`${what}: the queue's own git fires none, the check keeps them`, async () => {
+      const name = what.split(" ")[0] ?? "";
+      // b's check switches to a branch of its own, which fires the hook; the suite check sees a tree no hook has edited
+      const work: Record<string, Work> = { ...THREE, b: { ...THREE.b, check: "git checkout -q -b own; test -f b.txt" }, d: { files: { "d.txt": "d\n" }, check: "exit 1" } };
+      await withWorld(work, { suite: "test $(wc -l <base.txt) -eq 5", hooks: { [name]: `echo ran >>"$TMPDIR/../fired"\n${body}` } }, async (w) => {
+        const fired = join(w.sb.base, "fired");
+        const { result } = await land(w, async (e, run) => {
+          const r = await run();
+          assert.equal(existsSync(fired), e.label === "merge-check:b:0", e.label);
+          rmSync(fired, { force: true });
+          return r;
+        });
+        assert.equal(result.infraError, null);
+        assertMerges(w, result, ["a", "b", "c"]);
+        assert.deepEqual(result.evicted.map((e) => e.sliceId), ["d"]);
+        assertTip(w, result, ["a.txt", "b.txt", "c.txt"]);
+      });
+    });
+  }
+});
+
 describe("a stop and a resume run the command in flight again", () => {
   // every kind of command: a and c land through both gates, b conflicts, d fails the suite and goes back
   const work: Record<string, Work> = {
@@ -611,7 +814,7 @@ describe("a stop and a resume run the command in flight again", () => {
       });
       if (cuts > 0) most = at;
     }
-    assert.equal(most, 4, "the re-attach is the longest: checkout, clean, symbolic-ref, rev-list");
+    assert.equal(most, 6, "the re-attach is the longest: checkout, symbolic-ref, rev-list, diff-files, clean, status");
   });
 
   test("a check cut on another branch with junk in the tree: nothing is left running, and the second run judges the merge", async () => {

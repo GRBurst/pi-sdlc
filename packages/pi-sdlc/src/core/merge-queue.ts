@@ -1,8 +1,8 @@
 // The merge queue's pure core (spec §2.1–§2.4): OID and ref guards, the byte-identical landing git commands, and
 // the strict `-z` parser of `git merge-tree --write-tree`. Every command is safe to run twice, whole or after a run that was
-// cut: pew may run the shell in flight again after a stop. Pure: it imports from commands.ts, config.ts, text.ts,
-// verification.ts, waves.ts and types.ts only (no node, pi or pew imports), and every shell string it returns goes through
-// `gitCmd` and `q`.
+// cut: pew may run the shell in flight again after a stop. None fires a hook of the user's: one that fails or edits a file
+// would decide a landing. Pure: it imports from commands.ts, config.ts, text.ts, verification.ts, waves.ts and types.ts only (no
+// node, pi or pew imports), and every shell string it returns goes through `gitCmd` and `q`.
 import { gitCmd, q } from "./commands.ts";
 import type { ShellCommand } from "./commands.ts";
 import { MAX_TIMER_MS } from "./config.ts";
@@ -81,6 +81,8 @@ export interface Checkout {
 export const MAX_GATE_ID_JSON_BYTES = 64;
 export const MAX_FAILURE_SIGNATURE_JSON_BYTES = 128;
 
+/** git as pew runs its own: without the repository's hooks. A check's git keeps them. */
+const GIT = "git -c core.hooksPath=/dev/null";
 const GIT_OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const ZERO_OID = /^0+$/;
 const NUL = "\u0000";
@@ -137,7 +139,7 @@ export function mergeTreeCmd(input: MergeTreeCmdInput): ReturnType<typeof gitCmd
   const { baseCommit, tipCommit, sliceCommit } = input;
   if (!isGitOid(baseCommit) || !isGitOid(tipCommit) || !isGitOid(sliceCommit)) throw new RangeError("mergeTreeCmd: commits must be OIDs");
   return gitCmd(
-    `git --attr-source=${q(baseCommit)} -c core.attributesFile=/dev/null merge-tree --write-tree -z --messages --name-only ${q(tipCommit)} ${q(sliceCommit)}`,
+    `${GIT} --attr-source=${q(baseCommit)} -c core.attributesFile=/dev/null merge-tree --write-tree -z --messages --name-only ${q(tipCommit)} ${q(sliceCommit)}`,
   );
 }
 
@@ -146,18 +148,26 @@ export function commitTreeCmd(input: CommitTreeCmdInput): ReturnType<typeof gitC
   const [first, second] = input.parents;
   if (!isGitOid(input.treeOid) || !isGitOid(first) || !isGitOid(second)) throw new RangeError("commitTreeCmd: tree and parents must be OIDs");
   if (input.message.trim().length === 0) throw new RangeError("commitTreeCmd: message is blank");
-  return gitCmd(`git commit-tree ${q(input.treeOid)} -p ${q(first)} -p ${q(second)} -m ${q(input.message)}`);
+  return gitCmd(`${GIT} commit-tree ${q(input.treeOid)} -p ${q(first)} -p ${q(second)} -m ${q(input.message)}`);
 }
 
-/** Removes what git neither tracks nor ignores; the second `-f` takes nested repositories too, which git else keeps (and a
- * later `git add -A` would record as gitlinks). */
-const CLEAN = "git clean -ffdq";
+/** What a forced checkout leaves to do, and the proof that it is done.
+ * - A submodule that a check has populated and that is not at its commit is made what it is in a fresh worktree, an empty
+ *   directory. No `submodule deinit`: it edits the config that the user's checkout shares. A changed entry with both modes
+ *   160000 is a directory inside this worktree: git reports one behind a link as deleted. A path that git quotes is not found.
+ * - The second `-f` takes nested repositories too, which git else keeps (and a later `git add -A` would record as gitlinks).
+ * - Whatever is left (a process of the check that goes on writing, line endings that cannot settle, a submodule above) fails
+ *   the command, with the first paths on stderr. */
+const CLEAN =
+  `{ ${GIT} -c core.quotePath=false diff-files --ignore-submodules=none | while IFS= read -r l; do case $l in ":160000 160000 "*) p="./\${l#*\t}"; rm -rf "$p" && mkdir "$p";; esac; done; :; } && ` +
+  `${GIT} clean -ffdq && s=$(${GIT} status --porcelain --untracked-files=normal --ignore-submodules=none) && ` +
+  `{ [ -z "$s" ] || { printf '%s\\n' 'not clean:' "$s" | head -n 6 >&2; false; }; }`;
 
 /** A clean, detached checkout of a commit by OID, whatever a check left: files, or HEAD on some branch. No `reset --hard`,
  * which would move that branch. */
 export function detachCheckoutCmd(commitOid: string): ReturnType<typeof gitCmd> {
   if (!isGitOid(commitOid)) throw new RangeError("detachCheckoutCmd: not an OID");
-  return gitCmd(`git checkout -q --force --detach ${q(commitOid)} && ${CLEAN}`);
+  return gitCmd(`${GIT} checkout -q --force --detach ${q(commitOid)} && ${CLEAN}`);
 }
 
 /** `check` on a clean checkout of `commitOid`, in one shell: a check that was cut may have left another tree or another HEAD,
@@ -171,10 +181,11 @@ export function gateCmd(commitOid: string, check: ShellCommand): ShellCommand {
 }
 
 /** Puts the checkout on `branch` (its short name; git prefers it to a tag's) and prints what `parseCheckout` reads. Forced: a
- * run that was cut leaves half a switch. The clean comes after it: what the commit before ignored may be untracked now. */
+ * run that was cut leaves half a switch. The clean comes after it: what the commit before ignored may be untracked now; and
+ * last, so that one that fails does not hide where HEAD is. */
 export function checkoutBranchCmd(branch: string): ReturnType<typeof gitCmd> {
   if (!isSafeBranch(branch)) throw new RangeError(`checkoutBranchCmd: unsafe branch ${JSON.stringify(branch)}`);
-  return gitCmd(`git checkout -q --force ${q(branch)} && ${CLEAN} && git symbolic-ref HEAD && git rev-list --parents -n 1 HEAD`);
+  return gitCmd(`${GIT} checkout -q --force ${q(branch)} && ${GIT} symbolic-ref HEAD && ${GIT} rev-list --parents -n 1 HEAD && ${CLEAN}`);
 }
 
 /** The two lines of `checkoutBranchCmd`: the branch's full ref, then HEAD and its parents. Null for any other text. */
@@ -186,7 +197,7 @@ export function parseCheckout(text: string): Checkout | null {
 }
 
 /** Moves a branch from `expectedOldOid` to `newOid`: git refuses the update when the ref holds another value. A ref that is at
- * `newOid` already is a success: the run before a resume has moved it. */
+ * `newOid` already is a success: the run before a resume has moved it (not told apart: another writer's commit on top of that). */
 export function casUpdateRefCmd(input: CasUpdateRefCmdInput): ReturnType<typeof gitCmd> {
   if (!isSafeBranchRef(input.ref)) throw new RangeError(`casUpdateRefCmd: unsafe ref ${JSON.stringify(input.ref)}`);
   if (!isGitOid(input.newOid) || !isGitOid(input.expectedOldOid)) throw new RangeError("casUpdateRefCmd: values must be OIDs");
@@ -194,8 +205,14 @@ export function casUpdateRefCmd(input: CasUpdateRefCmdInput): ReturnType<typeof 
   if (ZERO_OID.test(input.newOid)) throw new RangeError("casUpdateRefCmd: newOid is all zero (would delete the ref)");
   // --no-deref: a branch that is a symbolic ref is replaced itself, not the ref it points to
   return gitCmd(
-    `git update-ref --no-deref ${q(input.ref)} ${q(input.newOid)} ${q(input.expectedOldOid)} || [ "$(git rev-parse -q --verify ${q(input.ref)})" = ${q(input.newOid)} ]`,
+    `${GIT} update-ref --no-deref ${q(input.ref)} ${q(input.newOid)} ${q(input.expectedOldOid)} || [ "$(${readRefCmd(input.ref).cmd})" = ${q(input.newOid)} ]`,
   );
+}
+
+/** Prints the commit a branch is at. */
+export function readRefCmd(ref: string): ReturnType<typeof gitCmd> {
+  if (!isSafeBranchRef(ref)) throw new RangeError(`readRefCmd: unsafe ref ${JSON.stringify(ref)}`);
+  return gitCmd(`${GIT} rev-parse -q --verify ${q(ref)}`);
 }
 
 /** The bare path of an ls-files entry, or the token itself (`--name-only`). */

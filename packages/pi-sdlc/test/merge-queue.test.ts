@@ -21,6 +21,7 @@ import {
   mergeTreeCmd,
   parseCheckout,
   parseMergeTreeResult,
+  readRefCmd,
   utf8JsonBytes,
 } from "../src/core/merge-queue.ts";
 import { classifyMergeTreeCheck, classifyShellGateCheck, packPlanWaves } from "../src/core/merge-queue.ts";
@@ -34,6 +35,13 @@ const OID40 = "1edf817a5183dfd04d2bbf25075ffac0c6b0ac45";
 const OID40_B = "53c1b847e2d11a31fc0ca9710a02e8f03bc4dddd";
 const OID64 = "a".repeat(64);
 const NUL = "\u0000";
+/** pew's own git runs without the repository's hooks; so does the queue's. */
+const GIT = "git -c core.hooksPath=/dev/null";
+/** After a forced checkout: modified submodules emptied, untracked files gone, and then nothing may differ. */
+const CLEANED =
+  `{ ${GIT} -c core.quotePath=false diff-files --ignore-submodules=none | while IFS= read -r l; do case $l in ":160000 160000 "*) p="./\${l#*\t}"; rm -rf "$p" && mkdir "$p";; esac; done; :; } && ` +
+  `${GIT} clean -ffdq && s=$(${GIT} status --porcelain --untracked-files=normal --ignore-submodules=none) && ` +
+  `{ [ -z "$s" ] || { printf '%s\\n' 'not clean:' "$s" | head -n 6 >&2; false; }; }`;
 
 describe("isGitOid", () => {
   test("accepts 40 and 64 lowercase hex digits", () => {
@@ -77,7 +85,7 @@ describe("mergeTreeCmd", () => {
     const cmd = mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40_B, sliceCommit: OID40 });
     assert.equal(
       cmd.cmd,
-      `git --attr-source='${OID40}' -c core.attributesFile=/dev/null merge-tree --write-tree -z --messages --name-only '${OID40_B}' '${OID40}'`,
+      `${GIT} --attr-source='${OID40}' -c core.attributesFile=/dev/null merge-tree --write-tree -z --messages --name-only '${OID40_B}' '${OID40}'`,
     );
     assert.equal(cmd.timeoutMs, GIT_TIMEOUT_MS);
   });
@@ -99,7 +107,7 @@ describe("mergeTreeCmd", () => {
 describe("commitTreeCmd", () => {
   test("emits commit-tree with the tree and the two parents in order, the message quoted", () => {
     const cmd = commitTreeCmd({ treeOid: OID40, parents: [OID40, OID40_B], message: "merge slice-a" });
-    assert.equal(cmd.cmd, `git commit-tree '${OID40}' -p '${OID40}' -p '${OID40_B}' -m 'merge slice-a'`);
+    assert.equal(cmd.cmd, `${GIT} commit-tree '${OID40}' -p '${OID40}' -p '${OID40_B}' -m 'merge slice-a'`);
     assert.equal(cmd.timeoutMs, GIT_TIMEOUT_MS);
   });
 
@@ -115,8 +123,8 @@ describe("commitTreeCmd", () => {
 });
 
 describe("the checkouts: detachCheckoutCmd, gateCmd, checkoutBranchCmd", () => {
-  test("detach forces the commit by OID, then removes what is untracked, nested repositories too", () => {
-    assert.equal(detachCheckoutCmd(OID40).cmd, `git checkout -q --force --detach '${OID40}' && git clean -ffdq`);
+  test("detach forces the commit by OID, then cleans, nested repositories too, and fails when that does not make it clean", () => {
+    assert.equal(detachCheckoutCmd(OID40).cmd, `${GIT} checkout -q --force --detach '${OID40}' && ${CLEANED}`);
     assert.throws(() => detachCheckoutCmd("HEAD"), RangeError);
   });
 
@@ -131,11 +139,11 @@ describe("the checkouts: detachCheckoutCmd, gateCmd, checkoutBranchCmd", () => {
     assert.equal(gateCmd(OID40, userCheckCmd("true", MAX_TIMER_MS - CHECK_GRACE_MS)).timeoutMs, MAX_TIMER_MS);
   });
 
-  test("the re-attach forces the branch, cleans, and prints the branch, HEAD and its parents", () => {
+  test("the re-attach forces the branch, prints the branch, HEAD and its parents, and cleans", () => {
     const cmd = checkoutBranchCmd("pew/r1/integration");
     assert.equal(
       cmd.cmd,
-      "git checkout -q --force 'pew/r1/integration' && git clean -ffdq && git symbolic-ref HEAD && git rev-list --parents -n 1 HEAD",
+      `${GIT} checkout -q --force 'pew/r1/integration' && ${GIT} symbolic-ref HEAD && ${GIT} rev-list --parents -n 1 HEAD && ${CLEANED}`,
     );
     assert.equal(cmd.timeoutMs, GIT_TIMEOUT_MS);
   });
@@ -164,10 +172,15 @@ describe("casUpdateRefCmd", () => {
   const ok = { ref: "refs/heads/pi-extensible-workflows/run-1", newOid: OID40_B, expectedOldOid: OID40 };
 
   const cas = (oldOid: string): string =>
-    `git update-ref --no-deref '${ok.ref}' '${OID40_B}' '${oldOid}' || [ "$(git rev-parse -q --verify '${ok.ref}')" = '${OID40_B}' ]`;
+    `${GIT} update-ref --no-deref '${ok.ref}' '${OID40_B}' '${oldOid}' || [ "$(${GIT} rev-parse -q --verify '${ok.ref}')" = '${OID40_B}' ]`;
 
   test("emits update-ref with the ref, the new and the expected old value, or finds the ref at the new value", () => {
     assert.equal(casUpdateRefCmd(ok).cmd, cas(OID40));
+  });
+
+  test("the read of a ref prints its value", () => {
+    assert.equal(readRefCmd(ok.ref).cmd, `${GIT} rev-parse -q --verify '${ok.ref}'`);
+    assert.throws(() => readRefCmd("HEAD"), RangeError);
   });
 
   test("refuses main, master and every unsafe or non-heads ref", () => {
