@@ -15,7 +15,7 @@ import { fixPrompt, implementPrompt } from "../src/core/prompts.ts";
 import type { PromptExtras } from "../src/core/prompts.ts";
 import { finish, handOver, initialFacts } from "../src/core/state.ts";
 import type { Advance, Phase, RunFacts, RunState } from "../src/core/state.ts";
-import type { Design, Effect, EffectResult, Finding, Flag, Review, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
+import type { CheckRecord, Design, Effect, EffectResult, Finding, Flag, Review, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { staged } from "./support/sim.ts";
 import { USAGE } from "./support/usage-fixture.ts";
@@ -47,6 +47,11 @@ const branchOf = (id: string): string => `pi-extensible-workflows/r1/slice-${id}
 /** The id a slice's commit has, 40 hex digits. */
 const shaOf = (id: string): string => id.charCodeAt(0).toString(16).repeat(20);
 const MOVED = "feedfacefeedfacefeedfacefeedfacefeedface";
+
+/** The one record an accepted slice has: its check, which passed (at the accepted attempt). */
+const CHECKED: CheckRecord = {
+  gateId: "slice_gate", scope: "slice_gate", status: "PASS", exitCode: 0, durationMs: 0, command: null, skipReason: null, artifactSha256: null, failureSignature: null,
+};
 
 const PASS: Review = { verdict: "pass", findings: [] };
 const finding = (message: string, file = "src/alpha.ts"): Finding => ({ severity: "blocker", file, message });
@@ -249,7 +254,7 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
       "phase slices", ...redGreen("alpha", 0), sh("head:alpha:0"), sh("status:alpha:0"), sh("check:alpha:0"),
       ...fixTo("alpha", 1, "check").slice(0, 2), ...accepted("alpha", 1),
     ]);
-    assert.deepEqual(run.slices, [{ id: "alpha", commit: shaOf("alpha"), implLines: 3, audited: false, attempts: 2, finalModel: "local/deep:xhigh", checks: [] }]);
+    assert.deepEqual(run.slices, [{ id: "alpha", commit: shaOf("alpha"), implLines: 3, audited: false, attempts: 2, finalModel: "local/deep:xhigh", checks: [CHECKED] }]);
   });
 
   test("the fix agent: the §5.2 prompt (kind, check tail, diff as read), the rung's model, the handle <id>-f<attempt>, the slice's scope", () => {
@@ -977,7 +982,7 @@ describe("the state across attempts (R kept, red recorded per attempt)", () => {
     const cfg = defaultConfig();
     const m = createMachine({ design: stubPlan(opened(ONE)), slices: phaseSlices, adjust: phaseAdjust, finalize: recordingFinalize([]) });
     const facts: RunFacts = { ...initialFacts(INPUT, true), ...opened(ONE) } as RunFacts;
-    const w = { index: 0, a: 0, rung: 0, red: false, rungs: ["sdlc-hybrid-implement", FIX(1)], history: [] };
+    const w = { index: 0, a: 0, rung: 0, red: false, rungs: ["sdlc-hybrid-implement", FIX(1)], history: [], base: HEAD, wave: null };
     const adv = m.advance({ phase: "slices", run: facts, sub: { step: "check", w, report: { claimedPassed: false, summary: "s" } } }, shell(1, "boom\n"), cfg);
     assert.equal(adv.effect !== null && adv.effect.kind === "shell" && adv.effect.label, "verify:alpha:1");
     const next = adv.state.sub as { step: string; w: { red: boolean } };
@@ -1001,7 +1006,7 @@ describe("a malformed sub-state of the escalation fails the run instead of throw
   const facts: RunFacts = { ...initialFacts(INPUT, true), ...opened(ONE) } as RunFacts;
   const rungs = ["sdlc-hybrid-implement", FIX(1), FIX(2)];
   const failed = { rung: 0, red: true, failure: { kind: "check_failed", sig: "check_failed:00000000" } };
-  const w1 = { index: 0, a: 1, rung: 1, red: true, rungs, history: [failed] };
+  const w1 = { index: 0, a: 1, rung: 1, red: true, rungs, history: [failed], base: HEAD, wave: null };
   const fail = { kind: "check_failed", detail: "boom", findings: [] };
   const settle = (sub: unknown, r: EffectResult = ok(null)): SdlcResult => {
     let adv = m.advance({ phase: "slices", run: facts, sub }, r, cfg);
@@ -1009,11 +1014,11 @@ describe("a malformed sub-state of the escalation fails the run instead of throw
     return adv.result as SdlcResult;
   };
   const bad: [string, unknown][] = [
-    ["a history entry without its red flag", { step: "red", w: { ...w1, history: [{ rung: 0, failure: failed.failure }] } }],
-    ["a history entry whose red flag is no boolean", { step: "red", w: { ...w1, history: [{ ...failed, red: "yes" }] } }],
-    ["a history that does not climb", { step: "red", w: { ...w1, a: 2, rung: 2, history: [{ ...failed, rung: 1 }, failed] } }],
-    ["an attempt on a rung it already failed on", { step: "red", w: { ...w1, rung: 0 } }],
-    ["a history rung past the rungs", { step: "red", w: { ...w1, history: [{ ...failed, rung: 7 }] } }],
+    ["a history entry without its red flag", { step: "red", guides: [], w: { ...w1, history: [{ rung: 0, failure: failed.failure }] } }],
+    ["a history entry whose red flag is no boolean", { step: "red", guides: [], w: { ...w1, history: [{ ...failed, red: "yes" }] } }],
+    ["a history that does not climb", { step: "red", guides: [], w: { ...w1, a: 2, rung: 2, history: [{ ...failed, rung: 1 }, failed] } }],
+    ["an attempt on a rung it already failed on", { step: "red", guides: [], w: { ...w1, rung: 0 } }],
+    ["a history rung past the rungs", { step: "red", guides: [], w: { ...w1, history: [{ ...failed, rung: 7 }] } }],
     ["a settle_head step without its failure", { step: "settle_head", w: w1 }],
     ["a settle_head step of the first attempt", { step: "settle_head", w: { ...w1, a: 0, rung: 0, history: [] }, fail }],
     ["a settle_head step whose failure has no kind", { step: "settle_head", w: w1, fail: { ...fail, kind: "nope" } }],
@@ -1021,8 +1026,9 @@ describe("a malformed sub-state of the escalation fails the run instead of throw
     ["a fix_diff step whose findings are no list", { step: "fix_diff", w: w1, fail: { ...fail, findings: "x" } }],
     ["a fix_diff step whose findings are of no shape", { step: "fix_diff", w: w1, fail: { ...fail, findings: [{ severity: "blocker" }] } }],
     ["a reset step of the first attempt", { step: "reset", w: { ...w1, a: 0, rung: 0, history: [] } }],
-    ["a fix step without its attempt", { step: "fix" }],
-    ["a fix step of the first attempt", { step: "fix", w: { ...w1, a: 0, rung: 0, history: [] } }],
+    ["a fix step without its attempt", { step: "fix", guides: [], fail }],
+    ["a fix step of the first attempt", { step: "fix", guides: [], fail, w: { ...w1, a: 0, rung: 0, history: [] } }],
+    ["a fix step without the failure it answers", { step: "fix", guides: [], w: w1 }],
     ["a partial step without its message", { step: "partial", w: w1 }],
   ];
   for (const [name, sub] of bad) {

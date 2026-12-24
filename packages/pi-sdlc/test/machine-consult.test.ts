@@ -1030,7 +1030,7 @@ describe("the fix prompt after a round cap lists the questions still blocking by
     const cfg = fullConfig();
     const facts = { ...initialFacts(INPUT, true), ...opened() } as RunFacts;
     const rungs = cfg.workflows.hybrid.ladder.standard;
-    const w1 = { index: 0, a: 1, rung: 1, red: true, rungs, history: [{ rung: 0, red: true, failure: { kind: "agent_failed", sig: "agent_failed:00000000" } }] };
+    const w1 = { index: 0, a: 1, rung: 1, red: true, rungs, history: [{ rung: 0, red: true, failure: { kind: "agent_failed", sig: "agent_failed:00000000" } }], base: HEAD, wave: null };
     const fail = { kind: "agent_failed", detail: "d", findings: [] };
     const end = (sub: unknown): SdlcResult | null => {
       let a = m.advance({ phase: "slices", run: facts, sub }, ok(null), cfg);
@@ -1044,8 +1044,8 @@ describe("the fix prompt after a round cap lists the questions still blocking by
     const good = m.advance({ phase: "slices", run: facts, sub: { step: "fix_diff", w: w1, fail: { ...fail, blocking: ["Which?"] } } }, shell(0, ""), cfg);
     assert.equal(good.effect?.kind === "agent" && good.effect.label, "fix:alpha:1");
     // and a consult or answer of the fix turn at attempt 0 is no state the phase builds
-    const w0 = { index: 0, a: 0, rung: 0, red: true, rungs, history: [] };
-    assert.equal(end({ step: "answer", w: w0, turn: "fix", round: 1 })?.message, "slices phase: unknown sub-state");
+    const w0 = { index: 0, a: 0, rung: 0, red: true, rungs, history: [], base: HEAD, wave: null };
+    assert.equal(end({ step: "answer", w: w0, turn: "fix", round: 1, guides: [], fail })?.message, "slices phase: unknown sub-state");
   });
 });
 

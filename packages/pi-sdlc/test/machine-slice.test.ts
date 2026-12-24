@@ -14,7 +14,7 @@ import type { SdlcConfig } from "../src/core/config.ts";
 import { implValue } from "../src/core/decode.ts";
 import { PHASES, createMachine } from "../src/core/machine.ts";
 import { phasePlan } from "../src/core/phase-plan.ts";
-import { commitCmd, parseStatus, phaseSlices } from "../src/core/phase-slices.ts";
+import { afterPartial, commitCmd, parseStatus, partialBranch, phaseSlices, startAt } from "../src/core/phase-slices.ts";
 import { phaseAdjust } from "../src/core/phase-adjust.ts";
 import { implementPrompt, reviewPrompt } from "../src/core/prompts.ts";
 import type { PromptExtras } from "../src/core/prompts.ts";
@@ -23,7 +23,7 @@ import { diffFlags, flagLines, flagsBlock } from "../src/core/review-flags.ts";
 import { finish, handOver, initialFacts, openedPlan } from "../src/core/state.ts";
 import type { Advance, Phase, RunFacts, RunState } from "../src/core/state.ts";
 import { utf8Bytes } from "../src/core/text.ts";
-import type { Design, Effect, EffectResult, Flag, LedgerEntry, Requirement, Review, ReviewGate, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
+import type { CheckRecord, Design, Effect, EffectResult, Flag, LedgerEntry, Requirement, Review, ReviewGate, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
 import { defaultConfig as fullConfig } from "./support/config-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
 import { REVIEWED_TREE as TREE, staged } from "./support/sim.ts";
@@ -69,6 +69,11 @@ const PLAN: TddPlan = { slices: [ALPHA, BETA], suiteCheck: "npm test" };
 const branchOf = (id: string): string => `pi-extensible-workflows/r1/slice-${id}`;
 /** The id a slice's commit has, 40 hex digits: the first letter's code, repeated. */
 const shaOf = (id: string): string => id.charCodeAt(0).toString(16).repeat(20);
+
+/** The one record an accepted slice has: its check, which passed. */
+const CHECKED: CheckRecord = {
+  gateId: "slice_gate", scope: "slice_gate", status: "PASS", exitCode: 0, durationMs: 0, command: null, skipReason: null, artifactSha256: null, failureSignature: null,
+};
 
 const PASS: Review = { verdict: "pass", findings: [] };
 const blocker = (message: string): Review => ({ verdict: "fail", findings: [{ severity: "blocker", file: "src/alpha.ts", message }] });
@@ -355,8 +360,8 @@ describe("the phase", () => {
   test("the hand-over: finalize is started once with every accepted slice, in plan order", () => {
     const { run } = finalized();
     assert.deepEqual(run.slices, [
-      { id: "alpha", commit: shaOf("alpha"), implLines: 3, audited: false, attempts: 1, finalModel: "local/fast:high", checks: [] },
-      { id: "beta", commit: shaOf("beta"), implLines: 3, audited: false, attempts: 1, finalModel: "local/fast:high", checks: [] },
+      { id: "alpha", commit: shaOf("alpha"), implLines: 3, audited: false, attempts: 1, finalModel: "local/fast:high", checks: [CHECKED] },
+      { id: "beta", commit: shaOf("beta"), implLines: 3, audited: false, attempts: 1, finalModel: "local/fast:high", checks: [CHECKED] },
     ]);
     assert.equal(openedPlan(run)?.plan, PLAN);
   });
@@ -1415,7 +1420,7 @@ describe("the commit (spec §3 R3 (e), §5.5)", () => {
 
   test("the accepted slice's facts: id, commit, measured implLines, audited, attempts, the physical model of its rung", () => {
     const { run } = finalized(happy(), { plan: { slices: [slice("one")], suiteCheck: null }, tier: "low" });
-    assert.deepEqual(run.slices, [{ id: "one", commit: shaOf("one"), implLines: 3, audited: true, attempts: 1, finalModel: "local/fast:high", checks: [] }]);
+    assert.deepEqual(run.slices, [{ id: "one", commit: shaOf("one"), implLines: 3, audited: true, attempts: 1, finalModel: "local/fast:high", checks: [CHECKED] }]);
   });
 });
 
@@ -1426,7 +1431,7 @@ describe("an attempt that fails with no rung left ends its slice (the ladder its
     assert.equal(result.partialBranch, "sdlc/context-flag-partial");
     assert.equal(trace.at(-2), "shell partial:beta:0 @-");
     assert.equal(result.message, "slice beta: attempt 0 failed with check_failed; the ladder ends here\nred");
-    assert.deepEqual(result.slices, [{ id: "alpha", attempts: 1, finalModel: "local/fast:high", audited: false, implLines: 3, checks: [] }]);
+    assert.deepEqual(result.slices, [{ id: "alpha", attempts: 1, finalModel: "local/fast:high", audited: false, implLines: 3, checks: [CHECKED] }]);
     assert.deepEqual(result.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta"]);
     assert.equal(trace.at(-1), "usage");
     assert.deepEqual(result.usage, USAGE);
@@ -1466,6 +1471,56 @@ describe("hand-over to finalize and the machine's usage", () => {
     assert.equal(result.status, "human_stop");
     assert.equal(result.usage, null);
     assert.match(result.usageError ?? "", /^usage: CANCELLED: no usage/);
+  });
+});
+
+describe("a slice starts from the last accepted one, whichever the plan names before it (Package 2B-2, F3, B5)", () => {
+  const cfg = defaultConfig();
+  const plan: TddPlan = { slices: [ALPHA, slice("beta"), slice("gamma")], suiteCheck: null };
+  const outcome = (id: string) => ({ id, commit: shaOf(id), implLines: 3, audited: false, attempts: 1, finalModel: "local/fast:high", checks: [CHECKED] });
+  const facts = (over: Partial<RunFacts>): RunFacts => ({ ...initialFacts(INPUT, true), ...opened(plan), ...over });
+
+  test("gamma was accepted after alpha: beta merges gamma's branch, and its base is gamma's commit", () => {
+    const merge = startAt(facts({ slices: [outcome("alpha"), outcome("gamma")] }), cfg, 1);
+    assert.deepEqual(merge.effect, { kind: "shell", label: "merge:beta:0", worktree: "slice-beta", ...gitCmd(`git merge --ff-only '${branchOf("gamma")}'`) });
+    assert.equal((merge.state.sub as { w: { base: string } }).w.base, shaOf("gamma"));
+    const failed = phaseSlices.advance(merge.state as Parameters<typeof phaseSlices.advance>[0], shell(1, "", "fatal: no\n"), cfg);
+    assert.equal(failed.result?.message, "merge of slice gamma into slice beta exited 1: fatal: no");
+  });
+
+  test("with no slice accepted yet a later slice of the plan starts from the launch HEAD, without a merge", () => {
+    const red = startAt(facts({}), cfg, 1);
+    assert.equal(red.effect?.kind === "agent" && red.effect.label, "implement:beta:0");
+    assert.equal((red.state.sub as { w: { base: string } }).w.base, HEAD);
+  });
+
+  test("the last accepted slice has no worktree: the run fails on the lost fact", () => {
+    const lost = startAt(facts({ slices: [outcome("delta")] }), cfg, 1);
+    assert.equal(lost.result?.message, "slices phase: the state has no worktree of slice delta");
+  });
+
+  test("the partial branch starts from the integration's commit when the run has one, not from a branch; none without an accepted slice", () => {
+    const integration = { worktree: { id: "@integration", name: "integration", path: "/runs/r1/integration", branch: "pi-extensible-workflows/r1/integration" }, commit: "ab".repeat(20) };
+    const cmd = (over: Partial<RunFacts>): string => {
+      const p = partialBranch(cfg, facts(over));
+      return p.kind === "branch" ? p.build().cmd : p.kind;
+    };
+    const slices = [outcome("beta"), outcome("alpha")];
+    assert.equal(cmd({ slices, integration }), `git branch 'sdlc/context-flag-partial' '${"ab".repeat(20)}'`);
+    assert.equal(cmd({ slices }), `git branch 'sdlc/context-flag-partial' '${branchOf("alpha")}'`);
+    assert.equal(cmd({ integration }), "none");
+  });
+
+  test("the run ends after its partial branch with the status it is given, human_stop by default, whether git made the branch or not", () => {
+    const state: RunState = { phase: "slices", run: facts({ slices: [outcome("alpha")] }), sub: null };
+    const end = (exitCode: number, ...status: ["failed"] | []) => {
+      const { result } = afterPartial(state, cfg, { exitCode, stdout: "", stderr: "" }, "why", ...status);
+      return [result.status, result.message, result.partialBranch, result.warnings.length];
+    };
+    assert.deepEqual(end(0), ["human_stop", "why", "sdlc/context-flag-partial", 0]);
+    assert.deepEqual(end(1), ["human_stop", "why", null, 1]);
+    assert.deepEqual(end(0, "failed"), ["failed", "why", "sdlc/context-flag-partial", 0]);
+    assert.deepEqual(end(1, "failed"), ["failed", "why", null, 1]);
   });
 });
 
@@ -1566,7 +1621,9 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
     return adv.result;
   };
   const settle = (state: RunState, r: EffectResult = ok(null)): SdlcResult => settleWith(cfg, state, r);
-  const w = { index: 0, a: 0, rung: 0, red: false, rungs: ["sdlc-hybrid-implement"], history: [] };
+  const w = { index: 0, a: 0, rung: 0, red: false, rungs: ["sdlc-hybrid-implement"], history: [], base: HEAD, wave: null };
+  const guides: string[] = [];
+  const checked = CHECKED;
   const report = { claimedPassed: true, summary: "s" };
   const bad: [string, unknown][] = [
     ["an unknown step", { step: "bogus" }],
@@ -1574,33 +1631,39 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
     ["a string", "slices"],
     ["no step", {}],
     ["an inherited key as the step", { step: "toString" }],
-    ["a red step without its attempt", { step: "red" }],
-    ["an attempt with a negative index", { step: "red", w: { ...w, index: -1 } }],
-    ["an attempt whose rung is past its rungs", { step: "red", w: { ...w, rung: 1 } }],
-    ["an attempt with rungs that are no strings", { step: "red", w: { ...w, rungs: [1] } }],
-    ["an attempt whose history does not match its number", { step: "red", w: { ...w, a: 1 } }],
-    ["an attempt whose history holds a failure of no kind", { step: "red", w: { ...w, a: 1, history: [{ rung: 0, failure: { kind: "nope", sig: "x" } }] } }],
-    ["an attempt without its red flag", { step: "red", w: { index: 0, a: 0, rung: 0, rungs: ["sdlc-hybrid-implement"], history: [] } }],
-    ["an attempt whose red flag is no boolean", { step: "red", w: { ...w, red: 1 } }],
+    ["a red step without its attempt", { step: "red", guides }],
+    ["an attempt with a negative index", { step: "red", guides, w: { ...w, index: -1 } }],
+    ["an attempt whose rung is past its rungs", { step: "red", guides, w: { ...w, rung: 1 } }],
+    ["an attempt with rungs that are no strings", { step: "red", guides, w: { ...w, rungs: [1] } }],
+    ["an attempt with more failures than its number", { step: "red", guides, w: { ...w, rung: 1, rungs: ["a", "b"], history: [{ rung: 0, red: true, failure: { kind: "regression", sig: "x" } }] } }],
+    ["an attempt whose history holds a failure of no kind", { step: "red", guides, w: { ...w, a: 1, rung: 1, rungs: ["a", "b"], history: [{ rung: 0, red: true, failure: { kind: "nope", sig: "x" } }] } }],
+    ["an attempt without its red flag", { step: "red", guides, w: { ...w, red: undefined } }],
+    ["an attempt whose red flag is no boolean", { step: "red", guides, w: { ...w, red: 1 } }],
+    ["an attempt without the commit it starts from", { step: "red", guides, w: { ...w, base: undefined } }],
+    ["a merge whose attempt starts from no commit id", { step: "merge", w: { ...w, base: "HEAD" } }],
+    ["an attempt whose wave is no number", { step: "red", guides, w: { ...w, wave: "1" } }],
+    ["a red step without its handle's guides", { step: "red", w }],
     ["a head step without a report", { step: "head", w }],
     ["an uncommit step without a report", { step: "uncommit", w }],
-    ["an evidence step without its content", { step: "evidence", w, report, diff: "", tree: TREE, implLines: 0, gate: 0, reviews: [] }],
-    ["an evidence step with reviews of no shape", { step: "evidence", w, report, diff: "", tree: TREE, implLines: 0, gate: 0, reviews: [1], content: "{}" }],
-    ["v0.2.1: an evidence step without its tree", { step: "evidence", w, report, diff: "", implLines: 0, gate: 0, reviews: [], content: "{}" }],
-    ["a review step without its chunk total", { step: "review", w, report, diff: "", tree: TREE, implLines: 0, gate: 0, chunk: 1, reviews: [] }],
-    ["a review step past its chunk total", { step: "review", w, report, diff: "", tree: TREE, implLines: 0, gate: 0, chunk: 2, total: 1, reviews: [] }],
+    ["an evidence step without its content", { step: "evidence", w, report, checked, diff: "", tree: TREE, implLines: 0, gate: 0, reviews: [] }],
+    ["an evidence step with reviews of no shape", { step: "evidence", w, report, checked, diff: "", tree: TREE, implLines: 0, gate: 0, reviews: [1], content: "{}" }],
+    ["v0.2.1: an evidence step without its tree", { step: "evidence", w, report, checked, diff: "", implLines: 0, gate: 0, reviews: [], content: "{}" }],
+    ["a review step without its chunk total", { step: "review", w, report, checked, diff: "", tree: TREE, implLines: 0, gate: 0, chunk: 1, reviews: [] }],
+    ["a review step past its chunk total", { step: "review", w, report, checked, diff: "", tree: TREE, implLines: 0, gate: 0, chunk: 2, total: 1, reviews: [] }],
     ["a status step without a report", { step: "status", w }],
     ["a status step with a report of no shape", { step: "status", w, report: { claimedPassed: 1, summary: "s" } }],
-    ["a diff step without a report", { step: "diff", w }],
-    ["a review step without its diff", { step: "review", w, report, tree: TREE, implLines: 0, gate: 0, chunk: 1, total: 1, reviews: [] }],
-    ["a review step with a chunk below 1", { step: "review", w, report, diff: "", tree: TREE, implLines: 0, gate: 0, chunk: 0, total: 1, reviews: [] }],
-    ["a review step with reviews of no shape", { step: "review", w, report, diff: "", tree: TREE, implLines: 0, gate: 0, chunk: 1, total: 1, reviews: [3] }],
-    ["v0.2.1: a review step without its tree", { step: "review", w, report, diff: "", implLines: 0, gate: 0, chunk: 1, total: 1, reviews: [] }],
-    ["v0.2.1: a review step whose tree is no id", { step: "review", w, report, diff: "", tree: "HEAD", implLines: 0, gate: 0, chunk: 1, total: 1, reviews: [] }],
-    ["a commit step without its implLines", { step: "commit", w, audited: false, tree: TREE }],
-    ["a commit step without its audited flag", { step: "commit", w, implLines: 1, tree: TREE }],
-    ["v0.2.1: a commit step without its tree", { step: "commit", w, implLines: 1, audited: false }],
-    ["v0.2.1: a commit step whose tree is no id", { step: "commit", w, implLines: 1, audited: false, tree: "'; rm -rf /" }],
+    ["a diff step without a report", { step: "diff", w, checked }],
+    ["a diff step without the record of the check", { step: "diff", w, report }],
+    ["a commit step without the record of the check", { step: "commit", w, implLines: 1, audited: false, tree: TREE }],
+    ["a review step without its diff", { step: "review", w, report, checked, tree: TREE, implLines: 0, gate: 0, chunk: 1, total: 1, reviews: [] }],
+    ["a review step with a chunk below 1", { step: "review", w, report, checked, diff: "", tree: TREE, implLines: 0, gate: 0, chunk: 0, total: 1, reviews: [] }],
+    ["a review step with reviews of no shape", { step: "review", w, report, checked, diff: "", tree: TREE, implLines: 0, gate: 0, chunk: 1, total: 1, reviews: [3] }],
+    ["v0.2.1: a review step without its tree", { step: "review", w, report, checked, diff: "", implLines: 0, gate: 0, chunk: 1, total: 1, reviews: [] }],
+    ["v0.2.1: a review step whose tree is no id", { step: "review", w, report, checked, diff: "", tree: "HEAD", implLines: 0, gate: 0, chunk: 1, total: 1, reviews: [] }],
+    ["a commit step without its implLines", { step: "commit", w, checked, audited: false, tree: TREE }],
+    ["a commit step without its audited flag", { step: "commit", w, checked, implLines: 1, tree: TREE }],
+    ["v0.2.1: a commit step without its tree", { step: "commit", w, checked, implLines: 1, audited: false }],
+    ["v0.2.1: a commit step whose tree is no id", { step: "commit", w, checked, implLines: 1, audited: false, tree: "'; rm -rf /" }],
     ["a merge step without its attempt", { step: "merge" }],
   ];
   for (const [name, sub] of bad) {
@@ -1612,7 +1675,7 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
   }
 
   test("a step that needs the opened plan, in a state without it, fails", () => {
-    for (const sub of [{ step: "merge", w }, { step: "red", w }, { step: "commit_id", w, implLines: 1, audited: false }]) {
+    for (const sub of [{ step: "merge", w }, { step: "red", w, guides }, { step: "commit_id", w, implLines: 1, audited: false, tree: TREE, checked }]) {
       const result = settle({ phase: "slices", run: { ...facts, plan: null }, sub });
       assert.equal(result.status, "failed", sub.step);
       assert.match(result.message, /^slices phase: the state has no opened plan/, sub.step);
@@ -1620,7 +1683,7 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
   });
 
   test("a step past the plan's slices fails", () => {
-    const result = settle({ phase: "slices", run: facts, sub: { step: "red", w: { ...w, index: 5 } } }, ok(report));
+    const result = settle({ phase: "slices", run: facts, sub: { step: "red", guides, w: { ...w, index: 5 } } }, ok(report));
     assert.equal(result.status, "failed");
     assert.match(result.message, /^slices phase: the state has no slice #6/);
   });

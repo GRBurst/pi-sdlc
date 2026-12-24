@@ -1,12 +1,11 @@
-// The review part of the slices phase (spec §5.4, §14.3, R3 (d), R6): the gates that run at an attempt, the staged
-// diff in chunks, one agent per chunk, and one evidence per gate (every chunk's review and its verdict). The phase
-// (`phase-slices.ts`) owns the attempt and what a failed gate leads to; this module owns what a gate run is, and what
+// The review part of an attempt (spec §5.4, §14.3, R3 (d), R6): the gates that run at an attempt, the staged
+// diff in chunks, one agent per chunk, and one evidence per gate (every chunk's review and its verdict). The attempt
+// (`slice-attempt.ts`) owns what a failed gate leads to; this module owns what a gate run is, and what
 // every agent of a slice carries besides its step's own inputs (the prompt extras and the guides, M6.20).
-// Pure: no node, pi or pew imports; it never imports the phase.
+// Pure: no node, pi or pew imports; it never imports the attempt.
 import type { SdlcConfig } from "./config.ts";
 import type { FailureDetail } from "./signature.ts";
-import { finish, proceed, withEvidence } from "./state.ts";
-import type { Finished, OpenedPlan, PhaseAdvance, RunFacts, RunState } from "./state.ts";
+import type { KeptEvidence } from "./state.ts";
 import { activeGates, blockingFindings, gateFailure, gateLabel, reviewBlocks } from "./gates.ts";
 import { guidesFor, sliceLanguages } from "./languages.ts";
 import { inForce } from "./ledger.ts";
@@ -17,69 +16,68 @@ import { FLAGS_PER_KIND, TAMPER_KINDS, diffFlags } from "./review-flags.ts";
 import type { Flags } from "./review-flags.ts";
 import { roleAlias } from "./routing.ts";
 import { stepRetries, stepSchema } from "./steps.ts";
-import type { Effect, Finding, Flag, ImplReport, Review, ReviewGate, Slice, Step } from "./types.ts";
+import type { CheckRecord, Design, Effect, Finding, Flag, ImplReport, LedgerEntry, Review, ReviewGate, RunInput, Slice, Step, Tier } from "./types.ts";
 
-/** What a gate run reads of the slice's context and of the attempt: the tier, the design (its requirements), the slice, its scope and
- * the seed; the attempt's number. */
+/** What a gate run reads of the slice's context and of the attempt: the run's seed, the tier, the design (its requirements), the
+ * slice, its scope and the ledger (the decisions in force); the attempt's number and the attempts that failed before it. */
 export interface ReviewCtx {
-  readonly opened: Pick<OpenedPlan, "tier" | "design">;
+  readonly input: Pick<RunInput, "seed">;
+  readonly tier: Tier;
+  readonly design: Design;
   readonly slice: Slice;
   readonly name: string;
-  readonly seed: string;
+  readonly ledger: readonly LedgerEntry[];
 }
 export interface ReviewWhere {
   readonly a: number;
+  readonly history: readonly unknown[];
 }
 
-/** What every step of a gate run carries of the attempt: the green turn's report, the staged diff, its tree and the measured lines. */
+/** What every step of a gate run carries of the attempt: the green turn's report, the record of the check that passed, the staged
+ * diff, the tree of the staged index it was read from (v0.2.1: what the commit must find again) and the measured lines. */
 export interface ReviewRest {
   readonly report: ImplReport;
+  readonly checked: CheckRecord;
   readonly diff: string;
   readonly tree: string;
   readonly implLines: number;
 }
 
-/** The two sub-states of a gate run (their meaning is told with the phase's `Sub`). */
-export interface ReviewStep<W extends ReviewWhere> {
+/** The two states of a gate run (their meaning is told with the attempt's `AttemptState`). */
+export interface ReviewStep<W extends ReviewWhere> extends ReviewRest {
   step: "review";
   w: W;
-  report: ImplReport;
-  diff: string;
-  /** The tree of the staged index the diff was read from (v0.2.1): what the commit must find again. */
-  tree: string;
-  implLines: number;
   gate: number;
   chunk: number;
   total: number;
   reviews: Review[];
 }
-export interface EvidenceStep<W extends ReviewWhere> {
+export interface EvidenceStep<W extends ReviewWhere> extends ReviewRest {
   step: "evidence";
   w: W;
-  report: ImplReport;
-  diff: string;
-  tree: string;
-  implLines: number;
   gate: number;
   reviews: Review[];
   content: string;
 }
 
-/** The state of the slices phase around a sub-state. */
-export const at = <S>(run: RunFacts, sub: S): RunState<S> => ({ phase: "slices", run, sub });
+/** The next effect of a gate run with the state that awaits it, or the fact that the state it came from does not hold. */
+export type GateRun<W extends ReviewWhere> = { readonly state: ReviewStep<W> | EvidenceStep<W>; readonly effect: Effect } | Lost;
+interface Lost {
+  readonly lost: string;
+}
 
-export const lost = (state: RunState, fact: string): Finished => finish(state, "failed", `slices phase: the state has no ${fact}`);
+const restOf = ({ report, checked, diff, tree, implLines }: ReviewRest): ReviewRest => ({ report, checked, diff, tree, implLines });
 
 /** What a slice's prompts carry besides their step's own inputs (spec §5.2, §5.4, §5.6; X2, X4, X5): the run's tier, the slice's covered
  * requirements (the design's, in the order of the slice's `covers`; `validatePlan` guarantees each id is the design's), the decisions
  * in force for the slice (capped by `guardian.inForceBytes`), the diff's `flags` (hygiene, then tamper) and whether the guardian is on. */
-export function extrasOf(run: RunFacts, cfg: SdlcConfig, c: ReviewCtx, flags: Flags | null): PromptExtras {
+export function extrasOf(cfg: SdlcConfig, c: ReviewCtx, flags: Flags | null): PromptExtras {
   const g = cfg.workflows.hybrid.guardian;
-  const requirements = c.opened.design.requirements;
+  const requirements = c.design.requirements;
   return {
-    tier: c.opened.tier,
+    tier: c.tier,
     covers: c.slice.covers.flatMap((id) => requirements.filter((r) => r.id === id)),
-    inForce: inForce(run.ledger, c.slice.id, g.inForceBytes),
+    inForce: inForce(c.ledger, c.slice.id, g.inForceBytes),
     flags: flags === null ? [] : [...flags.hygiene, ...flags.tamper],
     guardian: g.enable,
   };
@@ -98,16 +96,17 @@ export function flagsEvidence(flags: Flags): { counts: Record<string, number>; l
   };
 }
 
-/** The gates that run at this attempt (spec §5.4), in list order. */
+/** The gates that run at this attempt (spec §5.4), in list order; `first_attempt` ones while no attempt has failed: an attempt that
+ * was begun again without a failure is still the first that the gates see. */
 export const gatesOf = (cfg: SdlcConfig, c: ReviewCtx, w: ReviewWhere): ReviewGate[] =>
-  activeGates(cfg.workflows.hybrid.reviews[c.opened.tier], w.a, c.seed, c.slice.id);
+  activeGates(cfg.workflows.hybrid.reviews[c.tier], w.history.length, c.input.seed, c.slice.id);
 
 /** The chunks of the staged diff, as the review gates see them (the implementer's report is labelled in the summary). */
 export const chunksOf = (cfg: SdlcConfig, c: ReviewCtx, diff: string, report: ImplReport) => chunkDiff(diff, cfg.review, c.slice, report.summary);
 
 /** The alias of the model of `gate`'s role at the tier; a config without one is broken (a throw, as a missing fixed role). */
 function modelOf(cfg: SdlcConfig, c: ReviewCtx, gate: ReviewGate): string {
-  const model = roleAlias(cfg, gate.role, c.opened.tier);
+  const model = roleAlias(cfg, gate.role, c.tier);
   if (model === undefined) throw new RangeError(`config has no model for role ${gate.role}`);
   return model;
 }
@@ -125,13 +124,13 @@ function gateEvidence(cfg: SdlcConfig, c: ReviewCtx, w: ReviewWhere, gate: Revie
 }
 
 /** The agent of chunk `k` of `gate`: its step's instructions and schema, the model of its role at the tier. */
-function reviewAgent(run: RunFacts, cfg: SdlcConfig, c: ReviewCtx, w: ReviewWhere, gate: ReviewGate, chunked: ReturnType<typeof chunksOf>, k: number, flags: Flags): Effect {
+function reviewAgent(cfg: SdlcConfig, c: ReviewCtx, w: ReviewWhere, gate: ReviewGate, chunked: ReturnType<typeof chunksOf>, k: number, flags: Flags): Effect {
   return {
     kind: "agent",
     label: gateLabel(gate, c.slice.id, w.a, k),
     step: gate.step,
     model: modelOf(cfg, c, gate),
-    prompt: reviewPrompt(gate, chunked, k, extrasOf(run, cfg, c, flags)),
+    prompt: reviewPrompt(gate, chunked, k, extrasOf(cfg, c, flags)),
     schema: stepSchema(gate.step),
     worktree: c.name,
     session: null,
@@ -142,43 +141,44 @@ function reviewAgent(run: RunFacts, cfg: SdlcConfig, c: ReviewCtx, w: ReviewWher
 
 /** Chunk `chunk` of the gate at position `gate`; `reviews` are the answers for the chunks before it. */
 export function askReview<W extends ReviewWhere>(
-  run: RunFacts, cfg: SdlcConfig, c: ReviewCtx, w: W, rest: ReviewRest,
+  cfg: SdlcConfig, c: ReviewCtx, w: W, rest: ReviewRest,
   gate: number, chunk: number, reviews: Review[], chunked: ReturnType<typeof chunksOf> = chunksOf(cfg, c, rest.diff, rest.report),
-): PhaseAdvance {
+): GateRun<W> {
   const total = chunked.chunks.length;
-  const state = at<ReviewStep<W>>(run, { step: "review", w, ...rest, gate, chunk, total, reviews });
   const g = gatesOf(cfg, c, w)[gate];
-  if (g === undefined || chunk > total) return lost(state, `gate #${gate + 1} with chunk ${chunk}`);
-  return proceed(state, reviewAgent(run, cfg, c, w, g, chunked, chunk, diffFlags(rest.diff, cfg.review, c.slice)));
+  if (g === undefined || chunk > total) return { lost: `gate #${gate + 1} with chunk ${chunk}` };
+  return {
+    state: { step: "review", w, ...restOf(rest), gate, chunk, total, reviews },
+    effect: reviewAgent(cfg, c, w, g, chunked, chunk, diffFlags(rest.diff, cfg.review, c.slice)),
+  };
 }
 
 /** The answer for the chunk the `review` step awaited: the next chunk, or, after the last, the gate's evidence. */
-export function afterReview<W extends ReviewWhere>(state: RunState, cfg: SdlcConfig, c: ReviewCtx, sub: ReviewStep<W>, review: Review): PhaseAdvance {
-  const { run } = state;
+export function afterReview<W extends ReviewWhere>(cfg: SdlcConfig, c: ReviewCtx, sub: ReviewStep<W>, review: Review): GateRun<W> {
   const { w } = sub;
   const gate = gatesOf(cfg, c, w)[sub.gate];
-  if (gate === undefined) return lost(state, `gate #${sub.gate + 1}`);
+  if (gate === undefined) return { lost: `gate #${sub.gate + 1}` };
   const reviews = [...sub.reviews, review];
-  if (sub.chunk < sub.total) {
-    return askReview(run, cfg, c, w, { report: sub.report, diff: sub.diff, tree: sub.tree, implLines: sub.implLines }, sub.gate, sub.chunk + 1, reviews);
-  }
+  if (sub.chunk < sub.total) return askReview(cfg, c, w, sub, sub.gate, sub.chunk + 1, reviews);
   // Every chunk of the gate is reviewed, then the gate is stored and judged (R3 (d), R6).
   const content = gateEvidence(cfg, c, w, gate, reviews, diffFlags(sub.diff, cfg.review, c.slice));
-  const next: EvidenceStep<W> = { step: "evidence", w, report: sub.report, diff: sub.diff, tree: sub.tree, implLines: sub.implLines, gate: sub.gate, reviews, content };
-  return proceed(at(run, next), { kind: "evidence", label: evidenceLabel(gate.name, c, w), content });
+  return {
+    state: { step: "evidence", w, ...restOf(sub), gate: sub.gate, reviews, content },
+    effect: { kind: "evidence", label: evidenceLabel(gate.name, c, w), content },
+  };
 }
 
-/** What the stored evidence says: the run with the evidence kept, and either the failure of a blocked gate or whether
+/** What the stored evidence says: the evidence that is kept now, and either the failure of a blocked gate or whether
  * another gate follows. */
 export type Judged =
-  | { kept: RunFacts; failure: FailureDetail & { findings: readonly Finding[] } }
-  | { kept: RunFacts; failure: null; more: boolean };
+  | { kept: KeptEvidence; failure: FailureDetail & { findings: readonly Finding[] } }
+  | { kept: KeptEvidence; failure: null; more: boolean };
 
-export function judgeEvidence<W extends ReviewWhere>(state: RunState, cfg: SdlcConfig, c: ReviewCtx, sub: EvidenceStep<W>): Judged | Finished {
+export function judgeEvidence<W extends ReviewWhere>(cfg: SdlcConfig, c: ReviewCtx, sub: EvidenceStep<W>): Judged | Lost {
   const gates = gatesOf(cfg, c, sub.w);
   const gate = gates[sub.gate];
-  if (gate === undefined) return lost(state, `gate #${sub.gate + 1}`);
-  const kept = withEvidence(state.run, evidenceLabel(gate.name, c, sub.w), sub.content);
+  if (gate === undefined) return { lost: `gate #${sub.gate + 1}` };
+  const kept = { label: evidenceLabel(gate.name, c, sub.w), content: sub.content };
   if (sub.reviews.some(reviewBlocks)) {
     const findings = blockingFindings(sub.reviews);
     return { kept, failure: { ...gateFailure(gate, findings), findings } };

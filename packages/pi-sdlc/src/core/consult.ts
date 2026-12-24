@@ -43,12 +43,15 @@ const sameSource = (a: LedgerSource, b: LedgerSource): boolean =>
 const queueFull = (max: number, names: readonly string[]): string =>
   `guardian queue full (queueMax ${max}): ${names.length} ${names.length === 1 ? "question" : "questions"} not queued: ${names.join(", ")}`;
 
+/** Whether `q`, asked from `source`, blocks its turn (D23 Q8): one from implement or fix does iff the worker said so or its kind is
+ * `scope`; one from a review gate never does. */
+export const blocksTurn = (q: Question, source: LedgerSource): boolean =>
+  (source.step === "implement" || source.step === "fix") && (q.blocking || q.kind === "scope");
+
 /** Normalise the questions `raw` a worker asked from `source` (spec §5.6 Questions; never a failure), in arrival order:
  * - ids `q<k>` run-wide, issued by the run's counter `questions` (the worker's id stays as the entry's `ref`); a question that
  *   is merged or dropped uses none; the result's run has the counter advanced;
- * - from a review gate a question is non-blocking, from implement or fix it is blocking iff the worker said so or its kind
- *   is `scope` (D23 Q8);
- * - a blocking question is asked, in `asked`, and enters the ledger with its ruling;
+ * - a blocking question (`blocksTurn`) is asked, in `asked`, and enters the ledger with its ruling;
  * - a non-blocking one enters the ledger at once (route `queue`, ruling null, decision `unassessed`; M7) and the queue,
  *   unless an entry of the queue has the same text in the same slice, which gains `source` unless it lists it already (L1;
  *   M6.21a review L3: the asker repeating its question in an answer's result), or the queue already
@@ -57,14 +60,13 @@ const queueFull = (max: number, names: readonly string[]): string =>
  * Called only with the guardian on (guardian off: the caller drops the questions with one warning per run, R7). */
 export function normalise(run: RunFacts, cfg: SdlcConfig, raw: readonly Question[], source: LedgerSource): Normalised {
   const { queueMax } = cfg.workflows.hybrid.guardian;
-  const fromWorker = source.step === "implement" || source.step === "fix";
   let ledger = run.ledger;
   let queue = run.queue;
   let questions = run.questions;
   const asked: AskedQuestion[] = [];
   const dropped: string[] = [];
   for (const q of raw) {
-    if (fromWorker && (q.blocking || q.kind === "scope")) {
+    if (blocksTurn(q, source)) {
       asked.push({ qid: `q${++questions}`, question: { ...q, blocking: true } });
       continue;
     }
