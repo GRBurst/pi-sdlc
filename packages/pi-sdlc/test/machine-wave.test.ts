@@ -370,6 +370,12 @@ describe("every end of a branch beside every other (C9, C10)", () => {
     assert.ok(partialOf(d)?.startsWith(`partial:beta:${failed} `), String(partialOf(d)));
   });
 
+  test("the evidence of a branch that stopped is the run's, too", () => {
+    const d = drive(TWO, { "final_review:beta:0:1": ok({ verdict: "fail", findings: [{ severity: "blocker", file: "src/beta.ts", message: "no" }] }) }, { cfg: oneRung() });
+    assert.equal(d.result.status, "human_stop");
+    assert.deepEqual(d.run.evidence.map((e) => e.label).filter((l) => l.includes(":beta:")), ["review:pre_review:beta:0", "review:final_review:beta:0"]);
+  });
+
   test("the flags of every attempt's diff reach the run, by slice", () => {
     const todo = (id: string): EffectResult => shell(0, sim.staged(sim.fileDiff(`src/${id}.ts`, 2).replace("const line1 = 1;", "// TODO later")));
     const d = drive(TWO, { "diff:beta:0": todo("beta"), "pre_review:beta:0:1": ok({ verdict: "fail", findings: [{ severity: "blocker", file: "src/beta.ts", message: "no" }] }), "diff:beta:1": todo("beta"), "diff:alpha:0": todo("alpha") });
@@ -618,6 +624,12 @@ describe("a ruling extends the scope of a slice (C4, C9)", () => {
     assert.equal(d.trace.filter((x) => x.startsWith("merge-tree:")).join(), "merge-tree:alpha:0 @integration,merge-tree:beta:1 @integration");
   });
 
+  test("two consults in one batch: the paths that the first one added still overtake a finished sibling", () => {
+    const d = drive(THREE, { "implement:alpha:0": askingFirst(scope("s")), "implement:beta:0": askingFirst(Q("b")) }, { policy: adding({ q1: ["src/gamma.ts"] }) });
+    assert.deepEqual(wavesOf(d), ["0 alpha beta gamma", "1 alpha beta", "2 gamma"]);
+    assert.deepEqual(d.run.slices.map((s) => [s.id, s.attempts]), [["beta", 1], ["alpha", 1], ["gamma", 2]]);
+  });
+
   test("the added path is nobody's: the sibling lands", () => {
     const d = drive(TWO, { "implement:alpha:0": askingFirst(scope("s")) }, { policy: adding({ q1: ["src/new.ts"] }) });
     assert.deepEqual(wavesOf(d), ["0 alpha beta", "1 alpha"]);
@@ -689,6 +701,7 @@ describe("a slice that does not land (C5, C6)", () => {
     const d = drive(TWO, { "merge-check:beta:0": FAIL }, { cfg: oneRung() });
     assert.equal(d.result.status, "human_stop");
     assert.match(d.result.message, /^slice beta: attempt 0 failed with regression; the ladder ends here\nthe slice's check failed after the merge/);
+    assert.equal(/not landed|unfinished/.test(d.result.message), false, "a slice whose own stop ends the run is told once");
     assert.deepEqual(idsOf(d.result.slices), ["alpha"]);
     assert.equal(partialOf(d), `partial:beta:0 git branch '${PARTIAL}' '${d.repo.tip}'`);
   });
