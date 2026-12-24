@@ -350,8 +350,10 @@ function genRun(rng: Rng, n: number): { info: RunInfo; policy: sim.Policy; liste
   // the risk signals and rules come from a stream of their own: the draws of the rest of a run stay what they were
   const risk = new Rng(SEED ^ Math.imul(n + 1, 0x85ebca6b));
   risk.chance(0.5); // the draw of the removed riskFloor rules: the later draws of this stream stay what they were
-  const slices: Slice[] = IDS.slice(0, rng.int(1, 3)).map((id) =>
+  // each slice depends on the one before it: these runs are serial (2B-2 C14), the waves have their own in machine-wave.test.ts
+  const slices: Slice[] = IDS.slice(0, rng.int(1, 3)).map((id, i, ids) =>
     slice(id, {
+      dependsOn: i === 0 ? undefined : [ids[i - 1]],
       estImplLines: rng.int(5, 100),
       mechanical: rng.chance(0.3) ? true : undefined,
       startAtCloud: tier === "critical" && rng.chance(0.4) ? true : undefined,

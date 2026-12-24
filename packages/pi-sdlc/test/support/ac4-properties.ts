@@ -14,7 +14,7 @@ import { GATE_STEPS } from "../../src/core/types.ts";
 import type { Effect, EffectResult, ReviewGate, RunWaveEffect, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../../src/core/types.ts";
 import { PewValidationError, jsonValue, pewInput, validateCheckpoint } from "./pew-validation.ts";
 import type { Trace } from "./sim.ts";
-import { SENTINEL, deepFreeze, designOf, err, happyWorld, ok, replay } from "./sim.ts";
+import { SENTINEL, allEffects, branchSteps, deepFreeze, designOf, err, happyWorld, ok, replay } from "./sim.ts";
 import { isDeepStrictEqual } from "node:util";
 
 export type Check = (t: Trace) => string[];
@@ -101,14 +101,25 @@ export const openAfterPlanApproval: Check = ({ effects }) => {
   return out;
 };
 
+/** The scope the slices of a wave land in (2B-2 amendments B4). */
+const INTEGRATION = "integration";
+
 /** Every `openWorktree` is before the first slice work, except the adjustment slice's (spec §16 AC4, rev 6.1): an open after
- * the first slice work must follow `phase adjust`, and then the evidence `plan:adjust`, in that order. */
+ * the first slice work must follow `phase adjust`, and then the evidence `plan:adjust`, in that order; and except the
+ * integration worktree's, which is opened directly after `phase slices` and nowhere else (2B-2 C1): the baseline, in the last
+ * slice's worktree, is the only slice work before it. */
 export const openBeforeSliceWork: Check = ({ effects }) => {
   const first = indexWhere(effects, isSliceWork);
   if (first === -1) return [];
   const out: string[] = [];
   effects.forEach((e, i) => {
-    if (e.kind !== "openWorktree" || i < first) return;
+    if (e.kind !== "openWorktree") return;
+    if (e.worktree === INTEGRATION) {
+      const before = effects[i - 1];
+      if (before?.kind !== "phase" || before.name !== "slices") out.push(`${at(i, e)}: not directly after phase slices`);
+      return;
+    }
+    if (i < first) return;
     const adjust = indexWhere(effects.slice(0, i), (x) => x.kind === "phase" && x.name === "adjust");
     const plan = adjust === -1 ? -1 : effects.findIndex((x, j) => j > adjust && j < i && x.kind === "evidence" && x.label === "plan:adjust");
     if (plan === -1) out.push(`${at(i, e)}: after slice work began at ${at(first, effects[first])}, and not after phase adjust and evidence plan:adjust`);
@@ -116,8 +127,10 @@ export const openBeforeSliceWork: Check = ({ effects }) => {
   return out;
 };
 
-/** Every effect naming `slice-<k>` after the `openWorktree` of `slice-<k>`; every non-null scope is a slice's. */
-export const sliceAfterOpen: Check = ({ effects }) => {
+/** Every effect naming `slice-<k>` after the `openWorktree` of `slice-<k>`; every non-null scope is a slice's, or the integration
+ * worktree, opened like them. */
+export const sliceAfterOpen: Check = (t) => {
+  const effects = allEffects(t);
   const opened = new Set<string>();
   const out: string[] = [];
   effects.forEach((e, i) => {
@@ -127,7 +140,7 @@ export const sliceAfterOpen: Check = ({ effects }) => {
       opened.add(e.worktree);
     }
     if (isSlice(w)) {
-      if (!/^slice-[a-z0-9][a-z0-9-]{0,23}$/.test(w)) out.push(`${at(i, e)}: not a slice scope name`);
+      if (w !== INTEGRATION && !/^slice-[a-z0-9][a-z0-9-]{0,23}$/.test(w)) out.push(`${at(i, e)}: not a slice scope name`);
       if (!opened.has(w)) out.push(`${at(i, e)}: names ${w} before its openWorktree`);
     }
   });
@@ -153,7 +166,8 @@ const isConsultWrite = (e: Effect): boolean => {
  * `ledger.md`; checkpoints and evidence name no worktree. Any other foreign effect, a non-guardian `worktree: null` agent or
  * shell included, is a violation. A slice that never commits (the run stops inside it) ends with its `partial:<k>:<a>` branch
  * effect, outside every scope, directly before the `usage` or before the final ledger write and then the `usage` (spec
- * §9): the window stays open to the end of the run. Only a commit closes it. */
+ * §9): the window stays open to the end of the run. Only a commit closes it. A wave has windows of its own (its branches, each in
+ * its own worktree: `waveBranches`), so none starts inside a slice's. */
 export const sliceContiguity: Check = ({ effects }) => {
   const out: string[] = [];
   effects.forEach((e, i) => {
@@ -172,6 +186,7 @@ export const sliceContiguity: Check = ({ effects }) => {
       continue;
     }
     if (e.kind === "shell" && kind === "partial") continue; // outside every scope; its place is checked above
+    if (e.kind === "runWave") out.push(`${at(i, e)}: a wave inside slice ${open.id}'s work (from #${open.from})`);
     const closes = e.kind === "shell" && kind === "commit-id" && id === open.id;
     const w = named(e);
     if (!closes && w !== undefined && w !== `slice-${open.id}` && !isGuardian(e) && !isConsultWrite(e)) {
@@ -329,9 +344,9 @@ const LISTING_STEPS = new Set(["recon", "design", "brief", "plan"]);
 
 /** No prompt other than recon, design, brief and plan carries the sentinel listing (its header line or its entry line);
  * a design's or a plan's text may quote the sentinel's path, so the path alone is no evidence. */
-export const listingOnlyInFourPrompts: Check = ({ effects }) => {
+export const listingOnlyInFourPrompts: Check = (t) => {
   const out: string[] = [];
-  effects.forEach((e, i) => {
+  allEffects(t).forEach((e, i) => {
     const texts: string[] = e.kind === "agent" && !LISTING_STEPS.has(e.step) ? [e.prompt] : e.kind === "checkpoint" ? [e.prompt, ...e.context] : [];
     for (const text of texts) {
       if (text.includes(HEADER) || text.includes(ENTRY)) out.push(`${at(i, e)}: carries the context listing`);
@@ -388,10 +403,32 @@ function gateRuns(effects: readonly Effect[]): GateRun[] {
   return runs;
 }
 
+/** The attempts of a slice that a wave began again through no failure (2B-2 C5): begun on a reset tree (`start:<id>:<a>`, a > 0), or in
+ * the branch whose unfinished turn could not be carried to the tip (`apply:<id>:<a-1>` in conflict, then the red turn of a). */
+function begunAgain(t: Trace): Set<string> {
+  const out = new Set<string>();
+  for (const e of t.effects) {
+    const steps = branchSteps(t, e);
+    steps.forEach((s, i) => {
+      const [kind, id, a] = labelOf(s.effect).split(":");
+      if (kind === "start" && a !== "0") out.add(`${id}:${a}`);
+      if (kind !== "apply" || !s.result.ok || (s.result.value as { exitCode: number | null }).exitCode !== 4) return;
+      if (labelOf(steps[i + 1]?.effect ?? s.effect) === `implement:${id}:${Number(a) + 1}`) out.add(`${id}:${Number(a) + 1}`);
+    });
+  }
+  return out;
+}
+
 /** Gate agents only for active gates, in list order, labelled by gate name (`<name>:<slice>:<attempt>:<chunk>`), on the gate's
  * step and role's model; the gates of an attempt that reached its commit are all of its active gates. The activity is
- * `when ∧ sample` of the tier's list: `sample = 0` never, `first_attempt` only at attempt 0, `sample = 1` always. */
-export const gateAgents: Check = ({ effects, info, result }) => {
+ * `when ∧ sample` of the tier's list: `sample = 0` never, `first_attempt` only while no attempt has failed (attempt 0, and the ones that a
+ * wave began again before any failure), `sample = 1` always. */
+export const gateAgents: Check = (t) => {
+  const { info, result } = t;
+  const effects = allEffects(t);
+  const again = begunAgain(t);
+  /** How many attempts of the slice failed before its attempt `a`. */
+  const failedBefore = (slice: string, a: number): number => a - Array.from({ length: a }, (_, i) => i + 1).filter((k) => again.has(`${slice}:${k}`)).length;
   const out: string[] = [];
   const runs = gateRuns(effects);
   const tier = result.tier;
@@ -402,7 +439,8 @@ export const gateAgents: Check = ({ effects, info, result }) => {
   const committed = new Set(effects.flatMap((e) => (e.kind === "shell" && e.label.startsWith("commit:") ? [e.label.slice("commit:".length)] : [])));
   for (const [key, rs] of byAttempt) {
     const [slice, a] = [key.split(":")[0], Number(key.split(":")[1])];
-    const active = activeGates(list, a, info.input.seed, slice);
+    const failures = failedBefore(slice, a);
+    const active = activeGates(list, failures, info.input.seed, slice);
     const names = rs.map((r) => r.name);
     for (const r of rs) {
       const g = list.find((x) => x.name === r.name);
@@ -411,7 +449,7 @@ export const gateAgents: Check = ({ effects, info, result }) => {
         continue;
       }
       if (g.sample === 0) out.push(`${key}: gate ${r.name} has sample 0 and ran`);
-      if (g.when === "first_attempt" && a !== 0) out.push(`${key}: gate ${r.name} is first_attempt and ran at attempt ${a}`);
+      if (g.when === "first_attempt" && failures !== 0) out.push(`${key}: gate ${r.name} is first_attempt and ran at attempt ${a}`);
       if (!active.some((x) => x.name === r.name)) out.push(`${key}: gate ${r.name} is not active here`);
       if (r.chunks.some((k, i) => k !== i + 1)) out.push(`${key}: gate ${r.name} chunks ${r.chunks.join(",")} are not 1..n`);
       const model = roleAlias(info.cfg, g.role, tier);
@@ -430,11 +468,95 @@ export const gateAgents: Check = ({ effects, info, result }) => {
   // an attempt that committed with active gates but no gate agent at all
   for (const key of committed) {
     const [slice, a] = [key.split(":")[0], Number(key.split(":")[1])];
-    if (!byAttempt.has(key) && activeGates(info.cfg.workflows.hybrid.reviews[tier], a, info.input.seed, slice).length > 0) {
+    if (!byAttempt.has(key) && activeGates(info.cfg.workflows.hybrid.reviews[tier], failedBefore(slice, a), info.input.seed, slice).length > 0) {
       out.push(`${key}: committed with no gate agent though ${tier} lists active gates`);
     }
   }
   return out;
+};
+
+// --- the waves (2B-2 amendments C1 to C11) ---
+
+const LANDING = /^(slice-head:@integration|sync|merge-(tree|commit|check|suite|clean|ref|look|attach)):/;
+
+/** Between `phase slices` and the phase after it, nothing but the steps of a landing (and the read of its HEAD, and the sync after
+ * an inline slice) runs in the integration worktree, and those run nowhere else: no agent, no work of a slice. */
+export const integrationScope: Check = (t) => {
+  let phase = "";
+  return allEffects(t).flatMap((e, i) => {
+    if (e.kind === "phase") phase = e.name;
+    const landing = e.kind === "shell" && LANDING.test(e.label);
+    if (landing && e.worktree !== INTEGRATION) return [`${at(i, e)}: a step of a landing outside the integration worktree`];
+    if (named(e) !== INTEGRATION || landing || e.kind === "openWorktree" || phase === "finalize") return [];
+    return [`${at(i, e)}: works in the integration worktree`];
+  });
+};
+
+/** The branches of a wave: each names its own slice's worktree alone and hands its sessions `<id>-a<n>w<wave>` or `<id>-f<n>w<wave>`,
+ * no slice is in two of them, none has landed before, and each starts by bringing the tree to the integration's commit. The
+ * waves are numbered from 0 without a gap, so no session of one is another's. */
+export const waveBranches: Check = (t) => {
+  const out: string[] = [];
+  const landed = new Set<string>();
+  let wave = 0;
+  t.steps.forEach((s, i) => {
+    const e = s.effect;
+    if (e.kind === "shell" && e.label.startsWith("merge-ref:") && s.result.ok && (s.result.value as { exitCode: number | null }).exitCode === 0) landed.add(e.label.split(":")[1]);
+    if (e.kind !== "runWave") return;
+    if (e.waveIndex !== wave) out.push(`${at(i, e)}: the wave before it was ${wave - 1}`);
+    wave = e.waveIndex + 1;
+    const ids = e.branches.map((b) => b.id);
+    if (new Set(ids).size !== ids.length) out.push(`${at(i, e)}: a slice twice (${ids.join(", ")})`);
+    for (const b of e.branches) {
+      if (landed.has(b.id)) out.push(`${at(i, e)}: slice ${b.id} has landed already`);
+      const steps = branchSteps(t, e).filter((x) => x.branch === b.id);
+      if (steps.length > 0 && !/^(start|carry):/.test(labelOf(steps[0].effect))) out.push(`${at(i, e)}: the branch of ${b.id} begins with ${describe(steps[0].effect)}`);
+      for (const { effect } of steps) {
+        const w = named(effect);
+        if (w !== undefined && w !== `slice-${b.id}`) out.push(`${at(i, e)}: the branch of ${b.id} names ${String(w)} (${describe(effect)})`);
+        if (effect.kind === "agent" && effect.session !== null && !new RegExp(`^${b.id}-[af][0-9]+w${e.waveIndex}$`).test(effect.session)) out.push(`${at(i, e)}: the session ${effect.session} of ${b.id}`);
+      }
+    }
+  });
+  if (t.run.waves !== wave) out.push(`${wave} waves, ${t.run.waves} counted`);
+  return out;
+};
+
+/** After a wave (C9): the consults of its slices first, then the landings; none is asked once a landing has begun, until the next
+ * wave or phase. */
+export const consultsBeforeLandings: Check = ({ effects }) => {
+  let landing = false;
+  return effects.flatMap((e, i) => {
+    if (e.kind === "runWave" || e.kind === "phase") landing = false;
+    if (labelOf(e).startsWith("merge-tree:")) landing = true;
+    return landing && e.kind === "agent" && e.step === "guardian" ? [`${at(i, e)}: a consult among the landings`] : [];
+  });
+};
+
+/** Every accepted slice was committed, and is held by what the run hands on: with an integration worktree its branch has moved
+ * once for it (a landing) or was synced to it; none else is accepted, and none twice. */
+export const acceptedIsHeld: Check = (t) => {
+  const { run, steps } = t;
+  const accepted = run.slices.map((s) => s.id);
+  const out = new Set(accepted).size === accepted.length ? [] : [`accepted twice: ${accepted.join(", ")}`];
+  if (run.integration === null) return out;
+  const moved = steps.flatMap((s) => {
+    const [kind, id] = labelOf(s.effect).split(":");
+    return (kind === "sync" || kind === "merge-ref") && s.result.ok && (s.result.value as { exitCode?: unknown } | null)?.exitCode === 0 ? [id] : [];
+  });
+  // an inline slice counts from its commit: the sync that failed after it ends the run
+  const last = steps.findLast((s) => labelOf(s.effect).startsWith("sync:"));
+  const unsynced = last === undefined ? "" : labelOf(last.effect).split(":")[1];
+  for (const id of accepted) if (moved.filter((x) => x === id).length !== 1 && id !== unsynced) out.push(`slice ${id} is accepted, the integration branch has moved ${moved.filter((x) => x === id).length} times for it`);
+  for (const id of moved) if (!accepted.includes(id)) out.push(`the integration branch holds slice ${id}, which is not accepted`);
+  return out;
+};
+
+export const WAVE_PROPERTIES: Record<string, Check> = {
+  "nothing but landings in the integration worktree": integrationScope,
+  "a wave's branches: own worktree, own sessions, no slice twice, none that landed": waveBranches,
+  "after a wave the consults, then the landings": consultsBeforeLandings,
+  "every accepted slice moved the integration branch once": acceptedIsHeld,
 };
 
 export const SYNC_PROPERTIES: Record<string, Check> = {
@@ -834,7 +956,7 @@ const asks = (r: EffectResult): boolean =>
  * shell command, checkpoint name, `writeFiles` target and file names (and the phase's name, the opened worktree); agent
  * prompts, evidence content and the checkpoints' texts are not compared. A run in which any agent asked is not compared. */
 export const guardianOnOffEqual: Check = (t) => {
-  if (t.steps.some((s) => s.effect.kind === "agent" && asks(s.result))) return [];
+  if (t.steps.some((s) => (s.effect.kind === "agent" && asks(s.result)) || s.inner?.some((x) => x.effect.kind === "agent" && asks(x.result)))) return [];
   const cfg = structuredClone(t.info.cfg);
   cfg.workflows.hybrid.guardian.enable = !cfg.workflows.hybrid.guardian.enable;
   const other = replay({ ...t, info: { ...t.info, cfg } });

@@ -19,6 +19,7 @@ import { defaultConfig } from "./support/config-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
 import type { GitSandbox } from "./support/git.ts";
 import { baseInput, branchOf, deepFreeze, designOf, err, happyWorld, ok, shell, slice } from "./support/sim.ts";
+import { IntegrationRepo } from "./support/wave-sim.ts";
 
 const BASE = "ba5e".repeat(10);
 const BOOM: AttemptFailure = { kind: "regression", detail: "boom\n", findings: [] };
@@ -348,7 +349,7 @@ interface Ran {
 
 /** Runs a branch as the wave runner does; every state goes through JSON and the guard, frozen. */
 function run(start: BranchStart, script: Script = {}, cfg: SdlcConfig = CFG, wave = 3): Ran {
-  const happy = happyWorld({ plan: { slices: [ALPHA], suiteCheck: null }, design: designOf("standard") }, new Map());
+  const happy = happyWorld({ plan: { slices: [ALPHA], suiteCheck: null }, design: designOf("standard") }, new Map(), new IntegrationRepo(TIP));
   const used = new Map<string, number>();
   const branch = waveBranch(cfg, CTX, deepFreeze(start), TIP, wave);
   assert.deepEqual([branch.id, branch.worktree, branch.priority], ["alpha", "slice-alpha", 37]);
@@ -450,7 +451,7 @@ describe("the branch of one slice (C5, C10, C11)", () => {
     const read = resumeTurn(CFG, CTX, { ...turn, w: { ...W1, base: TIP, wave: 3 } }, TEXT);
     assert.equal(read.kind, "effect");
     if (read.kind !== "effect") return;
-    const happy = happyWorld({ plan: { slices: [], suiteCheck: null }, design: designOf("low") }, new Map());
+    const happy = happyWorld({ plan: { slices: [], suiteCheck: null }, design: designOf("low") }, new Map(), new IntegrationRepo(TIP));
     const asked = advanceAttempt(CFG, CTX, read.state, happy(read.effect));
     assert.ok(asked.kind === "effect" && asked.effect.kind === "agent");
     assert.deepEqual(agentOf(fix, "fix:alpha:1"), asked.effect);
@@ -504,18 +505,18 @@ describe("the branch of one slice (C5, C10, C11)", () => {
     const end = ends(r, "asked");
     assert.deepEqual([end.turn.turn, end.turn.round, end.turn.w.wave, end.turn.w.base], ["green", 1, 3, TIP]);
     assert.deepEqual(end.news.raised, [
-      { questions: [side], source: src(), capped: false }, { questions: [Q("unit"), side], source: src({ turn: "green" }), capped: false },
+      { questions: [side], source: src() }, { questions: [Q("unit"), side], source: src({ turn: "green" }) },
     ]);
   });
 
-  test("past the round cap the branch ends the turn itself, by the worker's own names, marks those questions and goes on up the ladder", () => {
+  test("past the round cap the branch ends the turn itself, by the worker's own names, hands those questions over and goes on up the ladder", () => {
     const max = CFG.workflows.hybrid.guardian.maxRoundsPerTurn;
     const turn: AskedTurn = { ...TURN, w: { ...W0, red: true }, turn: "green", redOutput: "FAIL\n", round: max };
     const side = Q("side", { blocking: false });
     const r = run({ kind: "resume", turn, text: TEXT }, { "implement:alpha:0": asks(Q("unit"), side, Q("path", { blocking: false, kind: "scope" })) });
     assert.deepEqual(r.labels.slice(0, 6), ["carry:alpha:0", "apply:alpha:0", "implement:alpha:0", "verify:alpha:1", "fix-diff:alpha:1", "fix:alpha:1"]);
     const { news, w } = ends(r, "accepted");
-    assert.deepEqual(news.raised.map((x) => [x.questions.map((x) => x.id), x.capped]), [[["unit", "side", "path"], true]]);
+    assert.deepEqual(news.raised.map((x) => x.questions.map((x) => x.id)), [["unit", "side", "path"]]);
     assert.equal(w.history[0]?.failure.kind, "agent_failed");
     const { prompt } = agentOf(r, "fix:alpha:1");
     assert.ok(prompt.includes("- What about unit?\n- What about path?\n") && !prompt.includes("What about side?"));
@@ -529,7 +530,7 @@ describe("the branch of one slice (C5, C10, C11)", () => {
     const off = structuredClone(CFG);
     off.workflows.hybrid.guardian.enable = false;
     const r = run({ kind: "fresh", w: W0 }, { "implement:alpha:0": [asks(Q("unit")), null] }, off);
-    assert.deepEqual(ends(r, "accepted").news.raised, [{ questions: [Q("unit")], source: src(), capped: false }]);
+    assert.deepEqual(ends(r, "accepted").news.raised, [{ questions: [Q("unit")], source: src() }]);
   });
 
   test("the ladder's end is HUMAN_STOP with the number of the attempt that failed last, a failure of the run is not; both with their news", () => {
@@ -580,7 +581,7 @@ describe("a wave's answer, read (C9)", () => {
       { ...alpha, payload: null }, { ...alpha, payload: { ...p, w: null } }, { ...alpha, payload: { ...p, outcome: { ...p.outcome, id: "other" } } }, { ...alpha, payload: { ...p, outcome: {} } },
       { ...alpha, payload: { ...p, news: { ...p.news, evidence: [{ label: 1 }] } } }, { ...alpha, payload: { ...p, news: { ...p.news, flags: [{}] } } },
       { ...asked, payload: { ...t, turn: null } }, { ...asked, payload: { ...t, news: { ...t.news, raised: [] } } },
-      { ...asked, payload: { ...t, news: { ...t.news, raised: [{ questions: [], source: null, capped: false }] } } }, { ...alpha, status: "odd" },
+      { ...asked, payload: { ...t, news: { ...t.news, raised: [{ questions: [], source: null }] } } }, { ...alpha, status: "odd" },
     ];
     for (const outcome of bad) {
       const [first, second] = readWave({ waveIndex: 2, outcomes: [outcome, beta] }, 2, ["alpha", "beta"]) ?? [];

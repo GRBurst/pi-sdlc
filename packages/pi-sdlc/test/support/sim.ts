@@ -10,6 +10,8 @@ import type { Advance, RunFacts } from "../../src/core/state.ts";
 import { DISPOSITION_KINDS, QUESTION_KINDS, RISK_SIGNAL_KINDS } from "../../src/core/types.ts";
 import type { Design, Effect, EffectResult, Finding, Question, Review, RiskSignal, Ruling, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../../src/core/types.ts";
 import { USAGE } from "./usage-fixture.ts";
+import { IntegrationRepo, runBranches } from "./wave-sim.ts";
+import type { InnerStep } from "./wave-sim.ts";
 
 export const HEAD = "0123456789abcdef0123456789abcdef01234567";
 export const LAUNCH_DIR = "/agent/pi-sdlc/launch/n-1/";
@@ -130,14 +132,17 @@ export function queueRulingAnswer(
 
 /** What the happy world answers; `plan` is what the plan agent returns, `tier` what the design agent proposes. A guardian
  * answers every asked id with an S1 ruling, and every id of a queue or assess-only batch with an S1 ruling disposed `backlog`
- * (M6.26); the owner says Yes to every shift proposal. */
-export function happyWorld(info: { plan: TddPlan; design: Design }, turns: Map<string, number>) {
+ * (M6.26); the owner says Yes to every shift proposal. A wave is not answered here: whoever drives the machine runs its branches
+ * (`runBranches`). `repo`: what the integration branch holds, for a world that outlives a process. */
+export function happyWorld(info: { plan: TddPlan; design: Design }, turns: Map<string, number>, repo: IntegrationRepo = new IntegrationRepo(HEAD)) {
   return (e: Effect): EffectResult => {
+    const landing = repo.answer(e);
+    if (landing !== undefined) return landing;
     switch (e.kind) {
       case "phase":
       case "evidence": return ok(null);
       case "usage": return ok({ usage: USAGE, usageError: null });
-      case "runWave": throw new Error("the happy world has no answer for runWave: no phase asks for a wave");
+      case "runWave": throw new Error("the happy world has no answer for runWave: its branches are to be run");
       case "checkpoint": return ok({ approved: e.name === "sdlc-approve-design" || e.name.startsWith("sdlc-shift-"), viewWarning: null });
       case "openWorktree": return ok({ path: `/runs/r1/${e.worktree}`, branch: `pi-extensible-workflows/r1/${e.worktree}` });
       case "writeFiles": {
@@ -202,9 +207,11 @@ export function happyWorld(info: { plan: TddPlan; design: Design }, turns: Map<s
 
 // --- the driver ---
 
+/** An effect of the machine with its answer; `inner`: the effects of a wave's branches with theirs, in the order they ran. */
 export interface Step {
   effect: Effect;
   result: EffectResult;
+  inner?: InnerStep[];
 }
 
 export interface Trace {
@@ -215,6 +222,13 @@ export interface Trace {
   /** The facts the run ended with (its last state's). */
   run: RunFacts;
 }
+
+/** The branches' steps of the wave that asked for `e`, by branch, each branch's in its order. */
+export const branchSteps = (t: Trace, e: Effect): InnerStep[] =>
+  [...(t.steps.find((s) => s.effect === e)?.inner ?? [])].sort((a, b) => (a.branch < b.branch ? -1 : a.branch > b.branch ? 1 : 0));
+
+/** The run's effects with those of its branches, which follow their wave. */
+export const allEffects = (t: Trace): Effect[] => t.effects.flatMap((e) => (e.kind === "runWave" ? [e, ...branchSteps(t, e).map((s) => s.effect)] : [e]));
 
 const MAX_EFFECTS = 600;
 
@@ -227,9 +241,11 @@ export function deepFreeze<T>(x: T): T {
   return x;
 }
 
-/** Runs the real machine; each effect is answered by `answer`. Returns the trace and the result. */
+/** Runs the real machine; each effect is answered by `answer`. A `runWave` it leaves undefined is run: `answer` then answers the
+ * effects of the branches, in the order `pick` chooses (`pick(n)`: which of the n branches still running takes the next one;
+ * the first, when none is given). Returns the trace and the result. */
 export function runMachine(
-  info: RunInfo, answer: (e: Effect, key: string, nth: number) => EffectResult, copyState = false, m: Machine = createMachine(PHASES),
+  info: RunInfo, answer: (e: Effect, key: string, nth: number) => EffectResult | undefined, copyState = false, m: Machine = createMachine(PHASES), pick: (n: number) => number = () => 0,
 ): Trace {
   deepFreeze(info.input);
   deepFreeze(info.cfg);
@@ -237,31 +253,43 @@ export function runMachine(
   deepFreeze(info.plan);
   const seen = new Map<string, number>();
   const steps: Step[] = [];
+  const opened = new Map<string, { path: string; branch: string }>();
+  const given = (e: Effect): EffectResult | undefined => {
+    const key = keyOf(e);
+    const nth = seen.get(key) ?? 0;
+    seen.set(key, nth + 1);
+    return deepFreeze(answer(e, key, nth));
+  };
+  const sure = (e: Effect, r: EffectResult | undefined): EffectResult => {
+    if (r === undefined) throw new Error(`no answer for ${keyOf(e)}`);
+    return r;
+  };
   let adv: Advance = m.start(info.input, info.cfg);
   while (adv.effect !== null) {
     if (steps.length >= MAX_EFFECTS) throw new Error(`the run does not end after ${MAX_EFFECTS} effects`);
     const e = adv.effect;
-    const key = keyOf(e);
-    const nth = seen.get(key) ?? 0;
-    seen.set(key, nth + 1);
-    const result = deepFreeze(answer(e, key, nth));
-    steps.push({ effect: e, result });
+    const known = given(e);
+    const wave = e.kind === "runWave" && known === undefined ? runBranches(e, opened, (x) => sure(x, given(x)), pick) : undefined;
+    const result = wave === undefined ? sure(e, known) : deepFreeze(wave.result);
+    steps.push({ effect: e, result, ...(wave === undefined ? {} : { inner: wave.inner }) });
+    if (e.kind === "openWorktree" && result.ok) opened.set(e.worktree, result.value as { path: string; branch: string });
     const state = copyState ? JSON.parse(JSON.stringify(adv.state)) : adv.state;
     adv = m.advance(state, result, info.cfg);
   }
   return { info, steps, effects: steps.map((s) => s.effect), result: adv.result, run: adv.state.run };
 }
 
-/** A scripted run: the script's entries first, then the policy, then the happy world. */
-export function runScripted(info: RunInfo, script: Script = {}, policy?: Policy): Trace {
-  const happy = happyWorld(info, new Map());
+/** A scripted run: the script's entries first, then the policy, then the happy world. The branches of a wave interleave by `seed`. */
+export function runScripted(info: RunInfo, script: Script = {}, policy?: Policy, seed = 1, repo?: IntegrationRepo): Trace {
+  const happy = happyWorld(info, new Map(), repo);
+  const rng = new Rng(seed);
   return runMachine(info, (e, key, nth) => {
     if (Object.hasOwn(script, key)) {
       const a = script[key];
       return typeof a === "function" ? a(nth) : a;
     }
-    return policy?.(e, key, nth) ?? happy(e);
-  });
+    return policy?.(e, key, nth) ?? (e.kind === "runWave" ? undefined : happy(e));
+  }, false, undefined, (n) => rng.int(0, n - 1));
 }
 
 /** The recorded results of a trace, fed to a fresh machine in order (a replay). */

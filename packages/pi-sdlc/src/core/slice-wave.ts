@@ -123,14 +123,10 @@ export function readMove(out: ShellOutput): Move {
 
 // ---- what a branch hands over ----
 
-/** The questions of one result. `capped`: the branch has ended their turn itself, no answer can reach it any more. */
-export interface RaisedNews extends Raised {
-  readonly capped: boolean;
-}
-
-/** What the attempts of a branch add to the run, each in the order it came. */
+/** What the attempts of a branch add to the run, each in the order it came. Of the questions that block, only those of the turn the
+ * branch ended on still wait for an answer; the turns of the others the branch has ended itself (the round cap). */
 export interface BranchNews {
-  readonly raised: readonly RaisedNews[];
+  readonly raised: readonly Raised[];
   readonly evidence: readonly KeptEvidence[];
   readonly flags: readonly AttemptFlags[];
 }
@@ -149,9 +145,9 @@ const NO_NEWS: BranchNews = { raised: [], evidence: [], flags: [] };
 const STOPPED = "HUMAN_STOP";
 const FAILED = "SLICE_FAILED";
 
-function add(news: BranchNews, s: AttemptNews, capped: boolean): BranchNews {
+function add(news: BranchNews, s: AttemptNews): BranchNews {
   return {
-    raised: s.raised === null ? news.raised : [...news.raised, { ...s.raised, capped }],
+    raised: s.raised === null ? news.raised : [...news.raised, s.raised],
     evidence: [...news.evidence, ...s.evidence],
     flags: [...news.flags, ...s.flags],
   };
@@ -166,7 +162,7 @@ const isListOf = (x: unknown, item: (v: unknown) => boolean): boolean => Array.i
 function isNews(x: unknown): x is BranchNews {
   if (!isObj(x)) return false;
   return (
-    isListOf(x.raised, (r) => isObj(r) && isListOf(r.questions, (v) => questionValue(v) !== null) && isSource(r.source) && typeof r.capped === "boolean") &&
+    isListOf(x.raised, (r) => isObj(r) && isListOf(r.questions, (v) => questionValue(v) !== null) && isSource(r.source)) &&
     isListOf(x.evidence, (e) => isObj(e) && isStr(e.label) && isStr(e.content)) &&
     isListOf(x.flags, (f) => isObj(f) && isStr(f.sliceId) && [f.attempt, f.hygiene, f.tamper].every(isCount) && isStrs(f.lines) && typeof f.failed === "boolean")
   );
@@ -246,15 +242,14 @@ export function waveBranch(cfg: SdlcConfig, c: AttemptCtx, start: BranchStart, t
 
   /** An attempt's step: `w` is the attempt it belongs to. */
   function follow(before: BranchNews, w: Where, s: AttemptStep): Step {
-    const capped = s.kind === "asked" && s.turn.round > cfg.workflows.hybrid.guardian.maxRoundsPerTurn;
-    const news = add(before, s, capped);
+    const news = add(before, s);
     switch (s.kind) {
       case "effect": return { done: false, state: { news, at: { step: "attempt", s: s.state } }, effect: s.effect };
       case "accepted": return end({ status: "completed", payload: json({ news, w, outcome: s.outcome }) });
       case "stopped": return stopped(news, s.failed, s.message);
       case "failed": return failed(news, s.message);
       case "asked": {
-        if (!capped) return end({ status: "paused", reason: "consult", payload: json({ news, turn: s.turn }) });
+        if (s.turn.round <= cfg.workflows.hybrid.guardian.maxRoundsPerTurn) return end({ status: "paused", reason: "consult", payload: json({ news, turn: s.turn }) });
         // the machine's ids are issued at the barrier: the worker's own names are all the branch has
         const open = s.raised.questions.filter((x) => blocksTurn(x, s.raised.source)).map((x) => ({ name: x.id, text: x.question }));
         return follow(news, w, capTurn(cfg, c, s.turn, open));

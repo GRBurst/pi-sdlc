@@ -22,7 +22,7 @@ import { utf8Bytes } from "../src/core/text.ts";
 import { pewInput, validateCheckpoint } from "./support/pew-validation.ts";
 import { USAGE } from "./support/usage-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
-import { baseInput, designOf, runScripted, shell as simShell, slice as simSlice } from "./support/sim.ts";
+import { allEffects, baseInput, designOf, runScripted, shell as simShell, slice as simSlice } from "./support/sim.ts";
 
 const TASK = "Add a --context flag to /sdlc-hybrid";
 const INPUT: RunInput = { task: TASK, slug: "context-flag", seed: "ab12cd34", nonce: "n-1", startContext: [] };
@@ -299,6 +299,7 @@ describe("the happy path", () => {
       adjust: null,
       ledgerFile: null,
       integration: null,
+      schedule: null,
       waves: 0,
       guardianOn: true,
       flags: [],
@@ -723,12 +724,13 @@ describe("the language listing (spec §6, §14.3, M6.19)", () => {
 
   test("across a whole run on the real phases: design, plan and plan review get the repository's guides, the slices' agents and the cleanup the plan's, recon and the briefs none", () => {
     // The repository is Rust and Nix; the plan's files are TypeScript: the two sets differ, so no phase can use the other's.
+    // The two slices are built in one wave, whose branches carry the guides too.
     const plan = { slices: [simSlice("alpha"), simSlice("beta")], suiteCheck: null };
     const info = { input: baseInput(), cfg: defaultConfig(), design: designOf("standard"), plan };
     const t = runScripted(info, { "languages:-:0": simShell(0, nul("Cargo.toml", "flake.nix", "docs/x.md")) });
     assert.equal(t.result.status, "completed", t.result.message);
     const guides = new Map<string, string[]>();
-    for (const e of t.effects) if (e.kind === "agent") guides.set(e.step, [...(guides.get(e.step) ?? []), JSON.stringify(e.guides)]);
+    for (const e of allEffects(t)) if (e.kind === "agent") guides.set(e.step, [...(guides.get(e.step) ?? []), JSON.stringify(e.guides)]);
     const repo = JSON.stringify(["rust", "nix"]);
     const none = "[]";
     const ts = JSON.stringify(["typescript"]);

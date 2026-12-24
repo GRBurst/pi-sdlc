@@ -124,7 +124,10 @@ export interface RunFacts {
   readonly baseline: Baseline | null;
   /** Null in a run whose waves all have one slice: then the slices' branches are stacked. Not in `worktrees`, whose order is the plan's. */
   readonly integration: IntegrationTip | null;
-  /** The waves dispatched so far, the next one's `waveIndex`: it never repeats in a run, so no session of a wave does. */
+  /** The ids of the slices in the order they are built, one list per wave: packed once, when the slices phase starts (a ruling that extends
+   * a slice does not change it), an adjustment slice as a wave of its own at the end. Null until then. */
+  readonly schedule: readonly (readonly string[])[] | null;
+  /** The `runWave`s dispatched so far, the next one's `waveIndex`: it never repeats in a run, so no session of a wave does. */
   readonly waves: number;
   /** The slices accepted so far, in the order of their acceptance, which need not be the plan's. */
   readonly slices: readonly SliceOutcome[];
@@ -165,7 +168,7 @@ export interface RunFacts {
 export function initialFacts(input: RunInput, guardianOn: boolean): RunFacts {
   return {
     input, launchHead: null, launchDir: null, overview: null, design: null, tier: null, warnings: [], evidence: [],
-    plan: null, worktrees: [], baseline: null, integration: null, waves: 0, slices: [],
+    plan: null, worktrees: [], baseline: null, integration: null, schedule: null, waves: 0, slices: [],
     ledger: [], ledgerEvents: [], score: null, tierQuestion: null, queue: [], questions: 0, guardian: { ...firstGeneration(), consults: 0 }, proposal: null, proposals: [],
     languages: [], adjust: null, ledgerFile: null, guardianOn, flags: [],
   };
