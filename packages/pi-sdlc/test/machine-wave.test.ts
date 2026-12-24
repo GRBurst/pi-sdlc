@@ -362,6 +362,21 @@ describe("every end of a branch beside every other (C9, C10)", () => {
     assert.deepEqual(d.trace.slice(d.trace.indexOf("wave 0: alpha beta") + 1), [...merging("alpha"), "partial:beta:0", "usage"]);
   });
 
+  test("the label of the partial branch names the last attempt that failed, when the ladder had more than one", () => {
+    const d = drive(TWO, {}, { policy: (e) => (e.kind === "shell" && e.label.startsWith("check:beta:") ? FAIL : undefined) });
+    assert.equal(d.result.status, "human_stop");
+    const failed = Number(/^slice beta: attempt (\d) failed with check_failed/.exec(d.result.message)?.[1]);
+    assert.ok(failed > 1, d.result.message);
+    assert.ok(partialOf(d)?.startsWith(`partial:beta:${failed} `), String(partialOf(d)));
+  });
+
+  test("the flags of every attempt's diff reach the run, by slice", () => {
+    const todo = (id: string): EffectResult => shell(0, sim.staged(sim.fileDiff(`src/${id}.ts`, 2).replace("const line1 = 1;", "// TODO later")));
+    const d = drive(TWO, { "diff:beta:0": todo("beta"), "pre_review:beta:0:1": ok({ verdict: "fail", findings: [{ severity: "blocker", file: "src/beta.ts", message: "no" }] }), "diff:beta:1": todo("beta"), "diff:alpha:0": todo("alpha") });
+    assert.equal(d.result.status, "completed", d.result.message);
+    assert.deepEqual(d.run.flags.map((f) => [f.sliceId, f.attempt, f.hygiene]), [["alpha", 0, 1], ["beta", 0, 1], ["beta", 1, 1]]);
+  });
+
   test("git refuses the partial branch: the same status, a warning", () => {
     for (const [end, status] of [["stopped", "human_stop"], ["failed", "failed"]] as const) {
       const d = drive(TWO, { ...ending("beta", end), "partial:beta:0": shell(128, "", "fatal: exists\n") }, { cfg: oneRung() });
@@ -477,6 +492,23 @@ describe("questions of a wave (C9, F4, F5)", () => {
     assert.equal(last.session, "beta-a0w2");
     assert.equal(d.result.status, "completed");
     assert.equal(d.run.slices.find((s) => s.id === "beta")?.attempts, 1);
+  });
+
+  test("the resumed turn is told what it asked itself, not what a sibling, its red turn or its failed attempt was answered", () => {
+    const d = drive(TWO, {
+      "implement:alpha:0": askingFirst(Q("sibling")),
+      "implement:beta:0": (nth) => (nth === 0 ? asks(Q("red")) : nth === 2 ? asks(Q("green")) : WORKED),
+      "check:beta:0": FAIL,
+      "fix:beta:1": askingFirst(Q("fix")),
+      "check:beta:1": FAIL,
+      "fix:beta:2": askingFirst(Q("fix2")),
+    });
+    assert.equal(d.result.status, "completed", d.result.message);
+    const told = [1, 2, 3, 4].map((n) => {
+      const first = innerOf(d, n, "beta").find((e) => e.kind === "agent");
+      return first?.kind === "agent" ? [...(first.prompt.split("An earlier session of this turn asked")[1] ?? "").matchAll(/What about (\w+)\?/g)].map((m) => m[1]) : null;
+    });
+    assert.deepEqual(told, [["red"], ["green"], ["fix"], ["fix2"]]);
   });
 
   test("a green turn that asked is resumed with the red check's output; its red is not made again", () => {
