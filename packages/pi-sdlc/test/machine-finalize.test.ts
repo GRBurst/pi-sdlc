@@ -936,6 +936,7 @@ const PLAN_MD = [
   "## Slice beta",
   "",
   "- goal: Do beta",
+  "- depends on: alpha",
   "- files: src/beta.ts",
   "- tests: test/beta.test.ts",
   "- check: `node --test test/beta.test.ts`",
@@ -991,6 +992,18 @@ describe("artifacts.commit (spec §9, OQ6, §19 A2)", () => {
       "# Plan", "", "Suite check: none", "", "## Slice alpha", "", "- goal: Do alpha", "- files: src/alpha.ts", "- tests: test/alpha.test.ts",
       "- check: `node --test test/alpha.test.ts`", "- estimated implementation lines: 40", "- covers: AC-1, AC-2", "- mechanical: yes", "- starts at the cloud rung: yes", "",
     ].join("\n"));
+  });
+
+  test("plan.md names the slices a slice depends on, as the plan lists them; no line without any", () => {
+    const plan: TddPlan = {
+      slices: [slice("alpha", { dependsOn: [] }), slice("beta", { dependsOn: ["alpha"] }), slice("gamma", { dependsOn: ["beta", "alpha"] })],
+      suiteCheck: null,
+    };
+    const text = writeOf(drive({}, { cfg: ARTIFACTS(), plan }).effects, "worktree").files["docs/sdlc/context-flag/plan.md"] as string;
+    assert.deepEqual(
+      text.split("\n").filter((l) => /^(## Slice|- goal|- depends on)/.test(l)),
+      ["## Slice alpha", "- goal: Do alpha", "## Slice beta", "- goal: Do beta", "- depends on: alpha", "## Slice gamma", "- goal: Do gamma", "- depends on: beta, alpha"],
+    );
   });
 
   test("another dir: the keys follow it; a trailing or doubled slash adds no empty segment", () => {
