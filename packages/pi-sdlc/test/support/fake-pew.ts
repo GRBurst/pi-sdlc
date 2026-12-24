@@ -160,7 +160,9 @@ export function pewProcess(opts: PewProcessOptions): { ctx: FakeCtx; log: PewPro
     } else {
       id = null;
       turn = 1;
-      key = `agent:${++plain}`;
+      // in a `parallel` the agents are counted per task (its structural path), whatever the order between the tasks
+      const identity = ctx?.identities.at(-1) ?? "";
+      key = identity.startsWith("agent  #") ? `agent:${++plain}` : identity;
     }
     if (opts.disk.journal.has(key)) {
       log.replayed.push(key);

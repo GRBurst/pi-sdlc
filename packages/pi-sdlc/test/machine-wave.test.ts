@@ -5,6 +5,9 @@
 // expected orders, labels, facts and messages are written by hand from the amendments.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { createMachine } from "../src/core/machine.ts";
 import type { Machine } from "../src/core/machine.ts";
@@ -18,8 +21,11 @@ import type { Effect, EffectResult, Question, Ruling, SdlcResult, Slice, TddPlan
 import { CONSULT_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, describe as told } from "./support/ac4-properties.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { makeFakeCtx } from "./support/fake-ctx.ts";
+import { Killed, pewDisk } from "./support/fake-pew.ts";
 import * as sim from "./support/sim.ts";
 import type { Policy, Script, Trace } from "./support/sim.ts";
+import { ALPHA, BETA, GAMMA, INTEGRATION, makeWorld } from "./support/slice-world.ts";
+import type { World, WorldOptions } from "./support/slice-world.ts";
 import { USAGE } from "./support/usage-fixture.ts";
 import { IntegrationRepo, runBranches } from "./support/wave-sim.ts";
 
@@ -1149,4 +1155,78 @@ describe("for any plan and any answers, how the branches interleave changes noth
     };
     for (const [what, min] of Object.entries(least)) assert.ok((count[what] ?? 0) >= min, `${what}: ${count[what] ?? 0} of at least ${min}\n${JSON.stringify(count, null, 1)}`);
   });
+});
+
+// ---- through the registered function ----
+
+describe("a wave through the registered function: the real run loop, wave runner and interpreter over a fake pew", () => {
+  const scratch = async (f: (tmp: string) => Promise<void>): Promise<void> => {
+    const tmp = await mkdtemp(join(tmpdir(), "pi-sdlc-wave-"));
+    try {
+      await f(tmp);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  };
+  /** Beta asks in its red turn; gamma does not merge at first. */
+  const policy: Policy = (e, key, nth) => {
+    if (key === "implement:beta:0" && nth === 0) return asks(Q("unit"));
+    return key === "merge-tree:gamma:0" ? CONFLICT : undefined;
+  };
+  const world = (tmp: string, o: Partial<WorldOptions> = {}): World => makeWorld({ tmp, plan: THREE, policy, ...o });
+
+  test("three slices over two waves: every effect of a branch in its worktree, the landings in the integration's, the consult outside", async () => {
+    await scratch(async (tmp) => {
+      const w = world(tmp);
+      const r = await w.run();
+      assert.equal(r.status, "completed", r.message);
+      assert.deepEqual(w.interpreted.filter((x) => !x.result.ok), []);
+      assert.deepEqual(w.ctx.trace.filter((x) => x.startsWith("parallel")), ["parallel wave-0 @-", "parallel wave-1 @-"]);
+      const effects = w.effects();
+      const scopes: Record<string, string> = { alpha: ALPHA, beta: BETA, gamma: GAMMA };
+      for (const x of effects) {
+        const [, kind, id, scope] = /^(?:shell|agent) ([a-z_-]+):([a-z@-]+):\S+ @(\S+)$/.exec(x) ?? [];
+        if (kind === undefined || !(id in scopes)) continue;
+        const want = kind.startsWith("merge-") ? INTEGRATION : ["ancestry", "remove", "delete-branch"].includes(kind) ? "-" : /^cleanup/.test(kind) ? INTEGRATION : scopes[id];
+        assert.equal(scope, want, x);
+      }
+      assert.ok(effects.includes("agent guardian:-:1 @-") && effects.includes(`shell merge-ref:gamma:1 @${INTEGRATION}`));
+      assert.deepEqual(w.ctx.handleTrace.filter((x) => x.startsWith("create") && !x.includes("guardian")).sort(), [
+        `create alpha-a0w0 @${ALPHA}`, `create beta-a0w0 @${BETA}`, `create beta-a0w1 @${BETA}`, `create gamma-a0w0 @${GAMMA}`, `create gamma-a1w1 @${GAMMA}`,
+      ]);
+    });
+  });
+
+  const stops: [string, Partial<WorldOptions>][] = [
+    ["killed in the first wave, after a turn of alpha", { killAfter: (e) => sim.keyOf(e) === "red-check:alpha:0" }],
+    ["killed after a branch's commit", { killAfter: (e) => sim.keyOf(e) === "commit-id:gamma:0" }],
+    ["killed after the consult's guardian send", { killAfter: (e) => sim.keyOf(e) === "guardian:-:1" }],
+    ["killed after a merge commit was made", { killAfter: (e) => sim.keyOf(e) === "merge-commit:alpha:0" }],
+    ["killed after the integration branch has moved", { killAfter: (e) => sim.keyOf(e) === "merge-ref:alpha:0" }],
+    ["killed in the second wave, after the carry", { killAfter: (e) => sim.keyOf(e) === "carry:beta:0" }],
+    ["shut down during a check of a branch", { interruptAt: (x) => x === "shell check:beta:0" }],
+    ["shut down during a branch's red turn", { interruptAt: (x) => x === "agent implement:gamma:0" }],
+    ["shut down during a gate after a merge", { interruptAt: (x) => x === "shell merge-check:alpha:0" }],
+    ["shut down while the integration branch moves", { interruptAt: (x) => x === "shell merge-ref:alpha:0" }],
+  ];
+  for (const [name, stop] of stops) {
+    test(`${name}, then resumed: the result and the ledger of a run that was not`, async () => {
+      await scratch(async (tmp0) => {
+        const whole = world(tmp0, { pew: { disk: pewDisk(), name: "p0" } });
+        const done = await whole.run();
+        assert.equal(done.status, "completed", done.message);
+        await scratch(async (tmp) => {
+          const disk = pewDisk();
+          const cut: unknown = await world(tmp, { pew: { disk, name: "p1" }, ...stop }).run().catch((e: unknown) => e);
+          assert.ok(cut instanceof Killed || (cut as { code?: unknown }).code === "CANCELLED", JSON.stringify(cut));
+          const again = world(tmp, { pew: { disk, name: "p2" } });
+          const r = await again.run();
+          const plain = (x: unknown, dir: string): string => JSON.stringify(x).replaceAll(dir, "<tmp>");
+          assert.equal(plain(r, tmp), plain(done, tmp0));
+          const ledger = (x: World): Promise<string> => readFile(join(x.launchDir, "ledger.json"), "utf8");
+          assert.equal(await ledger(again), await ledger(whole));
+        });
+      });
+    });
+  }
 });

@@ -6,7 +6,9 @@
 // Two kinds of context: the plain fake ctx, and `pewProcess` (fake-pew.ts: a journal that outlives a KILL, the setup hook), so
 // that a crash or an orderly shutdown and a cold resume run the same world in a second process. `deps.launches.consume` always answers ok, so G2's
 // cold-resume refusals (the launch store) are not exercised here; M6.28b's tests cover them. `run` closes the ctx it used when the
-// function returns, as pew does. Test support only.
+// function returns, as pew does. The branches of a wave run at the same time: which effect is in flight is async-local, as the scopes of
+// the fake ctx are, and what the integration branch holds is the disk's (`IntegrationRepo`). Test support only.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
 import { makeContextTokenEntries } from "../../src/adapter/context-tokens.ts";
 import type { ContextTokenEntries } from "../../src/adapter/context-tokens.ts";
@@ -22,14 +24,24 @@ import { makeFakeCtx, workflowError } from "./fake-ctx.ts";
 import type { FakeCall, FakeCtx } from "./fake-ctx.ts";
 import { Killed, invokeFunction, pewProcess, sendEvents } from "./fake-pew.ts";
 import type { ChildAnswer, ChildSend, PewDisk, PewProcessLog } from "./fake-pew.ts";
-import { baseInput, designOf, happyWorld, keyOf, slice } from "./sim.ts";
+import { HEAD, baseInput, designOf, happyWorld, keyOf, slice } from "./sim.ts";
 import type { Policy } from "./sim.ts";
+import { IntegrationRepo } from "./wave-sim.ts";
 
 export const ALPHA = "slice-alpha";
 export const BETA = "slice-beta";
-const HEX: Record<string, string> = { [ALPHA]: "a1a1a1a1a1a1a1a1", [BETA]: "b2b2b2b2b2b2b2b2" };
+export const GAMMA = "slice-gamma";
+export const INTEGRATION = "integration";
+const HEX: Record<string, string> = { [ALPHA]: "a1a1a1a1a1a1a1a1", [BETA]: "b2b2b2b2b2b2b2b2", [GAMMA]: "c3c3c3c3c3c3c3c3", [INTEGRATION]: "d4d4d4d4d4d4d4d4" };
+/** The integration branch of a repository that outlives a process. */
+const repos = new WeakMap<PewDisk, IntegrationRepo>();
+function repoOf(disk: PewDisk | undefined): IntegrationRepo {
+  const repo = (disk === undefined ? undefined : repos.get(disk)) ?? new IntegrationRepo(HEAD);
+  if (disk !== undefined) repos.set(disk, repo);
+  return repo;
+}
 
-/** pew's `{path, branch}` for each slice scope of run `runId`, below `tmp` (U6: `<worktreeRoot>/<16 hex>`, `pi-extensible-workflows/<runId>/<16 hex>`). */
+/** pew's `{path, branch}` for each slice scope and the integration's of run `runId`, below `tmp` (U6: `<worktreeRoot>/<16 hex>`, `pi-extensible-workflows/<runId>/<16 hex>`). */
 export const refsOf = (tmp: string, runId = "r1"): Record<string, WorktreeRef> =>
   Object.fromEntries(Object.entries(HEX).map(([name, hex]) => [name, { path: join(tmp, "wt", hex), branch: `pi-extensible-workflows/${runId}/${hex}` }]));
 
@@ -50,7 +62,7 @@ export interface WorldOptions {
   readonly plan?: TddPlan;
   /** What `withWorktree` answers for a scope's `entry`-th entry (1-based); undefined: the fixed ref of the scope. */
   readonly ref?: (name: string, entry: number) => WorktreeRef | undefined;
-  /** pi is KILLed right after the `n`-th interpreted effect (1-based): the loop's call rejects with `Killed`. */
+  /** pi is KILLed right after the `n`-th interpreted effect (1-based): `run` rejects with `Killed`, and nothing runs any more. */
   readonly killAfter?: (effect: Effect, n: number) => boolean;
   /** pi shuts down in an orderly way during this effect, named as `effects()` does without the scope, or this scope entry (`withWorktree <name>`);
    * `nth` (0-based) counts its like. The run's signal aborts and pew cancels the call in flight, a shell just after its work was done and before
@@ -92,29 +104,30 @@ export function makeWorld(o: WorldOptions): World {
   const cfg = o.cfg ?? defaultConfig();
   const plan = o.plan ?? { slices: [slice("alpha"), slice("beta", { dependsOn: ["alpha"] })], suiteCheck: "npm test" };
   const refs = refsOf(o.tmp, runId);
-  const happy = happyWorld({ plan, design: designOf("standard") }, new Map());
-  /** The happy world always names `…/r1/slice-<id>` in its git output (whatever the run id); pew's branches are the 16-hex ones. */
+  const happy = happyWorld({ plan, design: designOf("standard") }, new Map(), repoOf(o.pew?.disk));
+  /** The happy world always names `…/r1/slice-<id>` (or `…/r1/integration`) in its git output (whatever the run id); pew's branches are the 16-hex ones. */
   const translate = (r: EffectResult): EffectResult => {
     if (!r.ok || typeof r.value !== "object" || r.value === null || !("stdout" in r.value)) return r;
     const v = r.value as { stdout: string };
-    const stdout = v.stdout.replace(/pi-extensible-workflows\/r1\/(slice-[a-z0-9-]+)/g, (all, n: string) => refs[n]?.branch ?? all);
+    const stdout = v.stdout.replace(/pi-extensible-workflows\/r1\/(slice-[a-z0-9-]+|integration)/g, (all, n: string) => refs[n]?.branch ?? all);
     return { ...r, value: { ...v, stdout } };
   };
 
-  let current: Effect | undefined;
-  let currentNth = 0;
+  const current = new AsyncLocalStorage<{ readonly effect: Effect; readonly nth: number }>();
   const counts = new Map<string, number>();
   /** Counted once per interpreted effect, not per answer: a send that pew replays from its journal is never asked, yet it is the
    * same effect in the same order, so a resumed process's policy sees the `nth` of the uninterrupted run. */
-  const enter = (e: Effect): void => {
-    current = e;
+  const enter = (e: Effect): { effect: Effect; nth: number } => {
     const key = keyOf(e);
-    currentNth = counts.get(key) ?? 0;
-    counts.set(key, currentNth + 1);
+    const nth = counts.get(key) ?? 0;
+    counts.set(key, nth + 1);
+    return { effect: e, nth };
   };
   const decide = (): EffectResult => {
-    if (current === undefined) throw new Error("programming error: a pew call outside every effect");
-    return o.policy?.(current, keyOf(current), currentNth) ?? translate(happy(current));
+    const asked = current.getStore();
+    if (asked === undefined) throw new Error("programming error: a pew call outside every effect");
+    const { effect, nth } = asked;
+    return o.policy?.(effect, keyOf(effect), nth) ?? translate(happy(effect));
   };
   const valueOf = (r: EffectResult): unknown => {
     if (!r.ok) throw workflowError(r.code, r.message);
@@ -215,6 +228,10 @@ export function makeWorld(o: WorldOptions): World {
   }
 
   const interpreted: Interpreted[] = [];
+  /** A killed process answers nothing any more, in no branch of a wave: its calls hang, and whoever waits for the run hears `Killed`. */
+  let kill: ((e: Killed) => void) | undefined;
+  let killed = false;
+  const forever = (): Promise<never> => new Promise(() => {});
   const configPath = join(o.tmp, ".pi/agent/pi-sdlc/config.json");
   const deps: SdlcHybridDeps = {
     io: { env: {}, home: o.tmp, readFile: async (p) => (p === configPath ? JSON.stringify(cfg) : Promise.reject(new Error(`ENOENT: ${p}`))) },
@@ -232,13 +249,19 @@ export function makeWorld(o: WorldOptions): World {
     makeInterpreter: (c, d) => {
       const real = makeInterpreter(c, d);
       return async (e) => {
-        enter(e);
+        if (killed) return forever();
+        const entry = enter(e);
         const scope = (c as FakeCtx).scope;
         reach(label(e));
-        const result = await real(e);
+        const result = await current.run(entry, () => real(e));
+        if (killed) return forever();
         if (interrupted) stopper.abort();
         interpreted.push({ effect: e, scope, result });
-        if (o.killAfter?.(e, interpreted.length) === true) throw new Killed(`pi was killed after the effect ${keyOf(e)}`);
+        if (o.killAfter?.(e, interpreted.length) === true) {
+          killed = true;
+          kill?.(new Killed(`pi was killed after the effect ${keyOf(e)}`));
+          return forever();
+        }
         return result;
       };
     },
@@ -264,7 +287,8 @@ export function makeWorld(o: WorldOptions): World {
       const used = c ?? ctx;
       const invoke = (): Promise<SdlcResult> => fn.run(structuredClone(input), used);
       try {
-        return await (o.pew === undefined ? invoke() : invokeFunction(o.pew.disk, invoke));
+        const death = new Promise<never>((_, reject) => void (kill = reject));
+        return await Promise.race([o.pew === undefined ? invoke() : invokeFunction(o.pew.disk, invoke), death]);
       } finally {
         (used as Partial<FakeCtx>).close?.(); // pew closes every handle when the invocation returns (host-runtime.ts:428)
       }

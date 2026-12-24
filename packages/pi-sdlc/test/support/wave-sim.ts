@@ -145,6 +145,7 @@ export class IntegrationRepo {
         return said(0, `${merge}\n`);
       }
       case "merge-ref": {
+        if (oids[0] === this.tip) return said(0); // the run before a resume has moved it
         if (oids[1] !== this.tip) return said(128, "", "fatal: cannot lock ref\n");
         this.move(oids[0]);
         return said(0);
