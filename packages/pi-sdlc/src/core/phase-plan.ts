@@ -1,6 +1,6 @@
 // The plan phase (spec §3 phases 3 and 4, §5.3, §9, R2): the plan, its review, up to `planReviewRounds`
 // rounds of both, then — only once a plan is approved — every slice's worktree opened in plan order
-// with its HEAD checked against the launch HEAD, and the suite baseline. It ends by handing over to
+// with its HEAD checked against the launch HEAD, and the suite baseline in that of the slice built first. It ends by handing over to
 // the slices phase, or ends the run: `plan_rejected` when the rounds are spent (an invalid plan counts
 // as a failed round and is never reviewed), `failed` for a failed effect, a malformed result, a moved
 // checkout or a red baseline (§15). Every step is one effect and one `advance`; the sub-state names the
@@ -15,10 +15,11 @@ import type { ScoreState } from "./extract.ts";
 import { NO_FINDINGS, reviewBlocks, worstFirst } from "./gates.ts";
 import { guidesFor } from "./languages.ts";
 import { openEffect, openedWorktree, readHead } from "./open-slice.ts";
+import { scheduleOf } from "./phase-slices.ts";
 import { validatePlan } from "./plan.ts";
 import { findingLine, planPrompt, planReviewPrompt } from "./prompts.ts";
 import { approvedDesign, failedEffect, finish, freshAgent, handOver, proceed, sliceWorktreeName, withEvidence } from "./state.ts";
-import type { Finished, Phase, PhaseAdvance, RunFacts, RunState } from "./state.ts";
+import type { Finished, Phase, PhaseAdvance, RunFacts, RunState, SliceWorktree } from "./state.ts";
 import { checkTail } from "./signature.ts";
 import { decideTier, tierCheckpoint } from "./tier-question.ts";
 import type { TierAsk } from "./tier-question.ts";
@@ -252,11 +253,18 @@ function askTier(run: RunFacts, ask: TierAsk, cfg: SdlcConfig): PhaseAdvance {
   return proceed(state, { kind: "checkpoint", ...tierCheckpoint(ask, run.score, cfg.workflows.hybrid.scoring) });
 }
 
+/** The worktree of the slice that is built first, whatever the plan's order: the suite may write into the tree it runs in, and a slice
+ * built later starts with a merge into its own. Of a plan without a schedule, at which the slices phase stops, the first one listed. */
+function firstBuilt(run: RunFacts, cfg: SdlcConfig): SliceWorktree | undefined {
+  const packed = scheduleOf(run.plan?.slices ?? [], cfg);
+  return packed.ok ? run.worktrees.find((w) => w.id === packed.value.waves[0]?.sliceIds[0]) : run.worktrees[0];
+}
+
 /** Every slice is open at the launch HEAD: the baseline, or the hand-over. */
 function afterOpening(run: RunFacts, cfg: SdlcConfig): PhaseAdvance {
   const suite = run.plan?.suiteCheck ?? null;
   if (suite === null) return handOver(at({ ...run, baseline: "skipped" }, { step: "opened" }));
-  const first = run.worktrees[0];
+  const first = firstBuilt(run, cfg);
   const state = at(run, { step: "baseline" });
   if (first === undefined) return lost(state, "worktree for the first slice");
   try {

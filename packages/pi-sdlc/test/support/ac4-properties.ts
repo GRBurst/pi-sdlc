@@ -106,8 +106,8 @@ const INTEGRATION = "integration";
 
 /** Every `openWorktree` is before the first slice work, except the adjustment slice's (spec §16 AC4, rev 6.1): an open after
  * the first slice work must follow `phase adjust`, and then the evidence `plan:adjust`, in that order; and except the
- * integration worktree's, which is opened directly after `phase slices` and nowhere else (2B-2 C1): the baseline, in the last
- * slice's worktree, is the only slice work before it. */
+ * integration worktree's, which is opened directly after `phase slices` and nowhere else (2B-2 C1): the baseline, in the
+ * worktree of the slice built first, is the only slice work before it. */
 export const openBeforeSliceWork: Check = ({ effects }) => {
   const first = indexWhere(effects, isSliceWork);
   if (first === -1) return [];

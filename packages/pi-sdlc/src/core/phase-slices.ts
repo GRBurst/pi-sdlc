@@ -36,7 +36,7 @@ import { readMove, resetCmd } from "./slice-wave.ts";
 import { INTEGRATION_WORKTREE_NAME, failedEffect, finish, handOver, openedPlan, proceed } from "./state.ts";
 import type { Finished, Phase, PhaseAdvance, RunFacts, RunState } from "./state.ts";
 import { oneLine } from "./text.ts";
-import type { EffectResult, ScopePath, Status } from "./types.ts";
+import type { EffectResult, ScopePath, Slice, Status, WavePackResult } from "./types.ts";
 import { packWaves } from "./waves.ts";
 
 export { ANSWER_LINE_BYTES } from "./prompts.ts";
@@ -301,12 +301,17 @@ export function startAt(run: RunFacts, cfg: SdlcConfig, index: number): PhaseAdv
   return nextWave({ ...run, schedule: [...(run.schedule ?? []), [slice.id]] }, cfg);
 }
 
-/** The phase effect was answered: the plan is packed, once, and the integration worktree opened when a wave is to land on it. A limit of
- * one slice at a time packs waves of one, which are all inline; any other limit is the batches' (`slice-barrier.ts`). */
+/** The waves of a run's plan in the order they are built: the one place that packs it, also for the plan phase, whose suite baseline goes
+ * to the slice built first. A limit of one slice at a time gives waves of one, which are all inline; any other limit is the batches'
+ * (`slice-barrier.ts`) and does not show here. */
+export const scheduleOf = (slices: readonly Slice[], cfg: SdlcConfig): WavePackResult =>
+  packWaves(slices, batchWidth(cfg) === 1 ? { maxWaveWidth: 1 } : {});
+
+/** The phase effect was answered: the plan is packed, once, and the integration worktree opened when a wave is to land on it. */
 function schedule(state: RunState<Sub>, cfg: SdlcConfig): PhaseAdvance {
   const opened = openedPlan(state.run);
   if (opened === null) return lost(state, "opened plan");
-  const packed = packWaves(opened.plan.slices, batchWidth(cfg) === 1 ? { maxWaveWidth: 1 } : {});
+  const packed = scheduleOf(opened.plan.slices, cfg);
   if (!packed.ok) return finish(state, "failed", clip(`slices phase: the plan has no schedule: ${packed.errors.join("; ")}`));
   const run: RunFacts = { ...state.run, schedule: packed.value.waves.map((w) => [...w.sliceIds]) };
   return packed.value.waves.some((w) => w.sliceIds.length > 1) ? proceed(at(run, { step: "open" }), openIntegration) : nextWave(run, cfg);

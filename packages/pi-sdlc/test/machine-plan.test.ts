@@ -810,6 +810,34 @@ describe("the suite baseline (spec §9)", () => {
     assert.equal(run.baseline, "green");
   });
 
+  describe("it runs in the worktree of the slice that the schedule builds first, wherever the plan lists it (2B-2 amendments C16)", () => {
+    const of = (id: string, ...dependsOn: string[]): Slice => ({ ...structuredClone(PLAN.slices[0]), id, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], dependsOn });
+    const cases: [string, Slice[], number | undefined, string][] = [
+      ["the first one listed is the first one built", [of("beta"), of("alpha", "beta")], undefined, "beta"],
+      ["a chain listed out of order", [of("beta", "alpha"), of("alpha")], undefined, "alpha"],
+      ["independent slices, one at a time", [of("beta"), of("alpha")], 1, "alpha"],
+      ["independent slices at the same time: the first by id of their wave", [of("beta"), of("alpha")], undefined, "alpha"],
+      ["one that others need, listed last", [of("alpha", "gamma"), of("beta", "gamma"), of("gamma")], 1, "gamma"],
+    ];
+    for (const [name, slices, limit, id] of cases) {
+      test(name, () => {
+        const cfg = defaultConfig();
+        if (limit !== undefined) cfg.slices.maxParallel = limit;
+        const { trace, run } = handedOver({ ...happy(), plan: () => ok({ slices: structuredClone(slices), suiteCheck: "npm test" }) }, cfg);
+        assert.equal(trace.at(-1), `shell baseline:${id}:0 @slice-${id}`);
+        assert.deepEqual(run.worktrees.map((w) => w.id), slices.map((s) => s.id), "the worktrees are opened in the plan's order");
+      });
+    }
+
+    test("a plan that has no schedule: the first one listed, and the slices phase says why it cannot go on", () => {
+      const slices = [of("beta", "alpha"), of("alpha", "beta")];
+      const worktrees = [{ id: "beta", name: "slice-beta", path: "/runs/r1/slice-beta", branch: "b" }, { id: "alpha", name: "slice-alpha", path: "/runs/r1/slice-alpha", branch: "a" }];
+      const run: RunFacts = { ...initialFacts(INPUT, true), ...approved(), plan: { slices, suiteCheck: "npm test" }, worktrees };
+      const next = phasePlan.advance({ phase: "plan", run, sub: { step: "head", index: 1 } }, shell(0, `${HEAD}\n`), defaultConfig());
+      assert.ok("effect" in next && next.effect?.kind === "shell" && next.effect.label === "baseline:beta:0", JSON.stringify(next));
+    });
+  });
+
   test("a suiteCheck is quoted, never run as a shell fragment of ours", () => {
     const cmd = "npm test -- --grep 'it''s'; rm -rf /";
     const { effects } = handedOver({ ...happy(), plan: () => ok({ ...structuredClone(PLAN), suiteCheck: cmd }) });

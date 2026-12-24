@@ -283,6 +283,43 @@ describe("a whole run on a real repository", () => {
   });
 });
 
+describe("a suite check that writes into the worktree it runs in: the baseline's is that of the slice built first (C16)", () => {
+  /** alpha's worker writes both of its files; beta comes after it, and is listed before it unless `inOrder`. */
+  function run(suiteCheck: string, own: string, { inOrder = false, chained = false }: { inOrder?: boolean; chained?: boolean }, betas: number): RealRun {
+    const cfg = defaultConfig();
+    if (!chained) cfg.slices.maxParallel = 1;
+    const slices = [lineOf("alpha", { files: ["src/alpha.txt", own] }), lineOf("beta", chained ? { dependsOn: ["alpha"] } : {})];
+    const alpha: Turn[] = [plainTurns("alpha")[0], { files: { "src/alpha.txt": "done\n", [own]: "alpha's\n" } }];
+    // beta's work is done with its second turn; what comes after it cannot help
+    const beta = [...plainTurns("beta"), ...Array.from({ length: betas - 2 }, (): Turn => ({}))];
+    return real({ slices: inOrder ? slices : slices.reverse(), suiteCheck }, { alpha, beta }, { cfg });
+  }
+  const baseline = (r: RealRun): string[] => [...r.exits.keys()].filter((label) => label.startsWith("baseline:"));
+
+  for (const [name, chained] of [["independent slices, one at a time", false], ["a chain", true]] as const) {
+    test(`${name}, listed [beta, alpha], built alpha first: the suite creates a file that alpha owns; beta starts on alpha's`, () => {
+      const r = run("echo made >src/made.txt", "src/made.txt", { chained }, 2);
+      assert.equal(r.t.result.status, "completed", r.t.result.message);
+      assert.deepEqual(baseline(r), ["baseline:alpha:0"]);
+      assert.equal(r.t.run.schedule?.[0][0], "alpha");
+      assert.equal(r.at(r.t.result.featureBranch ?? "", "src/made.txt"), "made\n");
+      assert.deepEqual(violations(r.t), []);
+      untouched(r);
+    });
+
+    test(`${name}: the suite changes a file on every run, which beta does not own: beta stops as in a plan listed in order, alpha is in the partial branch`, () => {
+      const [listed, inOrder] = [false, true].map((x) => run("echo run >>src/base.txt", "src/base.txt", { chained, inOrder: x }, 6));
+      for (const { t } of [listed, inOrder]) {
+        assert.equal(t.result.status, "human_stop", t.result.message);
+        assert.match(t.result.message, /^slice beta: attempt 4 failed with out_of_scope.*\n.*src\/base\.txt/);
+        assert.equal(t.result.partialBranch, "sdlc/context-flag-partial");
+        assert.deepEqual(t.result.slices.map((s) => s.id), ["alpha"]);
+      }
+      assert.equal(listed.t.result.message, inOrder.t.result.message);
+    });
+  }
+});
+
 describe("slices.maxParallel = 1 on a real repository: independent slices are stacked as a chain is (C16)", () => {
   const one = (cfg: SdlcConfig = defaultConfig()): SdlcConfig => {
     cfg.slices.maxParallel = 1;
