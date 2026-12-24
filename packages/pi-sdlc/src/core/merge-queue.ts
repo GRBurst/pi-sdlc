@@ -107,6 +107,11 @@ export function isSafeBranchRef(ref: string): boolean {
   return suffix.split("/").every((component) => component !== "" && !component.startsWith(".") && !component.endsWith(".lock"));
 }
 
+/** A branch the queue may move, by its short name, as `git checkout` takes it. */
+export function isSafeBranch(branch: string): boolean {
+  return !branch.startsWith("-") && !branch.startsWith("refs/") && isSafeBranchRef(BRANCH_REF_PREFIX + branch);
+}
+
 /** The bytes of `value` as a JSON string in UTF-8, its two quotes and every escape counted. */
 export function utf8JsonBytes(value: string): number {
   return utf8Bytes(JSON.stringify(value));
@@ -168,9 +173,7 @@ export function gateCmd(commitOid: string, check: ShellCommand): ShellCommand {
 /** Puts the checkout on `branch` (its short name; git prefers it to a tag's) and prints what `parseCheckout` reads. Forced: a
  * run that was cut leaves half a switch. The clean comes after it: what the commit before ignored may be untracked now. */
 export function checkoutBranchCmd(branch: string): ReturnType<typeof gitCmd> {
-  if (branch.startsWith("-") || branch.startsWith("refs/") || !isSafeBranchRef(BRANCH_REF_PREFIX + branch)) {
-    throw new RangeError(`checkoutBranchCmd: unsafe branch ${JSON.stringify(branch)}`);
-  }
+  if (!isSafeBranch(branch)) throw new RangeError(`checkoutBranchCmd: unsafe branch ${JSON.stringify(branch)}`);
   return gitCmd(`git checkout -q --force ${q(branch)} && ${CLEAN} && git symbolic-ref HEAD && git rev-list --parents -n 1 HEAD`);
 }
 
