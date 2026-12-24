@@ -32,7 +32,7 @@ Written after the pre-flight checks and corrected after the plan review (Opus, a
 - **F12** pew does not look at HEAD when it enters a worktree again (`pew:store.ts:639`), so the detached landing is allowed.
 - **F15 Usage is counted twice for handles (0.3 too; found by stream E under the real pew):** the record of a handle's later send holds the
   whole session's tokens (`agent-execution.ts:1205`), and `usage.ts` sums the records. Fixed in 0.4.0 in a commit of its own (stream E): a
-  record counts its difference to the previous record of the same session.
+  record counts its difference to the last completed turn before it in the same session (a cut send leaves a record of the same turn).
 
 ## B. Structure
 
