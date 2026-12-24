@@ -316,7 +316,7 @@ describe("the slice's tree on the new tip, on real git (C5)", () => {
         if (cuts > 0) most.push(at);
       }
     }
-    assert.equal(Math.max(...most), 5, "the carry is the longest: symbolic-ref, merge-base, add, write-tree, commit-tree");
+    assert.equal(Math.max(...most), 6, "the apply is the longest: symbolic-ref, reset, diff-files, clean, status, cherry-pick");
   });
 });
 

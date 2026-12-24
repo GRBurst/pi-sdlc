@@ -17,6 +17,7 @@ import type { ShellCommand, ShellOutput } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
 import { blocksTurn, isSource } from "./consult.ts";
 import { COMMIT_ID, clip, isObj, isStr, isStrs, questionValue, shellValue } from "./decode.ts";
+import { CLEAN, GIT } from "./merge-queue.ts";
 import {
   advanceAttempt, capTurn, exitMessage, fixAttempt, isAskedTurn, isAttemptState, isWhere, redAttempt, resumeTurn,
 } from "./slice-attempt.ts";
@@ -86,12 +87,9 @@ export function meetsPaths(slice: Slice, added: readonly string[]): boolean {
 const REFUSED = 3;
 const CONFLICT = 4;
 
-/** The run's own steps run no hook of the user's: one could change the tree, or refuse. */
-const GIT = "git -c core.hooksPath=/dev/null";
 const refuse = (why: string): string => `{ echo ${q(`${why}: nothing was changed`)} >&2; exit ${REFUSED}; }; `;
 const onBranch = (branch: string): string => `[ "$(git symbolic-ref -q HEAD)" = ${q(`refs/heads/${branch}`)} ] || ${refuse(`the checkout is not on ${branch}`)}`;
-/** The second `-f` takes nested repositories too, which the first one keeps. */
-const toTip = (tip: string): string => `${GIT} reset -q --hard ${q(tip)} && ${GIT} clean -ffdq`;
+const toTip = (tip: string): string => `${GIT} reset -q --hard ${q(tip)} && ${CLEAN}`;
 
 /** The guarded reset: `branch`, which must be checked out, and its tree at `tip`; what git ignores stays. */
 export const resetCmd = (branch: string, tip: string): ShellCommand => gitCmd(onBranch(branch) + toTip(tip));
@@ -108,7 +106,7 @@ export const carryCmd = (branch: string, base: string): ShellCommand =>
 export const applyCmd = (branch: string, tip: string, work: string): ShellCommand =>
   gitCmd(
     `${onBranch(branch)}{ ${toTip(tip)}; } || exit $?; ${GIT} cherry-pick --no-commit ${q(work)}; s=$?; ` +
-      `[ $s -ne 1 ] || { ${toTip(tip)} && exit ${CONFLICT}; }; exit $s`,
+      `[ $s -ne 1 ] || { { ${toTip(tip)}; } || exit 1; exit ${CONFLICT}; }; exit $s`,
   );
 
 /** How one of the three commands ended: `refused` (the checkout is out of bounds, `why` says how) and `conflict` left nothing half done. */

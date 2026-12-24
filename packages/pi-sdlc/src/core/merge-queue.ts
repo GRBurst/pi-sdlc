@@ -82,7 +82,7 @@ export const MAX_GATE_ID_JSON_BYTES = 64;
 export const MAX_FAILURE_SIGNATURE_JSON_BYTES = 128;
 
 /** git as pew runs its own: without the repository's hooks. A check's git keeps them. */
-const GIT = "git -c core.hooksPath=/dev/null";
+export const GIT = "git -c core.hooksPath=/dev/null";
 const GIT_OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const ZERO_OID = /^0+$/;
 const NUL = "\u0000";
@@ -158,7 +158,7 @@ export function commitTreeCmd(input: CommitTreeCmdInput): ReturnType<typeof gitC
  * - The second `-f` takes nested repositories too, which git else keeps (and a later `git add -A` would record as gitlinks).
  * - Whatever is left (a process of the check that goes on writing, line endings that cannot settle, a submodule above) fails
  *   the command, with the first paths on stderr. */
-const CLEAN =
+export const CLEAN =
   `{ ${GIT} -c core.quotePath=false diff-files --ignore-submodules=none | while IFS= read -r l; do case $l in ":160000 160000 "*) p="./\${l#*\t}"; rm -rf "$p" && mkdir "$p";; esac; done; :; } && ` +
   `${GIT} clean -ffdq && s=$(${GIT} status --porcelain --untracked-files=normal --ignore-submodules=none) && ` +
   `{ [ -z "$s" ] || { printf '%s\\n' 'not clean:' "$s" | head -n 6 >&2; false; }; }`;
