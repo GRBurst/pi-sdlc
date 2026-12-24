@@ -67,21 +67,21 @@ describe("isSafeBranchRef", () => {
 
 describe("mergeTreeCmd", () => {
   test("emits the byte-identical landing command: attributes pinned to the base, -z, messages, names only", () => {
-    const cmd = mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40_B, sliceBranch: "slice-a" });
+    const cmd = mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40_B, sliceBranch: "refs/heads/slice-a" });
     assert.equal(
       cmd.cmd,
-      `git --attr-source='${OID40}' -c core.attributesFile=/dev/null merge-tree --write-tree -z --messages --name-only '${OID40_B}' 'slice-a'`,
+      `git --attr-source='${OID40}' -c core.attributesFile=/dev/null merge-tree --write-tree -z --messages --name-only '${OID40_B}' 'refs/heads/slice-a'`,
     );
     assert.equal(cmd.timeoutMs, GIT_TIMEOUT_MS);
   });
 
   test("never passes --merge-base", () => {
-    assert.equal(mergeTreeCmd({ baseCommit: OID64, tipCommit: OID64, sliceBranch: "s" }).cmd.includes("--merge-base"), false);
+    assert.equal(mergeTreeCmd({ baseCommit: OID64, tipCommit: OID64, sliceBranch: "refs/heads/s" }).cmd.includes("--merge-base"), false);
   });
 
   test("quotes a branch with a single quote as one shell word", () => {
-    const cmd = mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40, sliceBranch: "it's" });
-    assert.ok(cmd.cmd.endsWith(`'${OID40}' 'it'\\''s'`), cmd.cmd);
+    const cmd = mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40, sliceBranch: "refs/heads/it's" });
+    assert.ok(cmd.cmd.endsWith(`'${OID40}' 'refs/heads/it'\\''s'`), cmd.cmd);
   });
 
   test("rejects an invalid base or tip OID", () => {
@@ -93,6 +93,16 @@ describe("mergeTreeCmd", () => {
     for (const bad of ["", "  ", "a b", "a\nb", "a\u0000b", "-x", "a\tb"]) {
       assert.throws(() => mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40, sliceBranch: bad }), RangeError, JSON.stringify(bad));
     }
+  });
+
+  test("the slice is a full refs/heads/ ref or an OID: a short name, which a tag can shadow, is refused", () => {
+    for (const short of ["slice-a", "heads/slice-a", "tags/slice-a", "refs/tags/slice-a", "refs/heads/main"]) {
+      assert.throws(() => mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40, sliceBranch: short }), RangeError, short);
+    }
+  });
+
+  test("an OID is accepted as the slice", () => {
+    assert.equal(mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40, sliceBranch: OID40_B }).cmd.endsWith(`'${OID40}' '${OID40_B}'`), true);
   });
 });
 
@@ -130,7 +140,7 @@ describe("casUpdateRefCmd", () => {
   const ok = { ref: "refs/heads/pi-extensible-workflows/run-1", newOid: OID40_B, expectedOldOid: OID40 };
 
   test("emits update-ref with the ref, the new value and the expected old value (compare-and-swap)", () => {
-    assert.equal(casUpdateRefCmd(ok).cmd, `git update-ref '${ok.ref}' '${OID40_B}' '${OID40}'`);
+    assert.equal(casUpdateRefCmd(ok).cmd, `git update-ref --no-deref '${ok.ref}' '${OID40_B}' '${OID40}'`);
   });
 
   test("refuses main, master and every unsafe or non-heads ref", () => {
@@ -142,6 +152,16 @@ describe("casUpdateRefCmd", () => {
   test("refuses invalid new or expected OIDs", () => {
     assert.throws(() => casUpdateRefCmd({ ...ok, newOid: "HEAD" }), RangeError);
     assert.throws(() => casUpdateRefCmd({ ...ok, expectedOldOid: "" }), RangeError);
+  });
+
+  test("an all-zero new value (git would delete the ref) is refused, at either length", () => {
+    assert.throws(() => casUpdateRefCmd({ ...ok, newOid: "0".repeat(40) }), RangeError);
+    assert.throws(() => casUpdateRefCmd({ ...ok, newOid: "0".repeat(64) }), RangeError);
+  });
+
+  test("an all-zero expected old value (the ref must not exist yet) is allowed", () => {
+    assert.equal(casUpdateRefCmd({ ...ok, expectedOldOid: "0".repeat(40) }).cmd, `git update-ref --no-deref '${ok.ref}' '${OID40_B}' '${"0".repeat(40)}'`);
+    assert.equal(casUpdateRefCmd({ ...ok, expectedOldOid: "0".repeat(64) }).cmd.endsWith(`'${"0".repeat(64)}'`), true);
   });
 });
 
@@ -205,6 +225,11 @@ describe("parseMergeTreeResult: exit 1 is always a conflict with its tree", () =
       `100644 ${OID64} 3\tc.txt${NUL}${NUL}`;
     const out = parseMergeTreeResult(1, stdout, "");
     assert.deepEqual(out.kind === "conflict" && out.conflictedPaths, ["a b.txt", "c.txt"]);
+  });
+
+  test("an ls-files path with a line end is kept whole", () => {
+    const out = parseMergeTreeResult(1, `${OID40}${NUL}100644 ${OID40} 1\tzz\nyy${NUL}${NUL}`, "");
+    assert.deepEqual(out.kind === "conflict" && out.conflictedPaths, ["zz\nyy"]);
   });
 
   test("a non-ASCII path arrives raw and is kept whole", () => {
@@ -301,8 +326,9 @@ describe("conformance with the real git merge-tree", () => {
 
   /** Runs the landing command through `sh -c` in the repository, as the adapter would, and parses what it resolves. */
   function landing(sb: GitSandbox, base: string, tip: string, slice: string): MergeTreeOutcome {
-    const cmd = mergeTreeCmd({ baseCommit: base, tipCommit: tip, sliceBranch: slice });
-    const r = sb.sh(cmd.cmd);
+    const cmd = mergeTreeCmd({ baseCommit: base, tipCommit: tip, sliceBranch: `refs/heads/${slice}` });
+    // LC_ALL=C: git's messages are English whatever the host's locale
+    const r = sb.sh(`LC_ALL=C ${cmd.cmd}`);
     assert.notEqual(r.status, null, `killed by a signal: ${r.stderr}`);
     return parseMergeTreeResult(r.status ?? -1, r.stdout, r.stderr);
   }
@@ -359,12 +385,15 @@ describe("conformance with the real git merge-tree", () => {
     const sb = scratchRepo("mq-dirrename-");
     try {
       for (let i = 1; i <= 6; i++) write(sb, `d/f${i}`, `${i}\n`);
+      write(sb, "a.txt", "1\n2\n3\n4\n5\n");
       const base = commitAll(sb, "base");
       sb.git()("checkout", "-q", "-b", "s1");
       write(sb, "d/new", "new\n");
+      write(sb, "a.txt", "1\n2\n3\n4\nslice\n");
       commitAll(sb, "s1");
       sb.git()("checkout", "-q", "main");
-      // main splits d/ into two directories, so git cannot say where d/new goes
+      // main splits d/ into two directories, so git cannot say where d/new goes; a.txt merges cleanly (line 1 vs line 5)
+      write(sb, "a.txt", "main\n2\n3\n4\n5\n");
       for (let i = 1; i <= 3; i++) renameSync(join(sb.dir, `d/f${i}`), join(mkdirAt(sb, "e"), `f${i}`));
       for (let i = 4; i <= 6; i++) renameSync(join(sb.dir, `d/f${i}`), join(mkdirAt(sb, "f"), `f${i}`));
       const main = commitAll(sb, "split");
@@ -373,8 +402,12 @@ describe("conformance with the real git merge-tree", () => {
       assert.equal(out.kind, "conflict");
       if (out.kind !== "conflict") return;
       assert.deepEqual(out.conflictedPaths, []);
-      assert.equal(out.messages.length, 1);
-      assert.match(out.messages[0]?.conflictType ?? "", /directory rename/);
+      assert.equal(out.messages[0]?.conflictType, "Auto-merging");
+      const split = out.messages.find((m) => m.conflictType.startsWith("CONFLICT"));
+      assert.match(split?.conflictType ?? "", /directory rename/);
+      const check = classifyMergeTreeCheck({ gateId: "merge-tree", durationMs: 1, artifactSha256: null, outcome: out });
+      assert.equal(check.ok && check.value.status, "FAIL_MERGE_CONFLICT");
+      assert.equal(check.ok && check.value.failureSignature, `merge-conflict:${split?.conflictType ?? ""}`);
     } finally {
       sb.remove();
     }
@@ -423,6 +456,47 @@ describe("conformance with the real git merge-tree", () => {
       if (out.kind !== "infra_error") return;
       assert.equal(out.exitCode, 1);
       assert.match(out.message, /not something we can merge/);
+    } finally {
+      sb.remove();
+    }
+  });
+  test("a tag named like the slice branch does not win: the slice ref is merged", () => {
+    const sb = scratchRepo("mq-tag-");
+    try {
+      write(sb, "f.txt", "base\n");
+      const base = commitAll(sb, "base");
+      sb.git()("checkout", "-q", "-b", "s1");
+      write(sb, "s.txt", "slice\n");
+      commitAll(sb, "s1");
+      sb.git()("checkout", "-q", "main");
+      write(sb, "m.txt", "main\n");
+      const main = commitAll(sb, "main");
+      sb.git()("tag", "s1", base);
+      assert.throws(() => mergeTreeCmd({ baseCommit: base, tipCommit: main, sliceBranch: "s1" }), RangeError);
+
+      const out = landing(sb, base, main, "s1");
+      assert.equal(out.kind, "clean");
+      if (out.kind !== "clean") return;
+      assert.deepEqual(sb.git()("ls-tree", "-r", "--name-only", out.treeOid).split("\n"), ["f.txt", "m.txt", "s.txt"]);
+    } finally {
+      sb.remove();
+    }
+  });
+
+  test("a branch that is a symbolic ref to main is replaced, and main stays where it was", () => {
+    const sb = scratchRepo("mq-symref-");
+    try {
+      write(sb, "f.txt", "base\n");
+      const base = commitAll(sb, "base");
+      write(sb, "g.txt", "next\n");
+      const main = commitAll(sb, "next");
+      sb.git()("symbolic-ref", "refs/heads/integ2", "refs/heads/main");
+
+      const r = sb.sh(casUpdateRefCmd({ ref: "refs/heads/integ2", newOid: base, expectedOldOid: main }).cmd);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(sb.git()("rev-parse", "refs/heads/main"), main);
+      assert.equal(sb.git()("rev-parse", "refs/heads/integ2"), base);
+      assert.notEqual(sb.sh("git symbolic-ref -q refs/heads/integ2").status, 0);
     } finally {
       sb.remove();
     }
@@ -476,11 +550,23 @@ describe("classifyMergeTreeCheck", () => {
     assert.equal(out.ok && out.value.failureSignature, "merge-conflict:submodule");
   });
 
-  test("a directory-rename split with no path is signed by its first message's conflict type", () => {
-    const messages = [{ paths: ["d"], conflictType: "CONFLICT (directory rename unclear split)", message: "m" }];
+  test("without paths, a directory-rename split is signed by the first CONFLICT message, not a clean auto-merge before it", () => {
+    const messages = [
+      { paths: ["a.txt"], conflictType: "Auto-merging", message: "Auto-merging a.txt\n" },
+      { paths: ["d"], conflictType: "CONFLICT(directory rename unclear split)", message: "m" },
+    ];
     const out = classifyMergeTreeCheck({ ...base, outcome: conflict({ messages }) });
     assert.equal(out.ok && out.value.status, "FAIL_MERGE_CONFLICT");
-    assert.equal(out.ok && out.value.failureSignature, "merge-conflict:CONFLICT (directory rename unclear split)");
+    assert.equal(out.ok && out.value.failureSignature, "merge-conflict:CONFLICT(directory rename unclear split)");
+  });
+
+  test("without paths and without a CONFLICT message, the signature is tree", () => {
+    const messages = [
+      { paths: ["a.txt"], conflictType: "Auto-merging", message: "Auto-merging a.txt\n" },
+      { paths: [], conflictType: "unparsed", message: "x" },
+    ];
+    const out = classifyMergeTreeCheck({ ...base, outcome: conflict({ messages }) });
+    assert.equal(out.ok && out.value.failureSignature, "merge-conflict:tree");
   });
 
   test("a conflict with neither paths nor messages is signed as the tree", () => {

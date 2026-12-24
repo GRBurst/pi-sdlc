@@ -1,6 +1,6 @@
 // The merge queue's pure core (spec §2.1–§2.4): OID and ref guards, the byte-identical landing git commands, and
-// the strict `-z` parser of `git merge-tree --write-tree`. Pure: it imports from commands.ts only (no node, pi or pew
-// imports), and every shell string it returns goes through `gitCmd` and `q`.
+// the strict `-z` parser of `git merge-tree --write-tree`. Pure: it imports from commands.ts, verification.ts, waves.ts
+// and types.ts only (no node, pi or pew imports), and every shell string it returns goes through `gitCmd` and `q`.
 import { gitCmd, q } from "./commands.ts";
 import { makeCheckRecord } from "./verification.ts";
 import { packWaves } from "./waves.ts";
@@ -66,6 +66,7 @@ export interface PackPlanWavesOptions extends PackWavesOptions {
 }
 
 const GIT_OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const ZERO_OID = /^0+$/;
 const NUL = "\u0000";
 const BRANCH_REF_PREFIX = "refs/heads/";
 const PROTECTED_REFS: readonly string[] = ["refs/heads/main", "refs/heads/master"];
@@ -90,16 +91,14 @@ export function isSafeBranchRef(ref: string): boolean {
   return suffix.split("/").every((component) => component !== "" && !component.startsWith(".") && !component.endsWith(".lock"));
 }
 
-/** A slice branch name as a git argument: non-empty, no whitespace or control character, not a leading dash. */
-function isSafeArgument(value: string): boolean {
-  return value.length > 0 && !/[\s\u0000-\u001f\u007f]/.test(value) && !value.startsWith("-");
-}
-
 /** The landing's conflict probe. `--attr-source` and the empty attributes file pin the attributes to the base, and
  * `--merge-base` is never passed: git then computes its virtual merge base (spec §2.2). */
 export function mergeTreeCmd(input: MergeTreeCmdInput): ReturnType<typeof gitCmd> {
   if (!isGitOid(input.baseCommit) || !isGitOid(input.tipCommit)) throw new RangeError("mergeTreeCmd: commits must be OIDs");
-  if (!isSafeArgument(input.sliceBranch)) throw new RangeError(`mergeTreeCmd: invalid slice branch ${JSON.stringify(input.sliceBranch)}`);
+  // a full ref or an OID: a short name would let a tag of the same name win (spec §2.2)
+  if (!isSafeBranchRef(input.sliceBranch) && !isGitOid(input.sliceBranch)) {
+    throw new RangeError(`mergeTreeCmd: slice must be a refs/heads/ ref or an OID: ${JSON.stringify(input.sliceBranch)}`);
+  }
   return gitCmd(
     `git --attr-source=${q(input.baseCommit)} -c core.attributesFile=/dev/null merge-tree --write-tree -z --messages --name-only ${q(input.tipCommit)} ${q(input.sliceBranch)}`,
   );
@@ -123,7 +122,10 @@ export function detachCheckoutCmd(commitOid: string): ReturnType<typeof gitCmd> 
 export function casUpdateRefCmd(input: CasUpdateRefCmdInput): ReturnType<typeof gitCmd> {
   if (!isSafeBranchRef(input.ref)) throw new RangeError(`casUpdateRefCmd: unsafe ref ${JSON.stringify(input.ref)}`);
   if (!isGitOid(input.newOid) || !isGitOid(input.expectedOldOid)) throw new RangeError("casUpdateRefCmd: values must be OIDs");
-  return gitCmd(`git update-ref ${q(input.ref)} ${q(input.newOid)} ${q(input.expectedOldOid)}`);
+  // an all-zero new value would delete the ref; an all-zero old value means the ref must not exist yet (allowed)
+  if (ZERO_OID.test(input.newOid)) throw new RangeError("casUpdateRefCmd: newOid is all zero (would delete the ref)");
+  // --no-deref: a branch that is a symbolic ref is replaced itself, not the ref it points to
+  return gitCmd(`git update-ref --no-deref ${q(input.ref)} ${q(input.newOid)} ${q(input.expectedOldOid)}`);
 }
 
 /** Fast-forwards the integration checkout to a commit; a merge that is not a fast-forward is refused by git. */
@@ -216,12 +218,14 @@ function compactRecord(fields: GateFields): CheckRecordResult {
   return makeCheckRecord({ ...fields, command: null, skipReason: null });
 }
 
-/** What names a conflict: the submodule, else its first path, else the first message's conflict type. */
+/** What names a conflict: the submodule, else its first path, else the first CONFLICT message's type (`Auto-merging`
+ * can come first), else `tree` (spec §2.4). */
 function mergeConflictSignature(outcome: Extract<MergeTreeOutcome, { kind: "conflict" }>): string {
   if (outcome.hasSubmoduleConflict) return "merge-conflict:submodule";
   const [first] = outcome.conflictedPaths;
   if (first !== undefined) return `merge-conflict:${first}`;
-  return `merge-conflict:${outcome.messages[0]?.conflictType || "tree"}`;
+  const split = outcome.messages.find((m) => m.conflictType.startsWith("CONFLICT"));
+  return `merge-conflict:${split?.conflictType ?? "tree"}`;
 }
 
 /** The post-merge record of a landing's `merge-tree` run (spec §2.4). */
