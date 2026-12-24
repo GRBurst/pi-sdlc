@@ -25,6 +25,11 @@ These override `spec.md`, `plan.md` and `instructions.md` where they differ. The
 - **NUL bytes.** `spec.md` and `plan.md` hold raw control characters: `" "` around a separator in §2.3 is a NUL, and the
   class in §2.2.2 is `[\x00-\x1f\x7f]`. Sources and tests write escapes (`"\u0000"`), never the raw byte: git and grep
   take a file with one for binary.
+- **§2.2 `mergeTreeCmd`** takes the slice as a full `refs/heads/...` ref (`isSafeBranchRef`) or an OID and refuses a short
+  name: git prefers a tag of the same name, and the merge then comes out clean without the slice's work.
+- **§2.2 `casUpdateRefCmd`** is `git update-ref --no-deref <ref> <new> <old>`: a branch that is a symbolic ref to `main`
+  would else move `main`. An all-zero `newOid` (git deletes the ref) is a `RangeError`; an all-zero `expectedOldOid` (the
+  ref must not exist) is allowed.
 - **§2.3 ls-files entries:** the path group also matches line ends (`s` flag); with `-z` a path is raw.
 - **§2.3 exit 1 without a tree is no conflict.** An unknown branch or OID also exits 1 (git 2.56.1), with an empty stdout
   and `merge-tree: <ref> - not something we can merge` on stderr. So: exit 1 and no valid OID in `tokens[0]` →
@@ -78,3 +83,6 @@ These override `spec.md`, `plan.md` and `instructions.md` where they differ. The
 - A slice that pauses in one wave and goes on in a later one must not use its session name again: `handleFor` returns the
   handle of the first wave, and pew refuses a send from another structural path (`pew:host-runtime.ts:388-389`).
 - `phase-finalize.ts:218` still says "50 KiB" in a comment (the file is out of scope here).
+- `packPlanWaves` replaces the `dependsOn` of **every** slice after the accepted ones, as `phase-adjust.ts` does for its one
+  adjustment slice: with more than one, the dependencies among them are lost. Use it with at most one trailing slice.
+- `hasSubmoduleConflict` also looks at message texts, and those quote file names: it chooses a signature, never a verdict.
