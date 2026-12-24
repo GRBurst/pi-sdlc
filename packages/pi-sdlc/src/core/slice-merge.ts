@@ -91,7 +91,7 @@ function isRecord(x: unknown): x is CheckRecord {
   return [x.command, x.skipReason, x.artifactSha256, x.failureSignature].every((t) => t === null || isStr(t));
 }
 
-const isOutcome = (x: unknown): boolean =>
+export const isOutcome = (x: unknown): x is SliceOutcome =>
   isObj(x) && isStr(x.id) && isOid(x.commit) && isCount(x.implLines) && typeof x.audited === "boolean" && isCount(x.attempts) && isStr(x.finalModel) &&
   isListOf(x.checks, isRecord);
 

@@ -18,6 +18,7 @@ import type {
   Requirement,
   ReviewGate,
   RunInput,
+  ScopePath,
   Slice,
   StartContextItem,
   TddPlan,
@@ -534,6 +535,26 @@ export interface FixFailure {
 /** The most a question takes in a prompt line: 4 B × a question's 1000 characters (`schemas.ts`); the fix prompt's blocking
  * questions and the adjustment prompts' questions, goal and rationale are clipped to it. */
 export const QUESTION_LINE_BYTES = 4000;
+
+/** The most one answer line carries of its answer: 4 B × the ruling's 4000 characters (`schemas.ts`), so a valid answer is never cut. */
+export const ANSWER_LINE_BYTES = 16000;
+
+/** The paths a ruling asked for and `slices.maxFiles` kept out, one line for the worker, or none. */
+export const declinedLines = (declined: readonly ScopePath[]): string[] =>
+  declined.length === 0 ? [] : [`Not added to the slice's scope (slices.maxFiles): ${declined.map((p) => p.path).join(", ")}. Do not edit them; proceed without them.`];
+
+/** What follows a turn's own prompt when a session that has not seen the turn goes on with it (a slice of a wave, after a consult):
+ * the questions with their answers, and what the tree holds. */
+export function resumeText(answered: readonly { readonly question: string; readonly answer: string }[], declined: readonly ScopePath[]): string {
+  return [
+    "",
+    "An earlier session of this turn asked, and was answered:",
+    ...answered.flatMap((x) => [`- ${clip(oneLine(x.question), QUESTION_LINE_BYTES)}`, `  Answer: ${clip(oneLine(x.answer), ANSWER_LINE_BYTES)}`]),
+    ...declinedLines(declined),
+    "The tree holds that session's unfinished work, on the current base: go on from it and answer in the same format.",
+    "",
+  ].join("\n");
+}
 
 /** What a round cap means to the fix turn: the gloss in place of the kind's own (`agent_failed`'s names a budget). */
 const ROUND_CAP_GLOSS =

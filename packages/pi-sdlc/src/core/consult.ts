@@ -156,7 +156,7 @@ export interface ConsultState {
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
 const isStrOrNull = (v: unknown): boolean => v === null || isStr(v);
 
-function isSource(x: unknown): x is LedgerSource {
+export function isSource(x: unknown): x is LedgerSource {
   return isObj(x) && isStr(x.step) && isStr(x.sliceId) && isCount(x.attempt) && isStrOrNull(x.turn) && isStrOrNull(x.gate) &&
     (x.chunk === null || isCount(x.chunk));
 }
@@ -260,7 +260,7 @@ function unheld(adds: readonly ScopePath[], s: Pick<Slice, "files" | "tests">): 
 /** The paths of a blocking consult that the file bound kept out (spec §5.6 Applying, rev 6.22), as `consultRuled` decided it: of each
  * entry in id order that added nothing, the paths its ruling asks for that the slice (as the entries before it extend it) does not
  * hold; once each, in that order. */
-function declinedPaths(entries: readonly LedgerEntry[], slice: Slice): ScopePath[] {
+export function declinedPaths(entries: readonly LedgerEntry[], slice: Slice): ScopePath[] {
   const out: ScopePath[] = [];
   let s = slice;
   for (const e of entries) {

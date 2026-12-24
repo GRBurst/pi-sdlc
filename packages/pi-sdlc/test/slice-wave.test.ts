@@ -8,13 +8,17 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, wr
 import { dirname, join } from "node:path";
 import { q } from "../src/core/commands.ts";
 import type { ShellCommand, ShellOutput } from "../src/core/commands.ts";
-import { applyCmd, beginAgain, carryCmd, chooseBatch, meetsPaths, readMove, resetCmd } from "../src/core/slice-wave.ts";
-import type { BranchStart } from "../src/core/slice-wave.ts";
-import type { AttemptFailure, Where } from "../src/core/slice-attempt.ts";
-import type { Slice } from "../src/core/types.ts";
+import type { SdlcConfig } from "../src/core/config.ts";
+import { resumeText } from "../src/core/prompts.ts";
+import { advanceAttempt, fixAttempt, redAttempt, resumeTurn } from "../src/core/slice-attempt.ts";
+import type { AskedTurn, AttemptCtx, AttemptFailure, Where } from "../src/core/slice-attempt.ts";
+import { applyCmd, beginAgain, carryCmd, chooseBatch, isBranchStart, isBranchState, meetsPaths, readMove, readWave, resetCmd, waveBranch } from "../src/core/slice-wave.ts";
+import type { BranchEnd, BranchStart } from "../src/core/slice-wave.ts";
+import type { Effect, EffectResult, Question, Slice, WaveBranchFinish } from "../src/core/types.ts";
+import { defaultConfig } from "./support/config-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
 import type { GitSandbox } from "./support/git.ts";
-import { slice } from "./support/sim.ts";
+import { baseInput, branchOf, deepFreeze, designOf, err, happyWorld, ok, shell, slice } from "./support/sim.ts";
 
 const BASE = "ba5e".repeat(10);
 const BOOM: AttemptFailure = { kind: "regression", detail: "boom\n", findings: [] };
@@ -237,6 +241,26 @@ describe("the slice's tree on the new tip, on real git (C5)", () => {
     }
   });
 
+  test("no hook of the user's runs in them", async () => {
+    await withRepo(LANDED, async (r) => {
+      const hooks = join(r.sb.dir, ".git/hooks");
+      const ran = join(r.sb.base, "ran");
+      mkdirSync(hooks, { recursive: true });
+      for (const name of ["post-checkout", "post-index-change", "reference-transaction", "pre-commit", "prepare-commit-msg", "post-commit", "post-rewrite"]) {
+        writeFileSync(join(hooks, name), `#!/bin/sh\necho ${name} >>${q(ran)}\n`, { mode: 0o755 });
+      }
+      const withHooks = { GIT_CONFIG_COUNT: "0" }; // the sandbox turns them off
+      await r.run({ cmd: "git reset -q --hard", timeoutMs: 10000 }, withHooks);
+      assert.ok(existsSync(ran), "the hooks are found");
+      rmSync(ran);
+      unfinished(r);
+      const carried = await r.run(carryCmd(BRANCH, r.base), withHooks);
+      okOf(await r.run(applyCmd(BRANCH, r.tip, okOf(carried)), withHooks));
+      okOf(await r.run(resetCmd(BRANCH, r.tip), withHooks));
+      assert.equal(existsSync(ran) ? readFileSync(ran, "utf8") : "", "");
+    });
+  });
+
   test("work that git does not know is a failure, not a conflict", async () => {
     await withRepo(LANDED, async (r) => {
       const read = readMove(await r.run(applyCmd(BRANCH, r.tip, "0".repeat(39) + "1")));
@@ -293,5 +317,294 @@ describe("the slice's tree on the new tip, on real git (C5)", () => {
       }
     }
     assert.equal(Math.max(...most), 5, "the carry is the longest: symbolic-ref, merge-base, add, write-tree, commit-tree");
+  });
+});
+
+// --- the branch ---
+
+const TIP = "7177".repeat(10);
+const CARRIED = "ca44".repeat(10);
+const ALPHA = slice("alpha", { estImplLines: 37 });
+const CFG = defaultConfig();
+const CTX: AttemptCtx = {
+  input: baseInput(), tier: "standard", design: designOf("standard"), suiteCheck: "npm test", slice: ALPHA, name: "slice-alpha", branch: branchOf("alpha"), ledger: [],
+};
+const RUNGS = ["sdlc-hybrid-implement", "sdlc-hybrid-fix1", "sdlc-hybrid-fix2", "sdlc-hybrid-fix3", "sdlc-hybrid-fix4"];
+const W0: Where = where(0, { rungs: RUNGS });
+const W1: Where = { ...later(0), rungs: RUNGS };
+const Q = (id: string, over: Partial<Question> = {}): Question => ({ id, blocking: true, kind: "gap", question: `What about ${id}?`, evidence: "", proposedDefault: "as is", ...over });
+const asks = (...questions: Question[]): EffectResult => ok({ claimedPassed: false, summary: "asking", questions });
+const src = (over: object = {}): object => ({ step: "implement", sliceId: "alpha", attempt: 0, turn: "red", gate: null, chunk: null, ...over });
+
+/** Per label one answer for every occurrence, or a list for the 1st, 2nd, … (null: the happy answer). */
+type Script = Record<string, EffectResult | (EffectResult | null)[]>;
+
+interface Ran {
+  effects: Exclude<Effect, { kind: "runWave" }>[];
+  labels: string[];
+  finish: WaveBranchFinish;
+  end: BranchEnd;
+}
+
+/** Runs a branch as the wave runner does; every state goes through JSON and the guard, frozen. */
+function run(start: BranchStart, script: Script = {}, cfg: SdlcConfig = CFG, wave = 3): Ran {
+  const happy = happyWorld({ plan: { slices: [ALPHA], suiteCheck: null }, design: designOf("standard") }, new Map());
+  const used = new Map<string, number>();
+  const branch = waveBranch(cfg, CTX, deepFreeze(start), TIP, wave);
+  assert.deepEqual([branch.id, branch.worktree, branch.priority], ["alpha", "slice-alpha", 37]);
+  const effects: Ran["effects"] = [];
+  let step = branch.start();
+  while (!step.done) {
+    assert.ok(effects.length < 200, "the branch does not end");
+    const e = step.effect;
+    assert.ok(e.kind === "agent" || e.kind === "shell" || e.kind === "evidence", `a branch asked for ${e.kind}`);
+    const n = used.get(e.label) ?? 0;
+    used.set(e.label, n + 1);
+    const scripted = script[e.label];
+    const answer = (Array.isArray(scripted) ? scripted[n] : scripted) ?? (e.label.startsWith("carry:") ? shell(0, `${CARRIED}\n`) : happy(e));
+    const copy: unknown = deepFreeze(JSON.parse(JSON.stringify(step.state)));
+    assert.deepEqual(copy, step.state, `plain data at ${e.label}`);
+    assert.ok(isBranchState(copy), `the guard refuses the state at ${e.label}`);
+    effects.push(e);
+    step = branch.advance(copy, answer);
+  }
+  const finish = step.outcome;
+  assert.deepEqual(JSON.parse(JSON.stringify(finish)), finish, "the end is JSON");
+  const read = readWave({ waveIndex: wave, outcomes: [{ ...finish, id: "alpha", worktree: null }] }, wave, ["alpha"]);
+  assert.ok(read !== null);
+  return { effects, labels: effects.map((e) => ("label" in e ? e.label : e.kind)), finish, end: read[0] };
+}
+function ends<K extends BranchEnd["kind"]>(r: Ran, kind: K): Extract<BranchEnd, { kind: K }> {
+  assert.equal(r.end.kind, kind, JSON.stringify(r.end));
+  return r.end as Extract<BranchEnd, { kind: K }>;
+}
+const cmdOf = (r: Ran, label: string): string => {
+  const e = r.effects[r.labels.indexOf(label)];
+  if (e?.kind !== "shell") throw new Error(`no shell ${label}`);
+  return e.cmd;
+};
+const agentOf = (r: Ran, label: string, nth = 0): Extract<Effect, { kind: "agent" }> => {
+  const found = r.effects.filter((e) => e.kind === "agent" && e.label === label)[nth];
+  if (found?.kind !== "agent") throw new Error(`no agent ${label} #${nth}`);
+  return found;
+};
+const promptOf = (s: ReturnType<typeof redAttempt>): string => {
+  if (s.kind !== "effect" || s.effect.kind !== "agent") throw new Error("no agent");
+  return s.effect.prompt;
+};
+
+/** The labels of attempt `a` from the checkout read to the commit id; `first`: the first-attempt gate runs. */
+const gated = (a: number, first: boolean): string[] => [
+  ...["head", "status", "check", "suite", "diff"].map((k) => `${k}:alpha:${a}`), ...(first ? [`pre_review:alpha:${a}:1`, `review:pre_review:alpha:${a}`] : []),
+  `final_review:alpha:${a}:1`, `review:final_review:alpha:${a}`, `commit:alpha:${a}`, `commit-id:alpha:${a}`,
+];
+const redFirst = (a: number, first = true): string[] => [`implement:alpha:${a}`, `red-check:alpha:${a}`, `implement:alpha:${a}`, ...gated(a, first)];
+
+const TURN: AskedTurn = { turn: "red", w: W0, round: 1, guides: ["typescript"] };
+const TEXT = "\nanswers\n";
+const NOTHING = { raised: [], evidence: [], flags: [] };
+
+describe("the branch of one slice (C5, C10, C11)", () => {
+  test("fresh: the guarded reset to the tip, then the attempt from the red turn, on the wave's sessions; accepted, with where it stands", () => {
+    const r = run({ kind: "fresh", w: W0 });
+    assert.deepEqual(r.labels, ["start:alpha:0", ...redFirst(0)]);
+    assert.equal(cmdOf(r, "start:alpha:0"), resetCmd(branchOf("alpha"), TIP).cmd);
+    assert.ok(r.effects.every((e) => e.kind === "evidence" || ("worktree" in e && e.worktree === "slice-alpha")));
+    assert.deepEqual([...new Set(r.effects.flatMap((e) => (e.kind === "agent" && e.session !== null ? [e.session] : [])))], ["alpha-a0w3"]);
+    assert.ok(cmdOf(r, "head:alpha:0").includes(TIP), "the attempt's base is the tip");
+    const end = ends(r, "accepted");
+    assert.equal(r.finish.status, "completed");
+    assert.deepEqual(end.w, { ...W0, base: TIP, wave: 3, red: true });
+    assert.deepEqual([end.outcome.id, end.outcome.attempts, end.outcome.checks.length], ["alpha", 1, 1]);
+    assert.deepEqual(end.news.evidence.map((e) => e.label), ["review:pre_review:alpha:0", "review:final_review:alpha:0"]);
+    assert.deepEqual([end.news.raised, end.news.flags], [[], []]);
+  });
+
+  test("begun again: the same, on the next attempt number; the gate of the first attempt runs while nothing has failed", () => {
+    const r = run(beginAgain(W0));
+    assert.deepEqual(r.labels, ["start:alpha:1", ...redFirst(1)]);
+    assert.equal(agentOf(r, "implement:alpha:1").session, "alpha-a1w3");
+    assert.equal(agentOf(r, "implement:alpha:1").model, "sdlc-hybrid-implement");
+    assert.equal(ends(r, "accepted").outcome.attempts, 2);
+  });
+
+  test("resume: the carry off the old base, its commit applied to the tip, then the turn's own prompt and the answers in the wave's session", () => {
+    const r = run({ kind: "resume", turn: TURN, text: TEXT });
+    assert.deepEqual(r.labels, ["carry:alpha:0", "apply:alpha:0", ...redFirst(0)]);
+    assert.equal(cmdOf(r, "carry:alpha:0"), carryCmd(branchOf("alpha"), BASE).cmd);
+    assert.equal(cmdOf(r, "apply:alpha:0"), applyCmd(branchOf("alpha"), TIP, CARRIED).cmd);
+    const first = agentOf(r, "implement:alpha:0");
+    assert.equal(first.prompt, promptOf(redAttempt(CFG, CTX, { ...W0, base: TIP, wave: 3 })) + TEXT);
+    assert.equal(first.session, "alpha-a0w3");
+    ends(r, "accepted");
+  });
+
+  test("resume of a green turn carries the red check's output, of a fix turn the failure and the staged diff on the tip", () => {
+    const green = run({ kind: "resume", turn: { ...TURN, w: { ...W0, red: true }, turn: "green", redOutput: "FAIL: red\n" }, text: TEXT });
+    assert.deepEqual(green.labels, ["carry:alpha:0", "apply:alpha:0", "implement:alpha:0", ...gated(0, true)]);
+    const sent = agentOf(green, "implement:alpha:0").prompt;
+    assert.ok(sent.includes("FAIL: red\n") && sent.endsWith(TEXT));
+    const turn: AskedTurn = { turn: "fix", w: W1, round: 1, guides: [], fail: BOOM };
+    const fix = run({ kind: "resume", turn, text: TEXT });
+    assert.deepEqual(fix.labels, ["carry:alpha:1", "apply:alpha:1", "fix-diff:alpha:1", "fix:alpha:1", ...gated(1, false)]);
+    const read = resumeTurn(CFG, CTX, { ...turn, w: { ...W1, base: TIP, wave: 3 } }, TEXT);
+    assert.equal(read.kind, "effect");
+    if (read.kind !== "effect") return;
+    const happy = happyWorld({ plan: { slices: [], suiteCheck: null }, design: designOf("low") }, new Map());
+    const asked = advanceAttempt(CFG, CTX, read.state, happy(read.effect));
+    assert.ok(asked.kind === "effect" && asked.effect.kind === "agent");
+    assert.deepEqual(agentOf(fix, "fix:alpha:1"), asked.effect);
+    assert.equal(agentOf(fix, "fix:alpha:1").session, "alpha-f1w3");
+  });
+
+  test("rework: the carry, then the fix path on the rung the ladder named", () => {
+    const r = run({ kind: "rework", w: W1, fail: BOOM });
+    assert.deepEqual(r.labels, ["carry:alpha:1", "apply:alpha:1", "fix-diff:alpha:1", "fix:alpha:1", ...gated(1, false)]);
+    assert.deepEqual([agentOf(r, "fix:alpha:1").model, agentOf(r, "fix:alpha:1").session], ["sdlc-hybrid-fix1", "alpha-f1w3"]);
+    const s = fixAttempt(CFG, CTX, { ...W1, base: TIP, wave: 3 }, BOOM);
+    assert.equal(cmdOf(r, "fix-diff:alpha:1"), s.kind === "effect" && s.effect.kind === "shell" ? s.effect.cmd : null);
+    assert.ok(agentOf(r, "fix:alpha:1").prompt.includes("boom\n"));
+    assert.equal(ends(r, "accepted").outcome.attempts, 2);
+  });
+
+  test("a carry that conflicts begins again, red first on the tip, on the same rung: a resumed slice as its next attempt, a reworked one as the attempt that was to be the fix", () => {
+    const resumed = run({ kind: "resume", turn: TURN, text: TEXT }, { "apply:alpha:0": shell(4) });
+    assert.deepEqual(resumed.labels, ["carry:alpha:0", "apply:alpha:0", ...redFirst(1)]);
+    assert.deepEqual(ends(resumed, "accepted").w, { ...W0, a: 1, base: TIP, wave: 3, red: true });
+    assert.equal(agentOf(resumed, "implement:alpha:1").prompt.includes(TEXT), false);
+    const reworked = run({ kind: "rework", w: W1, fail: BOOM }, { "apply:alpha:1": shell(4) });
+    assert.deepEqual(reworked.labels, ["carry:alpha:1", "apply:alpha:1", ...redFirst(1, false)]);
+    assert.deepEqual([agentOf(reworked, "implement:alpha:1").model, agentOf(reworked, "implement:alpha:1").session], ["sdlc-hybrid-fix1", "alpha-a1w3"]);
+    assert.deepEqual(ends(reworked, "accepted").w.history, W1.history);
+  });
+
+  test("a checkout out of bounds stops the slice at every start; any other failure of a start is the run's", () => {
+    const starts: [BranchStart, string, string][] = [
+      [{ kind: "fresh", w: W0 }, "start:alpha:0", "start of slice alpha (attempt 0)"], [{ kind: "resume", turn: TURN, text: TEXT }, "carry:alpha:0", "unfinished work of slice alpha (attempt 0)"],
+      [{ kind: "resume", turn: TURN, text: TEXT }, "apply:alpha:0", "the work of slice alpha on the accepted slices (attempt 0)"],
+    ];
+    for (const [start, label, what] of starts) {
+      const refused = run(start, { [label]: shell(3, "", "the checkout is not on x: nothing was changed\n") });
+      assert.deepEqual(ends(refused, "stopped"), { kind: "stopped", news: NOTHING, failed: 0, message: `${what}: the checkout is not on x: nothing was changed` });
+      assert.equal(refused.finish.status === "failed" && refused.finish.code, "HUMAN_STOP");
+      assert.equal(refused.labels.at(-1), label);
+      assert.equal(ends(run(start, { [label]: shell(128, "", "fatal: bad\n") }), "failed").message, `${what} exited 128: fatal: bad`);
+      assert.equal(ends(run(start, { [label]: shell(null) }), "failed").message, `${what} was ended by a signal`);
+      assert.equal(ends(run(start, { [label]: err("SHELL_FAILED", "spawn") }), "failed").message, `${what}: SHELL_FAILED: spawn`);
+      assert.equal(ends(run(start, { [label]: ok("text") }), "failed").message, `${what}: unexpected result (a shell result)`);
+    }
+    const noId = run({ kind: "rework", w: W1, fail: BOOM }, { "carry:alpha:1": shell(0, "\n") });
+    assert.equal(ends(noId, "failed").message, "unfinished work of slice alpha (attempt 1): unexpected result (a commit id)");
+  });
+
+  test("a blocking question ends the branch with the turn; what its attempts raised comes with it, in order", () => {
+    const side = Q("side", { blocking: false });
+    const r = run({ kind: "fresh", w: W0 }, { "implement:alpha:0": [asks(side), asks(Q("unit"), side)] });
+    assert.equal(r.finish.status === "paused" && r.finish.reason, "consult");
+    const end = ends(r, "asked");
+    assert.deepEqual([end.turn.turn, end.turn.round, end.turn.w.wave, end.turn.w.base], ["green", 1, 3, TIP]);
+    assert.deepEqual(end.news.raised, [
+      { questions: [side], source: src(), capped: false }, { questions: [Q("unit"), side], source: src({ turn: "green" }), capped: false },
+    ]);
+  });
+
+  test("past the round cap the branch ends the turn itself, by the worker's own names, marks those questions and goes on up the ladder", () => {
+    const max = CFG.workflows.hybrid.guardian.maxRoundsPerTurn;
+    const turn: AskedTurn = { ...TURN, w: { ...W0, red: true }, turn: "green", redOutput: "FAIL\n", round: max };
+    const side = Q("side", { blocking: false });
+    const r = run({ kind: "resume", turn, text: TEXT }, { "implement:alpha:0": asks(Q("unit"), side, Q("path", { blocking: false, kind: "scope" })) });
+    assert.deepEqual(r.labels.slice(0, 6), ["carry:alpha:0", "apply:alpha:0", "implement:alpha:0", "verify:alpha:1", "fix-diff:alpha:1", "fix:alpha:1"]);
+    const { news, w } = ends(r, "accepted");
+    assert.deepEqual(news.raised.map((x) => [x.questions.map((x) => x.id), x.capped]), [[["unit", "side", "path"], true]]);
+    assert.equal(w.history[0]?.failure.kind, "agent_failed");
+    const { prompt } = agentOf(r, "fix:alpha:1");
+    assert.ok(prompt.includes("- What about unit?\n- What about path?\n") && !prompt.includes("What about side?"));
+    const one = structuredClone(CFG);
+    one.workflows.hybrid.ladder.standard = [];
+    const top: AskedTurn = { ...turn, w: { ...W0, red: true, rungs: RUNGS.slice(0, 1) } };
+    assert.match(ends(run({ kind: "resume", turn: top, text: TEXT }, { "implement:alpha:0": asks(Q("unit")) }, one), "stopped").message, new RegExp(`after ${max} rounds: unit$`));
+  });
+
+  test("with the guardian off no question blocks: they are handed over all the same", () => {
+    const off = structuredClone(CFG);
+    off.workflows.hybrid.guardian.enable = false;
+    const r = run({ kind: "fresh", w: W0 }, { "implement:alpha:0": [asks(Q("unit")), null] }, off);
+    assert.deepEqual(ends(r, "accepted").news.raised, [{ questions: [Q("unit")], source: src(), capped: false }]);
+  });
+
+  test("the ladder's end is HUMAN_STOP with the number of the attempt that failed last, a failure of the run is not; both with their news", () => {
+    const last = { ...W1, a: 6, rung: 4 };
+    const r = run({ kind: "rework", w: last, fail: BOOM }, { "check:alpha:6": shell(1, "still red\n") });
+    assert.deepEqual([r.finish.status === "failed" && r.finish.code, ends(r, "stopped").failed], ["HUMAN_STOP", 6]);
+    assert.match(ends(r, "stopped").message, /^slice alpha: attempt 6 failed with check_failed; the ladder ends here\nstill red$/);
+    const lost = run({ kind: "fresh", w: W0 }, { "implement:alpha:0": [asks(Q("side", { blocking: false })), null], "status:alpha:0": shell(128, "", "fatal: x") });
+    assert.equal(ends(lost, "failed").message, "git status of slice alpha (attempt 0) exited 128: fatal: x");
+    assert.equal(ends(lost, "failed").news.raised.length, 1);
+    assert.notEqual(lost.finish.status === "failed" && lost.finish.code, "HUMAN_STOP");
+  });
+
+  test("a state the branch did not build ends it failed", () => {
+    const b = waveBranch(CFG, CTX, { kind: "fresh", w: W0 }, TIP, 0);
+    const good = b.start();
+    assert.ok(!good.done);
+    const state = good.state;
+    for (const bad of [null, {}, { ...state, news: null }, { ...state, at: { step: "attempt", s: {} } }, { ...state, at: { step: "apply", start: { kind: "fresh", w: W0 } } }]) {
+      const step = b.advance(bad as never, shell(0));
+      assert.ok(step.done && step.outcome.status === "failed", JSON.stringify(bad));
+    }
+  });
+});
+
+describe("a wave's answer, read (C9)", () => {
+  const alpha = { ...run({ kind: "fresh", w: W0 }).finish, id: "alpha", worktree: null };
+  const beta = { ...run({ kind: "fresh", w: W0 }, { "implement:alpha:0": asks(Q("unit")) }).finish, id: "beta", worktree: null };
+
+  test("one end per slice, by id; a branch the runner failed says so with its code", () => {
+    const thrown = { id: "beta", status: "failed", code: "BRANCH_THROWN", message: "x is not a function", payload: null, worktree: null };
+    const read = readWave({ waveIndex: 2, outcomes: [alpha, thrown] }, 2, ["alpha", "beta"]);
+    assert.deepEqual(read?.map((e) => e.kind), ["accepted", "failed"]);
+    assert.deepEqual(read?.[1], { kind: "failed", news: NOTHING, message: "slice beta: BRANCH_THROWN: x is not a function" });
+  });
+
+  test("an answer that is not this wave's is none: its index, a slice missing, one too many, another order, no list", () => {
+    for (const value of [null, { waveIndex: 1, outcomes: [alpha, beta] }, { waveIndex: 2, outcomes: [alpha] }, { waveIndex: 2, outcomes: [beta, alpha] }, { waveIndex: 2, outcomes: [alpha, beta, beta] }, { waveIndex: 2, outcomes: {} }]) {
+      assert.equal(readWave(value, 2, ["alpha", "beta"]), null, JSON.stringify(value).slice(0, 80));
+    }
+  });
+
+  test("a payload that is no end of a branch fails that slice alone", () => {
+    const p = alpha.payload as Record<string, object>;
+    const t = beta.payload as Record<string, object>;
+    const asked = { ...alpha, status: "paused", reason: "consult" };
+    const bad: object[] = [
+      { ...alpha, payload: null }, { ...alpha, payload: { ...p, w: null } }, { ...alpha, payload: { ...p, outcome: { ...p.outcome, id: "other" } } }, { ...alpha, payload: { ...p, outcome: {} } },
+      { ...alpha, payload: { ...p, news: { ...p.news, evidence: [{ label: 1 }] } } }, { ...alpha, payload: { ...p, news: { ...p.news, flags: [{}] } } },
+      { ...asked, payload: { ...t, turn: null } }, { ...asked, payload: { ...t, news: { ...t.news, raised: [] } } },
+      { ...asked, payload: { ...t, news: { ...t.news, raised: [{ questions: [], source: null, capped: false }] } } }, { ...alpha, status: "odd" },
+    ];
+    for (const outcome of bad) {
+      const [first, second] = readWave({ waveIndex: 2, outcomes: [outcome, beta] }, 2, ["alpha", "beta"]) ?? [];
+      assert.deepEqual([first?.kind, second?.kind], ["failed", "asked"], JSON.stringify(outcome).slice(0, 200));
+      assert.match(first?.kind === "failed" ? first.message : "", /^slice alpha: unexpected result/);
+    }
+  });
+
+  test("the guard on a start that waits: each kind with what its branch needs", () => {
+    for (const s of [fresh(0), resume(0), rework(0)]) assert.ok(isBranchStart(JSON.parse(JSON.stringify(s))), s.kind);
+    for (const s of [null, { kind: "fresh" }, { kind: "resume", turn: TURN }, { kind: "resume", text: "", turn: {} }, { kind: "rework", w: W1 }, { kind: "rework", w: W0, fail: BOOM }, { kind: "other", w: W0 }]) {
+      assert.equal(isBranchStart(s), false, JSON.stringify(s));
+    }
+  });
+});
+
+describe("the resume text (F5)", () => {
+  test("each question with its answer, the paths that were declined, and what the tree holds; it follows a prompt by a blank line", () => {
+    const text = resumeText([{ question: "Seconds or\nms?", answer: "Seconds.\nAlways." }, { question: "Which name?", answer: "Yours." }], [{ path: "src/x.ts", role: "file" }]);
+    assert.equal(text, [
+      "", "An earlier session of this turn asked, and was answered:", "- Seconds or ms?", "  Answer: Seconds. Always.", "- Which name?", "  Answer: Yours.",
+      "Not added to the slice's scope (slices.maxFiles): src/x.ts. Do not edit them; proceed without them.",
+      "The tree holds that session's unfinished work, on the current base: go on from it and answer in the same format.", "",
+    ].join("\n"));
+    assert.equal(resumeText([{ question: "Q?", answer: "A." }], []).includes("Not added"), false);
   });
 });
