@@ -288,6 +288,7 @@
       maxImplLines = 400;
       mechanicalFactor = 2.5;
       onExceed = "warn";
+      maxParallel = null;
     };
     review = {
       chunkLines = 150;
@@ -520,6 +521,7 @@ in {
         maxImplLines = 9;
         mechanicalFactor = 1;
         onExceed = "reject";
+        maxParallel = 1;
       };
       review = {
         chunkLines = 20;
@@ -603,6 +605,7 @@ in {
             maxImplLines = 9;
             mechanicalFactor = 1;
             onExceed = "reject";
+            maxParallel = 1;
           };
           review = {
             chunkLines = 20;

@@ -612,6 +612,11 @@ in {
         default = "warn";
         description = "What a slice over a cap does to the plan.";
       };
+      maxParallel = mkOption {
+        type = types.nullOr (types.ints.between 1 maxConcurrency);
+        default = null;
+        description = "The most slices of a run built at the same time; null, or more than workflows.hybrid.concurrency.local and cloud together, is as many as those two allow. The checks of slices built at the same time run at the same time on one machine. Set 1 if your tests need what only one process can have, such as a fixed port or one database: the run then builds one slice after the other, and no two of its checks overlap.";
+      };
     };
     review = {
       chunkLines = mkOption {

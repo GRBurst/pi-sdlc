@@ -184,6 +184,7 @@
           maxImplLines = 1;
           mechanicalFactor = 1;
           onExceed = "reject";
+          maxParallel = 16;
         };
         review = {
           chunkLines = 20;
@@ -339,6 +340,7 @@
     (agree ["slices" "maxFiles"] [0 1])
     (agree ["slices" "maxImplLines"] [0 1])
     (agree ["slices" "mechanicalFactor"] [0 0.99 1 1.5])
+    (agree ["slices" "maxParallel"] [null 0 1 16 17])
     (agree ["review" "chunkLines"] [0 19 20 21])
     (agree ["budget" "implementTurns"] [0 1])
     (agree ["timeouts" "agentMs"] [0 1 2147483647 2147483648])

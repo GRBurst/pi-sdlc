@@ -253,6 +253,7 @@ in {
         maxImplLines = 400;
         mechanicalFactor = 2.5;
         onExceed = "warn";
+        maxParallel = null;
       };
       review = {
         chunkLines = 150;
@@ -626,6 +627,12 @@ in {
     (boundCase ["slices" "onExceed"] "warn" true)
     (boundCase ["slices" "onExceed"] "reject" true)
     (boundCase ["slices" "onExceed"] "ignore" false)
+    (boundCase ["slices" "maxParallel"] null true)
+    (boundCase ["slices" "maxParallel"] 0 false)
+    (boundCase ["slices" "maxParallel"] 1 true)
+    (boundCase ["slices" "maxParallel"] 16 true)
+    (boundCase ["slices" "maxParallel"] 17 false)
+    (boundCase ["slices" "maxParallel"] 2.0 false)
     (boundCase ["review" "chunkLines"] 19 false)
     (boundCase ["review" "chunkLines"] 20 true)
     (boundCase ["budget" "implementTurns"] 0 false)

@@ -258,6 +258,7 @@ in {
       config-parse-gate-count-unasserted = parseMutant "gate-count-unasserted" [(edit "lib.optional (count > maxGates)" "lib.optional false")];
       config-parse-message-prefix = parseMutant "message-prefix" [(edit "\${toString count} gates, at most" "\${toString count} gate(s), at most")];
       config-parse-agree-max-slices = parseMutant "agree-max-slices" [(edit "type = types.ints.between 1 50;" "type = types.ints.between 1 51;")];
+      config-parse-agree-max-parallel = parseMutant "agree-max-parallel" [(edit "types.nullOr (types.ints.between 1 maxConcurrency)" "types.nullOr (types.ints.between 0 maxConcurrency)")];
       config-parse-agree-retry-cap = parseMutant "agree-retry-cap" [(edit "type = types.ints.between 1 8;" "type = types.ints.between 1 9;")];
       config-parse-agree-check-ms = parseMutant "agree-check-ms" [(edit "types.ints.between 1 (maxTimerMs - checkGraceMs)" "types.ints.between 1 maxTimerMs")];
       config-parse-agree-chunk-lines = parseMutant "agree-chunk-lines" [(edit "type = intAtLeast 20;" "type = intAtLeast 19;")];
