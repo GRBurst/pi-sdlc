@@ -11,10 +11,10 @@ import { RISK_NOTE } from "../../src/core/brief.ts";
 import { roleAlias } from "../../src/core/routing.ts";
 import { contextListing } from "../../src/core/prompts.ts";
 import { GATE_STEPS } from "../../src/core/types.ts";
-import type { Effect, EffectResult, ReviewGate } from "../../src/core/types.ts";
-import { PewValidationError, pewInput, validateCheckpoint } from "./pew-validation.ts";
+import type { Effect, EffectResult, ReviewGate, RunWaveEffect, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../../src/core/types.ts";
+import { PewValidationError, jsonValue, pewInput, validateCheckpoint } from "./pew-validation.ts";
 import type { Trace } from "./sim.ts";
-import { SENTINEL, replay } from "./sim.ts";
+import { SENTINEL, deepFreeze, designOf, err, happyWorld, ok, replay } from "./sim.ts";
 import { isDeepStrictEqual } from "node:util";
 
 export type Check = (t: Trace) => string[];
@@ -693,7 +693,126 @@ export const queueConservation: Check = ({ effects, run, info, steps }) => {
   return out;
 };
 
-const fieldsOf = (e: Effect): unknown[] => {
+// ---------------------------------------------------------------- the branches of a runWave (M3.T2, spec §3.3)
+
+export type TracedEffect = Exclude<Effect, RunWaveEffect> | WaveTrace;
+export type WaveStepTrace = { effect: TracedEffect; answer: EffectResult } | { threw: string };
+export interface WaveFinishTrace { status: "completed" | "paused" | "failed" | "capped" | "threw"; code: string | null; detail: unknown }
+export interface WaveBranchTrace { id: string; worktree: string; priority: number | null; steps: WaveStepTrace[]; finish: WaveFinishTrace }
+export interface WaveTrace { kind: "runWave"; waveIndex: number; truncated: boolean; branches: WaveBranchTrace[] }
+
+/** The answers a branch takes at most (spec §3.3; a slice of today takes 15 effects when all goes well). */
+const WAVE_STEP_CAP = 64;
+/** How deep a wave nested in a branch is traced; a deeper one is marked `truncated`. */
+const WAVE_NEST_CAP = 2;
+
+const frozenCopy = <T>(x: T): T => deepFreeze(structuredClone(x));
+
+/** The answer to an effect of a branch whose id is `branch` (spec §3.3). */
+export type WaveAnswer = (e: Effect, branch: string) => EffectResult;
+
+/** The answers when the caller gives none: sim.ts's happy world for the effects a branch may ask for, and an `openWorktree`
+ * answered as the wave runner answers it (`WaveWorktreeInfo`). A wave is refused, as the wave runner refuses one. A fresh
+ * world per trace, so that its counters start again. */
+function happyAnswer(): WaveAnswer {
+  const world = happyWorld({ plan: { slices: [], suiteCheck: null }, design: designOf("low") }, new Map());
+  return (e, branch) => {
+    switch (e.kind) {
+      case "runWave": return err("WAVE_REFUSED", "a branch may not ask for a wave");
+      case "openWorktree": return ok({ id: branch, name: e.worktree, path: `/runs/r1/${e.worktree}`, branch: `pi-extensible-workflows/r1/${e.worktree}` });
+      default: return world(e);
+    }
+  };
+}
+
+/** The answers a wave is also traced under (spec §3.3): every shell exits 1, or every agent fails; `openWorktree` succeeds in
+ * both. Named, so that a failure says which answers showed it. */
+export const WAVE_SCRIPTS: Readonly<Record<"shellFails" | "agentFails", () => WaveAnswer>> = {
+  shellFails: () => {
+    const base = happyAnswer();
+    return (e, branch) => (e.kind === "shell" ? ok({ exitCode: 1, stdout: "FAIL\n", stderr: "" }) : base(e, branch));
+  },
+  agentFails: () => {
+    const base = happyAnswer();
+    return (e, branch) => (e.kind === "agent" ? err("AGENT_FAILED", "the agent failed") : base(e, branch));
+  },
+};
+
+/** A start or an advance; null when it threw, the throw then being a step of the trace. */
+function attempt(f: () => WaveBranchStep, steps: WaveStepTrace[]): WaveBranchStep | null {
+  try {
+    return f();
+  } catch (x) {
+    steps.push({ threw: x instanceof Error ? x.message : String(x) });
+    return null;
+  }
+}
+
+/** A finish as the wave runner ends it: a finish that is no JSON is a failed branch, `RESULT_INVALID` (`wave-runner.ts` `finished`). */
+const finishTrace = (f: WaveBranchFinish): WaveFinishTrace => {
+  const asValue: unknown = f; // the guard below narrows its argument: the finish itself keeps its type
+  if (!jsonValue(asValue)) {
+    const said = f.status === "failed" ? `failed (${f.code}: ${f.message})` : f.status;
+    return { status: "failed", code: "RESULT_INVALID", detail: { message: `the branch ended as ${said}, but its outcome is no JSON` } };
+  }
+  switch (f.status) {
+    case "completed": return { status: f.status, code: null, detail: frozenCopy({ payload: f.payload }) };
+    case "paused": return { status: f.status, code: null, detail: frozenCopy({ reason: f.reason, payload: f.payload }) };
+    case "failed": return { status: f.status, code: f.code, detail: frozenCopy({ message: f.message, payload: f.payload }) };
+  }
+};
+
+function traceBranch(b: WaveBranchSpec, answer: WaveAnswer, depth: number): WaveBranchTrace {
+  const steps: WaveStepTrace[] = [];
+  const end = (finish: WaveFinishTrace): WaveBranchTrace => deepFreeze<WaveBranchTrace>({ id: b.id, worktree: b.worktree, priority: b.priority ?? null, steps, finish });
+  let step = attempt(() => b.start(), steps);
+  for (;;) {
+    if (step === null) return end({ status: "threw", code: null, detail: {} });
+    if (step.done) return end(finishTrace(step.outcome));
+    if (steps.length >= WAVE_STEP_CAP) return end({ status: "capped", code: null, detail: {} });
+    const { state, effect } = step;
+    const result = deepFreeze(answer(effect, b.id));
+    steps.push({ effect: effect.kind === "runWave" ? traceWave(effect, answer, depth + 1) : frozenCopy(effect), answer: result });
+    step = attempt(() => b.advance(state, result), steps);
+  }
+}
+
+function traceWave(w: RunWaveEffect, answer: WaveAnswer, depth: number): WaveTrace {
+  if (depth > WAVE_NEST_CAP) return deepFreeze<WaveTrace>({ kind: "runWave", waveIndex: w.waveIndex, truncated: true, branches: [] });
+  return deepFreeze<WaveTrace>({ kind: "runWave", waveIndex: w.waveIndex, truncated: false, branches: w.branches.map((b) => traceBranch(b, answer, depth)) });
+}
+
+const defaultTraces = new WeakMap<RunWaveEffect, WaveTrace>();
+
+/** A `runWave` as plain JSON (spec §3.3): each branch is stepped, `start` then `advance` on the answer to each effect it
+ * asked for, until it finishes or has taken 64 answers (then `capped`). `answer` chooses an answer by effect; without one
+ * the happy world answers, and the trace is kept per effect object, so that a check never steps a branch twice. A throwing
+ * start or advance is a step (`threw`). Effects are copied, answers frozen; a wave a branch asks for is traced in turn. */
+export function traceWaveEffect(effect: RunWaveEffect, answer?: WaveAnswer): WaveTrace {
+  if (answer !== undefined) return traceWave(effect, answer, 0);
+  const known = defaultTraces.get(effect);
+  if (known !== undefined) return known;
+  const traced = traceWave(effect, happyAnswer(), 0);
+  defaultTraces.set(effect, traced);
+  return traced;
+}
+
+/** The fields of a traced wave: its index, and per branch its id, worktree and priority, its steps through `fieldsOf` (a
+ * nested wave through this too) and the status and code of its finish. */
+const waveFields = (w: WaveTrace): unknown[] => [
+  w.kind,
+  w.waveIndex,
+  w.truncated,
+  w.branches.map((b) => [
+    b.id,
+    b.worktree,
+    b.priority,
+    b.steps.map((s) => ("threw" in s ? ["threw", s.threw] : s.effect.kind === "runWave" ? waveFields(s.effect) : fieldsOf(s.effect))),
+    [b.finish.status, b.finish.code],
+  ]),
+];
+
+export const fieldsOf = (e: Effect): unknown[] => {
   switch (e.kind) {
     case "agent": return [e.kind, e.label, e.step, e.model, e.schema, e.worktree, e.session, e.guides];
     case "shell": return [e.kind, e.label, e.cmd, e.worktree];
@@ -703,7 +822,7 @@ const fieldsOf = (e: Effect): unknown[] => {
     case "phase": return [e.kind, e.name];
     case "openWorktree": return [e.kind, e.worktree];
     case "usage": return [e.kind];
-    case "runWave": return [e.kind, e.waveIndex, e.branches.map((b) => [b.id, b.worktree, b.priority])];
+    case "runWave": return waveFields(traceWaveEffect(e));
   }
 };
 /** A result of an agent that carries a question (a worker's report, a review's). */

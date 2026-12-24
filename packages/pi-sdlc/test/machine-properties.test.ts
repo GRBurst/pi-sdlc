@@ -19,8 +19,10 @@ import { QUEUE_BATCH_MAX } from "../src/core/guardian.ts";
 import { contextListing } from "../src/core/prompts.ts";
 import { raiseOffered } from "../src/core/routing.ts";
 import { GATE_STEPS, TIERS } from "../src/core/types.ts";
-import type { Effect, EffectResult, LedgerEntry, LedgerSource, Question, ReviewGate, ScopePath, Slice, Status, TddPlan, Tier } from "../src/core/types.ts";
-import { CONSULT_PROPERTIES, SYNC_PROPERTIES, describe as tag } from "./support/ac4-properties.ts";
+import type { Effect, EffectResult, LedgerEntry, LedgerSource, Question, ReviewGate, RunWaveEffect, ScopePath, Slice, Status, TddPlan, Tier, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../src/core/types.ts";
+import type { RunState } from "../src/core/state.ts";
+import { CONSULT_PROPERTIES, SYNC_PROPERTIES, WAVE_SCRIPTS, describe as tag, fieldsOf, traceWaveEffect } from "./support/ac4-properties.ts";
+import type { WaveAnswer } from "./support/ac4-properties.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import * as sim from "./support/sim.ts";
 import type { ListingKind, RunInfo, Script, Trace } from "./support/sim.ts";
@@ -39,11 +41,18 @@ function violations(t: Trace): string[] {
   return out;
 }
 
+/** The effects as the replay compares them: a `runWave` by its traced branches under `answers` (its functions are not in JSON),
+ * the default answers when none are given; the rest as they are. */
+const normalised = (es: readonly Effect[], answers?: WaveAnswer): string => JSON.stringify(es.map((e) => (e.kind === "runWave" ? traceWaveEffect(e, answers) : e)));
+
 function nondeterminism(t: Trace, m?: () => Machine): string[] {
   const out: string[] = [];
   for (const copy of [false, true]) {
     const again = sim.replay(t, copy, m?.());
-    if (JSON.stringify(again.effects) !== JSON.stringify(t.effects)) out.push(`the replay (copy=${copy}) gave other effects`);
+    if (normalised(again.effects) !== normalised(t.effects)) out.push(`the replay (copy=${copy}) gave other effects`);
+    for (const [name, answers] of Object.entries(WAVE_SCRIPTS)) {
+      if (normalised(again.effects, answers()) !== normalised(t.effects, answers())) out.push(`the replay (copy=${copy}) gave other effects under the ${name} answers`);
+    }
     if (JSON.stringify(again.result) !== JSON.stringify(t.result)) out.push(`the replay (copy=${copy}) gave another result`);
   }
   return out;
@@ -2088,5 +2097,177 @@ describe("AC-10: the plan-time tier question, end to end on the simulator", () =
     const t = sim.runScripted(info(), confirm(false));
     assert.equal(t.result.tier, "critical");
     assert.ok((filesOf(t)["report.md"] ?? "").includes("- question: recommended low (lower from critical): rejected"));
+  });
+});
+
+// ---------------------------------------------------------------- the branches of a runWave (M3.T2, spec §3.3)
+// A branch is a pair of functions, which JSON drops: the replay checks compare a wave by its traced branches instead.
+
+const WAVE_SLICE = "slice-alpha";
+const shellIn = (label: string, cmd = "true"): Effect => ({ kind: "shell", label, cmd, worktree: WAVE_SLICE, timeoutMs: 1000 });
+const agentIn = (label: string, prompt: string): Effect => ({
+  kind: "agent", label, step: "implement", model: "sdlc-hybrid-implement", prompt, schema: null, worktree: WAVE_SLICE, session: null, retries: 0, guides: [],
+});
+const DONE: WaveBranchFinish = { status: "completed", payload: {} };
+const wave = (...branches: WaveBranchSpec[]): RunWaveEffect => ({ kind: "runWave", waveIndex: 0, branches });
+/** A branch that asks for `first`, then for `then` when one is given, and ends with `finish`. */
+const oneShot = (first: Effect, then: Effect | null, finish: WaveBranchFinish): WaveBranchSpec<number> => ({
+  id: "alpha",
+  worktree: WAVE_SLICE,
+  priority: 1,
+  start: () => ({ done: false, state: 0, effect: first }),
+  advance: (n) => (n === 0 && then !== null ? { done: false, state: 1, effect: then } : { done: true, outcome: finish }),
+});
+/** A branch that asks for `first`, and for `onFailure` when its answer is a failure (an err, a shell's exit other than 0); else it completes. */
+const askOnFailure = (first: Effect, onFailure: Effect): WaveBranchSpec<number> => ({
+  id: "alpha",
+  worktree: WAVE_SLICE,
+  priority: 1,
+  start: () => ({ done: false, state: 0, effect: first }),
+  advance: (n, r) => (n === 0 && answerFailed(r) ? { done: false, state: 1, effect: onFailure } : { done: true, outcome: DONE }),
+});
+const answerField = (r: EffectResult, key: string): unknown => (r.ok && typeof r.value === "object" && r.value !== null ? Reflect.get(r.value, key) : undefined);
+const answerFailed = (r: EffectResult): boolean => !r.ok || (answerField(r, "exitCode") !== undefined && answerField(r, "exitCode") !== 0);
+/** A branch that asks for each effect in turn, and goes on only while each answer is the one its predicate expects; else it fails. */
+const expecting = (id: string, steps: readonly [Effect, (r: EffectResult) => boolean][]): WaveBranchSpec<number> => {
+  const at = (i: number, previous?: EffectResult): WaveBranchStep<number> => {
+    if (previous !== undefined && !steps[i - 1][1](previous)) {
+      return { done: true, outcome: { status: "failed", code: "WRONG_ANSWER", message: `the answer to step ${i - 1} is not the one expected`, payload: {} } };
+    }
+    return i < steps.length ? { done: false, state: i, effect: steps[i][0] } : { done: true, outcome: { status: "completed", payload: { asked: steps.length } } };
+  };
+  return { id, worktree: WAVE_SLICE, start: () => at(0), advance: (i, r) => at(i + 1, r) };
+};
+
+const BASE_RUN: { trace?: Trace } = {};
+/** The run of the wave machine: its facts and result are those of the scripted run `rich`, computed once. */
+const baseRun = (): Trace => (BASE_RUN.trace ??= rich());
+/** A machine that asks for `w` as its only effect and then ends with the base run's result. */
+function waveMachine(w: RunWaveEffect): Machine {
+  return {
+    start: () => ({ state: { phase: "design", run: baseRun().run, sub: null } as RunState, effect: w, result: null }),
+    advance: (state) => ({ state, effect: null, result: baseRun().result }),
+  };
+}
+const waveTrace = (w: RunWaveEffect): Trace => sim.runMachine(baseRun().info, () => ok({ waveIndex: 0, outcomes: [] }), false, waveMachine(w));
+
+describe("M3.T2: a runWave's branches are compared by what they ask for and how they end", () => {
+  test("two waves with the same id, worktree and priority: a branch that starts, advances or finishes differently is caught by nondeterminism", () => {
+    const first = shellIn("check:alpha:0");
+    const t = waveTrace(wave(oneShot(first, null, DONE)));
+    assert.deepEqual(nondeterminism(t, () => waveMachine(wave(oneShot(first, null, DONE)))), []);
+    const others: [string, WaveBranchSpec][] = [
+      ["start", oneShot(shellIn("check:alpha:1"), null, DONE)],
+      ["advance", oneShot(first, shellIn("late:alpha:0"), DONE)],
+      ["finish", oneShot(first, null, { status: "failed", code: "NOPE", message: "no", payload: {} })],
+    ];
+    for (const [what, other] of others) {
+      const otherWave = wave(other);
+      assert.equal(JSON.stringify(t.effects), JSON.stringify(waveTrace(otherWave).effects), `${what}: the JSON of the effects sees no difference`);
+      assert.ok(nondeterminism(t, () => waveMachine(otherWave)).length > 0, `${what}: the replay on the other wave is not caught`);
+    }
+  });
+
+  test("branches that differ only in an agent's prompt: equal for fieldsOf, different for nondeterminism", () => {
+    const a = wave(oneShot(agentIn("implement:alpha:0", "write the tests"), null, DONE));
+    const b = wave(oneShot(agentIn("implement:alpha:0", "write other tests"), null, DONE));
+    assert.deepEqual(fieldsOf(a), fieldsOf(b));
+    assert.ok(nondeterminism(waveTrace(a), () => waveMachine(b)).length > 0);
+  });
+
+  test("a branch shaped like a slice (open, red agent, failing check, green agent, check, commit) is traced to its finish", () => {
+    // goes on only when each answer is the right one: the worktree's path, the red check failing, the green check passing
+    const slice = expecting("alpha", [
+      [{ kind: "openWorktree", worktree: WAVE_SLICE }, (r) => answerField(r, "id") === "alpha" && answerField(r, "name") === WAVE_SLICE && answerField(r, "path") === `/runs/r1/${WAVE_SLICE}`],
+      [agentIn("implement:alpha:0", "write the failing tests"), (r) => r.ok],
+      [shellIn("red-check:alpha:0", "npm test"), (r) => answerFailed(r)],
+      [agentIn("implement:alpha:0", "make them pass"), (r) => r.ok],
+      [shellIn("check:alpha:0", "npm test"), (r) => r.ok && answerField(r, "exitCode") === 0],
+      [shellIn("commit:alpha:0", "git commit"), (r) => r.ok && answerField(r, "exitCode") === 0],
+    ]);
+    const w = wave(slice);
+    assert.equal(traceWaveEffect(w), traceWaveEffect(w), "the default trace is cached per effect object");
+    const [br] = traceWaveEffect(w).branches;
+    assert.deepEqual(br.steps.map((s) => ("threw" in s ? s.threw : tag(s.effect as Effect))), [
+      "openWorktree slice-alpha",
+      "agent implement:alpha:0 @slice-alpha",
+      "shell red-check:alpha:0 @slice-alpha",
+      "agent implement:alpha:0 @slice-alpha",
+      "shell check:alpha:0 @slice-alpha",
+      "shell commit:alpha:0 @slice-alpha",
+    ]);
+    assert.deepEqual(br.steps[2], { effect: shellIn("red-check:alpha:0", "npm test"), answer: shell(1, "FAIL: nothing implemented\n") });
+    assert.deepEqual(br.finish, { status: "completed", code: null, detail: { payload: { asked: 6 } } });
+  });
+
+  test("a branch that never ends stops at the cap of 64 answers, its finish is capped", () => {
+    const endless: WaveBranchSpec<number> = {
+      id: "alpha",
+      worktree: WAVE_SLICE,
+      start: () => ({ done: false, state: 0, effect: shellIn("check:alpha:0") }),
+      advance: (n) => ({ done: false, state: n + 1, effect: shellIn("check:alpha:0") }),
+    };
+    const [br] = traceWaveEffect(wave(endless)).branches;
+    assert.equal(br.steps.length, 64);
+    assert.deepEqual(br.finish, { status: "capped", code: null, detail: {} });
+  });
+
+  test("a throwing advance is a step of the trace, threw with its message, and the branch ends", () => {
+    const boom: WaveBranchSpec<number> = {
+      id: "alpha",
+      worktree: WAVE_SLICE,
+      start: () => ({ done: false, state: 0, effect: shellIn("check:alpha:0") }),
+      advance: () => {
+        throw new Error("boom");
+      },
+    };
+    const [br] = traceWaveEffect(wave(boom)).branches;
+    assert.deepEqual(br.steps.slice(1), [{ threw: "boom" }]);
+    assert.equal(br.finish.status, "threw");
+  });
+
+  test("a branch that asks for a wave again and again is traced to a bounded depth, marked truncated", () => {
+    const again: WaveBranchSpec<null> = {
+      id: "alpha",
+      worktree: WAVE_SLICE,
+      start: () => ({ done: false, state: null, effect: wave(again) }),
+      advance: () => ({ done: true, outcome: DONE }),
+    };
+    assert.ok(JSON.stringify(traceWaveEffect(wave(again))).includes('"truncated":true'));
+  });
+
+  test("fieldsOf sees a branch's shell command: two waves that differ only in it are told apart", () => {
+    const a = wave(oneShot(shellIn("check:alpha:0", "npm test"), null, DONE));
+    const b = wave(oneShot(shellIn("check:alpha:0", "npm run lint"), null, DONE));
+    assert.notDeepEqual(fieldsOf(a), fieldsOf(b));
+  });
+
+  test("two branches that differ only after a failing check: caught under the shellFails answers, equal on the default trace", () => {
+    const a = wave(askOnFailure(shellIn("check:alpha:0", "npm test"), shellIn("fix:alpha:0")));
+    const b = wave(askOnFailure(shellIn("check:alpha:0", "npm test"), shellIn("repair:alpha:0")));
+    assert.deepEqual(fieldsOf(a), fieldsOf(b));
+    const found = nondeterminism(waveTrace(a), () => waveMachine(b));
+    assert.ok(found.length > 0 && found.every((v) => v.includes("under the shellFails answers")), JSON.stringify(found));
+  });
+
+  test("two branches that differ only after a failed agent: caught under the agentFails answers, equal on the default trace", () => {
+    const a = wave(askOnFailure(agentIn("implement:alpha:0", "write the tests"), shellIn("fix:alpha:0")));
+    const b = wave(askOnFailure(agentIn("implement:alpha:0", "write the tests"), shellIn("repair:alpha:0")));
+    assert.deepEqual(fieldsOf(a), fieldsOf(b));
+    const found = nondeterminism(waveTrace(a), () => waveMachine(b));
+    assert.ok(found.length > 0 && found.every((v) => v.includes("under the agentFails answers")), JSON.stringify(found));
+  });
+
+  test("a finish that is no JSON is traced as failed with RESULT_INVALID, whatever its payload holds", () => {
+    const payloads: [string, unknown][] = [
+      ["an undefined field", { x: undefined }],
+      ["NaN", NaN],
+      ["a Map", new Map()],
+      ["a function", () => 1],
+    ];
+    for (const [what, payload] of payloads) {
+      const [br] = traceWaveEffect(wave(oneShot(shellIn("check:alpha:0"), null, { status: "completed", payload } as WaveBranchFinish))).branches;
+      assert.deepEqual(br.finish, { status: "failed", code: "RESULT_INVALID", detail: { message: "the branch ended as completed, but its outcome is no JSON" } }, what);
+    }
   });
 });
