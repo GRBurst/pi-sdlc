@@ -176,10 +176,17 @@ worktree and launch writes; `session_shutdown` during a shell, then a new proces
   came back as the result of a `completed` run.
 - **A function that rejects stores nothing.** The run stays `interrupted` (`stopped` after `workflow_stop` or an abort of the
   foreground tool call), and the resume runs the function again: finished shells replay, the one in flight runs again. So the
-  run loop rejects with `CANCELLED` once the run is stopped (`src/adapter/workflow.ts`).
+  run loop rejects with `CANCELLED` once a stop shows, by the signal or a `CANCELLED` (`src/adapter/workflow.ts`).
 - **pew marks the run before it aborts `ctx.run.signal`** (`pew:host.ts:878-879,1613-1614`). In between, its calls are
-  `CANCELLED` already, except a checkpoint: `RESUME_INCOMPATIBLE` "Cannot await input for interrupted run"
-  (`pew:host-runtime.ts:75`), which the interpreter answers as `CANCELLED`.
+  `CANCELLED` already, with two exceptions. A checkpoint is `RESUME_INCOMPATIBLE` "Cannot await input for interrupted run"
+  (`pew:host-runtime.ts:74`), which the interpreter answers as `CANCELLED` (`checks/pew-validation-agree.ts` compares
+  it with pew). By reading: `ctx.phase` returns, and its rejection is the function's once that has ended
+  (`pew:host-runtime.ts:420,429`). What is no pew call (`writeFiles`, `usage`) still runs, and a run that ends in between
+  stores its result, a true one.
+- **A resume cannot repeat what the run did to the repository** (measured on pew's `RunStore` and its shell). A worktree
+  that was removed is `WORKTREE_FAILED` (`ENOENT`) at its next entry: pew keeps its record and requires the directory
+  (`pew:store.ts:516`). A shell that was cancelled after its work was done is not journaled (`pew:execution.ts:521`), so a
+  `git branch` runs again and fails, exit 128. Hence the limit of a run stopped in finalize (README, "Recovery").
 
 ## Overview display (U15)
 

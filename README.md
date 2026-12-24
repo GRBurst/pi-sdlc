@@ -316,7 +316,9 @@ proposal's path, and counts questions by shift and those the owner decided.
   `/sdlc-hybrid`. A failed run is relaunched too, never retried
   (`workflow_retry` is blocked). Pew's per-run branches and worktrees never
   collide with a new run's, but the feature branch `<prefix><slug>` must be
-  free: delete the old one first. `/workflow` can delete a run's kept worktrees.
+  free. Check an old one before you delete it: it may hold the finished work of a
+  run that was stopped in finalize. `/workflow` can delete a run's kept
+  worktrees.
 - **A crash, or quitting pi while the run is in the background,** leaves the run
   interrupted: pi offers `Resume: sdlc-hybrid` at the next start and `/workflow`
   lists it as interrupted. Resume continues it under the same run id and replays
@@ -327,6 +329,12 @@ proposal's path, and counts questions by shift and those the owner decided.
   that says to relaunch. A run started under an earlier pi-sdlc version cannot
   be resumed after an upgrade (a 0.2.0 run on 0.2.1 fails at its first replayed
   staged diff read): relaunch it.
+- **Known limit: a run stopped in finalize** (by a crash too) may not resume.
+  Finalize creates the feature branch, then removes the slices' worktrees. Once
+  the first worktree is removed, or if the stop hits just as the branch is
+  created, the resumed run ends `failed` (`WORKTREE_FAILED`, or the branch
+  "already exists"), although the feature branch holds all accepted slices. Check
+  that branch and use it instead of relaunching.
 - **A killed process (SIGKILL)** can leave pew's worker (`pi-wf-*/child.cjs`)
   running and `pi-wf-*` directories in the runtime temporary directory. Kill the
   worker and remove those directories before relaunching.
@@ -538,6 +546,8 @@ pi 1.10.0 and pew 6.4.0 (this flake pins pew), `git`, and coreutils (`timeout`,
   committed on their own branches and none of them reached a feature branch).
   Follow up: what a resume replays versus re-executes, how to tell a resumed run
   from a fresh one, and how to keep the slices a dead run already committed.
+- Make finalize resumable: a run stopped after its first worktree was removed, or
+  while the feature branch was created, ends `failed` on a resume ("Recovery").
 - Open: phases as data, local-only and cloud-only workflows, a plan checkpoint
   for tier `critical`, pruning of launch directories.
 
