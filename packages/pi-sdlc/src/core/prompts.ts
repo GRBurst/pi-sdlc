@@ -265,11 +265,14 @@ const PATH_RULE =
   "U+007F–U+009F, U+2028, U+2029, U+202A–U+202E, U+2066–U+2069: a path is one line of plain text); a path is listed " +
   "once within one slice's `files` or `tests`.";
 const LISTS_RULE = "`files` holds the non-test files and `tests` the test files; each list is non-empty and the two are disjoint.";
+/** What no check of slices that are built at the same time may need: one machine runs them all. */
+const EXCLUSIVE = "something that only one process on the machine can have (a fixed port, one database, a lock or a file outside the worktree)";
 const DEPENDS_RULE =
   "`dependsOn` (optional) lists the ids of the slices this slice builds on: each the id of another slice of the " +
   "plan, at most once, and no cycle; two slices may list the same path only when one depends on the other, " +
   "directly or through other slices. Slices that do not depend on each other are built at the same time, each " +
-  "without the other's changes.";
+  "without the other's changes. Their checks and suite checks run at the same time on one machine, so no " +
+  `\`check\` or \`suiteCheck\` may need ${EXCLUSIVE}; where that cannot be avoided, chain the slices with \`dependsOn\`.`;
 const CHECK_RULE =
   "`check` is one non-empty shell command, run from the repository's top level in a fresh worktree: it runs the " +
   "slice's own tests, it must fail before the slice's code exists (a check that already passes is not red) and " +
@@ -289,7 +292,7 @@ function planRules(cfg: SdlcConfig, tier: Tier, design: Design): string {
     DEPENDS_RULE,
     LISTS_RULE,
     CHECK_RULE,
-    "`suiteCheck` is the whole-suite command, or null (never an empty string); like `check`, it prepares whatever it needs that git ignores.",
+    "`suiteCheck` is the whole-suite command, or null (never an empty string); like `check`, it prepares whatever it needs that git ignores, and independent slices run it at the same time.",
     EST_RULE,
     `Every slice's \`covers\` lists 1 to ${MAX_COVERS} requirement ids of the design, each of ${ids} and each at most once; every one of ${ids} is covered by at least one slice.`,
     startAtCloudRule(cfg, tier),
@@ -361,7 +364,9 @@ export function planReviewPrompt(
       "within the guidance, and does every check command run the slice's own tests and fail until the slice's " +
       "code exists (the red turn writes the tests first, and the machine checks that)? Also report a slice that needs " +
       "another slice's code, tests or files but does not reach it through `dependsOn` (slices without such a path between " +
-      `them are built at the same time, each without the other's changes), and a \`check\` or \`suiteCheck\` that ${UNPREPARED}.`,
+      `them are built at the same time, each without the other's changes), and a \`check\` or \`suiteCheck\` that ${UNPREPARED}. ` +
+      "Checks of slices without such a path also run at the same time on one machine, so report a `check` or `suiteCheck` " +
+      `that needs ${EXCLUSIVE}, unless the slices that need it are chained with \`dependsOn\`.`,
     `${reviewSchema(false)} A finding of severity "blocker", or a "fail" verdict, rejects the plan: it is re-planned ` +
       "with your findings.",
   );
@@ -602,8 +607,10 @@ const FAILURE_NOTE: Readonly<Record<FailureKind, { label: string; gloss: string 
   empty_diff: { label: "Detail", gloss: "the attempt left no change in the tree." },
   check_failed: { label: "Check output", gloss: "the slice's check failed." },
   regression: {
-    label: "Suite check output",
-    gloss: "the slice's check passes but the suite check fails: something else broke.",
+    label: "Output of the check that failed",
+    gloss:
+      "the suite check fails although the slice's check passes, or, on the tree merged with the accepted slices, the " +
+      "slice's check or the suite check fails (the output then begins by saying which).",
   },
   tool_claim: {
     label: "Check output",

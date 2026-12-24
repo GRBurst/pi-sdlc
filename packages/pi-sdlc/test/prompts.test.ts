@@ -275,11 +275,29 @@ describe("every prompt carries its inputs", () => {
     };
     const PREPARES = " The check itself prepares whatever it needs that git ignores (`node_modules`): it may also run in a worktree where no agent worked.";
     const p = planPrompt(INPUT, DESIGN, cfg, "standard");
-    assert.ok(ruleOf(p, "`dependsOn`").endsWith(" Slices that do not depend on each other are built at the same time, each without the other's changes."), p);
+    assert.ok(ruleOf(p, "`dependsOn`").includes(" Slices that do not depend on each other are built at the same time, each without the other's changes. "), p);
     assert.ok(ruleOf(p, "`check` is").endsWith(PREPARES), p);
-    assert.equal(ruleOf(p, "`suiteCheck` is"), "- `suiteCheck` is the whole-suite command, or null (never an empty string); like `check`, it prepares whatever it needs that git ignores.");
+    assert.equal(ruleOf(p, "`suiteCheck` is"), "- `suiteCheck` is the whole-suite command, or null (never an empty string); like `check`, it prepares whatever it needs that git ignores, and independent slices run it at the same time.");
     const adj: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], tipWorktree: "/runs/r1/last" };
     assert.ok(ruleOf(adjustmentPlanPrompt(INPUT, DESIGN, cfg, "standard", adj), "`check` is").endsWith(PREPARES));
+  });
+
+  test("plan and plan review: checks that run at the same time share one machine; the adjustment slice runs alone", () => {
+    const EXCLUSIVE = "something that only one process on the machine can have (a fixed port, one database, a lock or a file outside the worktree)";
+    const RULE =
+      `Their checks and suite checks run at the same time on one machine, so no \`check\` or \`suiteCheck\` may need ${EXCLUSIVE}; ` +
+      "where that cannot be avoided, chain the slices with `dependsOn`.";
+    const p = planPrompt(INPUT, DESIGN, cfg, "standard");
+    assert.ok(p.split("\n").some((l) => l.startsWith("- `dependsOn`") && l.endsWith(` ${RULE}`)), p);
+    const review = planReviewPrompt(INPUT, DESIGN, PLAN, [], cfg);
+    assert.ok(review.includes(
+      ` Checks of slices without such a path also run at the same time on one machine, so report a \`check\` or \`suiteCheck\` that needs ${EXCLUSIVE}, ` +
+      "unless the slices that need it are chained with `dependsOn`.\n",
+    ), review);
+    const facts: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], tipWorktree: "/runs/r1/last" };
+    for (const a of [adjustmentPlanPrompt(INPUT, DESIGN, cfg, "standard", facts), adjustmentReviewPrompt(INPUT, DESIGN, SLICE, [], cfg, facts)]) {
+      assert.ok(!a.includes("only one process"), a);
+    }
   });
 
   test("the plan review asks for a missing dependsOn and an unprepared check, the adjustment review for the check alone (2B-2 amendments C13)", () => {
@@ -288,7 +306,7 @@ describe("every prompt carries its inputs", () => {
       "between them are built at the same time, each without the other's changes)";
     const UNPREPARED = "relies on something git ignores (`node_modules`) and does not prepare it";
     const plan = planReviewPrompt(INPUT, DESIGN, PLAN, [], cfg);
-    assert.ok(plan.includes(` Also report ${DEPENDENCY}, and a \`check\` or \`suiteCheck\` that ${UNPREPARED}.\n`), plan);
+    assert.ok(plan.includes(` Also report ${DEPENDENCY}, and a \`check\` or \`suiteCheck\` that ${UNPREPARED}. `), plan);
     const facts: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], tipWorktree: "/runs/r1/last" };
     const adjustment = adjustmentReviewPrompt(INPUT, DESIGN, SLICE, [], cfg, facts);
     assert.ok(adjustment.includes(` Also report its check if it ${UNPREPARED}.\n`), adjustment);
@@ -499,6 +517,17 @@ describe("every prompt carries its inputs", () => {
       assert.ok(!p.includes("Check output:") || ["check_failed", "tool_claim"].includes(kind), `${kind}: the label says what the detail is`);
     }
     assert.equal(glosses.size, FAILURE_KINDS.length);
+  });
+
+  test("fix: a regression is a suite check in the slice's tree or either check after the merge, and label and gloss hold for both", () => {
+    for (const detail of ["1 failing\n", "the slice's check failed after the merge with the accepted slices:\nFAIL\n"]) {
+      const p = fixPrompt(INPUT, SLICE, fail("regression", detail), [], DIFF, SUITE);
+      assert.ok(p.includes(
+        "What it means: the suite check fails although the slice's check passes, or, on the tree merged with the accepted slices, " +
+        "the slice's check or the suite check fails (the output then begins by saying which).\n",
+      ), p);
+      assert.ok(p.includes(`\n\nOutput of the check that failed:\n${detail}`), p);
+    }
   });
 
   test("fix: out_of_scope covers paths and the checkout; the one git command it allows is the switch back, against the scope rule's ban", () => {

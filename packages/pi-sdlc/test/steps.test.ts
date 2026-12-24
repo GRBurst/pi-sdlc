@@ -220,6 +220,9 @@ describe("steps/*.md", () => {
       assert.ok(text("plan_review").includes("no slice may need code of a slice that it does not reach through `dependsOn`: the two are built at the same time."));
       for (const s of STEPS) assert.doesNotMatch(text(s), /one after the other|later slice creates/, s);
     });
+    for (const s of ["plan", "plan_review"] as const) {
+      duty1(s, /at the same time on one machine/, /only one process/, /fixed port/, /database/, /lock/, /outside the worktree/, /`suiteCheck`/, /`dependsOn`/);
+    }
     test("plan.md: never names the optional cloud-start flag (M6)", () => assert.ok(!text("plan").includes("startAtCloud")));
     test("plan.md: the dependsOn bullets — ordering, path-disjoint independent slices, no shared-manifest spread (AC-27)", () => {
       const t = text("plan");
