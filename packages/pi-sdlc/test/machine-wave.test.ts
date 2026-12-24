@@ -8,17 +8,20 @@ import assert from "node:assert/strict";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { createMachine } from "../src/core/machine.ts";
 import type { Machine } from "../src/core/machine.ts";
+import { executeWave } from "../src/adapter/wave-runner.ts";
 import { phaseAdjust } from "../src/core/phase-adjust.ts";
 import { phaseSlices } from "../src/core/phase-slices.ts";
 import { resetCmd } from "../src/core/slice-wave.ts";
 import { finish, handOver } from "../src/core/state.ts";
 import type { Phase, RunFacts } from "../src/core/state.ts";
 import type { Effect, EffectResult, Question, Ruling, SdlcResult, Slice, TddPlan } from "../src/core/types.ts";
+import { CONSULT_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, describe as told } from "./support/ac4-properties.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
+import { makeFakeCtx } from "./support/fake-ctx.ts";
 import * as sim from "./support/sim.ts";
 import type { Policy, Script, Trace } from "./support/sim.ts";
 import { USAGE } from "./support/usage-fixture.ts";
-import { IntegrationRepo } from "./support/wave-sim.ts";
+import { IntegrationRepo, runBranches } from "./support/wave-sim.ts";
 
 const { HEAD, LAUNCH_DIR, branchOf, err, ok, shell, slice } = sim;
 const INTEGRATION_BRANCH = "pi-extensible-workflows/r1/integration";
@@ -429,6 +432,26 @@ describe("questions of a wave (C9, F4, F5)", () => {
     ].join("\n")}`);
   });
 
+  test("three branches that ask, in thirty interleavings: the same ids, ledger, queue, warnings, effects and result; a cold resume at every step is no other run", () => {
+    const side = (id: string): Question => Q(`${id}-aside`, { blocking: false });
+    const script: Script = {
+      "implement:alpha:0": askingFirst(Q("a"), side("a")), "implement:beta:0": (nth) => (nth === 1 ? asks(side("b"), Q("b", { kind: "scope" })) : WORKED),
+      "implement:gamma:0": askingFirst(side("c"), Q("c1"), Q("c2")), "final_review:beta:0:1": ok({ verdict: "pass", findings: [], questions: [side("r")] }),
+    };
+    const o = { cfg: withGuardian({ queueMax: 3 }), policy: adding({ q4: ["src/new.ts"] }) };
+    const first = drive(THREE, script, { ...o, seed: 0 });
+    assert.deepEqual(first.run.ledger.map((e) => `${e.qid} ${e.ref}`).sort(), ["q1 a", "q2 a-aside", "q3 b-aside", "q4 b", "q5 c-aside", "q6 c1", "q7 c2"]);
+    assert.deepEqual(first.run.plan?.slices.map((s) => s.files.length), [1, 2, 1]);
+    assert.match(first.run.warnings.join("\n"), /queue full .*r-aside \(beta, attempt 0\)/);
+    const orders = new Set<string>();
+    for (let seed = 0; seed < 30; seed++) {
+      const d = drive(THREE, script, { ...o, seed, copy: seed % 2 === 1 });
+      assert.deepEqual(settled(d), settled(first), `interleaving ${seed}`);
+      orders.add((d.t.steps.find((s) => s.inner !== undefined)?.inner ?? []).map((s) => s.branch[0]).join(""));
+    }
+    assert.ok(orders.size > 20, `${orders.size} different interleavings`);
+  });
+
   test("a slice that lands beside one that asks: the asking one resumes on the merge", () => {
     const d = drive(TWO, { "implement:beta:0": askingFirst(Q("name")) });
     const landed = d.trace.indexOf("merge-attach:alpha:0 @integration");
@@ -837,5 +860,293 @@ describe("a state the phase did not build ends the run (guards)", () => {
     for (const sub of [{ step: "partial", id: "alpha", status: "completed", message: "m" }, { step: "partial", status: "failed", message: "m" }, { step: "partial", id: "alpha", status: "failed" }]) {
       assert.equal(settle(run, sub)?.message, "slices phase: unknown sub-state");
     }
+  });
+});
+
+// ---- the simulated wave is the wave runner's ----
+
+describe("the simulated branches run as the wave runner runs them", () => {
+  type Outcomes = { waveIndex: number; outcomes: Record<string, unknown>[] };
+  type Wave = Extract<Effect, { kind: "runWave" }>;
+  /** What of an outcome does not name the worktree, which the two worlds place elsewhere. */
+  const essence = (r: EffectResult): unknown => {
+    if (!r.ok) return r.code;
+    const { waveIndex, outcomes } = r.value as Outcomes;
+    return [waveIndex, outcomes.map(({ worktree, message, ...rest }) => [rest, worktree === null, rest.code === "INVALID_WAVE_EFFECT" ? null : message ?? null])];
+  };
+  async function real(wave: Wave, names: readonly string[], answer: (e: Effect) => EffectResult): Promise<{ result: EffectResult; asked: Effect[] }> {
+    const ctx = makeFakeCtx();
+    const opened = new Map<string, string>();
+    for (const name of names) await ctx.withWorktree(name, async (ref) => { opened.set(name, ref.path); });
+    const asked: Effect[] = [];
+    const result = await executeWave(wave, { ctx, opened, openAnswer: (_name, ref) => ok(ref), interpret: async (e) => { asked.push(e); return answer(e); } });
+    return { result, asked };
+  }
+
+  test("every wave of runs with questions, evictions and stops: the same effects with their answers give the same outcomes", async () => {
+    const runs = [
+      drive(THREE, { "implement:alpha:0": askingFirst(Q("a")), "merge-check:beta:0": FAIL, "merge-tree:gamma:0": CONFLICT }, { seed: 5 }),
+      drive(THREE, { "check:alpha:0": FAIL, "status:beta:0": err("SHELL_FAILED", "spawn") }, { cfg: oneRung(), seed: 9 }),
+    ];
+    let waves = 0;
+    for (const { t } of runs) {
+      for (const s of t.steps) {
+        if (s.effect.kind !== "runWave" || s.inner === undefined) continue;
+        waves++;
+        const recorded = [...s.inner];
+        const { result, asked } = await real(s.effect, s.effect.branches.map((b) => b.worktree), (e) => {
+          const i = recorded.findIndex((x) => JSON.stringify(x.effect) === JSON.stringify(e));
+          assert.notEqual(i, -1, `the simulated wave never asked for ${sim.keyOf(e)}`);
+          return recorded.splice(i, 1)[0].result;
+        });
+        assert.equal(recorded.length, 0);
+        assert.equal(asked.length, s.inner.length);
+        assert.deepEqual(essence(result), essence(s.result));
+      }
+    }
+    assert.ok(waves >= 3, String(waves));
+  });
+
+  test("the firewall refuses the same effects", async () => {
+    const agent = (over: object): Effect => ({ kind: "agent", label: "implement:a:0", step: "implement", model: "m", prompt: "p", schema: null, worktree: "slice-a", session: null, retries: 0, guides: [], ...over }) as Effect;
+    const run = (label: string, worktree: string | null): Effect => ({ kind: "shell", label, cmd: "true", worktree, timeoutMs: 1000 });
+    const branch = (id: string, ...effects: Effect[]) => {
+      const step = (n: number): ReturnType<Wave["branches"][number]["start"]> =>
+        n < effects.length ? { done: false, state: n, effect: effects[n] as never } : { done: true, outcome: { status: "completed", payload: n } };
+      return { id, worktree: `slice-${id}`, start: () => step(0), advance: (n: unknown) => step((n as number) + 1) };
+    };
+    const cases: [string, ReturnType<typeof branch>[], string[]?][] = [
+      ["its own worktree", [branch("a", run("x:a:0", "slice-a"))]],
+      ["another worktree", [branch("a", run("x:a:0", "slice-b")), branch("b")]],
+      ["no worktree", [branch("a", run("x:a:0", null))]],
+      ["a worktree never opened", [branch("a", run("x:a:0", "slice-a"))], []],
+      ["evidence", [branch("a", { kind: "evidence", label: "l", content: "{}" })]],
+      ["a checkpoint", [branch("a", { kind: "phase", name: "x" })]],
+      ["a wave in a wave", [branch("a", { kind: "runWave", waveIndex: 1, branches: [] })]],
+      ["a write into the launch directory", [branch("a", { kind: "writeFiles", target: "launch", files: { x: "y" }, worktree: null } as unknown as Effect)]],
+      ["its own session", [branch("a", agent({ session: "a-a0w0" }))]],
+      ["a session of nobody", [branch("a", agent({ session: "z-a0w0" }))]],
+      ["a session of the longer id", [branch("a", agent({ session: "a-b-a0w0" })), branch("a-b")]],
+      ["the guardian's session", [branch("a", agent({ session: "guardian-g1" }))]],
+      ["a guardian on a session of its own", [branch("a", agent({ session: "a-g", step: "guardian" }))]],
+      ["one label in two branches", [branch("a", agent({ label: "one" })), branch("b", agent({ label: "one", worktree: "slice-b" }))]],
+      ["no branches", []],
+      ["one id twice", [branch("a"), branch("a")]],
+    ];
+    for (const [name, branches, names] of cases) {
+      const wave: Wave = { kind: "runWave", waveIndex: 0, branches };
+      const known = names ?? [...new Set(branches.map((b) => b.worktree))];
+      const simulated = runBranches(wave, new Map(known.map((n) => [n, { path: `/runs/${n}`, branch: n }])), () => shell(0), () => 0);
+      assert.deepEqual(essence((await real(wave, known, () => shell(0))).result), essence(simulated.result), name);
+    }
+  });
+});
+
+// ---- whole runs ----
+
+/** Every property of a whole run (AC4, the consults, the waves), and that the machine is a function of its answers. */
+function violations(t: Trace): string[] {
+  const out = Object.entries({ ...SYNC_PROPERTIES, ...CONSULT_PROPERTIES, ...WAVE_PROPERTIES }).flatMap(([name, check]) => check(t).map((v) => `${name}: ${v}`));
+  const plain = (x: Trace): string => JSON.stringify([x.effects.map((e) => (e.kind === "runWave" ? [e.waveIndex, e.branches.map((b) => [b.id, b.worktree, b.priority])] : e)), x.result, x.run]);
+  for (const copy of [false, true]) if (plain(sim.replay(t, copy)) !== plain(t)) out.push(`the replay (copy=${String(copy)}) is another run`);
+  return out;
+}
+const shown = (t: Trace): string => `${t.effects.map((e, i) => `  ${i} ${told(e)}`).join("\n")}\n${t.result.status}: ${t.result.message}`;
+
+describe("a wave in a whole run, from the design to finalize", () => {
+  const infoOf = (plan: TddPlan, cfg = defaultConfig()): sim.RunInfo => ({ input: sim.baseInput(), cfg, design: DESIGN, plan });
+  const rich = (): Trace => sim.runScripted(infoOf(planOf([slice("alpha"), after("beta", "alpha"), after("gamma", "alpha")])), {
+    "implement:beta:0": askingFirst(Q("b")), "merge-tree:gamma:0": CONFLICT,
+  });
+
+  test("a serial slice, a wave with a question and a conflict: completed, every property holds, no worktree is left", () => {
+    const t = rich();
+    assert.equal(t.result.status, "completed", shown(t));
+    assert.deepEqual(violations(t), [], shown(t));
+    assert.deepEqual(idsOf(t.result.slices), ["alpha", "beta", "gamma"]);
+    assert.deepEqual(t.result.worktrees, []);
+  });
+
+  const at = (t: Trace, key: string): number => {
+    const i = t.effects.findIndex((e) => sim.keyOf(e) === key);
+    assert.notEqual(i, -1, `${key} is not in the run\n${shown(t)}`);
+    return i;
+  };
+  const swapped = (t: Trace, a: number, b: number): Trace => {
+    const [effects, steps] = [[...t.effects], [...t.steps]];
+    [effects[a], effects[b]] = [effects[b], effects[a]];
+    [steps[a], steps[b]] = [steps[b], steps[a]];
+    return { ...t, effects, steps };
+  };
+  const replaced = (t: Trace, i: number, over: object): Trace => {
+    const effect = { ...t.effects[i], ...over } as Effect;
+    return { ...t, effects: t.effects.map((e, k) => (k === i ? effect : e)), steps: t.steps.map((s, k) => (k === i ? { ...s, effect } : s)) };
+  };
+  const inWave = (t: Trace, change: (s: NonNullable<Trace["steps"][number]["inner"]>) => NonNullable<Trace["steps"][number]["inner"]>): Trace =>
+    ({ ...t, steps: t.steps.map((s) => (s.inner === undefined ? s : { ...s, inner: change(s.inner) })) });
+  const edited = (over: object, when: (e: Effect) => boolean) => (t: Trace): Trace => inWave(t, (inner) => inner.map((s) => (when(s.effect) ? { ...s, effect: { ...s.effect, ...over } as Effect } : s)));
+  const labelled = (label: string) => (e: Effect): boolean => sim.keyOf(e) === label;
+  const checks = { ...SYNC_PROPERTIES, ...WAVE_PROPERTIES };
+
+  const mutants: [string, string, (t: Trace) => Trace][] = [
+    ["the integration worktree opened after the first slice", "every openWorktree before the first slice work", (t) => swapped(t, at(t, "open integration"), at(t, "red-check:alpha:0"))],
+    ["the integration worktree opened before the slices phase", "every openWorktree before the first slice work", (t) => swapped(t, at(t, "open integration"), at(t, "phase slices"))],
+    ["a landing without an open", "every effect naming a slice after its openWorktree", (t) => replaced(t, at(t, "open integration"), { worktree: "slice-zeta" })],
+    ["a branch in a worktree never opened", "every effect naming a slice after its openWorktree", edited({ worktree: "slice-zeta" }, labelled("check:beta:0"))],
+    ["a wave before an inline slice has its commit", "slice contiguity from the first implementer effect to the commit", (t) => swapped(t, at(t, "runWave 0"), at(t, "check:alpha:0"))],
+    ["a branch whose reviewer is shown the context listing", "the context listing only in recon, design, brief and plan", (t) => edited({ prompt: (t.effects.find((e) => e.kind === "agent" && e.step === "design") as { prompt: string }).prompt }, labelled("final_review:beta:0:1"))(t)],
+    ["the first attempt's gate missing in a slice that began again", "gate agents: active gates, list order, gate names", (t) => inWave(t, (inner) => inner.filter((s) => !labelled("pre_review:gamma:1:1")(s.effect)))],
+    ["an agent in the integration worktree", "nothing but landings in the integration worktree", (t) => replaced(t, at(t, "implement:alpha:0"), { worktree: "integration" })],
+    ["a landing in a slice's worktree", "nothing but landings in the integration worktree", (t) => replaced(t, at(t, "merge-tree:beta:0"), { worktree: "slice-beta" })],
+    ["a branch that names its sibling's worktree", "a wave's branches: own worktree, own sessions, no slice twice, none that landed", edited({ worktree: "slice-gamma" }, labelled("check:beta:0"))],
+    ["a session of the wave before", "a wave's branches: own worktree, own sessions, no slice twice, none that landed", edited({ session: "beta-a0w7" }, labelled("implement:beta:0"))],
+    ["a branch that does not begin on the tip", "a wave's branches: own worktree, own sessions, no slice twice, none that landed", (t) => inWave(t, (inner) => inner.filter((s) => !labelled("start:beta:0")(s.effect)))],
+    ["a wave number used twice", "a wave's branches: own worktree, own sessions, no slice twice, none that landed", (t) => replaced(t, at(t, "runWave 1"), { waveIndex: 0 })],
+    ["a consult among the landings", "after a wave the consults, then the landings", (t) => swapped(t, at(t, "guardian:-:1"), at(t, "merge-ref:beta:0") - 4)],
+    ["an accepted slice that never landed", "every accepted slice moved the integration branch once", (t) => ({ ...t, steps: t.steps.map((s) => (sim.keyOf(s.effect) === "merge-ref:beta:0" ? { ...s, result: shell(1) } : s)) })],
+    ["a landed slice that is not accepted", "every accepted slice moved the integration branch once", (t) => ({ ...t, run: { ...t.run, slices: t.run.slices.slice(0, 2) } })],
+  ];
+  for (const [name, property, mutate] of mutants) {
+    test(`the properties see it: ${name}`, () => {
+      const t = rich();
+      assert.deepEqual(checks[property](t), []);
+      assert.notDeepEqual(checks[property](mutate(t)), [], property);
+    });
+  }
+  test("each wave property has a mutant", () => {
+    for (const p of Object.keys(WAVE_PROPERTIES)) assert.ok(mutants.some(([, q]) => q === p), p);
+  });
+});
+
+// ---- any plan, any answers, any interleaving ----
+
+/** A number for `text`, so that an answer depends on what is asked and not on when. */
+const seedOf = (seed: number, text: string): number => {
+  let h = seed ^ 0x811c9dc5;
+  for (const c of text) h = Math.imul(h ^ c.charCodeAt(0), 0x01000193);
+  return h >>> 0;
+};
+const POOL = ["bravo", "charlie", "delta", "echo", "foxtrot", "golf"];
+
+interface Generated {
+  info: sim.RunInfo;
+  policy: () => Policy;
+}
+/** Run `n`: 2 to 6 slices with any dependencies, listed in any order that names them, and a world in which anything may fail, ask or conflict. */
+function generated(n: number): Generated {
+  const rng = new sim.Rng(seedOf(0x2b2d, `run ${n}`));
+  const cfg = defaultConfig();
+  const h = cfg.workflows.hybrid;
+  Object.assign(h.concurrency, { local: rng.int(1, 2), cloud: rng.int(1, 3) });
+  for (const tier of ["low", "standard", "critical"] as const) h.ladder[tier] = h.ladder[tier].slice(0, rng.int(1, 4));
+  h.localRetryCap = rng.int(1, 3);
+  Object.assign(h.guardian, { maxRoundsPerTurn: rng.int(1, 2), maxConsults: rng.pick([1, 3, 20, 20, 20]), queueMax: rng.pick([1, 20]), rotateAfterSends: rng.pick([1, 8]), enable: rng.chance(0.93) });
+  cfg.slices.maxFiles = rng.pick([1, 8, 8]);
+  h.finalizeCleanup = rng.chance(0.3);
+  const order = [...POOL].sort(() => (rng.chance(0.5) ? 1 : -1)).slice(0, rng.int(2, 6));
+  const density = rng.pick([0, 0.2, 0.5]);
+  const built = order.map((id, i) => slice(id, { estImplLines: rng.int(5, 100), dependsOn: order.slice(0, i).filter(() => rng.chance(density)), ...(rng.chance(0.3) ? { files: [`src/${id}.ts`, `lib/${id}.ts`].slice(0, cfg.slices.maxFiles) } : {}) }));
+  const plan = planOf(rng.chance(0.5) ? built : [...built].reverse(), rng.chance(0.6) ? "npm test" : null);
+  const seed = rng.int(0, 0xffffff);
+  const rate = [0, 0.3, 0.7, 1.2][n % 4];
+  const policy = (): Policy => {
+    /** The paths a ruling gave a slice: its worker edits them from then on. Changed between waves only. */
+    const given = new Map<string, string>();
+    return (e, key, nth) => {
+      const own = new sim.Rng(seedOf(seed, `${key} ${nth}`));
+      const [kind, id] = (e.kind === "agent" || e.kind === "shell" ? e.label : key).split(":");
+      if (/^(launch-head|languages|slice-head|baseline|score)/.test(kind) || /^(phase|write|open|evidence|checkpoint sdlc-(approve|raise))/.test(key)) return undefined;
+      if (e.kind === "agent" && ["recon", "design", "brief", "plan", "plan_review"].includes(e.step)) {
+        return e.label === "plan:-:adj" ? ok({ slices: [slice("adj", { covers: ["AC-1"] })], suiteCheck: "npm test" }) : undefined;
+      }
+      const p = (x: number): boolean => own.chance(x * rate);
+      if (e.kind === "agent" && e.step === "guardian") {
+        if (e.schema === "queueRuling") return sim.queueRulingAnswer(e.prompt, () => own.pick(["adjustment", "backlog", "moot"]));
+        if (p(0.06)) return err("AGENT_FAILED", "the guardian crashed");
+        const asker = sim.askingSlice(e.prompt);
+        const shift = own.pick([1, 1, 2, 3] as const);
+        const path = asker !== null && own.chance(0.5) ? own.pick(["src/shared.ts", ...order.filter((x) => x !== asker).map((x) => `src/${x}.ts`)]) : null;
+        if (path !== null && asker !== null) given.set(asker, path);
+        const flags = { changesAcceptance: false, contradictsOverview: false, raisesRisk: false, changesDesign: shift === 2, needsScope: path !== null };
+        return { ok: true, value: { rulings: sim.askedIds(e.prompt).map((q) => sim.s1Ruling(q, { shiftTier: shift, flags, addPaths: path === null ? [] : [{ path, role: "file" }] })) }, contextTokens: 1000 };
+      }
+      if (key.startsWith("checkpoint sdlc-shift")) return ok({ approved: own.chance(0.8), viewWarning: null });
+      if (e.kind === "agent" && (e.step === "implement" || e.step === "fix")) {
+        if (own.chance(0.12 + 0.08 * rate)) {
+          return asks(...Array.from({ length: own.int(1, 2) }, (_, i) => Q(own.pick(["unit", "name"]), { blocking: own.chance(0.6), kind: own.pick(["gap", "scope"] as const), question: `Question ${i} of ${key} ${nth}?` })));
+        }
+        return p(0.02) ? err("AGENT_FAILED", "crashed") : undefined;
+      }
+      if (kind === "status" && given.has(id)) return shell(0, [`src/${id}.ts`, given.get(id), `test/${id}.test.ts`].sort().map((x) => `?? ${x}\u0000`).join(""));
+      if (kind === "merge-tree" && p(0.12)) return CONFLICT;
+      if ((kind === "merge-check" || kind === "merge-suite") && p(0.12)) return FAIL;
+      if (kind === "apply" && p(0.15)) return shell(4);
+      if (/^(merge-|sync|start|carry|apply)/.test(kind) && p(0.012)) return own.chance(0.5) ? shell(own.pick([1, 128, null]), "", "fatal: git\n") : err("SHELL_FAILED", "spawn");
+      return sim.chaosPolicy(own, rate / 2)(e, key, nth);
+    };
+  };
+  return { info: { input: sim.baseInput({ seed: seed.toString(16).padStart(8, "0") }), cfg, design: DESIGN, plan }, policy };
+}
+
+describe("for any plan and any answers, how the branches interleave changes nothing (seeded)", () => {
+  const RUNS = 400;
+  const SEEDS = [1, 2, 3];
+  const count: Record<string, number> = {};
+  const saw = (what: string, when: boolean): void => void (count[what] = (count[what] ?? 0) + (when ? 1 : 0));
+
+  test(`${RUNS} runs, ${SEEDS.length} interleavings each: the same effects, answers, facts and result; every accepted slice is in the integration branch once`, () => {
+    for (let n = 0; n < RUNS; n++) {
+      const { info, policy } = generated(n);
+      const repos = SEEDS.map(() => new IntegrationRepo(HEAD));
+      const [first, ...others] = SEEDS.map((seed, i) => sim.runScripted(info, {}, policy(), seed, repos[i]));
+      const where = `run ${n}\n${shown(first)}`;
+      const want = settled({ t: first } as Driven);
+      for (const t of others) assert.deepEqual(settled({ t } as Driven), want, where);
+      assert.deepEqual(violations(first), [], where);
+
+      const { run, result, steps } = first;
+      const [repo] = repos;
+      if (run.integration !== null && result.status !== "failed") {
+        const held = repo.ancestry();
+        for (const s of run.slices) assert.equal(held.filter((c) => c === s.commit).length, 1, `${where}\nslice ${s.id}`);
+        assert.equal(held.filter((c) => c !== HEAD && !repo.parents.has(c)).length, run.slices.length, where);
+        assert.equal(run.integration.commit, repo.tip, where);
+      }
+      if (result.status === "completed") assert.deepEqual(idsOf(result.slices), idsOf(run.plan?.slices ?? []), where);
+
+      const asked = steps.map((s) => sim.keyOf(s.effect));
+      const waves = steps.flatMap((s) => (s.effect.kind === "runWave" ? [s] : []));
+      const partial = steps.find((s) => s.effect.kind === "shell" && s.effect.label.startsWith("partial:"));
+      if (waves.length > 0 && result.status !== "completed" && !asked.includes("phase finalize") && !asked.includes("phase adjust")) {
+        assert.equal(partial !== undefined, run.slices.length > 0, where);
+        if (partial?.effect.kind === "shell") assert.ok(partial.effect.cmd.includes(`'${String(run.integration?.commit)}'`), where);
+      }
+      const ends = waves.flatMap((s) => (s.result.ok ? [(s.result.value as { outcomes: { status: string; code?: string }[] }).outcomes] : []));
+      saw(result.status, true);
+      saw("a wave", waves.length > 0);
+      saw("three branches at once", ends.some((x) => x.length >= 3));
+      saw("a branch that asks beside one that is done", ends.some((x) => x.some((o) => o.status === "paused") && x.some((o) => o.status === "completed")));
+      saw("two branches that ask", ends.some((x) => x.filter((o) => o.status === "paused").length >= 2));
+      saw("a stop beside a landing", ends.some((x) => x.some((o) => o.code === "HUMAN_STOP") && x.some((o) => o.status === "completed")));
+      saw("a failure beside a landing", ends.some((x) => x.some((o) => o.code === "SLICE_FAILED") && x.some((o) => o.status === "completed")));
+      const inner = waves.flatMap((s) => (s.inner ?? []).map((x) => sim.keyOf(x.effect)));
+      saw("a slice begun again", inner.some((k) => /^start:\w+:[1-9]/.test(k)));
+      saw("a slice resumed or reworked", inner.some((k) => k.startsWith("carry:")));
+      saw("a gate that failed after a merge", steps.some((s) => /^merge-(check|suite):/.test(sim.keyOf(s.effect)) && s.result.ok && (s.result.value as { exitCode: number }).exitCode === 1));
+      saw("a scope extended", run.ledger.some((e) => e.scopeDelta.length > 0));
+      saw("a consult that stops the run", /^guardian|^the owner|sdlc-shift/.test(result.message));
+      saw("an adjustment slice in a wave", inner.some((k) => k.startsWith("start:adj:")));
+      saw("a slice inline before a wave", asked.some((k) => k.startsWith("sync:")) && waves.length > 0);
+      saw("a serial run", waves.length === 0 && run.slices.length > 1);
+    }
+  });
+
+  test("the runs reach what they are to cover", () => {
+    const least: Record<string, number> = {
+      completed: 100, failed: 60, human_stop: 80, "a wave": 250, "three branches at once": 100, "a branch that asks beside one that is done": 100, "two branches that ask": 35,
+      "a stop beside a landing": 20, "a failure beside a landing": 15, "a slice begun again": 20, "a slice resumed or reworked": 100, "a gate that failed after a merge": 40,
+      "a scope extended": 50, "a consult that stops the run": 12, "an adjustment slice in a wave": 7, "a slice inline before a wave": 12, "a serial run": 18,
+    };
+    for (const [what, min] of Object.entries(least)) assert.ok((count[what] ?? 0) >= min, `${what}: ${count[what] ?? 0} of at least ${min}\n${JSON.stringify(count, null, 1)}`);
   });
 });

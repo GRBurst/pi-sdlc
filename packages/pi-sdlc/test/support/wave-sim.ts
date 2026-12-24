@@ -57,7 +57,7 @@ export function runBranches(e: RunWaveEffect, opened: Opened, answer: (e: Effect
     const { worktree: name } = b.spec;
     if (effect.kind !== "evidence" && b.worktree === null) {
       const ref = opened.get(name);
-      if (ref === undefined && effect.kind !== "openWorktree") return fail(b, "WORKTREE_NOT_OPENED", `the worktree ${name} was not opened by this run`);
+      if (ref === undefined && effect.kind !== "openWorktree") return fail(b, "WORKTREE_NOT_OPENED", `the worktree ${name} was not opened by this run: no openWorktree answered it`);
       b.worktree = { id: b.spec.id, name, path: ref?.path ?? `/runs/r1/${name}`, branch: ref?.branch ?? `pi-extensible-workflows/r1/${name}` };
     }
     if (effect.kind === "agent") {

@@ -523,13 +523,13 @@ export const waveBranches: Check = (t) => {
 };
 
 /** After a wave (C9): the consults of its slices first, then the landings; none is asked once a landing has begun, until the next
- * wave or phase. */
+ * wave or phase (the assess-only consult after an adjustment slice is the adjust phase's). */
 export const consultsBeforeLandings: Check = ({ effects }) => {
   let landing = false;
   return effects.flatMap((e, i) => {
     if (e.kind === "runWave" || e.kind === "phase") landing = false;
     if (labelOf(e).startsWith("merge-tree:")) landing = true;
-    return landing && e.kind === "agent" && e.step === "guardian" ? [`${at(i, e)}: a consult among the landings`] : [];
+    return landing && isGuardian(e) && !isQueueSend(e) ? [`${at(i, e)}: a consult among the landings`] : [];
   });
 };
 
