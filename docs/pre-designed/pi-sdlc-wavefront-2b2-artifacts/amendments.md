@@ -57,7 +57,7 @@ Written after the pre-flight checks and corrected after the plan review (Opus, a
   slice's. Every reader of "the last slice's worktree" uses it: finalize (`:135`, `:224`, `:455`), `phase-adjust.ts:229`, `consult.ts:340`.
 - **B6 Dropped:** `planWavesForRun`, `WaveBranchConfig.alreadyOpened`, the transitive part of `resolveWaveConsultImpact` (slices of one wave never
   depend on each other) and the re-packing for the adjustment slice (an extended scope may overlap a sibling's, which the graph check
-  refuses). The driver packs once, `packPlanWaves(plan.slices)`; the adjustment slice is a wave of its own.
+  refuses). The driver packs once, `packWaves(plan.slices)`; the adjustment slice is a wave of its own.
 
 ## C. Behaviour
 
