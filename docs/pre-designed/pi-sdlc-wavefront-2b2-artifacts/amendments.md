@@ -117,6 +117,7 @@ Written after the pre-flight checks and corrected after the plan review (Opus, a
   no second check record; checks run in the worktree the slice was built in, as in 0.3. The plan and plan review prompts then say that
   slices are built one after the other and that their checks never overlap; without the limit they are unchanged. The option is optional in
   `config.json`, whose version stays 4: a file rendered before it is valid.
+  With and without the limit, the suite baseline runs in the worktree of the slice that the schedule builds first (`scheduleOf`), not of the first one listed.
 
 ## D. Records and versions
 

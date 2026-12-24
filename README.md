@@ -82,8 +82,8 @@ mid-conversation.
    (`sdlc-confirm-tier`) asks one yes/no question.
 4. **Slices**, each in its own worktree, in waves that follow the plan's
    `dependsOn`. Before the first one the plan's suite check runs once in the
-   first planned slice's fresh worktree; if it is already red the run fails
-   instead of blaming the slices. Per slice: a **red** turn (its check must
+   fresh worktree of the slice that is built first; if it is already red the run
+   fails instead of blaming the slices. Per slice: a **red** turn (its check must
    fail), a **green** turn, then the gates in order: scope (only the slice's
    files changed), the slice's check, the suite check, the tier's review gates.
    The machine commits, never an agent. A worker may end its turn with questions
@@ -98,17 +98,18 @@ mid-conversation.
    **Slices in parallel.** A wave holds slices whose dependencies have all been
    accepted; the next wave starts when all of its slices have been. The slices of
    a wave are built at the same time, at most `concurrency.local +
-   concurrency.cloud` at once, and those built at the same time do not see each
-   other's changes. Of the slices that list a shared manifest or lockfile, a wave
-   holds one. As long as each wave holds one slice, a slice starts on top of the
-   one before it. From the first wave of two or more on, each finished slice is
-   merged with an integration branch in turn. The branch takes the merge, and the
-   slice is accepted, only if its check and the suite check pass again on the
-   merged tree. A failure there is a regression: a failed attempt, fixed on the
-   next cloud rung. A check that cannot run there (exit 125 to 127) fails the run. A
-   slice that no longer merges begins again on the new tip, on the same rung.
-   From that wave on, a run that ends `failed` while it builds slices leaves the
-   partial branch too, if any slice was accepted.
+   concurrency.cloud` at once (or `slices.maxParallel`, if that is less), and
+   those built at the same time do not see each other's changes. Of the slices
+   that list a shared manifest or lockfile, a wave holds one. As long as each
+   wave holds one slice, a slice starts on top of the one before it. From the
+   first wave of two or more on, each finished slice is merged with an
+   integration branch in turn. The branch takes the merge, and the slice is
+   accepted, only if its check and the suite check pass again on the merged tree.
+   A failure there is a regression: a failed attempt, fixed on the next cloud
+   rung. A check that cannot run there (exit 125 to 127) fails the run. A slice
+   that no longer merges begins again on the new tip, on the same rung. From that
+   wave on, a run that ends `failed` while it builds slices leaves the partial
+   branch too, if any slice was accepted.
 
    The checks and suite checks of slices built at the same time run at the same
    time on one machine, so neither may need what only one process there can have
@@ -117,6 +118,11 @@ mid-conversation.
    suite checks must also prepare whatever they need that git ignores
    (`node_modules`): the merged tree is checked in a worktree where no agent
    worked.
+
+   If your tests cannot do without such a thing, set `slices.maxParallel = 1`. The
+   run then builds one slice at a time, each on top of the one before it, ordered
+   by `dependsOn` and then by slice id. No two of its checks overlap and nothing is
+   merged. The planner and the plan's reviewer are told so.
 5. **Adjustment** (only if questions were queued and the guardian is on). The
    queued non-blocking questions get a disposition in a batched consult; at most
    one extra slice may result, none if the plan is full (see "Owner proposals
@@ -408,11 +414,19 @@ proposal's path, and counts questions by shift and those the owner decided.
 - **Checks of independent slices now overlap.** 0.3 built one slice at a time;
   0.4 builds independent slices at the same time. A check or suite check that
   needs what only one process on the machine can have may now fail. If your
-  tests need such a thing, say so in the task or a `--context` file: the planner
-  is told to chain such slices.
+  tests need such a thing, set `slices.maxParallel = 1`; or say so in the task or
+  a `--context` file: the planner is told to chain such slices.
+- **What `slices.maxParallel = 1` gives back.** Checks run as in 0.3: one slice is
+  built at a time, on top of all that were accepted before it; no two checks of a
+  run overlap; a slice's checks run in the worktree it was built in, where files
+  that its agent made and git ignores are still there, and not again on a merged
+  tree. The order does not come back: 0.3 built slices as the plan listed them,
+  0.4 goes by `dependsOn` and then by slice id. Open 0.3 runs cannot be resumed at 1
+  either, and checks of two runs at the same time can overlap, as in 0.3.
 - **A check must now prepare what git ignores.** A check or suite check that needs a git-ignored file
   which its agent made (`node_modules`, build output) passed in 0.3. The merged
-  tree of parallel slices is checked where no agent worked, so it can fail there.
+  tree of parallel slices is checked where no agent worked, so it can fail there
+  (not at `slices.maxParallel = 1`, where nothing is merged).
 
 ## Install (Home Manager)
 
@@ -485,8 +499,11 @@ on, and `startAtCloud` is off (v0.1 allowed the slice flag at `critical`).
 **Concurrency.** `workflows.hybrid.concurrency.local` (default 1, for
 `localProviders`) and `.cloud` (default 3) limit the agents running at once per
 lane; each is 1..16, together at most 16. Their sum is the `concurrency` of
-pew's `settings.json` and the most slices built at the same time. The lanes
-limit agents only, not checks.
+pew's `settings.json` and the most slices built at the same time, unless
+`slices.maxParallel` (1..16, default null: no limit of its own) is less. The lanes
+limit agents only, not checks: those of slices built at the same time overlap. Set
+`slices.maxParallel = 1` if your tests need a fixed port, one database or the like;
+pew's `concurrency` stays as it is.
 
 **Other options.** `workflows.hybrid.*` (models, ladder, reviews, caps,
 `askRaiseToCritical`, `finalizeCleanup`, `startAtCloud`, `scoring.*`,
@@ -553,8 +570,10 @@ JSON format are planned (F3); none exist yet.
 ## Prerequisites
 
 pi 1.10.0 and pew 6.4.0 (this flake pins pew), `git` 2.41 or newer (merging slices
-built in parallel needs it; the launch does not check the version), and GNU
-coreutils (`timeout`, `mktemp`, `tail`, `wc`, `cat`, `rm`) and `/bin/sh` on the pi process's `PATH`.
+built in parallel needs it; the launch does not check the version; at
+`slices.maxParallel = 1` nothing is merged, and pi-sdlc's own git commands also
+work with 2.36), and GNU coreutils (`timeout`, `mktemp`, `tail`, `wc`, `cat`,
+`rm`) and `/bin/sh` on the pi process's `PATH`.
 
 ## Limits and follow-ups
 
@@ -567,8 +586,8 @@ coreutils (`timeout`, `mktemp`, `tail`, `wc`, `cat`, `rm`) and `/bin/sh` on the 
 
 - Normal git repositories only: no dotfile repositories, none without a commit.
 - Only slices are built in parallel: the other phases, and the turns and reviews
-  of one slice, run one agent at a time. No option turns parallel slices off:
-  each lane is at least 1.
+  of one slice, run one agent at a time. `slices.maxParallel = 1` turns parallel
+  slices off. It holds per run: checks of two runs at the same time can overlap.
 - Starting context is files only. A chat export, starting from a given plan, and
   context for review and fix prompts are not supported yet.
 - A free-text note channel at a proposal's checkpoint (an ask tool) and design
