@@ -443,9 +443,9 @@ describe("questions of a wave (C9, F4, F5)", () => {
   });
 
   test("the resumed turn: a fresh session of the new wave, the turn's own prompt, then each question's text with its answer", () => {
-    const d = drive(TWO, { "implement:beta:0": askingFirst(Q("name", { question: "Which name\ndoes the flag get?" }), Q("unit")) }, {
-      policy: ruled((qid) => ({ answer: `Answer to ${qid}.` })),
-    });
+    const d = drive(TWO, {
+      "implement:beta:0": askingFirst(Q("name", { question: "Which name\ndoes the flag get?", evidence: "src/flags.ts:3", proposedDefault: "Rename it to --context." }), Q("aside", { blocking: false }), Q("unit")),
+    }, { policy: ruled((qid) => ({ answer: `Keep your default for ${qid}.` })) });
     const [first] = innerOf(d, 0, "beta").filter((e) => e.kind === "agent");
     const [again] = innerOf(d, 1, "beta").filter((e) => e.kind === "agent");
     assert.ok(first.kind === "agent" && again.kind === "agent");
@@ -453,8 +453,10 @@ describe("questions of a wave (C9, F4, F5)", () => {
     const [head, tail] = first.prompt.split("Slice (JSON, from the approved plan): ");
     assert.ok(again.prompt.startsWith(`${head}Decisions in force`));
     assert.equal(again.prompt.slice(again.prompt.indexOf("Slice (JSON, from the approved plan): ")), `Slice (JSON, from the approved plan): ${tail}${[
-      "", "An earlier session of this turn asked, and was answered:",
-      "- Which name does the flag get?", "  Answer: Answer to q1.", "- What about unit?", "  Answer: Answer to q2.",
+      "", "An earlier session of this attempt asked these questions (\"your default\" in an answer is the proposed default):",
+      "- name (q1): Which name does the flag get?", "  Evidence: src/flags.ts:3", "  Proposed default: Rename it to --context.", "  Answer: Keep your default for q1.",
+      "- aside: What about aside?", "  Proposed default: the default", "  Not answered: go on with the proposed default.",
+      "- unit (q3): What about unit?", "  Proposed default: the default", "  Answer: Keep your default for q3.",
       "The tree holds that session's unfinished work, on the current base: go on from it and answer in the same format.", "",
     ].join("\n")}`);
   });
@@ -500,21 +502,41 @@ describe("questions of a wave (C9, F4, F5)", () => {
     assert.equal(d.run.slices.find((s) => s.id === "beta")?.attempts, 1);
   });
 
-  test("the resumed turn is told what it asked itself, not what a sibling, its red turn or its failed attempt was answered", () => {
+  /** What the first session of beta's branch in wave `n` is told that the attempt has asked before it. */
+  const toldIn = (d: Driven, n: number): string => {
+    const first = innerOf(d, n, "beta").find((e) => e.kind === "agent");
+    return first?.kind === "agent" ? (first.prompt.split("An earlier session of this attempt asked")[1] ?? "") : "";
+  };
+
+  test("a resumed turn is told what it asked in passing too: in an earlier round, twice with another default, or when the queue took no more", () => {
+    const side = (id: string, over: Partial<Question> = {}): Question => Q(id, { blocking: false, ...over });
+    const script: Script = { "implement:beta:0": (nth) => (nth === 0 ? asks(Q("name"), side("early")) : nth === 1 ? asks(side("again", { question: "What about early?", proposedDefault: "another" }), side("late"), Q("unit")) : WORKED) };
+    for (const queueMax of [0, 20]) {
+      const d = drive(TWO, script, { cfg: withGuardian({ queueMax }) });
+      assert.equal(d.result.status, "completed");
+      assert.deepEqual([...toldIn(d, 2).matchAll(/^- (\w+)(?: \(q\d+\))?: .*\n {2}Proposed default: (.*)\n {2}(\w+)/gm)].map((m) => m.slice(1).join(", ")), [
+        "name, the default, Answer", "early, the default, Not", "again, another, Not", "late, the default, Not", "unit, the default, Answer",
+      ]);
+    }
+  });
+
+  test("a green turn that is resumed is told what the red turn of its session asked, as it would know in one session", () => {
+    const d = drive(TWO, { "implement:beta:0": (nth) => (nth === 0 ? ok({ claimedPassed: false, summary: "red", questions: [Q("red", { blocking: false })] }) : nth === 1 ? asks(Q("green")) : WORKED) });
+    assert.deepEqual([...toldIn(d, 1).matchAll(/^- (\w+)/gm)].map((m) => m[1]), ["red", "green"]);
+  });
+
+  test("the resumed turn is told what its own attempt asked, not what a sibling, a gate or its failed attempt was answered", () => {
     const d = drive(TWO, {
       "implement:alpha:0": askingFirst(Q("sibling")),
-      "implement:beta:0": (nth) => (nth === 0 ? asks(Q("red")) : nth === 2 ? asks(Q("green")) : WORKED),
+      "implement:beta:0": (nth) => (nth === 0 ? asks(Q("red")) : nth === 2 ? asks(Q("green")) : nth === 3 ? asks(Q("passing", { blocking: false })) : WORKED),
       "check:beta:0": FAIL,
       "fix:beta:1": askingFirst(Q("fix")),
       "check:beta:1": FAIL,
       "fix:beta:2": askingFirst(Q("fix2")),
     });
     assert.equal(d.result.status, "completed", d.result.message);
-    const told = [1, 2, 3, 4].map((n) => {
-      const first = innerOf(d, n, "beta").find((e) => e.kind === "agent");
-      return first?.kind === "agent" ? [...(first.prompt.split("An earlier session of this turn asked")[1] ?? "").matchAll(/What about (\w+)\?/g)].map((m) => m[1]) : null;
-    });
-    assert.deepEqual(told, [["red"], ["green"], ["fix"], ["fix2"]]);
+    const told = [1, 2, 3, 4].map((n) => [...toldIn(d, n).matchAll(/What about (\w+)\?/g)].map((m) => m[1]));
+    assert.deepEqual(told, [["red"], ["red", "green"], ["fix"], ["fix2"]]);
   });
 
   test("a green turn that asked is resumed with the red check's output; its red is not made again", () => {

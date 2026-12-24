@@ -18,29 +18,36 @@ import type { SdlcConfig } from "./config.ts";
 import { blocksTurn, isSource } from "./consult.ts";
 import { COMMIT_ID, clip, isObj, isStr, isStrs, questionValue, shellValue } from "./decode.ts";
 import { CLEAN, GIT } from "./merge-queue.ts";
+import { resumeText } from "./prompts.ts";
+import type { ToldQuestion } from "./prompts.ts";
 import {
   advanceAttempt, capTurn, exitMessage, fixAttempt, isAskedTurn, isAttemptState, isWhere, redAttempt, resumeTurn,
 } from "./slice-attempt.ts";
 import type { AskedTurn, AttemptCtx, AttemptFailure, AttemptNews, AttemptState, AttemptStep, Raised, Where } from "./slice-attempt.ts";
 import { isOutcome } from "./slice-merge.ts";
 import type { AttemptFlags, KeptEvidence, SliceOutcome } from "./state.ts";
-import type { EffectResult, Slice, WaveBranchFinish, WaveBranchSpec, WaveBranchStep, WaveJsonValue } from "./types.ts";
+import type { EffectResult, ScopePath, Slice, WaveBranchFinish, WaveBranchSpec, WaveBranchStep, WaveJsonValue } from "./types.ts";
 import { normalizeOwnedPath, ownedPaths } from "./waves.ts";
 
+const isListOf = (x: unknown, item: (v: unknown) => boolean): boolean => Array.isArray(x) && x.every(item);
+
 /** How the next branch of a slice starts. `fresh`: red first on the tip, for the first time or begun again. `resume`: the turn that
- * asked, `text` following its own prompt. `rework`: a fix for `fail`. The base in `w` is the commit the slice's tree stands on; the
+ * asked, in a session that is told all its attempt has asked and the paths that rulings asked for and the file bound kept out. `rework`: a fix for `fail`. The base in `w` is the commit the slice's tree stands on; the
  * branch moves it to the tip. */
 export type BranchStart =
   | { readonly kind: "fresh"; readonly w: Where }
-  | { readonly kind: "resume"; readonly turn: AskedTurn; readonly text: string }
+  | { readonly kind: "resume"; readonly turn: AskedTurn; readonly told: readonly ToldQuestion[]; readonly declined: readonly ScopePath[] }
   | { readonly kind: "rework"; readonly w: Where; readonly fail: AttemptFailure };
+
+const isTold = (x: unknown): boolean => isObj(x) && questionValue(x.question) !== null && (x.qid === null || isStr(x.qid)) && (x.answer === null || isStr(x.answer));
+const isScopePath = (x: unknown): boolean => isObj(x) && isStr(x.path) && (x.role === "file" || x.role === "test");
 
 /** A start as a state keeps it. */
 export function isBranchStart(x: unknown): x is BranchStart {
   if (!isObj(x)) return false;
   switch (x.kind) {
     case "fresh": return isWhere(x.w);
-    case "resume": return isAskedTurn(x.turn) && isStr(x.text);
+    case "resume": return isAskedTurn(x.turn) && isListOf(x.told, isTold) && isListOf(x.declined, isScopePath);
     case "rework": return isAttemptState({ step: "fix_diff", w: x.w, fail: x.fail }); // what a fix begins with
     default: return false;
   }
@@ -157,7 +164,6 @@ function add(news: BranchNews, s: AttemptNews): BranchNews {
 const json = (x: object): WaveJsonValue => JSON.parse(JSON.stringify(x)) as WaveJsonValue;
 
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
-const isListOf = (x: unknown, item: (v: unknown) => boolean): boolean => Array.isArray(x) && x.every(item);
 
 function isNews(x: unknown): x is BranchNews {
   if (!isObj(x)) return false;
@@ -263,7 +269,7 @@ export function waveBranch(cfg: SdlcConfig, c: AttemptCtx, start: BranchStart, t
     const moved = inWave(s, { base: tip });
     switch (moved.kind) {
       case "fresh": return begin(moved.w);
-      case "resume": return follow(NO_NEWS, moved.turn.w, resumeTurn(cfg, c, moved.turn, moved.text));
+      case "resume": return follow(NO_NEWS, moved.turn.w, resumeTurn(cfg, c, moved.turn, resumeText(moved.told, moved.declined)));
       case "rework": return follow(NO_NEWS, moved.w, fixAttempt(cfg, c, moved.w, moved.fail));
     }
   }

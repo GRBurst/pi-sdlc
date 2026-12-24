@@ -15,10 +15,10 @@
 // Pure: no node, pi or pew imports; the states are plain data.
 import { launchConcurrency } from "./config.ts";
 import type { SdlcConfig } from "./config.ts";
-import { beginConsult, declinedPaths, enterAsked, isConsultState, isSource, stepConsult } from "./consult.ts";
+import { beginConsult, blocksTurn, declinedPaths, enterAsked, isConsultState, isSource, stepConsult } from "./consult.ts";
 import type { AskedQuestion, ConsultState, ConsultStep } from "./consult.ts";
 import { clip, isObj, isStr, isStrs, questionValue } from "./decode.ts";
-import { resumeText } from "./prompts.ts";
+import type { ToldQuestion } from "./prompts.ts";
 import { firstWhere, isAskedTurn, isWhere, nextAttempt } from "./slice-attempt.ts";
 import type { AskedTurn, AttemptCtx, AttemptFailure, Where } from "./slice-attempt.ts";
 import { applyScope, hear, kept, look } from "./slice-facts.ts";
@@ -28,7 +28,7 @@ import { beginAgain, chooseBatch, isBranchStart, meetsPaths, readWave, waveBranc
 import type { BranchEnd, BranchStart } from "./slice-wave.ts";
 import type { RunFacts, SliceOutcome } from "./state.ts";
 import { oneLine } from "./text.ts";
-import type { Effect, EffectResult, LedgerSource, TddPlan } from "./types.ts";
+import type { Effect, EffectResult, LedgerEntry, LedgerSource, TddPlan } from "./types.ts";
 
 /** Why the run ends after this wave. `at`: the slice that ends it and the number of its attempt; null when no single one does. */
 export interface WaveEnd {
@@ -37,11 +37,12 @@ export interface WaveEnd {
   readonly at: { readonly id: string; readonly attempt: number } | null;
 }
 
-/** A slice whose turn waits for the answers to `asked`. */
+/** A slice whose turn waits for the answers to `asked`; `told`: these and all else its attempt has asked, for its next session. */
 interface Waiting {
   readonly turn: AskedTurn;
   readonly asked: readonly AskedQuestion[];
   readonly source: LedgerSource;
+  readonly told: readonly ToldQuestion[];
 }
 
 /** A slice that a branch has finished. */
@@ -76,7 +77,8 @@ const isListOf = (x: unknown, item: (v: unknown) => boolean): boolean => Array.i
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
 
 const isWaiting = (x: unknown): x is Waiting =>
-  isObj(x) && isAskedTurn(x.turn) && isSource(x.source) && isListOf(x.asked, (a) => isObj(a) && isStr(a.qid) && questionValue(a.question) !== null);
+  isObj(x) && isBranchStart({ kind: "resume", turn: x.turn, told: x.told, declined: [] }) && isSource(x.source) &&
+  isListOf(x.asked, (a) => isObj(a) && isStr(a.qid) && questionValue(a.question) !== null);
 const isEnd = (x: unknown): x is WaveEnd =>
   isObj(x) && (x.status === "human_stop" || x.status === "failed") && isStr(x.message) && (x.at === null || (isObj(x.at) && isStr(x.at.id) && isCount(x.at.attempt)));
 const isTally = (x: unknown): x is Tally =>
@@ -134,19 +136,33 @@ function dispatch(run: RunFacts, cfg: SdlcConfig, open: readonly BranchStart[]):
 
 // ---- after the branches ----
 
-/** What a branch hands over is entered; `waiting`: its last questions, when it ended on them. The machine's question ids are issued
- * here, so they follow the slices and not the clock. */
-function enter(run: RunFacts, cfg: SdlcConfig, end: BranchEnd): { run: RunFacts; waiting: Waiting | null } {
+/** What a branch that began with `start` hands over is entered; `waiting`: its last questions, when it ended on them. The machine's
+ * question ids are issued here, so they follow the slices and not the clock. */
+function enter(run: RunFacts, cfg: SdlcConfig, start: BranchStart, end: BranchEnd): { run: RunFacts; waiting: Waiting | null } {
   let next = run;
   let waiting: Waiting | null = null;
+  const told = end.kind === "asked" ? toldBefore(start, end) : [];
   end.news.raised.forEach(({ questions, source }, i) => {
     const heard = hear(next, cfg, questions, source);
     if (end.kind === "asked" && i === end.news.raised.length - 1) {
-      waiting = { turn: end.turn, asked: heard.asked, source };
+      const blocking = heard.asked.map((a) => a.qid);
+      const now = questions.map((question): ToldQuestion => ({ question, qid: blocksTurn(question, source) ? (blocking.shift() ?? null) : null, answer: null }));
+      waiting = { turn: end.turn, asked: heard.asked, source, told: [...told, ...now] };
       next = heard.run;
     } else next = enterAsked(heard.run, heard.asked, source);
   });
   return { run: kept(next, end.news), waiting };
+}
+
+/** What the attempt that asks has asked before: what its session of this wave was told, if it is the same attempt, and what its workers
+ * said in passing since. The ledger is no source for this: it drops a question when the queue is full, and keeps one of two alike. */
+function toldBefore(start: BranchStart, end: Extract<BranchEnd, { kind: "asked" }>): ToldQuestion[] {
+  const { a } = end.turn.w;
+  const passing = end.news.raised.slice(0, -1).filter(({ source }) => source.attempt === a);
+  return [
+    ...(start.kind === "resume" && start.turn.w.a === a ? start.told : []),
+    ...passing.flatMap(({ questions }) => questions.map((question) => ({ question, qid: null, answer: null }))),
+  ];
 }
 
 const unasked = (run: RunFacts, waiting: readonly Waiting[]): RunFacts => waiting.reduce((r, x) => enterAsked(r, x.asked, x.source), run);
@@ -170,7 +186,7 @@ function gathered(run: RunFacts, cfg: SdlcConfig, { batch, rest }: Extract<WaveS
   const finished: Finished[] = [];
   const stops: WaveEnd[] = [];
   ends.forEach((end, i) => {
-    const entered = enter(next, cfg, end);
+    const entered = enter(next, cfg, batch[i], end);
     next = entered.run;
     if (entered.waiting !== null) waiting.push(entered.waiting);
     if (end.kind === "accepted") finished.push({ w: end.w, outcome: end.outcome });
@@ -203,7 +219,9 @@ function consulting(cfg: SdlcConfig, now: Waiting, later: readonly Waiting[], ta
       const run = applyScope(s.run, now.turn.w.index, s.outcome.scopeDelta);
       const c = look(run, now.turn.w.index);
       if (!c.ok) return lost(run, c.missing);
-      const start: BranchStart = { kind: "resume", turn: now.turn, text: answered(run, now, c.ctx) };
+      const { answers } = s.outcome;
+      const told = now.told.map((x) => ({ ...x, answer: answers.find((y) => y.qid === x.qid)?.answer ?? x.answer }));
+      const start: BranchStart = { kind: "resume", turn: now.turn, told, declined: declinedPaths(ruledFor(run, now.source), c.ctx.slice) };
       return consultNext(run, cfg, later, { ...tally, rest: [...tally.rest, start], added: [...tally.added, ...s.outcome.scopeDelta.map((p) => p.path)] });
     }
     case "stop":
@@ -213,15 +231,9 @@ function consulting(cfg: SdlcConfig, now: Waiting, later: readonly Waiting[], ta
   }
 }
 
-/** What the next session of the turn must be told: every question of the turn that was answered, of its earlier rounds too, for that
- * session has seen none of them. */
-function answered(run: RunFacts, { source }: Waiting, c: AttemptCtx): string {
-  const mine = run.ledger.filter((e) => {
-    const [asker] = e.sources;
-    return e.ruling !== null && asker?.sliceId === source.sliceId && asker.attempt === source.attempt && asker.turn === source.turn && asker.gate === null;
-  });
-  return resumeText(mine.map((e) => ({ question: e.question.question, answer: e.ruling?.answer ?? "" })), declinedPaths(mine, c.slice));
-}
+/** The ledger's entries that the attempt of `source` got a ruling on, in any of its turns and rounds. */
+const ruledFor = (run: RunFacts, source: LedgerSource): LedgerEntry[] =>
+  run.ledger.filter(({ ruling, sources: [asker] }) => ruling !== null && asker?.sliceId === source.sliceId && asker.attempt === source.attempt);
 
 // ---- the landing ----
 

@@ -15,6 +15,7 @@ import type {
   Finding,
   Flag,
   GateStep,
+  Question,
   Requirement,
   ReviewGate,
   RunInput,
@@ -543,13 +544,29 @@ export const ANSWER_LINE_BYTES = 16000;
 export const declinedLines = (declined: readonly ScopePath[]): string[] =>
   declined.length === 0 ? [] : [`Not added to the slice's scope (slices.maxFiles): ${declined.map((p) => p.path).join(", ")}. Do not edit them; proceed without them.`];
 
-/** What follows a turn's own prompt when a session that has not seen the turn goes on with it (a slice of a wave, after a consult):
- * the questions with their answers, and what the tree holds. */
-export function resumeText(answered: readonly { readonly question: string; readonly answer: string }[], declined: readonly ScopePath[]): string {
+/** A question that an attempt has asked, as the next session of that attempt is told it. `qid`: the machine's id, by which rulings
+ * name it, of a question that blocked; `answer`: null when none came (it did not block), and the worker's own default stands. */
+export interface ToldQuestion {
+  readonly question: Question;
+  readonly qid: string | null;
+  readonly answer: string | null;
+}
+
+const toldLines = ({ question: x, qid, answer }: ToldQuestion): string[] => [
+  `- ${x.id}${qid === null ? "" : ` (${qid})`}: ${oneClipped(x.question)}`,
+  ...(x.evidence === "" ? [] : [`  Evidence: ${oneClipped(x.evidence)}`]),
+  `  Proposed default: ${oneClipped(x.proposedDefault)}`,
+  answer === null ? "  Not answered: go on with the proposed default." : `  Answer: ${clip(oneLine(answer), ANSWER_LINE_BYTES)}`,
+];
+
+/** What follows a turn's own prompt when a new session goes on with an attempt that asked (a slice of a wave, after a consult): all that
+ * the session before it would know, the questions with their evidence, defaults and answers, and what the tree holds. It has no bound
+ * of its own but those of its lines: the session that asked has held the same texts. */
+export function resumeText(told: readonly ToldQuestion[], declined: readonly ScopePath[]): string {
   return [
     "",
-    "An earlier session of this turn asked, and was answered:",
-    ...answered.flatMap((x) => [`- ${clip(oneLine(x.question), QUESTION_LINE_BYTES)}`, `  Answer: ${clip(oneLine(x.answer), ANSWER_LINE_BYTES)}`]),
+    'An earlier session of this attempt asked these questions ("your default" in an answer is the proposed default):',
+    ...told.flatMap(toldLines),
     ...declinedLines(declined),
     "The tree holds that session's unfinished work, on the current base: go on from it and answer in the same format.",
     "",

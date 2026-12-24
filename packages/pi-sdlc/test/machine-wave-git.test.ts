@@ -152,7 +152,7 @@ describe("a whole run on a real repository", () => {
     assert.equal(r.t.result.status, "completed", r.t.result.message);
     assert.deepEqual(waves(r.t), ["alpha beta gamma", "beta gamma"]);
     assert.equal(r.exits.get("merge-check:gamma:0"), 1);
-    assert.match(r.prompts.get("implement:beta:0")?.at(-1) ?? "", /- What about which\?\n {2}Answer: Keep your default for q1\./);
+    assert.match(r.prompts.get("implement:beta:0")?.at(-1) ?? "", /- which \(q1\): What about which\?\n {2}Proposed default: the default\n {2}Answer: Keep your default for q1\./);
     const tip = r.t.result.featureBranch ?? "";
     assert.deepEqual(["zero", "alpha", "beta", "gamma"].map((id) => r.at(tip, `src/${id}.txt`)), ["done\n", "done\n", "half\ndone\n", "done beside alpha\n"]);
     assert.deepEqual(r.t.result.slices.map((s) => [s.id, s.attempts]), [["base", 1], ["alpha", 1], ["beta", 1], ["gamma", 2]]);

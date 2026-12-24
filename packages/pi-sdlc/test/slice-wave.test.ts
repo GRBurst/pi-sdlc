@@ -9,11 +9,13 @@ import { dirname, join } from "node:path";
 import { q } from "../src/core/commands.ts";
 import type { ShellCommand, ShellOutput } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
-import { resumeText } from "../src/core/prompts.ts";
+import { ANSWER_LINE_BYTES, QUESTION_LINE_BYTES, resumeText } from "../src/core/prompts.ts";
+import type { ToldQuestion } from "../src/core/prompts.ts";
 import { advanceAttempt, fixAttempt, redAttempt, resumeTurn } from "../src/core/slice-attempt.ts";
 import type { AskedTurn, AttemptCtx, AttemptFailure, Where } from "../src/core/slice-attempt.ts";
 import { applyCmd, beginAgain, carryCmd, chooseBatch, isBranchStart, isBranchState, meetsPaths, readMove, readWave, resetCmd, waveBranch } from "../src/core/slice-wave.ts";
 import type { BranchEnd, BranchStart } from "../src/core/slice-wave.ts";
+import { SCHEMAS } from "../src/core/schemas.ts";
 import type { Effect, EffectResult, Question, Slice, WaveBranchFinish } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
@@ -28,7 +30,7 @@ const where = (index: number, over: Partial<Where> = {}): Where =>
   ({ index, a: 0, rung: 0, red: false, rungs: ["m0", "m1", "m2"], history: [], base: BASE, wave: null, ...over });
 const later = (index: number): Where => where(index, { a: 1, rung: 1, red: true, history: [{ rung: 0, red: true, failure: { kind: "regression", sig: "regression:1" } }] });
 const fresh = (index: number): BranchStart => ({ kind: "fresh", w: where(index) });
-const resume = (index: number): BranchStart => ({ kind: "resume", turn: { turn: "red", w: where(index), round: 1, guides: [] }, text: "\nanswers\n" });
+const resume = (index: number): BranchStart => ({ kind: "resume", turn: { turn: "red", w: where(index), round: 1, guides: [] }, told: [], declined: [] });
 const rework = (index: number): BranchStart => ({ kind: "rework", w: later(index), fail: BOOM });
 
 describe("the batch of a wave (C4)", () => {
@@ -402,7 +404,9 @@ const gated = (a: number, first: boolean): string[] => [
 const redFirst = (a: number, first = true): string[] => [`implement:alpha:${a}`, `red-check:alpha:${a}`, `implement:alpha:${a}`, ...gated(a, first)];
 
 const TURN: AskedTurn = { turn: "red", w: W0, round: 1, guides: ["typescript"] };
-const TEXT = "\nanswers\n";
+const TOLD: readonly ToldQuestion[] = [{ question: Q("unit"), qid: "q1", answer: "Seconds." }];
+const RESUME = { kind: "resume", told: TOLD, declined: [] } as const;
+const TEXT = resumeText(TOLD, []);
 const NOTHING = { raised: [], evidence: [], flags: [] };
 
 describe("the branch of one slice (C5, C10, C11)", () => {
@@ -430,7 +434,7 @@ describe("the branch of one slice (C5, C10, C11)", () => {
   });
 
   test("resume: the carry off the old base, its commit applied to the tip, then the turn's own prompt and the answers in the wave's session", () => {
-    const r = run({ kind: "resume", turn: TURN, text: TEXT });
+    const r = run({ ...RESUME, turn: TURN });
     assert.deepEqual(r.labels, ["carry:alpha:0", "apply:alpha:0", ...redFirst(0)]);
     assert.equal(cmdOf(r, "carry:alpha:0"), carryCmd(branchOf("alpha"), BASE).cmd);
     assert.equal(cmdOf(r, "apply:alpha:0"), applyCmd(branchOf("alpha"), TIP, CARRIED).cmd);
@@ -441,12 +445,12 @@ describe("the branch of one slice (C5, C10, C11)", () => {
   });
 
   test("resume of a green turn carries the red check's output, of a fix turn the failure and the staged diff on the tip", () => {
-    const green = run({ kind: "resume", turn: { ...TURN, w: { ...W0, red: true }, turn: "green", redOutput: "FAIL: red\n" }, text: TEXT });
+    const green = run({ ...RESUME, turn: { ...TURN, w: { ...W0, red: true }, turn: "green", redOutput: "FAIL: red\n" } });
     assert.deepEqual(green.labels, ["carry:alpha:0", "apply:alpha:0", "implement:alpha:0", ...gated(0, true)]);
     const sent = agentOf(green, "implement:alpha:0").prompt;
     assert.ok(sent.includes("FAIL: red\n") && sent.endsWith(TEXT));
     const turn: AskedTurn = { turn: "fix", w: W1, round: 1, guides: [], fail: BOOM };
-    const fix = run({ kind: "resume", turn, text: TEXT });
+    const fix = run({ ...RESUME, turn });
     assert.deepEqual(fix.labels, ["carry:alpha:1", "apply:alpha:1", "fix-diff:alpha:1", "fix:alpha:1", ...gated(1, false)]);
     const read = resumeTurn(CFG, CTX, { ...turn, w: { ...W1, base: TIP, wave: 3 } }, TEXT);
     assert.equal(read.kind, "effect");
@@ -469,7 +473,7 @@ describe("the branch of one slice (C5, C10, C11)", () => {
   });
 
   test("a carry that conflicts begins again, red first on the tip, on the same rung: a resumed slice as its next attempt, a reworked one as the attempt that was to be the fix", () => {
-    const resumed = run({ kind: "resume", turn: TURN, text: TEXT }, { "apply:alpha:0": shell(4) });
+    const resumed = run({ ...RESUME, turn: TURN }, { "apply:alpha:0": shell(4) });
     assert.deepEqual(resumed.labels, ["carry:alpha:0", "apply:alpha:0", ...redFirst(1)]);
     assert.deepEqual(ends(resumed, "accepted").w, { ...W0, a: 1, base: TIP, wave: 3, red: true });
     assert.equal(agentOf(resumed, "implement:alpha:1").prompt.includes(TEXT), false);
@@ -481,8 +485,8 @@ describe("the branch of one slice (C5, C10, C11)", () => {
 
   test("a checkout out of bounds stops the slice at every start; any other failure of a start is the run's", () => {
     const starts: [BranchStart, string, string][] = [
-      [{ kind: "fresh", w: W0 }, "start:alpha:0", "start of slice alpha (attempt 0)"], [{ kind: "resume", turn: TURN, text: TEXT }, "carry:alpha:0", "unfinished work of slice alpha (attempt 0)"],
-      [{ kind: "resume", turn: TURN, text: TEXT }, "apply:alpha:0", "the work of slice alpha on the accepted slices (attempt 0)"],
+      [{ kind: "fresh", w: W0 }, "start:alpha:0", "start of slice alpha (attempt 0)"], [{ ...RESUME, turn: TURN }, "carry:alpha:0", "unfinished work of slice alpha (attempt 0)"],
+      [{ ...RESUME, turn: TURN }, "apply:alpha:0", "the work of slice alpha on the accepted slices (attempt 0)"],
     ];
     for (const [start, label, what] of starts) {
       const refused = run(start, { [label]: shell(3, "", "the checkout is not on x: nothing was changed\n") });
@@ -513,7 +517,7 @@ describe("the branch of one slice (C5, C10, C11)", () => {
     const max = CFG.workflows.hybrid.guardian.maxRoundsPerTurn;
     const turn: AskedTurn = { ...TURN, w: { ...W0, red: true }, turn: "green", redOutput: "FAIL\n", round: max };
     const side = Q("side", { blocking: false });
-    const r = run({ kind: "resume", turn, text: TEXT }, { "implement:alpha:0": asks(Q("unit"), side, Q("path", { blocking: false, kind: "scope" })) });
+    const r = run({ ...RESUME, turn }, { "implement:alpha:0": asks(Q("unit"), side, Q("path", { blocking: false, kind: "scope" })) });
     assert.deepEqual(r.labels.slice(0, 6), ["carry:alpha:0", "apply:alpha:0", "implement:alpha:0", "verify:alpha:1", "fix-diff:alpha:1", "fix:alpha:1"]);
     const { news, w } = ends(r, "accepted");
     assert.deepEqual(news.raised.map((x) => x.questions.map((x) => x.id)), [["unit", "side", "path"]]);
@@ -523,7 +527,7 @@ describe("the branch of one slice (C5, C10, C11)", () => {
     const one = structuredClone(CFG);
     one.workflows.hybrid.ladder.standard = [];
     const top: AskedTurn = { ...turn, w: { ...W0, red: true, rungs: RUNGS.slice(0, 1) } };
-    assert.match(ends(run({ kind: "resume", turn: top, text: TEXT }, { "implement:alpha:0": asks(Q("unit")) }, one), "stopped").message, new RegExp(`after ${max} rounds: unit$`));
+    assert.match(ends(run({ ...RESUME, turn: top }, { "implement:alpha:0": asks(Q("unit")) }, one), "stopped").message, new RegExp(`after ${max} rounds: unit$`));
   });
 
   test("with the guardian off no question blocks: they are handed over all the same", () => {
@@ -592,20 +596,43 @@ describe("a wave's answer, read (C9)", () => {
 
   test("the guard on a start that waits: each kind with what its branch needs", () => {
     for (const s of [fresh(0), resume(0), rework(0)]) assert.ok(isBranchStart(JSON.parse(JSON.stringify(s))), s.kind);
-    for (const s of [null, { kind: "fresh" }, { kind: "resume", turn: TURN }, { kind: "resume", text: "", turn: {} }, { kind: "rework", w: W1 }, { kind: "rework", w: W0, fail: BOOM }, { kind: "other", w: W0 }]) {
+    for (const s of [null, { kind: "fresh" }, { kind: "resume", turn: TURN }, { ...RESUME, turn: {} }, { ...RESUME, turn: TURN, told: [{ question: Q("unit"), qid: 1, answer: null }] },
+      { ...RESUME, turn: TURN, told: [{ question: {}, qid: null, answer: null }] }, { ...RESUME, turn: TURN, declined: [{ path: "a" }] }, { kind: "rework", w: W1 }, { kind: "rework", w: W0, fail: BOOM }, { kind: "other", w: W0 }]) {
       assert.equal(isBranchStart(s), false, JSON.stringify(s));
     }
   });
 });
 
 describe("the resume text (F5)", () => {
-  test("each question with its answer, the paths that were declined, and what the tree holds; it follows a prompt by a blank line", () => {
-    const text = resumeText([{ question: "Seconds or\nms?", answer: "Seconds.\nAlways." }, { question: "Which name?", answer: "Yours." }], [{ path: "src/x.ts", role: "file" }]);
+  const told = (over: Partial<Question>, qid: string | null, answer: string | null): ToldQuestion => ({ question: Q("unit", over), qid, answer });
+
+  test("each question with its evidence, its default and its answer, or that it has none; the paths that were declined; what the tree holds; after a blank line", () => {
+    const text = resumeText([
+      told({ question: "Seconds or\nms?", evidence: "src/a.ts:3\nsays ms", proposedDefault: "Keep\nms." }, "q4", "Keep your default for q4.\nAlways."),
+      told({ id: "aside", blocking: false, question: "Rename it?", proposedDefault: "No." }, null, null),
+    ], [{ path: "src/x.ts", role: "file" }]);
     assert.equal(text, [
-      "", "An earlier session of this turn asked, and was answered:", "- Seconds or ms?", "  Answer: Seconds. Always.", "- Which name?", "  Answer: Yours.",
+      "", "An earlier session of this attempt asked these questions (\"your default\" in an answer is the proposed default):",
+      "- unit (q4): Seconds or ms?", "  Evidence: src/a.ts:3 says ms", "  Proposed default: Keep ms.", "  Answer: Keep your default for q4. Always.",
+      "- aside: Rename it?", "  Proposed default: No.", "  Not answered: go on with the proposed default.",
       "Not added to the slice's scope (slices.maxFiles): src/x.ts. Do not edit them; proceed without them.",
       "The tree holds that session's unfinished work, on the current base: go on from it and answer in the same format.", "",
     ].join("\n"));
-    assert.equal(resumeText([{ question: "Q?", answer: "A." }], []).includes("Not added"), false);
+    assert.equal(resumeText([told({}, "q1", "A.")], []).includes("Not added"), false);
+  });
+
+  test("its size: nothing of a question at the schema's limits is cut, every line has its bound, and the most an attempt can ask stays under pew's 10 MB", () => {
+    const { properties: p } = SCHEMAS.impl.properties.questions.items;
+    const answerMax = SCHEMAS.ruling.properties.rulings.items.properties.answer.maxLength;
+    const full = (ch: string): ToldQuestion => told({
+      id: "q".repeat(12), question: ch.repeat(p.question.maxLength), evidence: ch.repeat(p.evidence.maxLength), proposedDefault: ch.repeat(p.proposedDefault.maxLength),
+    }, "q999", ch.repeat(answerMax));
+    const bytes = (n: number, ch: string): number => Buffer.byteLength(resumeText(Array.from({ length: n }, () => full(ch)), []));
+    const ascii = resumeText([full("x")], []);
+    assert.equal(ascii.split("x").length - 1, p.question.maxLength + p.evidence.maxLength + p.proposedDefault.maxLength + answerMax);
+    assert.ok(resumeText([full("\u{1f600}")], []).split("\n").every((l) => Buffer.byteLength(l) <= Math.max(ANSWER_LINE_BYTES, QUESTION_LINE_BYTES) + 32));
+    // the config allows 5 rounds: a red turn asks 5 times and says something in passing with its work, then the green turn asks 5 times
+    const most = SCHEMAS.impl.properties.questions.maxItems * (5 + 1 + 5);
+    assert.ok(bytes(most, "\u{1f600}") < 10 * 1024 * 1024 / 4, String(bytes(most, "\u{1f600}")));
   });
 });

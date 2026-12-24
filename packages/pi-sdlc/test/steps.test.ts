@@ -257,14 +257,14 @@ describe("steps/*.md", () => {
     duty1("implement", /`gap`/, /even when you have a sensible default/i, /`blocking: false`/);
     duty1("implement", /`scope`/, /always blocks/i);
     duty1("implement", /non-blocking question gets no reply/i);
-    duty1("fix", /non-blocking question gets no reply/i, /same session/i);
+    duty1("fix", /non-blocking question gets no reply/i, /comes back in this session or in the prompt of the one that takes over your turn/i);
     duty1("fix", /restore the test as it was/i, /justifies the loss/i);
     duty1("implement", /`conflict`/, /`clarify`/, /`gap`/, /`scope`/, /`proposedDefault`/);
     duty1("implement", /at most five/i, /`proposedDefault`/, /never ask about style, naming/i);
-    duty1("implement", /same session/i, /follow it/i);
+    duty1("implement", /comes back in this session or in the prompt of the one that takes over your turn/i, /follow it/i);
     duty1("implement", /decision in force/i, /binding/i);
     duty1("implement", /requirements the slice covers/i, /each one/i);
-    duty1("fix", /secondary net/i, /cannot be fixed safely/i, /at most five/i, /`proposedDefault`/, /`scope`/, /never about style or naming/i, /same session/i);
+    duty1("fix", /secondary net/i, /cannot be fixed safely/i, /at most five/i, /`proposedDefault`/, /`scope`/, /never about style or naming/i, /takes over your turn/i);
     duty1("fix", /decision in force/i, /binding/i);
     duty1("fix", /requirements the slice covers/i, /tamper flag/i, /`removed_assertion`/, /`skip_added`/, /`test_deleted`/, /put the assertion back/i);
   });
