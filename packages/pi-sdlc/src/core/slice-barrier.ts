@@ -13,7 +13,7 @@
 // A slice that waits is a `BranchStart`, all its next branch needs. The machine owns the facts of the run it is given; the
 // phase owns the effects' order around it and the end of the run (the partial branch).
 // Pure: no node, pi or pew imports; the states are plain data.
-import { launchConcurrency } from "./config.ts";
+import { batchWidth } from "./config.ts";
 import type { SdlcConfig } from "./config.ts";
 import { beginConsult, blocksTurn, declinedPaths, enterAsked, isConsultState, isSource, stepConsult } from "./consult.ts";
 import type { AskedQuestion, ConsultState, ConsultStep } from "./consult.ts";
@@ -123,7 +123,7 @@ function dispatch(run: RunFacts, cfg: SdlcConfig, open: readonly BranchStart[]):
     if (!c.ok) return lost(run, c.missing);
     known.push({ start, ctx: c.ctx });
   }
-  const { batch, rest } = chooseBatch(open, run.plan?.slices ?? [], launchConcurrency(cfg));
+  const { batch, rest } = chooseBatch(open, run.plan?.slices ?? [], batchWidth(cfg));
   const chosen = known.filter((k) => batch.includes(k.start)).sort((a, b) => (a.ctx.slice.id < b.ctx.slice.id ? -1 : 1));
   const waveIndex = run.waves;
   return {

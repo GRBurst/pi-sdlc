@@ -282,3 +282,68 @@ describe("a whole run on a real repository", () => {
     untouched(r);
   });
 });
+
+describe("slices.maxParallel = 1 on a real repository: independent slices are stacked as a chain is (C16)", () => {
+  const one = (cfg: SdlcConfig = defaultConfig()): SdlcConfig => {
+    cfg.slices.maxParallel = 1;
+    return cfg;
+  };
+  /** Nothing of the run was a wave's or was merged. */
+  const inline = ({ t, exits }: RealRun): void => {
+    assert.deepEqual(waves(t), []);
+    assert.equal(t.run.integration, null);
+    assert.deepEqual([...exits.keys()].filter((label) => /@integration|^(merge-|sync:|start:|carry:|apply:)/.test(label)), []);
+    assert.deepEqual(violations(t), []);
+  };
+  const subjects = ({ box }: RealRun, branch: string): string[] => box.git()("log", "--reverse", "--format=%s", `main..${branch}`).split("\n");
+  const did = (id: string): string => `sdlc(context-flag/${id}): Do ${id}`;
+
+  test("a ruling gives a slice the path of one that comes after it; that one and an adjustment slice are built on the change", () => {
+    const aside = asks("aside", { blocking: false });
+    const beta = lineOf("beta", { files: ["src/beta.txt", "src/shared.txt"] });
+    // the plan's order is not that of the ids: beta, whose worktree is the first, is built second
+    const r = real({ slices: [beta, lineOf("alpha"), lineOf("gamma")], suiteCheck: "test -f src/base.txt" }, {
+      alpha: [
+        { says: asks("scope", { kind: "scope", question: "I need src/shared.txt, which another slice owns." }) },
+        { files: { "test/alpha.txt": "expects done\n" } },
+        { files: { "src/alpha.txt": "done\n", "src/shared.txt": "alpha's\n" } },
+      ],
+      beta: [
+        { sees: { "src/alpha.txt": "done\n", "src/shared.txt": "alpha's\n" }, files: { "test/beta.txt": "expects done\n" } },
+        { files: { "src/beta.txt": "done\n", "src/shared.txt": "alpha's\nbeta's\n" }, says: aside },
+      ],
+      gamma: [{ sees: { "src/shared.txt": "alpha's\nbeta's\n" }, files: { "test/gamma.txt": "expects done\n" } }, { files: { "src/gamma.txt": "done\n" } }],
+      omega: [{ sees: { "src/gamma.txt": "done\n" }, files: { "test/omega.txt": "expects done\n" } }, { files: { "src/omega.txt": "done\n", "src/shared.txt": "all\n" } }],
+    }, {
+      cfg: one(), adjustment: lineOf("omega", { files: ["src/omega.txt", "src/shared.txt"], covers: ["AC-1"] }),
+      ruling: { shiftTier: 2, flags: { changesAcceptance: false, contradictsOverview: false, raisesRisk: false, changesDesign: false, needsScope: true }, addPaths: [{ path: "src/shared.txt", role: "file" }] },
+    });
+    assert.equal(r.t.result.status, "completed", r.t.result.message);
+    inline(r);
+    const tip = r.t.result.featureBranch ?? "";
+    assert.deepEqual(subjects(r, tip), ["alpha", "beta", "gamma", "omega"].map(did));
+    assert.equal(r.at(tip, "src/shared.txt"), "all\n");
+    assert.deepEqual(r.t.result.slices.map((s) => [s.id, s.attempts, s.checks.map((c) => c.scope)]), ["beta", "alpha", "gamma", "omega"].map((id) => [id, 1, ["slice_gate"]]));
+    assert.equal(r.t.result.shifts?.adjustment, "omega");
+    assert.deepEqual(r.t.result.worktrees, []);
+    assert.equal(r.box.git()("branch", "--list", "pi-extensible-workflows/*"), "");
+    untouched(r);
+  });
+
+  test("a slice at the end of its ladder: the partial branch holds the slices before it, its work stays in its worktree, the next one has not begun", () => {
+    const cfg = one();
+    cfg.workflows.hybrid.ladder.standard = ["sdlc-hybrid-fix1"];
+    cfg.workflows.hybrid.localRetryCap = 0;
+    const r = real({ slices: [lineOf("alpha"), lineOf("beta"), lineOf("gamma")], suiteCheck: null }, {
+      alpha: plainTurns("alpha"), beta: [plainTurns("beta")[0], { files: { "src/beta.txt": "half\n" } }],
+    }, { cfg });
+    assert.equal(r.t.result.status, "human_stop", r.t.result.message);
+    inline(r);
+    const partial = r.t.result.partialBranch ?? "";
+    assert.deepEqual(subjects(r, partial), [did("alpha")]);
+    assert.deepEqual(r.t.result.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta", "slice-gamma"]);
+    assert.equal(readFileSync(join(r.t.result.worktrees[1].path, "src/beta.txt"), "utf8"), "half\n");
+    assert.equal(r.box.git(r.t.result.worktrees[2].path)("rev-parse", "HEAD"), r.box.git()("rev-parse", "main"));
+    untouched(r);
+  });
+});

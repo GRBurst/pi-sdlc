@@ -19,6 +19,7 @@ import { QUEUE_BATCH_MAX } from "../src/core/guardian.ts";
 import { contextListing } from "../src/core/prompts.ts";
 import { raiseOffered } from "../src/core/routing.ts";
 import { GATE_STEPS, TIERS } from "../src/core/types.ts";
+import { packWaves } from "../src/core/waves.ts";
 import type { Effect, EffectResult, LedgerEntry, LedgerSource, Question, ReviewGate, RunWaveEffect, ScopePath, Slice, Status, TddPlan, Tier, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../src/core/types.ts";
 import type { RunState } from "../src/core/state.ts";
 import { CONSULT_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, WAVE_SCRIPTS, describe as tag, fieldsOf, traceWaveEffect } from "./support/ac4-properties.ts";
@@ -1176,10 +1177,18 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
   });
 });
 
-const WAVE_RUNS = 200;
+/** Whether some slices of the plan are built at the same time when nothing limits them. */
+const fansOut = (plan: TddPlan): boolean => {
+  const packed = packWaves(plan.slices);
+  return packed.ok && packed.value.waves.some((w) => w.sliceIds.length > 1);
+};
+const WAVE_RUNS = 300;
+/** The runs from this one on have a `slices.maxParallel` (2B-2 amendments C16), 1 and 2 in turn; those before it have none. */
+const LIMITED_FROM = 200;
 describe(`generated runs with waves (${WAVE_RUNS}, seeded: the same generator, slices that need any of those before them)`, () => {
   const runs = Array.from({ length: WAVE_RUNS }, (_, n) => {
     const { info, policy } = genRun(runRng(n), n, "any");
+    if (n >= LIMITED_FROM) info.cfg.slices.maxParallel = 1 + (n % 2);
     const merges = new Rng(SEED ^ Math.imul(n + 1, 0x1b873593)); // a stream of its own: now and then a slice does not merge with those that have landed
     return { n, trace: sim.runScripted(info, {}, (e, k, nth) => (k.startsWith("merge-tree:") && merges.chance(0.15) ? CONFLICT : policy(e, k, nth)), n) };
   });
@@ -1191,6 +1200,30 @@ describe(`generated runs with waves (${WAVE_RUNS}, seeded: the same generator, s
       return v.length === 0 ? [] : [report(trace, `run #${n} (seed ${trace.info.input.seed}): ${v.join("; ")}`)];
     });
     assert.deepEqual(bad.slice(0, 3), []);
+  });
+
+  test("no batch is wider than the limit; at 1 there is no wave, no integration worktree, no merge, and one check record a slice", () => {
+    const limitOf = (t: Trace): number => t.info.cfg.slices.maxParallel ?? Infinity;
+    for (const { n, trace } of runs) for (const e of trace.effects) assert.ok(e.kind !== "runWave" || e.branches.length <= limitOf(trace), `run #${n}`);
+    const wide = (t: Trace): boolean => t.run.schedule?.some((ids) => ids.length > 1) ?? false;
+    const at = (limit: number): Trace[] => runs.map((r) => r.trace).filter((t) => limitOf(t) === limit);
+    assert.ok(at(2).filter((t) => wide(t) && t.run.waves > 1).length >= 5, "runs at 2 with several batches");
+    for (const t of at(1)) {
+      assert.deepEqual([wide(t), t.run.waves, t.run.integration], [false, 0, null], t.info.input.seed);
+      assert.deepEqual(t.effects.filter((e) => (e.kind === "shell" && /^(merge-|sync:|start:|carry:|apply:)/.test(e.label)) || (e.kind === "openWorktree" && e.worktree === "integration")), []);
+      assert.ok(t.run.slices.every((s) => s.checks.length === 1), t.info.input.seed);
+    }
+    // of the runs at 1, those that had a wave without it
+    const spared = at(1).filter((t) => t.run.schedule !== null && t.run.slices.length > 0 && fansOut(t.info.plan));
+    const having = (p: (t: Trace) => boolean): number => spared.filter(p).length;
+    const counted: [string, number, number][] = [
+      ["completed", having((t) => t.result.status === "completed"), 5],
+      ["stopped with a partial branch", having((t) => t.result.partialBranch !== null), 5],
+      ["a consult", having((t) => t.effects.some((e) => isGuardianAgent(e) && e.schema === "ruling")), 5],
+      ["a scope extended", having((t) => t.run.ledger.some((e) => e.scopeDelta.length > 0)), 1],
+      ["an adjustment slice", having((t) => t.run.adjust !== null), 1],
+    ];
+    assert.deepEqual(counted.filter(([, n, min]) => n < min), [], counted.map(([what, n]) => `${what}: ${n}`).join("\n"));
   });
 
   test("the generator reaches the ends and the detours of a wave", () => {

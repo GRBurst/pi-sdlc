@@ -19,6 +19,7 @@
 // Pure: no node, pi or pew imports.
 import { gitCmd, q } from "./commands.ts";
 import type { ShellCommand, ShellOutput } from "./commands.ts";
+import { batchWidth } from "./config.ts";
 import type { SdlcConfig } from "./config.ts";
 import { beginConsult, enterAsked, isConsultState, stepConsult } from "./consult.ts";
 import type { AskedQuestion, ConsultAnswer, ConsultState, ConsultStep } from "./consult.ts";
@@ -300,11 +301,12 @@ export function startAt(run: RunFacts, cfg: SdlcConfig, index: number): PhaseAdv
   return nextWave({ ...run, schedule: [...(run.schedule ?? []), [slice.id]] }, cfg);
 }
 
-/** The phase effect was answered: the plan is packed, once, and the integration worktree opened when a wave is to land on it. */
+/** The phase effect was answered: the plan is packed, once, and the integration worktree opened when a wave is to land on it. A limit of
+ * one slice at a time packs waves of one, which are all inline; any other limit is the batches' (`slice-barrier.ts`). */
 function schedule(state: RunState<Sub>, cfg: SdlcConfig): PhaseAdvance {
   const opened = openedPlan(state.run);
   if (opened === null) return lost(state, "opened plan");
-  const packed = packWaves(opened.plan.slices);
+  const packed = packWaves(opened.plan.slices, batchWidth(cfg) === 1 ? { maxWaveWidth: 1 } : {});
   if (!packed.ok) return finish(state, "failed", clip(`slices phase: the plan has no schedule: ${packed.errors.join("; ")}`));
   const run: RunFacts = { ...state.run, schedule: packed.value.waves.map((w) => [...w.sliceIds]) };
   return packed.value.waves.some((w) => w.sliceIds.length > 1) ? proceed(at(run, { step: "open" }), openIntegration) : nextWave(run, cfg);

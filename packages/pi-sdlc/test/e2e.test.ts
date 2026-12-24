@@ -2180,3 +2180,59 @@ describe("2B-2: parallel slices end to end", () => {
     });
   });
 });
+
+/** `check` behind a lock that only one process on the machine can hold: held by another, the check fails. The file `log` gets a line when the
+ * lock is taken (`in`), refused, and given back (`out`). `meet`: in a tree with tests the lock is kept until another check was refused. */
+const exclusive = (base: string, check: string, meet = false): string => {
+  const [lock, log, refused] = ["lock", "log", "refused"].map((x) => q(join(base, x)));
+  return `mkdir ${lock} 2>/dev/null || { echo refused >>${log}; : >${refused}; echo 'the lock is held'; exit 1; }; echo in >>${log}; ` +
+    (meet ? `[ ! -d test ] || until [ -e ${refused} ]; do sleep 0.05; done; ` : "") +
+    `( ${check} ); s=$?; echo out >>${log}; rmdir ${lock}; exit $s`;
+};
+const lockLog = (s: Scenario): string[] => lines(readFileSync(join(s.box.base, "log"), "utf8").trimEnd());
+const parallelCalls = (s: Scenario): string[] => s.g.ctx.trace.filter((x) => x.startsWith("parallel"));
+
+describe("2B-2: checks that need what one process on the machine can have (slices.maxParallel, C16)", () => {
+  test("at 1, independent slices whose every check takes one lock: no check finds it held, the slices are stacked, nothing is merged", async () => {
+    const plan = (p: TddPlan, base: string): void => {
+      p.slices = [p.slices[0], { ...p.slices[1], dependsOn: [] }, structuredClone(GAMMA)].map((x) => ({ ...x, check: exclusive(base, x.check) }));
+      // and a file that git ignores, made by gamma's worker alone
+      p.slices[2] = { ...p.slices[2], check: `${p.slices[2].check} && test -f made/gamma` };
+      p.suiteCheck = exclusive(base, SUITE);
+    };
+    const agent: Options["agent"] = (c, n) => {
+      if (c.label === "implement:gamma:0" && n === 2) writeAt(c.cwd, ["made/gamma", "by the worker\n"]);
+      return undefined;
+    };
+    await e2e({ plan, agent, seed: { ".gitignore": "made/\n" }, cfg: (c) => { c.slices.maxParallel = 1; } }, async (s) => {
+      const r = await s.run();
+      assertCompleted(r);
+      assert.deepEqual(recordsOf(r), [["alpha", 1, INLINE], ["beta", 1, INLINE], ["gamma", 1, INLINE]]);
+      // the baseline, then of each slice the red check, its check and the suite: each gave the lock back before the next took it
+      assert.deepEqual(lockLog(s), Array.from({ length: 1 + 3 * 3 }, () => ["in", "out"]).flat());
+      assert.deepEqual(parallelCalls(s), []);
+      assert.deepEqual(s.g.created.map((c) => c.name), ["slice-alpha", "slice-beta", "slice-gamma"]);
+      assert.deepEqual(s.g.log.filter((l) => l.op === "shell" && / (merge-tree|commit-tree|update-ref) /.test(l.command)), []);
+      assert.deepEqual(lines(s.git("log", "--reverse", "--format=%s", `${s.launchHead}..${FEATURE}`)), ["alpha", "beta", "gamma"].map(did));
+      assert.equal(s.git("rev-list", "--count", "--merges", FEATURE), "0");
+      assertBuilt(s, FEATURE, [".gitignore", "README.md", ...filePaths("alpha", "beta", "gamma")]);
+      assertNothingLeft(s, r);
+    });
+  });
+
+  // the first suite check to take the lock waits for the other's; were they never to overlap, it would end by its own limit
+  test("without the limit the suite checks of two independent slices overlap: one takes the lock while the other holds it, and its slice fails", { timeout: 300_000 }, async () => {
+    const plan = (p: TddPlan, base: string): void => {
+      p.slices = [p.slices[0], structuredClone(GAMMA)];
+      p.suiteCheck = exclusive(base, SUITE, true);
+    };
+    await e2e({ plan, cfg: (c) => { c.timeouts.checkMs = 120_000; } }, async (s) => {
+      const r = await s.run();
+      assert.deepEqual(parallelCalls(s), ["parallel wave-0 @-"]);
+      const [, , ...log] = lockLog(s); // without the baseline's
+      assert.deepEqual([log.slice(0, 2).sort(), log[2]], [["in", "refused"], "out"], "refused after the one took the lock and before it gave it back");
+      const [fix] = s.calls.filter((c) => c.step === "fix");
+      assert.ok(fix?.prompt.includes("the lock is held"), r.message);
+    });
+  });
+});

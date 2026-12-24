@@ -926,6 +926,118 @@ describe("the adjustment slice (B6, C3)", () => {
   });
 });
 
+// ---- the limit of the user ----
+
+/** `slices.maxParallel` at `n` (undefined: a config without the key), with these lanes. */
+const limited = (n: number | null | undefined, cfg: SdlcConfig = defaultConfig(), lanes: { local: number; cloud: number } = { local: 1, cloud: 3 }): SdlcConfig => {
+  if (n !== undefined) cfg.slices.maxParallel = n;
+  Object.assign(cfg.workflows.hybrid.concurrency, lanes);
+  return cfg;
+};
+const FOUR = planOf(["alpha", "beta", "gamma", "delta"].map((id) => slice(id)));
+
+describe("slices.maxParallel = 1: independent slices are built one after the other, inline (C16)", () => {
+  /** The run at 1; no part of it is a wave's or the merge queue's, whatever happens in it. */
+  const one = (plan: TddPlan, script: Script = {}, o: Options = {}): Driven => {
+    const d = drive(plan, script, { ...o, cfg: limited(1, o.cfg) });
+    assert.deepEqual(d.trace.filter((x) => /integration|^wave|^merge-|^(sync|start|carry|apply):/.test(x)), []);
+    assert.equal(d.run.integration, null);
+    assert.equal(d.run.waves, 0);
+    assert.ok(d.run.slices.every((s) => s.checks.length === 1 && s.checks[0].scope === "slice_gate"), JSON.stringify(d.run.slices));
+    return d;
+  };
+  const shellOf = (d: Driven, label: string): string => {
+    const e = d.t.effects.find((x) => x.kind === "shell" && x.label === label);
+    assert.ok(e?.kind === "shell", label);
+    return e.cmd;
+  };
+
+  test("each slice starts on the branch and the commit of the one before it, and has one check record", () => {
+    const d = one(THREE);
+    assert.equal(d.finalized, true, d.result.message);
+    assert.deepEqual(d.run.schedule, [["alpha"], ["beta"], ["gamma"]]);
+    assert.deepEqual(d.run.slices.map((s) => [s.id, s.commit, s.attempts]), ["alpha", "beta", "gamma"].map((id) => [id, commitOf(id), 1]));
+    for (const [before, id] of [["alpha", "beta"], ["beta", "gamma"]]) {
+      assert.equal(shellOf(d, `merge:${id}:0`), `git merge --ff-only '${branchOf(before)}'`);
+      assert.ok(shellOf(d, `head:${id}:0`).includes(`--is-ancestor '${commitOf(before)}'`));
+    }
+    // it is the run of the same slices as a chain, effect by effect
+    const chain = drive(planOf([slice("alpha"), after("beta", "alpha"), after("gamma", "beta")]));
+    assert.deepEqual(d.trace, chain.trace);
+  });
+
+  test("the order is that of the dependencies, then of the ids, not the plan's; the result is in the plan's", () => {
+    const d = one(planOf([slice("gamma"), after("alpha", "gamma"), slice("beta"), slice("delta")]));
+    assert.deepEqual(idsOf(d.run.slices), ["beta", "delta", "gamma", "alpha"]);
+    assert.deepEqual(idsOf(d.result.slices), ["gamma", "alpha", "beta", "delta"]);
+  });
+
+  test("a slice that asks gets its ruling in the session that asked, and the next slice waits for it", () => {
+    const d = one(THREE, { "implement:beta:0": askingFirst(Q("b")) });
+    assert.equal(d.finalized, true, d.result.message);
+    const turns = d.t.effects.flatMap((e) => (e.kind === "agent" && e.label === "implement:beta:0" ? [e] : []));
+    assert.deepEqual(turns.map((e) => e.session), ["beta-a0", "beta-a0", "beta-a0"]);
+    assert.match(turns[1].prompt, /^Answers to your questions:\nb: Keep your default for q1\./);
+    const at = (x: string): number => d.trace.indexOf(x);
+    assert.ok(at("implement:beta:0 @slice-beta") < at("guardian:-:1") && at("guardian:-:1") < at("merge:gamma:0 @slice-gamma"));
+    assert.deepEqual(d.run.slices.map((s) => [s.id, s.attempts]), [["alpha", 1], ["beta", 1], ["gamma", 1]]);
+  });
+
+  test("a ruling extends a scope into the path of a slice that comes later, and of one accepted before: none begins again", () => {
+    const scope = (id: string): Question => Q(id, { kind: "scope" });
+    const d = one(THREE, { "implement:alpha:0": askingFirst(scope("s")), "implement:gamma:0": askingFirst(scope("s")) }, { policy: adding({ q1: ["src/beta.ts"], q2: ["src/alpha.ts"] }) });
+    assert.equal(d.finalized, true, d.result.message);
+    assert.deepEqual(d.run.plan?.slices.map((s) => s.files), [["src/alpha.ts", "src/beta.ts"], ["src/beta.ts"], ["src/gamma.ts", "src/alpha.ts"]]);
+    assert.deepEqual(d.run.slices.map((s) => [s.id, s.attempts]), [["alpha", 1], ["beta", 1], ["gamma", 1]]);
+    assert.equal(d.trace.filter((x) => /^merge:/.test(x)).join(), "merge:beta:0 @slice-beta,merge:gamma:0 @slice-gamma");
+  });
+
+  test("an adjustment slice is inline on the last slice's branch, also when it and two slices of the plan own one path", () => {
+    const scope: Script = { "implement:alpha:0": askingFirst(Q("s", { kind: "scope" })), "implement:beta:0": (nth) => (nth === 0 ? asks(Q("s", { kind: "scope" })) : nth === 1 ? ASIDE : WORKED) };
+    const both = adding({ q1: ["src/new.ts"], q2: ["src/new.ts"] });
+    const d = one(TWO, scope, { policy: (e, k, n) => adjusting(["src/omega.ts", "src/new.ts"])(e, k, n) ?? both(e, k, n) });
+    assert.equal(d.finalized, true, d.result.message);
+    assert.equal(d.result.shifts?.adjustment, "omega");
+    assert.deepEqual(idsOf(d.run.slices), ["alpha", "beta", "omega"]);
+    assert.equal(shellOf(d, "merge:omega:0"), `git merge --ff-only '${branchOf("beta")}'`);
+  });
+
+  test("a slice at the end of its ladder: the partial branch is the last accepted slice's, the slices after it have not begun", () => {
+    const d = one(THREE, { "check:beta:0": FAIL }, { cfg: oneRung() });
+    assert.equal(d.result.status, "human_stop");
+    assert.deepEqual(idsOf(d.result.slices), ["alpha"]);
+    assert.equal(d.result.partialBranch, PARTIAL);
+    assert.equal(partialOf(d), `partial:beta:0 git branch '${PARTIAL}' '${branchOf("alpha")}'`);
+    assert.equal(d.trace.some((x) => x.includes("gamma")), false);
+    assert.deepEqual(d.result.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta", "slice-gamma"]);
+  });
+});
+
+describe("slices.maxParallel above 1 is the width of a batch at most, and changes nothing else (C16)", () => {
+  const pair = { local: 1, cloud: 1 };
+
+  test("2 with four independent slices and lanes 1 + 3: the run that lanes 1 + 1 give without a limit, two batches of two", () => {
+    const d = drive(FOUR, {}, { cfg: limited(2) });
+    assert.deepEqual(wavesOf(d), ["0 alpha beta", "1 delta gamma"]);
+    assert.deepEqual(d.run.schedule, [["alpha", "beta", "delta", "gamma"]]);
+    assert.deepEqual(settled(d), settled(drive(FOUR, {}, { cfg: limited(undefined, defaultConfig(), pair) })));
+  });
+
+  test("16 with lanes 1 + 1: batches of two, as without it", () => {
+    const d = drive(FOUR, {}, { cfg: limited(16, defaultConfig(), pair) });
+    assert.deepEqual(wavesOf(d), ["0 alpha beta", "1 delta gamma"]);
+    assert.deepEqual(settled(d), settled(drive(FOUR, {}, { cfg: limited(undefined, defaultConfig(), pair) })));
+  });
+
+  test("null is as absent, in a wave and in a chain; a chain runs the same at any limit", () => {
+    const chain = planOf([slice("alpha"), after("beta", "alpha"), after("gamma", "beta")]);
+    const script: Script = { "implement:beta:0": askingFirst(Q("b")) };
+    const run = (plan: TddPlan, n: number | null | undefined): unknown => settled(drive(plan, script, { cfg: limited(n) }));
+    assert.deepEqual(run(FOUR, null), run(FOUR, undefined));
+    for (const n of [null, 1, 2, 16]) assert.deepEqual(run(chain, n), run(chain, undefined), String(n));
+  });
+});
+
 // ---- states a replay hands back ----
 
 describe("a state the phase did not build ends the run (guards)", () => {

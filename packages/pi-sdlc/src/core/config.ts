@@ -126,7 +126,8 @@ export function launchConcurrency(cfg: SdlcConfig): number {
 
 /** The most slices built at the same time: both lanes together, or `slices.maxParallel` when that is less. At 1 no two are. */
 export function batchWidth(cfg: SdlcConfig): number {
-  return Math.min(cfg.slices.maxParallel ?? MAX_CONCURRENCY, launchConcurrency(cfg));
+  const agents = launchConcurrency(cfg);
+  return Math.min(cfg.slices.maxParallel ?? agents, agents);
 }
 
 /** The path of the document itself. */
