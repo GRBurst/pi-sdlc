@@ -12,6 +12,7 @@ import { utf8Bytes } from "../src/core/text.ts";
 import type { Effect } from "../src/core/types.ts";
 import type { Design, LedgerEntry, LedgerSource, Question, Requirement, Ruling, TddPlan } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
+import { cpuTimed } from "./support/cpu-time.ts";
 
 const cfgOf = (g: Partial<{ rotateAfterSends: number; rotateAtTokens: number | null; seedLedgerBytes: number }> = {}) => {
   const cfg = defaultConfig();
@@ -139,9 +140,8 @@ describe("guardianEffect (spec §5.6 Handle)", () => {
     assert.deepEqual(guardianEffect(gen(), cfgOf(), "standard", "ASK\n", "ruling", () => "S\n").guides, []);
   });
   test("a seed ending in 40000 blank lines is trimmed in linear time", () => {
-    const t0 = performance.now();
-    const e = guardianEffect(gen(), cfgOf(), "standard", "ASK\n", "ruling", () => `SEED${"\n".repeat(40000)}`);
-    assert.ok(performance.now() - t0 < 200, `${performance.now() - t0} ms`);
+    const { value: e, ms } = cpuTimed(() => guardianEffect(gen(), cfgOf(), "standard", "ASK\n", "ruling", () => `SEED${"\n".repeat(40000)}`));
+    assert.ok(ms < 200, `${ms} ms of CPU time`);
     assert.equal(e.prompt, "SEED\n\nASK\n");
   });
   test("startsWithSeed: the first send of a generation only (rotateAfterSends > 1)", () => {

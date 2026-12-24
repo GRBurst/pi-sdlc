@@ -14,6 +14,7 @@ import { SCHEMAS } from "../src/core/schemas.ts";
 import { oneLine, span } from "../src/core/text.ts";
 import { RISK_SIGNAL_KINDS } from "../src/core/types.ts";
 import type { Design, RiskSignalKind, StartContextItem, Tier } from "../src/core/types.ts";
+import { cpuTimed } from "./support/cpu-time.ts";
 import { PewValidationError, pewInput, validateCheckpoint } from "./support/pew-validation.ts";
 
 /** mulberry32: a small deterministic PRNG over a 32-bit seed. */
@@ -737,11 +738,9 @@ describe("overviewProblems: the requirement ids that are not in the overview as 
     ];
     for (const [name, overview, d, want] of shapes) {
       assert.ok(overview.length >= MIB - 12, name);
-      const t0 = performance.now();
-      const got = overviewProblems(overview, d);
-      const ms = performance.now() - t0;
+      const { value: got, ms } = cpuTimed(() => overviewProblems(overview, d));
       assert.deepEqual(got, want, name);
-      assert.ok(ms < 1000, `${name}: ${ms.toFixed(0)} ms for ${overview.length} characters`);
+      assert.ok(ms < 1000, `${name}: ${ms.toFixed(0)} ms of CPU time for ${overview.length} characters`);
     }
   });
 });
@@ -921,11 +920,13 @@ describe("overviewSections and appendOverviewSections: what the core adds to the
 
   test("a blank brief leaves only the sections; a long brief is kept whole (no cap, no scan that backtracks)", () => {
     assert.equal(appendOverviewSections(" \n\t\n", DESIGN), `${EMPTY}\n`);
-    const long = `# T\n\nAC-1 AC-2 ${"word ".repeat(200000)}${" ".repeat(100000)}\n`;
-    const t0 = performance.now();
-    const out = appendOverviewSections(long, DESIGN);
-    assert.ok(performance.now() - t0 < 1000, "linear");
-    assert.equal(out, `${long.trimEnd()}\n\n${EMPTY}\n`);
+    const blanks = " ".repeat(100000);
+    // blanks at the end, and before the last word: there a trimming `/\s+$/` starts anew at every blank
+    for (const long of [`# T\n\nAC-1 AC-2 ${"word ".repeat(200000)}${blanks}\n`, `# T\n\nAC-1 AC-2${blanks}end\n`]) {
+      const { value: out, ms } = cpuTimed(() => appendOverviewSections(long, DESIGN));
+      assert.ok(ms < 1000, `linear: ${ms} ms of CPU time`);
+      assert.equal(out, `${long.trimEnd()}\n\n${EMPTY}\n`);
+    }
   });
 
   test("the written overview passes C1: the sections are in its context when the brief is short, and pew accepts it when the brief is long", () => {
