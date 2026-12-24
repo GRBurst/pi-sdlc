@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { setImmediate as tick } from "node:timers/promises";
 import { makeInterpreter } from "../src/adapter/interpreter.ts";
 import { createLaneScheduler } from "../src/adapter/lanes.ts";
-import { executeWave } from "../src/adapter/wave-runner.ts";
+import { executeWave, isAllowedBranchSession } from "../src/adapter/wave-runner.ts";
 import type { WaveContext, WaveDeps } from "../src/adapter/wave-runner.ts";
 import type { ConcurrencyConfig } from "../src/core/config.ts";
 import { PEW_BRANCH_ROOT } from "../src/core/phase-finalize.ts";
@@ -447,7 +447,9 @@ describe("the firewall: an effect a branch may not ask for ends that branch, uns
     "a phase": { kind: "phase", name: "p" },
     "a nested wave": { kind: "runWave", waveIndex: 1, branches: [sibling("x")] },
     "a kind nobody knows": { kind: "reboot", worktree: inA } as unknown as Effect,
-    "an agent with a session": agent(inA, "l", { session: "guardian-g1" }),
+    "an agent with the guardian's session": agent(inA, "l", { session: "guardian-g1" }),
+    "an agent with another branch's session": agent(inA, "l", { session: "b-a0" }),
+    "an agent with a session that is the branch's id alone": agent(inA, "l", { session: "a" }),
     "an agent in another branch's worktree": agent("slice-b", "l"),
     "an agent outside every worktree": agent(null, "l"),
     "a shell in another branch's worktree": shell("slice-b"),
@@ -501,6 +503,13 @@ describe("the firewall: an effect a branch may not ask for ends that branch, uns
     assert.deepEqual(results[1], results[0]);
   });
 
+  test("with a session the budget marks are kept by the session: branches may share a label, but not one's session with another's label", async () => {
+    const work = (id: string, label: string, session: string | null) => branch(id, [open(`slice-${id}`), agent(`slice-${id}`, label, { session })]);
+    assert.deepEqual(verdicts(await rig().wave([work("a", "impl", "a-a0"), work("b", "impl", "b-a0")])), ["a: completed", "b: completed"]);
+    const r = await rig().wave([work("a", "impl", "a-a0"), work("b", "a-a0", null), sibling("c")]);
+    assert.deepEqual(verdicts(r), ["a: failed INVALID_WAVE_EFFECT", "b: failed INVALID_WAVE_EFFECT", "c: completed"]);
+  });
+
   test("one branch may use an agent label again: its agents never run at the same time", async () => {
     assert.deepEqual(verdicts(await rig().wave([branch("a", [open(inA), agent(inA, "impl"), agent(inA, "impl")])])), ["a: completed"]);
   });
@@ -512,6 +521,73 @@ describe("the firewall: an effect a branch may not ask for ends that branch, uns
     await s.wave([w("a", { priority: 40 }), w("b", {}), w("c", { priority: 0 })]);
     const priorities = Object.fromEntries(s.interpreted.flatMap((e) => (e.kind === "agent" ? [[e.label, e.priority]] : [])));
     assert.deepEqual(priorities, { a1: 40, a2: 7, a3: 0, b1: undefined, b2: 7, b3: 0, c1: 0, c2: 7, c3: 0 });
+  });
+});
+
+describe("the sessions of a branch", () => {
+  test("isAllowedBranchSession: none, or a name that goes on after `<id>-` and is not the guardian's", () => {
+    const cases: readonly (readonly [string, string | null, boolean])[] = [
+      ["slice-a", null, true], ["slice-a", "slice-a-a0", true], ["slice-a", "slice-a-f1", true], ["a", "a-b-a0", true], ["guardian", "guardian-a0", true],
+      ["slice-a", "slice-b-a0", false], ["slice-a", "slice-a", false], ["slice-a", "slice-a-", false], ["slice-a", "slice-ab-a0", false], ["slice-a", "", false],
+      ["slice-a", "slice-a-a0 ", false], ["slice-a", " slice-a-a0", false], ["slice-a", "guardian-g0", false], ["guardian", "guardian-g0", false], ["guardian", "guardian-g12", false],
+    ];
+    for (const [id, session, allowed] of cases) assert.equal(isAllowedBranchSession(id, session), allowed, `${id}: ${JSON.stringify(session)}`);
+  });
+
+  test("its own `<id>-a<n>` and `<id>-f<n>`: two sends go to one handle, made in its worktree, while the siblings use theirs", async () => {
+    const s = rig();
+    const work = (id: string) => {
+      const send = (session: string, prompt: string) => agent(`slice-${id}`, `impl:${id}`, { session: `${id}-${session}`, prompt });
+      return branch(id, [open(`slice-${id}`), send("a0", "red"), send("a0", "green"), send("f1", "fix")], { finish: (answers) => completed(answers.map((a) => a.ok)) });
+    };
+    const r = await s.wave([work("a"), work("b"), sibling("c")]);
+    const all = [true, true, true, true];
+    assert.deepEqual(outcomesOf(r).map((o) => [o.id, o.status, o.payload]), [["a", "completed", all], ["b", "completed", all], ["c", "completed", null]]);
+    for (const id of ["a", "b"]) {
+      const expected = [`create ${id}-a0`, `send ${id}-a0`, `send ${id}-a0`, `create ${id}-f1`, `send ${id}-f1`].map((t) => `${t} @slice-${id}`);
+      assert.deepEqual(s.ctx.handleTrace.filter((t) => t.endsWith(`@slice-${id}`)), expected);
+    }
+  });
+
+  test("a-b-a0 is a-b's and not a's: the same outcome whichever asks first; a sibling completes", async () => {
+    const results: EffectResult[] = [];
+    for (const order of [["a", "a-b"], ["a-b", "a"]]) {
+      const h = held();
+      const s = rig({ respond: h.respond });
+      const work = (id: string) => branch(id, [open(`slice-${id}`), agent(`slice-${id}`, `own:${id}`, { prompt: id }), agent(`slice-${id}`, `impl:${id}`, { session: "a-b-a0" })]);
+      const wave = s.wave([work("a"), work("a-b"), sibling("c")]);
+      await settle();
+      for (const id of order) {
+        h.release(id);
+        await settle();
+      }
+      const r = await wave;
+      results.push(r);
+      assert.deepEqual(verdicts(r), ["a: failed INVALID_WAVE_EFFECT", "a-b: completed", "c: completed"]);
+      const [a] = outcomesOf(r);
+      assert.ok(a.status === "failed");
+      assert.match(a.message, /a-b-a0.*branch a-b/);
+      assert.deepEqual([a.payload, a.worktree?.name], [null, "slice-a"]);
+      assert.deepEqual(s.ctx.handleTrace, ["create a-b-a0 @slice-a-b", "send a-b-a0 @slice-a-b"]);
+      assert.deepEqual(s.interpreted.flatMap((e) => (e.kind === "agent" && e.session !== null ? [e.label] : [])), ["impl:a-b"], "a's never reaches the interpreter");
+    }
+    assert.deepEqual(results[1], results[0]);
+  });
+
+  test("the longest id owns it, also when that branch never asks for it", async () => {
+    const s = rig();
+    const work = (id: string) => branch(id, [open(`slice-${id}`), agent(`slice-${id}`, `impl:${id}`, { session: "a-b-c-a0" })]);
+    const r = await s.wave([work("a"), work("a-b"), sibling("a-b-c"), work("d")]);
+    assert.deepEqual(verdicts(r), ["a: failed INVALID_WAVE_EFFECT", "a-b: failed INVALID_WAVE_EFFECT", "a-b-c: completed", "d: failed INVALID_WAVE_EFFECT"]);
+    assert.deepEqual(s.ctx.handleTrace, []);
+  });
+
+  test("guardian-g0 is the run's guardian, on a branch named guardian too; its sibling completes", async () => {
+    const s = rig();
+    const work = (session: string) => branch("guardian", [open("slice-guardian"), agent("slice-guardian", "l", { session })]);
+    assert.deepEqual(verdicts(await s.wave([work("guardian-g0"), sibling("b")])), ["b: completed", "guardian: failed INVALID_WAVE_EFFECT"]);
+    assert.deepEqual(s.ctx.handleTrace, []);
+    assert.deepEqual(verdicts(await rig().wave([work("guardian-a0"), sibling("b")])), ["b: completed", "guardian: completed"]);
   });
 });
 

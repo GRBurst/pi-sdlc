@@ -48,11 +48,27 @@ function invalid({ waveIndex, branches }: RunWaveEffect): string | null {
 
 const isAllowed = (e: Effect): e is WaveAllowedEffect => (WAVE_ALLOWED_EFFECT_KINDS as readonly string[]).includes(e.kind);
 
-/** The firewall: why a branch in `worktree` may not ask for `e`, or null. The session rule is Package 2A's own: pew allows a
- * handle that is created and used inside one branch. */
-function breach(e: WaveAllowedEffect, worktree: string): string | null {
+/** Whether a branch may use `session`: none, or a name of its own, `<branch id>-…`. pew allows a handle that is created and used
+ * inside one branch; the guardian's (`guardian-g<n>`) are the run's, whatever the branch is called. */
+export function isAllowedBranchSession(branchId: string, session: string | null): boolean {
+  if (session === null) return true;
+  const prefix = `${branchId}-`;
+  return session.trim() === session && session.length > prefix.length && session.startsWith(prefix) && !/^guardian-g\d+$/.test(session);
+}
+
+/** The one branch of `ids` a session belongs to: `a-b-a0` has the prefix of `a` and of `a-b`, and is the longest id's. Judged by the
+ * ids alone: refusing whichever branch comes second would depend on the timing, and a replay's differs. */
+const ownerOf = (session: string, ids: readonly string[]): string | undefined =>
+  ids.filter((id) => isAllowedBranchSession(id, session)).sort((a, b) => b.length - a.length)[0];
+
+/** The firewall: why the branch `id` in `worktree` may not ask for `e`, or null. `ids` are all the wave's. */
+function breach(e: WaveAllowedEffect, { id, worktree, ids }: { readonly id: string; readonly worktree: string; readonly ids: readonly string[] }): string | null {
   if (e.kind === "evidence") return null;
-  if (e.kind === "agent" && e.session !== null) return `agent ${e.label} has the session ${e.session}: a branch has no persistent handles`;
+  if (e.kind === "agent" && e.session !== null) {
+    const owner = ownerOf(e.session, ids);
+    const whose = owner === undefined ? `a session of the branch starts with ${id}-` : `it belongs to the branch ${owner}`;
+    if (owner !== id) return `agent ${e.label} has the session ${e.session}: ${whose}`;
+  }
   if (e.kind === "writeFiles" && e.target !== "worktree") return `writeFiles to ${e.target}: a branch writes only into its worktree`;
   if (e.worktree?.trim() !== worktree) return `${e.kind} in ${e.worktree === null ? "no worktree" : `the worktree ${e.worktree}`}: the branch's is ${worktree}`;
   return null;
@@ -72,8 +88,16 @@ function isJson(value: unknown, above: ReadonlySet<object> = new Set()): value i
   return items.every((item) => isJson(item, path));
 }
 
-/** Runs one branch to its end. Rejects only when the run was stopped. `usesLabel` hears of every agent label. */
-async function runBranch(branch: WaveBranchSpec, { ctx, interpret, opened, openAnswer }: WaveDeps, usesLabel: (label: string) => void): Promise<WaveBranchOutcome> {
+/** What a branch is told of its wave. */
+interface Siblings {
+  /** The ids of all branches, its own among them. */
+  readonly ids: readonly string[];
+  /** Hears of the session of every agent, of one without a session the label. */
+  usesLabel(label: string): void;
+}
+
+/** Runs one branch to its end. Rejects only when the run was stopped. */
+async function runBranch(branch: WaveBranchSpec, { ctx, interpret, opened, openAnswer }: WaveDeps, { ids, usesLabel }: Siblings): Promise<WaveBranchOutcome> {
   const { signal } = ctx.run;
   const { id } = branch;
   const name = branch.worktree.trim();
@@ -105,7 +129,7 @@ async function runBranch(branch: WaveBranchSpec, { ctx, interpret, opened, openA
       case "evidence":
         return interpret(e);
       case "agent":
-        usesLabel(e.label);
+        usesLabel(e.session ?? e.label);
         return interpret({ ...e, worktree: name, priority: e.priority ?? branch.priority });
       default:
         return interpret({ ...e, worktree: name });
@@ -117,7 +141,7 @@ async function runBranch(branch: WaveBranchSpec, { ctx, interpret, opened, openA
     while (!step.done) {
       const e = step.effect;
       if (!isAllowed(e)) return failed("INVALID_WAVE_EFFECT", `a branch may not ask for ${e.kind}`);
-      const why = breach(e, name);
+      const why = breach(e, { id, worktree: name, ids });
       if (why !== null) return failed("INVALID_WAVE_EFFECT", why);
       if (e.kind !== "evidence" && worktree === null) return enter(step, e.kind === "openWorktree");
       step = branch.advance(step.state, await answer(e));
@@ -171,9 +195,10 @@ export async function executeWave(e: RunWaveEffect, deps: WaveDeps): Promise<Eff
   const { ctx } = deps;
   const branches = [...e.branches].sort((a, b) => (a.id < b.id ? -1 : 1)); // code units, not localeCompare: same order everywhere
 
-  const usersOf = new Map<string, Set<string>>(); // agent label → the ids of the branches that used it
+  const ids = branches.map((b) => b.id);
+  const usersOf = new Map<string, Set<string>>(); // agent session, else label → the ids of the branches that used it
   const uses = (id: string) => (label: string): void => void usersOf.set(label, (usersOf.get(label) ?? new Set()).add(id));
-  const tasks = Object.fromEntries(branches.map((b) => [b.id, () => runBranch(b, deps, uses(b.id))]));
+  const tasks = Object.fromEntries(branches.map((b) => [b.id, () => runBranch(b, deps, { ids, usesLabel: uses(b.id) })]));
   let results: Record<string, WaveBranchOutcome>;
   try {
     results = await ctx.parallel(`wave-${String(e.waveIndex)}`, tasks);
@@ -182,14 +207,14 @@ export async function executeWave(e: RunWaveEffect, deps: WaveDeps): Promise<Eff
     return failure(err);
   }
 
-  // The turn token of an agent is its label (`interpreter.ts`), so two branches with one label take each other's budget marks.
+  // The turn token of an agent is its session, else its label (`interpreter.ts`): two branches with one token take each other's budget marks.
   // Judged after the wave and against both: refusing whichever comes second would depend on the timing, and a replay's differs.
   const shared = [...usersOf].filter(([, users]) => users.size > 1).sort(([a], [b]) => (a < b ? -1 : 1));
   const outcomes = branches.map(({ id }): WaveBranchOutcome => {
     const clash = shared.find(([, users]) => users.has(id));
     if (clash === undefined) return results[id];
     const [label, users] = clash;
-    return { id, status: "failed", code: "INVALID_WAVE_EFFECT", message: `agent label ${label} is used by the branches ${[...users].sort().join(", ")}`, payload: null, worktree: results[id].worktree };
+    return { id, status: "failed", code: "INVALID_WAVE_EFFECT", message: `the agent label or session ${label} is used by the branches ${[...users].sort().join(", ")}`, payload: null, worktree: results[id].worktree };
   });
   const value: WaveRunResult = { waveIndex: e.waveIndex, outcomes };
   return { ok: true, value };
