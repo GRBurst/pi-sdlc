@@ -5,3 +5,4 @@
 - [ ] Say why a slice began again after a merge conflict or a ruling; today only
   its attempt count shows it
 - [ ] Make a run that was stopped in finalize resumable
+- [ ] Refuse a launch with a git older than 2.41 (`git --attr-source`)

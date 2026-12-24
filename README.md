@@ -550,8 +550,9 @@ JSON format are planned (F3); none exist yet.
 
 ## Prerequisites
 
-pi 1.10.0 and pew 6.4.0 (this flake pins pew), `git`, and GNU coreutils (`timeout`,
-`mktemp`, `tail`, `wc`, `cat`, `rm`) and `/bin/sh` on the pi process's `PATH`.
+pi 1.10.0 and pew 6.4.0 (this flake pins pew), `git` 2.41 or newer (merging slices
+built in parallel needs it; the launch does not check the version), and GNU
+coreutils (`timeout`, `mktemp`, `tail`, `wc`, `cat`, `rm`) and `/bin/sh` on the pi process's `PATH`.
 
 ## Limits and follow-ups
 
