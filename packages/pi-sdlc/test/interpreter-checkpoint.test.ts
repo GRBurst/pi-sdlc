@@ -96,7 +96,7 @@ test("checkpoint: a dialog error is a failed effect with pew's code", async () =
 
 test("checkpoint: a run that pew has ended already is CANCELLED, as at every other call; the code's other causes stay", async () => {
   const { workflowError } = await import("./support/fake-ctx.ts");
-  // pew's texts: host-runtime.ts:75, host.ts:939
+  // pew's texts: host-runtime.ts:74, host.ts:939
   for (const [message, code] of [
     ["Cannot await input for interrupted run", "CANCELLED"],
     ["Cannot await input for stopped run", "CANCELLED"],

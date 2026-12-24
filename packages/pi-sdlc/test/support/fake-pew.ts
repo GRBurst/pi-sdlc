@@ -19,14 +19,20 @@ import type { TurnBudgetHook, TurnSession, TurnSetupContext, TurnTransport } fro
 import { makeFakeCtx, workflowError } from "./fake-ctx.ts";
 import type { FakeCall, FakeCtx } from "./fake-ctx.ts";
 
-/** What survives a KILL of pi: the journal and the prepared configurations (both in pew's run dir). */
+/** What survives a KILL of pi: the journal and the prepared configurations (both in pew's run dir), and the repository. */
 export interface PewDisk {
   readonly journal: Map<string, unknown>;
   readonly prepared: Map<string, unknown>;
-  /** The function's own journal entry, apart from the sends': the result it returned, once it has. */
+  /** The journal's shells, apart from the sends that `journal` counts: the answers by pew's identity (`identities` of the fake ctx). */
+  readonly shells: Map<string, unknown>;
+  /** The function's own journal entry: the result it returned, once it has. */
   readonly completed: { result?: unknown };
+  /** What the run's shells did to the repository: the branches created, the paths of the worktrees removed. Kept by the world (slice-world.ts). */
+  readonly repository: { readonly branches: Set<string>; readonly removed: Set<string> };
 }
-export const pewDisk = (): PewDisk => ({ journal: new Map(), prepared: new Map(), completed: {} });
+export const pewDisk = (): PewDisk => ({
+  journal: new Map(), prepared: new Map(), shells: new Map(), completed: {}, repository: { branches: new Set(), removed: new Set() },
+});
 
 /** pew's `invokeFunction` (`host-runtime.ts:324,428-430`, `registry.ts:181-195`): a stored result is answered and the function does not run;
  * a returned one is stored, whatever the run's state by then; a throw stores nothing. */
@@ -74,8 +80,9 @@ export interface PewProcessOptions {
   readonly signal?: AbortSignal;
   /** KILL pi right after pew journaled this ordinal: the send's call throws, nothing after it runs in this process. */
   readonly killAfterJournal?: number;
-  /** The answer of a call that is no agent send (shell, checkpoint, `withWorktree`, evidence); this fake journals none of them (pew does: host.ts:640 for shells, :941
-   * for checkpoints), so a resumed process answers them live again, alike only because the world is deterministic (M6.29). Absent: the defaults below. */
+  /** The answer of a call that is no agent send (shell, checkpoint, `withWorktree`, evidence). Of these this fake journals a shell that answered, as pew does
+   * (host.ts:639-641,672), but no checkpoint (pew does: host.ts:941): a resumed process answers it live again, alike only because the world is deterministic
+   * (M6.29). Absent: the defaults below. */
   readonly other?: (call: FakeCall) => unknown;
 }
 
@@ -132,6 +139,12 @@ export function pewProcess(opts: PewProcessOptions): { ctx: FakeCtx; log: PewPro
 
   const respond = async (call: FakeCall): Promise<unknown> => {
     if (opts.signal?.aborted) throw workflowError("CANCELLED", "Run is interrupted");
+    if (call.op === "shell") {
+      const shell = ctx?.identities.at(-1) ?? ""; // this call's: it was recorded just now
+      const { shells } = opts.disk;
+      if (!shells.has(shell)) shells.set(shell, structuredClone(await opts.other?.(call)) ?? null);
+      return structuredClone(shells.get(shell));
+    }
     if (call.op !== "send" && call.op !== "agent") {
       if (opts.other !== undefined) return opts.other(call);
       return call.op === "checkpoint" ? true : call.op === "evidence" ? { ref: "ref:sha256:0" } : null;

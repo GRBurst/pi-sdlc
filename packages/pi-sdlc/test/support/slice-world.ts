@@ -53,7 +53,8 @@ export interface WorldOptions {
   /** pi is KILLed right after the `n`-th interpreted effect (1-based): the loop's call rejects with `Killed`. */
   readonly killAfter?: (effect: Effect, n: number) => boolean;
   /** pi shuts down in an orderly way during this effect, named as `effects()` does without the scope, or this scope entry (`withWorktree <name>`);
-   * `nth` (0-based) counts its like. The run's signal aborts and pew cancels the call in flight; an effect that is no pew call ends as it would.
+   * `nth` (0-based) counts its like. The run's signal aborts and pew cancels the call in flight, a shell just after its work was done and before
+   * pew journaled it (the worst case, `pew:execution.ts:521`); an effect that is no pew call ends as it would.
    * For a pew process. */
   readonly interruptAt?: (at: string, nth: number) => boolean;
   /** A scripted machine instead of the real one (the loop alone, over this world's answers). */
@@ -144,12 +145,33 @@ export function makeWorld(o: WorldOptions): World {
     entered.set(name, entry);
     return o.ref === undefined ? refs[name] : (o.ref(name, entry) ?? refs[name]);
   };
+  /** On a pew process's disk a branch is created once (`git branch` fails for one that exists) and a removed worktree is gone. */
+  const inRepository = (command: string, answered: unknown): unknown => {
+    if (o.pew === undefined || (answered as { exitCode?: unknown }).exitCode !== 0) return answered;
+    const { branches, removed } = o.pew.disk.repository;
+    const created = /\bgit branch --no-track '([^']+)'/.exec(command)?.[1];
+    if (created !== undefined && branches.has(created)) return { exitCode: 128, stdout: "", stderr: `fatal: a branch named '${created}' already exists\n` };
+    if (created !== undefined) branches.add(created);
+    const gone = /\bgit worktree remove --force '([^']+)'/.exec(command)?.[1];
+    if (gone !== undefined) removed.add(gone);
+    return answered;
+  };
+  const enterWorktree = (name: string): WorktreeRef | undefined => {
+    const ref = refFor(name);
+    // pew keeps the record of a worktree and requires its directory (`pew:store.ts:516`)
+    if (ref !== undefined && o.pew?.disk.repository.removed.has(ref.path)) throw workflowError("WORKTREE_FAILED", `ENOENT: no such file or directory, access '${ref.path}'`);
+    return ref;
+  };
   const other = (call: FakeCall): unknown => {
     if (call.op === "withWorktree") reach(`withWorktree ${call.name}`);
+    if (call.op === "shell") {
+      const answered = inRepository(call.command, valueOf(decide()));
+      inFlight();
+      return answered;
+    }
     inFlight();
     switch (call.op) {
-      case "withWorktree": return refFor(call.name);
-      case "shell": return valueOf(decide());
+      case "withWorktree": return enterWorktree(call.name);
       case "checkpoint": return (valueOf(decide()) as { approved: boolean }).approved;
       case "evidence": return { ref: "ref:sha256:0" };
       default: return null;

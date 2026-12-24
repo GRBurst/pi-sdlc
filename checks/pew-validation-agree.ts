@@ -1,7 +1,9 @@
 // The tests' mirror of pew's checkpoint validation (packages/pi-sdlc/test/support/pew-validation.ts) against pew's
 // own dist (`validateCheckpoint` of `./validation`, `jsonValue` of `./utils`), on one list of cases: the same
-// verdict, the same error code and message, the same returned value. Run by checks/pew-validation.nix with
-// PEW (pew's package root) and MIRROR (the mirror's path) in the environment.
+// verdict, the same error code and message, the same returned value. Then the interpreter of the same repository against
+// pew's own `RunLifecycle`: a call of a run that pew has ended is `CANCELLED`, a checkpoint too, which the interpreter
+// knows by pew's words. Run by checks/pew-validation.nix with PEW (pew's package root) and MIRROR (the mirror's path) in
+// the environment.
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 
@@ -86,3 +88,21 @@ same("lone surrogate context", "validateCheckpoint", { ...ok, context: "\ud800".
 
 assert.ok(n > 150, `only ${n} cases ran`);
 console.log(`pew-validation-agree: ${n} cases, the mirror agrees with pew`);
+
+const { RunLifecycle } = await import(pathToFileURL(`${PEW}/dist/src/host-runtime.js`).href);
+const { makeInterpreter } = await import(new URL("../../src/adapter/interpreter.ts", pathToFileURL(MIRROR)).href);
+for (const state of ["stopped", "interrupted"]) {
+  const lifecycle = new RunLifecycle(state);
+  const interpret = makeInterpreter(
+    { run: { runId: "r1" }, shell: () => lifecycle.enter(), checkpoint: () => lifecycle.enterAwaitingInput() },
+    { timeouts: { agentMs: 1, implementMs: 1 }, budgetMarks: { take: () => undefined }, readUsage: () => Promise.reject(new Error("unused")) },
+  );
+  for (const effect of [
+    { kind: "shell", label: "s", cmd: "true", worktree: null, timeoutMs: 1 },
+    { kind: "checkpoint", name: "n", prompt: "p", context: [], view: null },
+  ]) {
+    const answer = await interpret(effect);
+    assert.equal(answer.code, "CANCELLED", `a ${effect.kind} of a run pew has marked ${state}: ${JSON.stringify(answer)}`);
+  }
+}
+console.log("pew-validation-agree: the calls of a run that pew has ended are CANCELLED");

@@ -34,7 +34,7 @@ import { Killed, handleId, pewDisk, pewProcess } from "./support/fake-pew.ts";
 import { baseInput, askedIds, designOf, happyWorld, s1Ruling, slice } from "./support/sim.ts";
 import type { Policy } from "./support/sim.ts";
 import { asking, makeWorld } from "./support/slice-world.ts";
-import type { World } from "./support/slice-world.ts";
+import type { World, WorldOptions } from "./support/slice-world.ts";
 
 type Cfg = ReturnType<typeof defaultConfig>;
 
@@ -1166,6 +1166,15 @@ describe("M6.29: KILL and cold resume in the middle of a consult (P6b): the hand
 describe("an orderly shutdown of pi during a run, then a resume (pew stores a returned result as the function's and replays it: host-runtime.ts:324,428-430)", () => {
   const policy = asking({ [IMPL_ALPHA]: [0] });
   const pathless = (x: unknown, tmp: string): string => JSON.stringify(x).replaceAll(tmp, "<tmp>"); // the result names the launch dir
+  /** A run that `stop` ends early, then a resume on the same disk: how the first ended, what pew stored of it, and the resumed run. */
+  async function resumed(tmp: string, stop: Partial<WorldOptions>) {
+    const disk = pewDisk();
+    const p1 = makeWorld({ tmp, policy, pew: { disk, name: "p1" }, ...stop });
+    const ended: unknown = await p1.run().catch((err: unknown) => err);
+    const stored = structuredClone(disk.completed);
+    const p2 = makeWorld({ tmp, policy, pew: { disk, name: "p2" } });
+    return { p1, ended, stored, p2, result: await p2.run() };
+  }
 
   // [what is in flight, how many of its like came before, the last effect that may have been asked for]
   for (const [at, nth, last] of [
@@ -1177,8 +1186,7 @@ describe("an orderly shutdown of pi during a run, then a resume (pew stores a re
     [`agent ${IMPL_ALPHA}`, 2, `agent ${IMPL_ALPHA} @${A}`],
     ["shell check:alpha:0", 0, `shell check:alpha:0 @${A}`],
     ["evidence review:pre_review:alpha:0", 0, `evidence review:pre_review:alpha:0 @${A}`],
-    ["shell branch:-:0", 0, "shell branch:-:0 @-"],
-    ["usage", 0, "usage @-"],
+    ["shell caller:-:0", 0, "shell caller:-:0 @-"],
   ] as const) {
     test(`interrupted during ${at} #${String(nth)}: the run rejects with CANCELLED, stores no result, and ends after the resume as the uninterrupted one`, async () => {
       await scratch(async (tmp0) => {
@@ -1186,19 +1194,41 @@ describe("an orderly shutdown of pi during a run, then a resume (pew stores a re
         const done = await ref.run();
         assert.equal(done.status, "completed", done.message);
         await scratch(async (tmp) => {
-          const disk = pewDisk();
-          const p1 = makeWorld({ tmp, policy, pew: { disk, name: "p1" }, interruptAt: (x, n) => x === at && n === nth });
-          const ended: unknown = await p1.run().catch((err: unknown) => err);
-          const p2 = makeWorld({ tmp, policy, pew: { disk: { ...disk, completed: { ...disk.completed } }, name: "p2" } });
-          const resumed = await p2.run();
-          assert.equal(`${resumed.status}: ${resumed.message}`, `${done.status}: ${done.message}`, "the resumed run goes on");
-          assert.equal(pathless(resumed, tmp), pathless(done, tmp0), "the same result");
+          const { p1, ended, stored, p2, result } = await resumed(tmp, { interruptAt: (x, n) => x === at && n === nth });
+          assert.equal(`${result.status}: ${result.message}`, `${done.status}: ${done.message}`, "the resumed run goes on");
+          assert.equal(pathless(result, tmp), pathless(done, tmp0), "the same result");
           assert.equal(await readFile(join(p2.launchDir, "ledger.json"), "utf8"), await readFile(join(ref.launchDir, "ledger.json"), "utf8"), "the same ledger");
           assert.equal((ended as { code?: unknown }).code, "CANCELLED", JSON.stringify(ended));
-          assert.deepEqual(disk.completed, {});
+          assert.deepEqual(stored, {});
           assert.equal(p1.effects().at(-1), last);
           assert.deepEqual(p1.effects(), ref.effects().slice(0, p1.effects().length), "it asked for nothing the uninterrupted run did not");
         });
+      });
+    });
+  }
+
+  test("pi ends right after pew journaled the feature branch's `git branch`: the resume replays it and completes", async () => {
+    await scratch(async (tmp) => {
+      const { ended, result } = await resumed(tmp, { killAfter: (e) => e.kind === "shell" && e.label === "branch:-:0" });
+      assert.ok(ended instanceof Killed);
+      assert.equal(result.status, "completed", result.message);
+    });
+  });
+
+  // Finalize changes the repository in ways a second run of the function cannot repeat, and pew journals a shell only after its work.
+  for (const [at, why] of [
+    ["shell branch:-:0", /^the feature branch sdlc\/context-flag was not created: git branch .*already exists/],
+    ["shell remove:alpha:0", /^openWorktree slice-alpha: WORKTREE_FAILED: ENOENT/],
+    ["usage", /^openWorktree slice-alpha: WORKTREE_FAILED: ENOENT/],
+  ] as const) {
+    test(`known limit, a stop in finalize: interrupted during ${at}, whose work was done, the run rejects and stores no result, but the resume ends failed`, async () => {
+      await scratch(async (tmp) => {
+        const { p1, ended, stored, result } = await resumed(tmp, { interruptAt: (x) => x === at });
+        assert.equal((ended as { code?: unknown }).code, "CANCELLED", JSON.stringify(ended));
+        assert.deepEqual(stored, {});
+        assert.equal(p1.effects().at(-1), `${at} @-`);
+        assert.equal(result.status, "failed", result.message);
+        assert.match(result.message, why);
       });
     });
   }

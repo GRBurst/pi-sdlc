@@ -99,7 +99,7 @@ async function prepare(root: string, rel: string): Promise<void> {
 
 const fault = (code: string, message: string): Error => Object.assign(new Error(message), { code });
 
-/** pew's words for a checkpoint of a run it has marked stopped or interrupted (`host-runtime.ts:75`). Its code there is `RESUME_INCOMPATIBLE`;
+/** pew's words for a checkpoint of a run it has marked stopped or interrupted (`host-runtime.ts:74`). Its code there is `RESUME_INCOMPATIBLE`;
  * every other call of such a run is `CANCELLED`, and the run's signal may not have aborted yet. */
 const ENDED_RUN = /^Cannot await input for (stopped|interrupted) run$/;
 

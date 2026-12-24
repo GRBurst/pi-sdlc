@@ -12,9 +12,11 @@
 // (`host-runtime.ts:384,428`) and a resumed invocation makes every handle again by name.
 // A `runWave` runs outside every scope as `null` does (`wave-runner.ts`), its branches over the same interpreter, worktrees and
 // prefix guard; it rejects only when the run was stopped.
-// A stopped run never ends with a result: `run` rejects with `CANCELLED`, the machine gets no answer that shows the stop, and no
-// further effect is asked for (`throwIfStopped`). pew stores what this function returns and replays it on a resume
-// (`host-runtime.ts:428-430`), so the `failed` the core makes of a `CANCELLED` would be the end of an interrupted run.
+// Once a stop shows, by the run's signal or a `CANCELLED`, `run` rejects with `CANCELLED`: the machine gets no answer that shows it, and
+// no further effect is asked for (`throwIfStopped`). pew stores what this function returns and replays it on a resume
+// (`host-runtime.ts:428-430`), so the `failed` the core makes of a `CANCELLED` would be the end of an interrupted run. Between pew's
+// mark and the signal's abort a stop does not show to `writeFiles` and `usage`, which are no pew calls: they still run, and a run that
+// ends there stores its result, a true one. Nor to `ctx.phase`: it returns, and pew rejects when the function ends (`:420,429`).
 // Adapter: no pew or typebox import; `WorkflowContext` is the structural part of pew's function context it touches
 // (pi-extensible-workflows 6.4.0, `src/types.ts:243-246`).
 import { join } from "node:path";
