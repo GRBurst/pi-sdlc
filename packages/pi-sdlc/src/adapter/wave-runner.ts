@@ -65,9 +65,12 @@ const ownerOf = (session: string, ids: readonly string[]): string | undefined =>
 function breach(e: WaveAllowedEffect, { id, worktree, ids }: { readonly id: string; readonly worktree: string; readonly ids: readonly string[] }): string | null {
   if (e.kind === "evidence") return null;
   if (e.kind === "agent" && e.session !== null) {
+    const has = `agent ${e.label} has the session "${e.session}"`;
     const owner = ownerOf(e.session, ids);
-    const whose = owner === undefined ? `a session of the branch starts with ${id}-` : `it belongs to the branch ${owner}`;
-    if (owner !== id) return `agent ${e.label} has the session ${e.session}: ${whose}`;
+    if (owner === undefined) return `${has}: a session of the branch ${id} is "${id}-" and at least one more character, without spaces around it, and never guardian-g<n>`;
+    if (owner !== id) return `${has}: it belongs to the branch ${owner}`;
+    // the interpreter keeps the context tokens of such sends in one file of the run, read and written back whole: two branches would lose an entry
+    if (e.step === "guardian") return `${has}: a branch may run a guardian only without one`;
   }
   if (e.kind === "writeFiles" && e.target !== "worktree") return `writeFiles to ${e.target}: a branch writes only into its worktree`;
   if (e.worktree?.trim() !== worktree) return `${e.kind} in ${e.worktree === null ? "no worktree" : `the worktree ${e.worktree}`}: the branch's is ${worktree}`;
@@ -101,7 +104,8 @@ interface Shared {
   readonly cancellation: { first?: unknown };
 }
 
-/** Runs one branch to its end. Rejects only when the run was stopped or an effect was `CANCELLED`. */
+/** Runs one branch to its end. Rejects only when the run was stopped or on a `CANCELLED`: an effect's, the worktree's, or an error
+ * with that code thrown by the machine itself. */
 async function runBranch(branch: WaveBranchSpec, { ctx, interpret, opened, openAnswer }: WaveDeps, { ids, usesLabel, cancellation }: Shared): Promise<WaveBranchOutcome> {
   const { signal } = ctx.run;
   const { id } = branch;
@@ -126,6 +130,11 @@ async function runBranch(branch: WaveBranchSpec, { ctx, interpret, opened, openA
     if (cancellation.first !== undefined) throw cancellation.first;
   }
 
+  /** A `CANCELLED` is no answer to go on with: it is thrown. */
+  function throwIfCancelled(r: EffectResult): void {
+    if (!r.ok && isCancelled(r)) throw cancel(Object.assign(new Error(r.message), { code: r.code }));
+  }
+
   /** The interpreter never throws, and a stopped run's `CANCELLED` is no answer for the machine: it could end `failed` on it. The
    * signal alone does not tell: pew marks the run stopped before it aborts the signal (`host.ts:878-879`), and an effect in between
    * is answered `CANCELLED` already. A sibling that waits for a lane by then may still reach pew, but asks for nothing after it. */
@@ -133,7 +142,7 @@ async function runBranch(branch: WaveBranchSpec, { ctx, interpret, opened, openA
     throwIfStopped();
     const result = await execute(e);
     throwIfStopped();
-    if (!result.ok && isCancelled(result)) throw cancel(Object.assign(new Error(result.message), { code: result.code }));
+    throwIfCancelled(result);
     return result;
   }
 
@@ -190,6 +199,7 @@ async function runBranch(branch: WaveBranchSpec, { ctx, interpret, opened, openA
     const known = opened.get(name);
     if (known !== undefined && known !== ref.path) return failed("WORKTREE_PATH_MISMATCH", `the worktree ${name} is at ${ref.path}, it was opened at ${known}`);
     const opening = openAnswer(name, ref);
+    throwIfCancelled(opening);
     if (!opening.ok) return failed(opening.code, opening.message);
     worktree = { id, name, path: ref.path, branch: ref.branch };
     return null;
@@ -205,7 +215,7 @@ async function runBranch(branch: WaveBranchSpec, { ctx, interpret, opened, openA
 }
 
 /** The answer to a `runWave`: a `WaveRunResult`, or a failure when the wave could not run at all. Rejects only when the run was
- * stopped, before the signal aborts with the `CANCELLED` error. To be called outside every worktree scope. */
+ * stopped or with the first `CANCELLED` of a branch, also one that its machine threw. To be called outside every worktree scope. */
 export async function executeWave(e: RunWaveEffect, deps: WaveDeps): Promise<EffectResult> {
   const why = invalid(e);
   if (why !== null) return { ok: false, code: "INVALID_WAVE", message: why };

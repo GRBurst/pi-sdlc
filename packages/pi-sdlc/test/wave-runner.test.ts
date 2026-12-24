@@ -197,6 +197,8 @@ interface RigOptions {
   readonly lanes?: ConcurrencyConfig;
   /** Replaces a function of pew's context. */
   readonly ctx?: Partial<WaveContext>;
+  /** Replaces the run's answer to an `openWorktree`. */
+  readonly openAnswer?: WaveDeps["openAnswer"];
 }
 
 /** The wave as the run loop runs it: one interpreter, one `opened` map and the loop's own answer to `openWorktree`. */
@@ -220,11 +222,11 @@ function rig(o: RigOptions = {}) {
     },
     opened,
     // as workflow.ts binds it: a branch of the run's namespace only, and the path recorded
-    openAnswer: (name, ref) => {
+    openAnswer: o.openAnswer ?? ((name, ref) => {
       if (!ref.branch.startsWith(`${PEW_BRANCH_ROOT}/${ctx.run.runId}/`)) return { ok: false, code: "WORKTREE_FAILED", message: `${name} is on ${ref.branch}` };
       opened.set(name, ref.path);
       return { ok: true, value: { path: ref.path, branch: ref.branch } };
-    },
+    }),
   };
   const wave = (branches: readonly WaveBranchSpec[], waveIndex = 0): Promise<EffectResult> => executeWave({ kind: "runWave", waveIndex, branches }, deps);
   return { ctx, opened, interpreted, wave, stop: () => stopper.abort() };
@@ -450,6 +452,7 @@ describe("the firewall: an effect a branch may not ask for ends that branch, uns
     "an agent with the guardian's session": agent(inA, "l", { session: "guardian-g1" }),
     "an agent with another branch's session": agent(inA, "l", { session: "b-a0" }),
     "an agent with a session that is the branch's id alone": agent(inA, "l", { session: "a" }),
+    "a guardian with a session, the branch's own too (its record of context tokens is one file for all)": agent(inA, "l", { step: "guardian", session: "a-a0" }),
     "an agent in another branch's worktree": agent("slice-b", "l"),
     "an agent outside every worktree": agent(null, "l"),
     "a shell in another branch's worktree": shell("slice-b"),
@@ -588,6 +591,20 @@ describe("the sessions of a branch", () => {
     assert.deepEqual(verdicts(await s.wave([work("guardian-g0"), sibling("b")])), ["b: completed", "guardian: failed INVALID_WAVE_EFFECT"]);
     assert.deepEqual(s.ctx.handleTrace, []);
     assert.deepEqual(verdicts(await rig().wave([work("guardian-a0"), sibling("b")])), ["b: completed", "guardian: completed"]);
+  });
+
+  test("a guardian without a session is allowed: it writes no record", async () => {
+    const s = rig();
+    assert.deepEqual(verdicts(await s.wave([branch("a", [open("slice-a"), agent("slice-a", "l", { step: "guardian" })]), sibling("b")])), ["a: completed", "b: completed"]);
+    assert.deepEqual(prompts(s.ctx), ["l"]);
+  });
+
+  test("a refused name gets the whole rule, whichever part of it the name breaks", async () => {
+    for (const [id, session] of [["guardian", "guardian-g0"], ["a", "a-"], ["a", "a-a0 "], ["a", "b-a0"]]) {
+      const [o] = outcomesOf(await rig().wave([branch(id, [open(`slice-${id}`), agent(`slice-${id}`, "l", { session })])]));
+      assert.ok(o.status === "failed");
+      assert.equal(o.message, `agent l has the session "${session}": a session of the branch ${id} is "${id}-" and at least one more character, without spaces around it, and never guardian-g<n>`);
+    }
   });
 });
 
@@ -849,6 +866,12 @@ describe("CANCELLED before the signal aborts (pew marks a run stopped first): th
     made();
     await wave;
     assert.deepEqual([entries(s.ctx), [...s.opened], s.interpreted.map((e) => e.kind)], [[`withWorktree ${W} @-`], [], ["evidence"]]);
+  });
+
+  test("as the run's answer to openWorktree: rejected too, nothing runs in the worktree", async () => {
+    const s = rig({ openAnswer: () => ({ ok: false, code: "CANCELLED", message: "Workflow cancelled" }) });
+    await assert.rejects(s.wave([sibling("a"), branch("b", [])]), { code: "CANCELLED", message: "Workflow cancelled" });
+    assert.deepEqual(s.interpreted, []);
   });
 
   test("thrown by withWorktree: pew's own error, at once; the sibling still at work asks for nothing more", async () => {
