@@ -23,7 +23,6 @@ import type { SdlcConfig } from "./config.ts";
 import { beginConsult, enterAsked, isConsultState, stepConsult } from "./consult.ts";
 import type { AskedQuestion, ConsultAnswer, ConsultState, ConsultStep } from "./consult.ts";
 import { clip, isObj, isStr, shellValue } from "./decode.ts";
-import { packPlanWaves } from "./merge-queue.ts";
 import { openIntegration, openedIntegration, readHead } from "./open-slice.ts";
 import { featureBranch } from "./plan.ts";
 import { ANSWER_LINE_BYTES, declinedLines } from "./prompts.ts";
@@ -37,6 +36,7 @@ import { INTEGRATION_WORKTREE_NAME, failedEffect, finish, handOver, openedPlan, 
 import type { Finished, Phase, PhaseAdvance, RunFacts, RunState } from "./state.ts";
 import { oneLine } from "./text.ts";
 import type { EffectResult, ScopePath, Status } from "./types.ts";
+import { packWaves } from "./waves.ts";
 
 export { ANSWER_LINE_BYTES } from "./prompts.ts";
 export { STATUS_CMD, commitCmd, headCmd, parseHead, parseStaged, parseStatus } from "./slice-attempt.ts";
@@ -304,7 +304,7 @@ export function startAt(run: RunFacts, cfg: SdlcConfig, index: number): PhaseAdv
 function schedule(state: RunState<Sub>, cfg: SdlcConfig): PhaseAdvance {
   const opened = openedPlan(state.run);
   if (opened === null) return lost(state, "opened plan");
-  const packed = packPlanWaves(opened.plan.slices);
+  const packed = packWaves(opened.plan.slices);
   if (!packed.ok) return finish(state, "failed", clip(`slices phase: the plan has no schedule: ${packed.errors.join("; ")}`));
   const run: RunFacts = { ...state.run, schedule: packed.value.waves.map((w) => [...w.sliceIds]) };
   return packed.value.waves.some((w) => w.sliceIds.length > 1) ? proceed(at(run, { step: "open" }), openIntegration) : nextWave(run, cfg);

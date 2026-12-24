@@ -163,12 +163,12 @@ export interface AttemptNews {
 }
 
 /** One step of an attempt: the next effect with the state that awaits it; a turn that waits for the answers to the blocking ones among
- * the questions it raised; the slice's outcome with the tree that was reviewed; the slice's stop (the ladder's end or a checkout out of
+ * the questions it raised; the slice's outcome; the slice's stop (the ladder's end or a checkout out of
  * bounds), `failed` being the number of the attempt that failed last; or the run's failure. */
 export type AttemptStep = AttemptNews & (
   | { readonly kind: "effect"; readonly state: AttemptState; readonly effect: Effect }
   | { readonly kind: "asked"; readonly turn: AskedTurn; readonly raised: Raised }
-  | { readonly kind: "accepted"; readonly outcome: SliceOutcome; readonly tree: string }
+  | { readonly kind: "accepted"; readonly outcome: SliceOutcome }
   | { readonly kind: "stopped"; readonly failed: number; readonly message: string }
   | { readonly kind: "failed"; readonly message: string }
 );
@@ -846,7 +846,7 @@ export function advanceAttempt(cfg: SdlcConfig, c: AttemptCtx, s: AttemptState, 
       const model = physical(cfg, w.rungs[w.rung]);
       if (model === undefined) throw new TypeError(`config.aliases has no alias ${JSON.stringify(w.rungs[w.rung])}`);
       const outcome: SliceOutcome = { id: c.slice.id, commit, implLines: s.implLines, audited: s.audited, attempts: w.a + 1, finalModel: model, checks: [s.checked] };
-      return { kind: "accepted", ...NO_NEWS, outcome, tree: s.tree };
+      return { kind: "accepted", ...NO_NEWS, outcome };
     }
   }
 }

@@ -10,8 +10,8 @@
 // routes) → one proposal (`proposals/adjust.md`; the assess-only stage's `proposals/adjust-assess.md`) in the launch dir and
 // one checkpoint `sdlc-adjust`, both outside every scope: Yes → the owner's items take their dispositions, decided by the
 // owner, the ledger written; No → the owner's items `rejected`, the items disposed `adjustment` to the backlog (no adjustment
-// slice runs), the ledger written, then the run ends `human_stop` with the partial branch of the last accepted slice (the
-// slices phase's `partialBranch`) and `run.proposal`.
+// slice runs), the ledger written, then the run ends `human_stop` with the partial branch of the accepted slices (the slices
+// phase's `partialBranch`) and `run.proposal`.
 //
 // The adjustment slice (§5.6 (4)–(7)): the plan agent `plan:-:adj` plans exactly one slice, `validatePlan(planned ++ [new])`
 // with the approved suiteCheck; one review round `plan_review:-:adj`; the evidence `plan:adjust`; an invalid or rejected plan

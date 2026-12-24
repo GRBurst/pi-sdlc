@@ -1,15 +1,14 @@
 // The merge queue's pure core (spec §2.1–§2.4): OID and ref guards, the byte-identical landing git commands, and
 // the strict `-z` parser of `git merge-tree --write-tree`. Every command is safe to run twice, whole or after a run that was
 // cut: pew may run the shell in flight again after a stop. None fires a hook of the user's: one that fails or edits a file
-// would decide a landing. Pure: it imports from commands.ts, config.ts, text.ts, verification.ts, waves.ts and types.ts only (no
+// would decide a landing. Pure: it imports from commands.ts, config.ts, text.ts, verification.ts and types.ts only (no
 // node, pi or pew imports), and every shell string it returns goes through `gitCmd` and `q`.
 import { gitCmd, q } from "./commands.ts";
 import type { ShellCommand } from "./commands.ts";
 import { MAX_TIMER_MS } from "./config.ts";
 import { utf8Bytes } from "./text.ts";
 import { makeCheckRecord } from "./verification.ts";
-import { packWaves } from "./waves.ts";
-import type { CheckRecord, CheckRecordResult, CheckScope, PackWavesOptions, Slice, WavePackResult } from "./types.ts";
+import type { CheckRecord, CheckRecordResult, CheckScope } from "./types.ts";
 
 export interface MergeTreeMessage {
   readonly paths: readonly string[];
@@ -64,10 +63,6 @@ export interface MergeTreeCheckInput {
   readonly outcome: MergeTreeOutcome;
   readonly durationMs: number;
   readonly artifactSha256?: string | null;
-}
-
-export interface PackPlanWavesOptions extends PackWavesOptions {
-  readonly acceptedSliceCount?: number;
 }
 
 /** What the re-attach reads back: the branch HEAD is on, HEAD and its parents. */
@@ -377,17 +372,4 @@ export function classifyShellGateCheck(input: ShellGateInput): CheckRecordResult
     artifactSha256: input.artifactSha256 ?? null,
     ...shellGateFields(input),
   });
-}
-
-/** packWaves over the plan, after the q10 override: each slice past the first `acceptedSliceCount` depends on every
- * accepted id (as phase-adjust.ts does). The input slices are not mutated. */
-export function packPlanWaves(slices: readonly Slice[], opts?: PackPlanWavesOptions): WavePackResult {
-  const accepted = opts?.acceptedSliceCount;
-  if (accepted === undefined) return packWaves(slices, opts);
-  if (!Number.isSafeInteger(accepted) || accepted < 0 || accepted > slices.length) {
-    return { ok: false, errors: [`acceptedSliceCount must be a safe integer in 0..${String(slices.length)}`] };
-  }
-  const acceptedIds = slices.slice(0, accepted).map((slice) => slice.id);
-  const normalized = slices.map((slice, index) => (index < accepted ? slice : { ...slice, dependsOn: [...acceptedIds] }));
-  return packWaves(normalized, opts);
 }

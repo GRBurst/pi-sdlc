@@ -1,6 +1,6 @@
 // The pure merge-queue core (spec §2.1–§2.4, amendments): the OID and ref guards, the byte-identical landing
-// commands, the strict `-z` parser of `git merge-tree`, and (commit 2) the compact CheckRecord classifiers and
-// packPlanWaves. The conformance tests run the emitted command against a real git in a scratch repository.
+// commands, the strict `-z` parser of `git merge-tree`, and (commit 2) the compact CheckRecord classifiers.
+// The conformance tests run the emitted command against a real git in a scratch repository.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
@@ -24,10 +24,8 @@ import {
   readRefCmd,
   utf8JsonBytes,
 } from "../src/core/merge-queue.ts";
-import { classifyMergeTreeCheck, classifyShellGateCheck, packPlanWaves } from "../src/core/merge-queue.ts";
+import { classifyMergeTreeCheck, classifyShellGateCheck } from "../src/core/merge-queue.ts";
 import type { MergeTreeOutcome } from "../src/core/merge-queue.ts";
-import { packWaves } from "../src/core/waves.ts";
-import type { Slice } from "../src/core/types.ts";
 import { gitSandbox } from "./support/git.ts";
 import type { GitSandbox } from "./support/git.ts";
 
@@ -788,59 +786,5 @@ describe("classifyShellGateCheck", () => {
 
   test("an invalid duration fails closed", () => {
     assert.equal(classifyShellGateCheck({ ...base, durationMs: 1.5, exitCode: 0 }).ok, false);
-  });
-});
-
-describe("packPlanWaves", () => {
-  const slice = (id: string, over: Partial<Slice> = {}): Slice => ({
-    id,
-    goal: `goal ${id}`,
-    files: [`src/${id}.ts`],
-    tests: [`test/${id}.test.ts`],
-    check: "true",
-    estImplLines: 10,
-    covers: ["AC-1"],
-    ...over,
-  });
-  const three = [slice("a"), slice("b"), slice("c", { dependsOn: ["zz"] })];
-
-  test("without acceptedSliceCount it is packWaves, unchanged", () => {
-    assert.deepEqual(packPlanWaves(three), packWaves(three));
-    assert.deepEqual(packPlanWaves(three, { maxWaveWidth: 1 }), packWaves(three, { maxWaveWidth: 1 }));
-  });
-
-  test("trailing adjustment slices depend on every accepted id, in order, and the input is not mutated", () => {
-    const before = structuredClone(three);
-    const out = packPlanWaves(three, { acceptedSliceCount: 1 });
-    assert.deepEqual(out, packWaves([slice("a"), slice("b", { dependsOn: ["a"] }), slice("c", { dependsOn: ["a"] })]));
-    assert.deepEqual(three, before);
-    assert.equal(out.ok && out.value.waves.length, 2);
-    assert.deepEqual(out.ok && out.value.waves.map((w) => w.sliceIds), [["a"], ["b", "c"]]);
-  });
-
-  test("the override replaces an earlier dependsOn with all accepted ids", () => {
-    const out = packPlanWaves(three, { acceptedSliceCount: 2 });
-    assert.deepEqual(out, packWaves([slice("a"), slice("b"), slice("c", { dependsOn: ["a", "b"] })]));
-  });
-
-  test("zero accepted slices gives every slice an empty dependsOn; all accepted changes nothing", () => {
-    assert.deepEqual(packPlanWaves(three, { acceptedSliceCount: 0 }), packWaves(three.map((s) => ({ ...s, dependsOn: [] }))));
-    assert.deepEqual(packPlanWaves(three, { acceptedSliceCount: 3 }), packWaves(three.map((s) => (s.id === "c" ? { ...s, dependsOn: ["zz"] } : s))));
-  });
-
-  test("the packer's own options still apply to the normalized slices", () => {
-    const out = packPlanWaves(three, { acceptedSliceCount: 1, maxWaveWidth: 1 });
-    assert.deepEqual(out.ok && out.value.waves.map((w) => w.sliceIds), [["a"], ["b"], ["c"]]);
-  });
-
-  test("an out-of-range, negative, fractional or non-finite count is refused with the range", () => {
-    const expected = { ok: false, errors: ["acceptedSliceCount must be a safe integer in 0..3"] };
-    for (const n of [-1, 4, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
-      assert.deepEqual(packPlanWaves(three, { acceptedSliceCount: n }), expected, String(n));
-    }
-  });
-
-  test("an empty slice list is packWaves' refusal", () => {
-    assert.deepEqual(packPlanWaves([], { acceptedSliceCount: 0 }), { ok: false, errors: ["slices must be non-empty"] });
   });
 });

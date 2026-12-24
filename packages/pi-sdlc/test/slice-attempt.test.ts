@@ -15,7 +15,7 @@ import {
 import type { AskedTurn, AttemptCtx, AttemptFailure, AttemptState, AttemptStep, Where } from "../src/core/slice-attempt.ts";
 import type { Effect, EffectResult, Question } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
-import { REVIEWED_TREE, baseInput, branchOf, deepFreeze, designOf, err, fileDiff, happyWorld, ok, shell, slice, staged } from "./support/sim.ts";
+import { baseInput, branchOf, deepFreeze, designOf, err, fileDiff, happyWorld, ok, shell, slice, staged } from "./support/sim.ts";
 
 const BASE = "ba5e".repeat(10);
 const AHEAD = "feed".repeat(10);
@@ -125,11 +125,11 @@ describe("the steps of an attempt (B1)", () => {
     });
   });
 
-  test("accepted: the outcome with the one record of the check that passed, and the tree the gates reviewed", () => {
+  test("accepted: the outcome with the one record of the check that passed", () => {
     const w = walk(redAttempt(CFG, C, first()));
     assert.deepEqual(w.labels, ["implement:alpha:0", "red-check:alpha:0", "implement:alpha:0", ...gated(0, true)]);
     assert.deepEqual(ends(w, "accepted"), {
-      kind: "accepted", ...NOTHING, tree: REVIEWED_TREE,
+      kind: "accepted", ...NOTHING,
       outcome: {
         id: "alpha", commit: "61".repeat(20), implLines: 3, audited: false, attempts: 1, finalModel: "local/fast:high",
         checks: [{ gateId: "slice_gate", scope: "slice_gate", status: "PASS", exitCode: 0, durationMs: 0, command: null, skipReason: null, artifactSha256: null, failureSignature: null }],
