@@ -51,8 +51,8 @@ interface Finished {
   readonly outcome: SliceOutcome;
 }
 
-/** What is known of the batch so far: the slices that go into the next one, those that are finished, the paths that rulings have
- * added, and what ends the run. */
+/** What is known of the batch so far: the slices that wait for the next one (when the run ends, for one that never comes), those that
+ * are finished, the paths that rulings have added, and what ends the run. */
 interface Tally {
   readonly rest: readonly BranchStart[];
   readonly finished: readonly Finished[];
@@ -178,8 +178,9 @@ function gathered(run: RunFacts, cfg: SdlcConfig, { batch, rest }: Extract<WaveS
   const wave = run.waves - 1;
   const ends = r.ok ? readWave(r.value, wave, ids) : null;
   if (ends === null) {
-    const why = r.ok ? "unexpected result (the ends of its branches)" : clip(`${r.code}: ${r.message}`);
-    return ended(run, { rest, finished: [], added: [], ends: [{ status: "failed", message: `wave ${wave}: ${why}`, at: null }] });
+    // a wave that was refused has touched no worktree; of one whose answer cannot be read nothing is known
+    const [why, left] = r.ok ? [`unexpected result (the ends of its branches: ${ids.join(", ")})`, rest] : [clip(`${r.code}: ${r.message}`), [...batch, ...rest]];
+    return ended(run, { rest: left, finished: [], added: [], ends: [{ status: "failed", message: `wave ${wave}: ${why}`, at: null }] });
   }
   let next = run;
   const waiting: Waiting[] = [];
@@ -195,8 +196,11 @@ function gathered(run: RunFacts, cfg: SdlcConfig, { batch, rest }: Extract<WaveS
   });
   const tally: Tally = { rest, finished, added: [], ends: stops };
   // a run that is about to end asks nobody
-  return stops.length > 0 ? land(unasked(next, waiting), cfg, tally) : consultNext(next, cfg, waiting, tally);
+  return stops.length > 0 ? land(unasked(next, waiting), cfg, { ...tally, rest: [...rest, ...waiting.map(resumed)] }) : consultNext(next, cfg, waiting, tally);
 }
+
+/** The slice goes on with the turn that asked. */
+const resumed = ({ turn, told }: Waiting): Extract<BranchStart, { kind: "resume" }> => ({ kind: "resume", turn, told, declined: [] });
 
 function consultNext(run: RunFacts, cfg: SdlcConfig, waiting: readonly Waiting[], tally: Tally): WaveStep {
   const [now, ...later] = waiting;
@@ -209,7 +213,7 @@ function consulting(cfg: SdlcConfig, now: Waiting, later: readonly Waiting[], ta
     const c = look(s.run, now.turn.w.index);
     if (!c.ok) return lost(s.run, c.missing);
     const end: WaveEnd = { status, message, at: { id: c.ctx.slice.id, attempt: now.turn.w.a } };
-    return land(unasked(s.run, later), cfg, { ...tally, ends: [...tally.ends, end] });
+    return land(unasked(s.run, later), cfg, { ...tally, rest: [...tally.rest, ...[now, ...later].map(resumed)], ends: [...tally.ends, end] });
   };
   switch (s.kind) {
     case "effect":
@@ -221,7 +225,7 @@ function consulting(cfg: SdlcConfig, now: Waiting, later: readonly Waiting[], ta
       if (!c.ok) return lost(run, c.missing);
       const { answers } = s.outcome;
       const told = now.told.map((x) => ({ ...x, answer: answers.find((y) => y.qid === x.qid)?.answer ?? x.answer }));
-      const start: BranchStart = { kind: "resume", turn: now.turn, told, declined: declinedPaths(ruledFor(run, now.source), c.ctx.slice) };
+      const start: BranchStart = { ...resumed({ ...now, told }), declined: declinedPaths(ruledFor(run, now.source), c.ctx.slice) };
       return consultNext(run, cfg, later, { ...tally, rest: [...tally.rest, start], added: [...tally.added, ...s.outcome.scopeDelta.map((p) => p.path)] });
     }
     case "stop":
@@ -283,20 +287,32 @@ function goOn(run: RunFacts, cfg: SdlcConfig, tally: Tally): WaveStep {
   return tally.rest.length === 0 ? { kind: "landed", run } : dispatch(run, cfg, tally.rest);
 }
 
-/** How many of the other ends the message tells, and how much of each: with the first one they stay within the result's share. */
-const TOLD = 8;
+/** How many of the other ends the message tells, and how much of each: with the first one, and with the names of up to 51 slices, they
+ * stay within the result's share. */
+const TOLD = 5;
 const TOLD_BYTES = 300;
 
 /** The run ends with this wave: `failed` when the infrastructure did, else `human_stop`. The message is the first such end's, then
- * a line for each other one, and the slices that are finished but in no branch of the run's. */
-function ended(run: RunFacts, { ends, finished }: Tally): WaveStep {
+ * a line for each other one (the names alone past `TOLD`), then the slices that have begun and are in no branch of the run's, by what
+ * their worktrees hold: finished work, whose commit stands until the slice's next branch, or a turn that waits for its answers. */
+function ended(run: RunFacts, { rest, finished, ends }: Tally): WaveStep {
   const first = ends.find((e) => e.status === "failed") ?? ends[0];
-  const others = ends.filter((e) => e !== first);
+  // the one end that is no slice's comes before those that are
+  const others = ends.filter((e) => e !== first).sort((x, y) => Number(x.at !== null) - Number(y.at !== null));
   const told = others.slice(0, TOLD).map((e) => `also: ${clip(oneLine(e.message), TOLD_BYTES)}`);
-  const more = others.length > TOLD ? [`and ${others.length - TOLD} more`] : [];
-  const left = finished.map((f) => f.outcome.id).filter((id) => !run.slices.some((s) => s.id === id) && !ends.some((e) => e.at?.id === id));
-  const unlanded = left.length === 0 ? [] : [`finished, not landed: ${left.join(", ")} (see ${left.length === 1 ? "its worktree" : "their worktrees"})`];
-  return { kind: "ended", run, end: { ...first, message: [first.message, ...told, ...more, ...unlanded].join("\n") } };
+  const stopped = others.slice(TOLD).flatMap((e) => (e.at === null ? [] : [e.at.id]));
+
+  const idOf = (w: Where): string => run.plan?.slices[w.index]?.id ?? "?";
+  const landed = new Set(run.slices.map((s) => s.id));
+  const own = new Set(ends.flatMap((e) => (e.at === null ? [] : [e.at.id])));
+  // what waits and is no resumed turn has finished once, unless it has not begun at all
+  const waits = rest.filter((s) => s.kind !== "resume" && whereOf(s).a > 0).map((s) => idOf(whereOf(s)));
+  const done = [...new Set([...finished.map((f) => f.outcome.id), ...waits])].filter((id) => !landed.has(id) && !own.has(id));
+  const open = rest.filter((s) => s.kind === "resume").map((s) => idOf(whereOf(s)));
+  const line = (what: string, ids: string[]): string[] =>
+    ids.length === 0 ? [] : [`${what}: ${ids.sort().join(", ")} (see ${ids.length === 1 ? "its worktree" : "their worktrees"})`];
+  const message = [first.message, ...told, ...line("stopped or failed as well", stopped), ...line("finished, not landed", done), ...line("unfinished", open)].join("\n");
+  return { kind: "ended", run, end: { ...first, message } };
 }
 
 /** The step after the awaited effect answered `r`. */

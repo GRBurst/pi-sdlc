@@ -366,7 +366,8 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       // git refused: the run ends as it would have, and the missing branch is a warning
       if (out !== null) return afterPartial(state, cfg, out, message, status);
       const why = r.ok ? `${what}: unexpected result (a shell result)` : `${what}: ${clip(`${r.code}: ${r.message}`)}`;
-      return finish(state, "failed", status === "failed" ? `${message}\n${why}` : why);
+      // in a run with waves the message names the slices whose work is in no branch
+      return finish(state, "failed", run.integration !== null ? `${message}\n${why}` : why);
     }
     case "done":
       return finish(state, "failed", "slices phase: advanced after its end");

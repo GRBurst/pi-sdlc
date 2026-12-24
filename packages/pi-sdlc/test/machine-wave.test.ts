@@ -345,15 +345,16 @@ describe("every end of a branch beside every other (C9, C10)", () => {
     assert.deepEqual(lines.slice(1).map((l) => /^also: slice (\w+): attempt 0/.exec(l)?.[1]), ["alpha", "gamma"]);
   });
 
-  test("many stops: the message names the first ones and counts the rest, within the result's share", () => {
-    const ids = Array.from({ length: 20 }, (_, i) => `s${String.fromCharCode(97 + i)}`);
+  test("fifty slices with the longest ids: the message tells the first ends, names every other slice that has begun, and stays within its share of the result", () => {
+    const ids = Array.from({ length: 50 }, (_, i) => `${"s".repeat(22)}${String(10 + i)}`);
     const cfg = oneRung();
-    Object.assign(cfg.workflows.hybrid.concurrency, { local: 10, cloud: 10 });
+    Object.assign(cfg.workflows.hybrid.concurrency, { local: 25, cloud: 25 });
     const loud = shell(1, `FAIL ${"é".repeat(3000)}\n`);
-    const d = drive(planOf(ids.map((id) => slice(id))), Object.fromEntries(ids.map((id) => [`check:${id}:0`, loud])), { cfg });
+    const script = Object.fromEntries(ids.map((id, i): [string, sim.Answer] => (i % 3 === 0 ? [`check:${id}:0`, loud] : i % 3 === 1 ? [`implement:${id}:0`, askingFirst(Q("unit"))] : [`merge-tree:${id}:0`, CONFLICT])));
+    const d = drive(planOf(ids.map((id) => slice(id))), script, { cfg });
     assert.equal(d.result.status, "human_stop");
-    assert.match(d.result.message, /\nand 11 more$/);
-    assert.ok(Buffer.byteLength(d.result.message) <= 6144, String(Buffer.byteLength(d.result.message)));
+    for (const id of ids) assert.equal(d.result.message.split(id).length - 1, 1, `${id} in\n${d.result.message}`);
+    assert.ok(Buffer.byteLength(d.result.message) <= 6144 - 1200, `${Buffer.byteLength(d.result.message)}: the partial branch may add its failure`);
   });
 
   test("a slice's stop is labelled with it and the attempt that failed; the partial branch holds the sibling that landed", () => {
@@ -400,8 +401,8 @@ describe("every end of a branch beside every other (C9, C10)", () => {
 
   const wholes: [string, EffectResult, RegExp][] = [
     ["the wave does not run", err("INVALID_WAVE", "no branches"), /^wave 0: INVALID_WAVE: no branches$/],
-    ["an answer of another wave", ok({ waveIndex: 7, outcomes: [] }), /^wave 0: unexpected result \(the ends of its branches\)$/],
-    ["an answer without a branch", ok({ waveIndex: 0, outcomes: [] }), /^wave 0: unexpected result \(the ends of its branches\)$/],
+    ["an answer of another wave", ok({ waveIndex: 7, outcomes: [] }), /^wave 0: unexpected result \(the ends of its branches: alpha, beta\)$/],
+    ["an answer without a branch", ok({ waveIndex: 0, outcomes: [] }), /^wave 0: unexpected result \(the ends of its branches: alpha, beta\)$/],
   ];
   for (const [name, answer, message] of wholes) {
     test(`${name}: the run fails; without an accepted slice it leaves no partial branch`, () => {
@@ -423,6 +424,76 @@ describe("every end of a branch beside every other (C9, C10)", () => {
       "runWave 0": ok({ waveIndex: 0, outcomes: ["alpha", "beta"].map((id) => ({ id, status: "failed", code: "WORKTREE_FAILED", message: `no ${id}`, payload: null, worktree: null })) }),
     });
     assert.deepEqual(d.result.message.split("\n"), ["slice alpha: WORKTREE_FAILED: no alpha", "also: slice beta: WORKTREE_FAILED: no beta"]);
+  });
+});
+
+// ---- what the end of the run names ----
+
+describe("a run that ends in a wave names every slice that has begun and has not landed (C5)", () => {
+  const scope = (id: string): Question => Q(id, { kind: "scope" });
+  const last = (d: Driven, n = 1): string[] => d.result.message.split("\n").slice(-n);
+
+  test("finished in an earlier batch and overtaken by a ruling, it waits while the other one stops", () => {
+    const d = drive(TWO, { "implement:alpha:0": askingFirst(scope("s")), "check:alpha:0": FAIL }, { cfg: oneRung(), policy: adding({ q1: ["src/beta.ts"] }) });
+    assert.deepEqual(wavesOf(d), ["0 alpha beta", "1 alpha"]);
+    assert.match(d.result.message, /^slice alpha: attempt 0 failed with check_failed/);
+    assert.deepEqual(last(d), ["finished, not landed: beta (see its worktree)"]);
+  });
+
+  test("it waits for an answer nobody will give: a sibling stopped", () => {
+    const d = drive(TWO, { "implement:alpha:0": askingFirst(Q("a")), "check:beta:0": FAIL }, { cfg: oneRung() });
+    assert.deepEqual(last(d), ["unfinished: alpha (see its worktree)"]);
+  });
+
+  test("a consult stops the run: the slice that asked, one that was answered before it and one that is asked no more", () => {
+    const four = planOf(["alpha", "beta", "delta", "gamma"].map((id) => slice(id)));
+    const d = drive(four, { "implement:alpha:0": askingFirst(Q("a")), "implement:beta:0": askingFirst(Q("b")), "implement:delta:0": askingFirst(Q("c")) }, { cfg: withGuardian({ maxConsults: 1 }) });
+    assert.match(d.result.message, /^guardian consult limit 1 reached/);
+    assert.deepEqual(last(d), ["unfinished: alpha, beta, delta (see their worktrees)"]);
+    assert.deepEqual(idsOf(d.result.slices), ["gamma"]);
+  });
+
+  test("finished once, but its tree was reset since and it asks now: unfinished", () => {
+    const twice = (nth: number): EffectResult => (nth < 2 ? asks(Q("c")) : WORKED);
+    const d = drive(THREE, {
+      "implement:alpha:0": askingFirst(scope("s")), "implement:gamma:0": twice, "check:gamma:0": FAIL, "implement:beta:1": askingFirst(Q("b")),
+    }, { cfg: oneRung(), policy: adding({ q1: ["src/beta.ts"] }) });
+    assert.deepEqual(wavesOf(d), ["0 alpha beta gamma", "1 alpha gamma", "2 beta gamma"]);
+    assert.deepEqual(last(d), ["unfinished: beta (see its worktree)"]);
+    assert.equal(d.result.message.includes("not landed"), false);
+  });
+
+  test("a slice that no branch has begun is not named", () => {
+    const cfg = oneRung();
+    Object.assign(cfg.workflows.hybrid.concurrency, { local: 1, cloud: 1 });
+    const d = drive(THREE, { "check:alpha:0": FAIL }, { cfg });
+    assert.deepEqual(wavesOf(d), ["0 alpha beta"]);
+    assert.equal(/gamma/.test(d.result.message), false);
+  });
+
+  test("a wave that does not run leaves its slices as they were; an answer that cannot be read says whose it was", () => {
+    const script: Script = { "implement:alpha:0": askingFirst(scope("s")) };
+    const o = { policy: adding({ q1: ["src/beta.ts"] }) };
+    const refused = drive(TWO, { ...script, "runWave 1": err("INVALID_WAVE", "no") }, o);
+    assert.deepEqual(refused.result.message.split("\n"), ["wave 1: INVALID_WAVE: no", "finished, not landed: beta (see its worktree)", "unfinished: alpha (see its worktree)"]);
+    const unread = drive(TWO, { ...script, "runWave 1": ok({}) }, o);
+    assert.deepEqual(unread.result.message.split("\n"), ["wave 1: unexpected result (the ends of its branches: alpha)", "finished, not landed: beta (see its worktree)"]);
+  });
+
+  test("the queue fails beside more failed slices than the message tells: its failure is told, the others are named", () => {
+    const ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    const cfg = defaultConfig();
+    Object.assign(cfg.workflows.hybrid.concurrency, { local: 4, cloud: 4 });
+    const d = drive(planOf(ids.map((id) => slice(id))), { ...Object.assign({}, ...ids.slice(0, 7).map((id) => ending(id, "failed"))), "merge-commit:h:0": shell(128, "", "fatal: no space\n") }, { cfg });
+    const lines = d.result.message.split("\n");
+    assert.match(lines[1], /^also: merge commit of slice h: exited 128: fatal: no space$/);
+    assert.deepEqual(lines.slice(-2), ["stopped or failed as well: f, g (see their worktrees)", "finished, not landed: h (see its worktree)"]);
+  });
+
+  test("the effect that makes the partial branch fails: the names are told all the same", () => {
+    const d = drive(THREE, { "implement:alpha:0": askingFirst(Q("a")), "check:beta:0": FAIL, "partial:beta:0": err("SHELL_FAILED", "spawn") }, { cfg: oneRung() });
+    assert.equal(d.result.status, "failed");
+    assert.deepEqual(last(d, 2), ["unfinished: alpha (see its worktree)", "partial branch of slice beta: SHELL_FAILED: spawn"]);
   });
 });
 
@@ -525,7 +596,7 @@ describe("questions of a wave (C9, F4, F5)", () => {
     assert.deepEqual([...toldIn(d, 1).matchAll(/^- (\w+)/gm)].map((m) => m[1]), ["red", "green"]);
   });
 
-  test("the resumed turn is told what its own attempt asked, not what a sibling, a gate or its failed attempt was answered", () => {
+  test("the resumed turn is told what its own attempt asked, not what a sibling or its failed attempt asked", () => {
     const d = drive(TWO, {
       "implement:alpha:0": askingFirst(Q("sibling")),
       "implement:beta:0": (nth) => (nth === 0 ? asks(Q("red")) : nth === 2 ? asks(Q("green")) : nth === 3 ? asks(Q("passing", { blocking: false })) : WORKED),
@@ -1194,7 +1265,21 @@ describe("for any plan and any answers, how the branches interleave changes noth
         assert.equal(partial !== undefined, run.slices.length > 0, where);
         if (partial?.effect.kind === "shell") assert.ok(partial.effect.cmd.includes(`'${String(run.integration?.commit)}'`), where);
       }
-      const ends = waves.flatMap((s) => (s.result.ok ? [(s.result.value as { outcomes: { status: string; code?: string }[] }).outcomes] : []));
+      const ends = waves.flatMap((s) => (s.result.ok ? [(s.result.value as { outcomes: { id: string; status: string; code?: string }[] }).outcomes] : []));
+      if (waves.length > 0 && result.status !== "completed" && !asked.includes("phase finalize") && !asked.includes("phase adjust")) {
+        const how = new Map(ends.flat().map((o) => [o.id, o.status])); // how the last branch of each slice ended
+        run.slices.forEach((s) => how.delete(s.id));
+        const listed = (what: string): string[] => new RegExp(`^${what}: (.*) \\(see`, "m").exec(result.message)?.[1].split(", ") ?? [];
+        const [done, open] = [listed("finished, not landed"), listed("unfinished")];
+        for (const [id, status] of how) {
+          assert.match(result.message, new RegExp(`\\b${id}\\b`), where);
+          assert.equal(open.includes(id), status === "paused", `${where}\n${id} ${status}`);
+          assert.ok(status === "completed" ? done.includes(id) !== result.message.includes(`slice ${id}: attempt`) : !done.includes(id), `${where}\n${id} ${status}`);
+        }
+        assert.ok([...done, ...open].every((id) => how.has(id)), where);
+        saw("a finished slice of an earlier batch is named", done.some((id) => !ends.at(-1)?.some((o) => o.id === id)));
+        saw("an unfinished slice is named", open.length > 0);
+      }
       saw(result.status, true);
       saw("a wave", waves.length > 0);
       saw("three branches at once", ends.some((x) => x.length >= 3));
@@ -1219,6 +1304,7 @@ describe("for any plan and any answers, how the branches interleave changes noth
       completed: 100, failed: 60, human_stop: 80, "a wave": 250, "three branches at once": 100, "a branch that asks beside one that is done": 100, "two branches that ask": 35,
       "a stop beside a landing": 20, "a failure beside a landing": 15, "a slice begun again": 20, "a slice resumed or reworked": 100, "a gate that failed after a merge": 40,
       "a scope extended": 50, "a consult that stops the run": 12, "an adjustment slice in a wave": 7, "a slice inline before a wave": 12, "a serial run": 18,
+      "a finished slice of an earlier batch is named": 2, "an unfinished slice is named": 20,
     };
     for (const [what, min] of Object.entries(least)) assert.ok((count[what] ?? 0) >= min, `${what}: ${count[what] ?? 0} of at least ${min}\n${JSON.stringify(count, null, 1)}`);
   });
