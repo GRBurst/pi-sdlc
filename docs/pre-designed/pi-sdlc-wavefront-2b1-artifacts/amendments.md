@@ -49,6 +49,9 @@ These override `spec.md`, `plan.md` and `instructions.md` where they differ. The
   that asks for it is refused with `INVALID_WAVE_EFFECT` before `interpret`. Two ids that both own a session by prefix
   are never of equal length, so the owner is unique and every collision is covered. With branches `a` and `a-b`,
   `a-b-a0` is always `a-b`'s, in either order. The core's names (`<id>-a<n>`, `<id>-f<n>`) are never refused by it.
+- **§3.1.1, AC-5: no guardian with a session in a branch**, not even with a session of the branch's own: the interpreter
+  keeps the context tokens of such sends in one file of the run, and two branches would lose an entry. Without a session
+  a guardian step is allowed.
 - **The shared-label check** counts turn tokens, and an agent's token is `session ?? label` (`interpreter.ts:182`):
   `usesLabel(e.session ?? e.label)`.
 - **§3.1.1 `breach`** takes the worktree name today, not the branch; its signature changes as needed.
@@ -71,13 +74,26 @@ These override `spec.md`, `plan.md` and `instructions.md` where they differ. The
   step of the trace (`threw: <message>`), not a failure of the harness. Of a finish, `fieldsOf` takes only status and code.
 - **§3.3 the synthetic answers** depend on the effect, not on the step number: a real branch ends at once on an answer of
   the wrong shape, and the trace would show nothing. `traceWaveEffect(effect, answer?)` takes a function
-  `(e: Effect) => EffectResult`, by default a deterministic one with an answer of the right shape per effect kind and
+  `(e: Effect, branch: string) => EffectResult`, by default a deterministic one with an answer of the right shape per effect kind and
   agent schema (reuse `sim.ts`'s happy world where it can be had without an import cycle). The step cap is 64, not 16: a
   slice of today takes 15 effects when all goes well. Each effect is copied when it is recorded, the answers are frozen,
-  and the default trace is kept per effect object (`WeakMap`), so that a check never steps a branch again.
+  and the default trace is kept per effect object (`WeakMap`). `nondeterminism` also steps the branches under the answers of
+  `WAVE_SCRIPTS` (every shell fails, every agent fails), which are not kept.
+- **§3.3 the harness compares, it does not judge:** it has no firewall. A foreign session, a checkpoint or a worktree that
+  was never opened is traced like any effect, where the runner fails the branch.
 
 ## Prerequisites for 2B-2
 
+- **Landing order.** In a checkout that has the integration branch checked out, `casUpdateRefCmd` followed by
+  `ffIntegrationCmd` loses the slice without an error: the ref moves under the checkout, the merge says "Already up to
+  date", the index stays old, and the next `git add -A` and commit (pew makes one after every agent,
+  `pew:store.ts:746-754`) removes the slice's files. The other order makes the CAS fail. The order that works (git 2.56.1):
+  `detachCheckoutCmd(<old>)`, `casUpdateRefCmd`, `ffIntegrationCmd(<new>)`, then check the branch out again. 2B-2 needs a
+  test on real git for it, and a command for the last step.
+- **At most two records per slice** fit the allowance. The classifiers offer three (slice gate, merge-tree, integration
+  gate): with three at the allowance the result has about 92800 bytes without warnings, 90112 are allowed. Keep two, or
+  raise the budget first.
+- The rules for what a branch may ask for are tested through `executeWave`, not through the replay harness (above).
 - `classifyMergeTreeCheck` puts a path into `failureSignature` unclipped. Whoever writes a `CheckRecord` into the result
   must bound `failureSignature` to 128 and `gateId` to 64 JSON bytes (the allowance in `state.ts`).
 - A slice that pauses in one wave and goes on in a later one must not use its session name again: `handleFor` returns the
