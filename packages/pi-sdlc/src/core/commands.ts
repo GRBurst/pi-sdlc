@@ -69,17 +69,26 @@ function seconds(n: number): string {
  * list. A marking that fails (git cannot list or lock the index) is exit 125 before the check has started: the wrapper's
  * own failure, `error` to `classifyCheck`; a TERM during it removes `$f` (143), never a `fail` of the user's check. */
 const MARK_NEW_FILES =
-  `trap 'rm -f "$f"; exit 143' TERM; ` +
   `git ls-files -z --others --exclude-standard >"$f" && ` +
   `{ [ ! -s "$f" ] || git -c advice.addEmbeddedRepo=false --literal-pathspecs add -N --pathspec-from-file="$f" --pathspec-file-nul; } || ` +
   `{ echo 'sdlc: marking new files (git add -N) failed' >&2; rm -f "$f"; exit 125; }; `;
+
+/** A temp file's name, which always reaches the shell: `mktemp` ignores the TERM of a cancel, which would else end it between
+ * making the file and printing its name. The shell's own trap runs after the assignment. */
+const MKTEMP = `$(trap '' TERM; exec mktemp)`;
+
+/** What a check's wrapper does on TERM, right at any step of it: `$f` is empty until the file is made, `$!` until the check is
+ * forked. The check's group gets the TERM (`timeout` follows with its KILL). No such group: `timeout` has not made it yet, and
+ * the forked process may have missed the TERM (some shells lose one there), so it is killed, with the group it may just have
+ * made, and waited for: its redirection would make `$f` anew after the `rm`. */
+const ON_TERM = `{ kill -TERM -$! || { kill -KILL $! -$!; wait $!; }; } 2>/dev/null; rm -f "$f"; exit 143`;
 
 /** `mark` (empty or MARK_NEW_FILES) is run between the temp file and `timeout`; the temp file is reused after it. */
 function boundedCheck(cmd: string, ms: number, mark: string): ShellCommand {
   const n = checkMillis(ms);
   return {
-    cmd: `f=$(mktemp) || exit 125; ${mark}timeout -k ${CHECK_KILL_AFTER_S} ${seconds(n)} /bin/sh -c ${q(cmd)} >"$f" 2>&1 & ` +
-      `p=$!; trap 'kill -TERM -$p 2>/dev/null; rm -f "$f"; exit 143' TERM; wait $p; c=$?; ` +
+    cmd: `f=; trap '${ON_TERM}' TERM; f=${MKTEMP} || exit 125; ` +
+      `${mark}timeout -k ${CHECK_KILL_AFTER_S} ${seconds(n)} /bin/sh -c ${q(cmd)} >"$f" 2>&1 & wait $!; c=$?; ` +
       `tail -c ${CHECK_OUTPUT_BYTES} "$f"; rm -f "$f"; exit $c`,
     timeoutMs: n + CHECK_GRACE_MS,
   };
@@ -87,8 +96,10 @@ function boundedCheck(cmd: string, ms: number, mark: string): ShellCommand {
 
 /** A check: bounded by `timeout -k 10 <s>` in the background, stdout and stderr into a temp file, its
  * last 64 KiB printed, its exit code kept (125 when no temp file). `timeout` puts the check in its own
- * process group, which pew's cancel kill would miss: a TERM to the wrapper is forwarded to that group,
- * the temp file removed, and the wrapper exits 143. For the machine's own git commands (the commits). */
+ * process group, which pew's cancel kill would miss: a TERM to the wrapper, whenever it comes, is forwarded
+ * to that group, the temp file removed, and the wrapper exits 143. pew KILLs the wrapper's group 1 s after
+ * the TERM: only a tool of the wrapper itself (mktemp, git) that outlives the TERM by that second still
+ * leaves the file. For the machine's own git commands (the commits). */
 export function checkCmd(cmd: string, ms: number): ShellCommand {
   return boundedCheck(cmd, ms, "");
 }
@@ -102,11 +113,12 @@ export function userCheckCmd(cmd: string, ms: number): ShellCommand {
 /** A read: stdout into a temp file, printed iff it holds ≤ READ_CAP bytes, else exit 125; stderr into
  * a second temp file, whose last READ_STDERR_BYTES go to stderr. 125 means oversized only: the
  * command's own 125 becomes 1, and the wrapper's own failures (mktemp, wc, cat) exit 126. Any other
- * failure keeps the command's exit code. Both files are removed on every exit, and on TERM (143). */
+ * failure keeps the command's exit code. Both files are removed on every exit, and on TERM (143) at any
+ * step, unless the command outlives the TERM by the second that pew waits before its KILL. */
 export function readCmd(cmd: string): ShellCommand {
   return {
-    cmd: `f=$(mktemp) || exit 126; e=$(mktemp) || { rm -f "$f"; exit 126; }; ` +
-      `trap 'rm -f "$f" "$e"; exit 143' TERM; /bin/sh -c ${q(cmd)} >"$f" 2>"$e"; c=$?; [ $c -eq 125 ] && c=1; ` +
+    cmd: `f= e=; trap 'rm -f "$f" "$e"; exit 143' TERM; f=${MKTEMP} || exit 126; e=${MKTEMP} || { rm -f "$f"; exit 126; }; ` +
+      `/bin/sh -c ${q(cmd)} >"$f" 2>"$e"; c=$?; [ $c -eq 125 ] && c=1; ` +
       `if [ $c -eq 0 ]; then if n=$(wc -c <"$f"); then if [ $n -le ${READ_CAP} ]; then cat "$f" || c=126; ` +
       `else c=125; fi; else c=126; fi; fi; tail -c ${READ_STDERR_BYTES} "$e" >&2; rm -f "$f" "$e"; exit $c`,
     timeoutMs: READ_TIMEOUT_MS,

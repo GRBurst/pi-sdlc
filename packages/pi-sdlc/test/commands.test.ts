@@ -68,17 +68,16 @@ const randomString = (r: () => number): string => {
 };
 const MAX_CHECK_MS = MAX_TIMER_MS - CHECK_GRACE_MS;
 
-/** Spec §5.5's check text (after M1.10a review F1), verbatim. */
+/** §5.5's check text, verbatim: the one trap is set before anything it cleans up exists, and `mktemp` ignores the TERM. */
 const SPEC_CHECK_TEXT =
-  `f=$(mktemp) || exit 125; timeout -k 10 <s> /bin/sh -c <q(cmd)> >"$f" 2>&1 & p=$!; ` +
-  `trap 'kill -TERM -$p 2>/dev/null; rm -f "$f"; exit 143' TERM; wait $p; c=$?; tail -c 65536 "$f"; rm -f "$f"; exit $c`;
+  `f=; trap '{ kill -TERM -$! || { kill -KILL $! -$!; wait $!; }; } 2>/dev/null; rm -f "$f"; exit 143' TERM; ` +
+  `f=$(trap '' TERM; exec mktemp) || exit 125; timeout -k 10 <s> /bin/sh -c <q(cmd)> >"$f" 2>&1 & wait $!; c=$?; tail -c 65536 "$f"; rm -f "$f"; exit $c`;
 // Function replacers: a quoted word can hold `$'` or `$&`, which a replacement string would expand.
 const checkText = (s: string, word: string): string =>
   SPEC_CHECK_TEXT.replace("<s>", () => s).replace("<q(cmd)>", () => word);
 /** Spec §5.5's marking of new files, verbatim: the untracked, non-ignored paths go into `$f` (NUL-separated, so that no
  * name is cut or unquoted) and `git add -N` records them as intent-to-add. A marking that fails is exit 125. */
 const SPEC_MARK_TEXT =
-  `trap 'rm -f "$f"; exit 143' TERM; ` +
   `git ls-files -z --others --exclude-standard >"$f" && ` +
   `{ [ ! -s "$f" ] || git -c advice.addEmbeddedRepo=false --literal-pathspecs add -N --pathspec-from-file="$f" --pathspec-file-nul; } || ` +
   `{ echo 'sdlc: marking new files (git add -N) failed' >&2; rm -f "$f"; exit 125; }; `;
@@ -86,8 +85,8 @@ const SPEC_MARK_TEXT =
 const userCheckText = (s: string, word: string): string =>
   checkText(s, word).replace("; timeout -k", () => `; ${SPEC_MARK_TEXT}timeout -k`);
 const readText = (word: string): string =>
-  `f=$(mktemp) || exit 126; e=$(mktemp) || { rm -f "$f"; exit 126; }; ` +
-  `trap 'rm -f "$f" "$e"; exit 143' TERM; /bin/sh -c ${word} >"$f" 2>"$e"; c=$?; [ $c -eq 125 ] && c=1; ` +
+  `f= e=; trap 'rm -f "$f" "$e"; exit 143' TERM; ` +
+  `f=$(trap '' TERM; exec mktemp) || exit 126; e=$(trap '' TERM; exec mktemp) || { rm -f "$f"; exit 126; }; /bin/sh -c ${word} >"$f" 2>"$e"; c=$?; [ $c -eq 125 ] && c=1; ` +
   `if [ $c -eq 0 ]; then if n=$(wc -c <"$f"); then if [ $n -le 1048576 ]; then cat "$f" || c=126; ` +
   `else c=125; fi; else c=126; fi; fi; tail -c 8192 "$e" >&2; rm -f "$f" "$e"; exit $c`;
 const out = (exitCode: number | null, stdout = "", stderr = ""): ShellOutput => ({ exitCode, stdout, stderr });
@@ -174,7 +173,7 @@ describe("checkCmd", () => {
 describe("userCheckCmd", () => {
   test("a check of the user's command: the §5.5 text with the marking of new files before `timeout`, timeoutMs as checkCmd's", () => {
     assert.equal(userCheckText("1", "'x'").split("git add -N").length, 2, "the marking is in the text once");
-    assert.ok(userCheckText("1", "'x'").startsWith(`f=$(mktemp) || exit 125; trap 'rm -f "$f"; exit 143' TERM; git ls-files -z --others --exclude-standard >"$f" && `));
+    assert.ok(userCheckText("1", "'x'").includes(`; f=$(trap '' TERM; exec mktemp) || exit 125; git ls-files -z --others --exclude-standard >"$f" && `));
     assert.deepEqual(userCheckCmd("npm test", 1500), { cmd: userCheckText("1.5", "'npm test'"), timeoutMs: 31500 });
     assert.deepEqual(userCheckCmd("it's", 600000), { cmd: userCheckText("600", "'it'\\''s'"), timeoutMs: 630000 });
   });

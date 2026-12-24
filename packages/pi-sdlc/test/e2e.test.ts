@@ -5,7 +5,7 @@
 // Nothing under `src/` is changed by this file; a case that finds a production bug stays a `todo` with its name (none now).
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { makeContextTokenEntries } from "../src/adapter/context-tokens.ts";
@@ -1474,6 +1474,150 @@ describe("the read wrapper on a real sh (§5.5, M1.10a review F12)", () => {
       box.remove();
     }
   });
+});
+
+// A cancel is one TERM to the wrapper's group, and it can arrive between any two steps of the wrapper. Each window is held open
+// (a stand-in on the PATH that waits for the test, or the shell's own trace), never hit by luck.
+const NEEDS_PROC = { skip: existsSync("/proc/self/cwd") ? false : "reads /proc" };
+describe("a cancel at any moment of a wrapper leaves no temp file and no running check (§5.5)", NEEDS_PROC, () => {
+  const PATH = process.env.PATH ?? "";
+  type Wrapper = (cmd: string) => string;
+  const check: Wrapper = (cmd) => checkCmd(cmd, 120000).cmd;
+  const userCheck: Wrapper = (cmd) => userCheckCmd(cmd, 120000).cmd;
+  const read: Wrapper = (cmd) => readCmd(cmd).cmd;
+
+  interface Held {
+    box: GitSandbox;
+    tmp: string;
+    /** The directory of the stand-ins, first on the wrapper's PATH in `cancelWhile`. */
+    bin: string;
+    /** A stand-in's loop until the test has cancelled. */
+    hold: string;
+    held: string;
+  }
+  const sandbox = (): Held => {
+    const box = gitSandbox("sdlc-cancel-");
+    const at = (name: string): string => join(box.base, name);
+    mkdirSync(at("tmp"));
+    mkdirSync(at("bin"));
+    box.git()("init", "-q", "-b", "main");
+    return { box, tmp: at("tmp"), bin: at("bin"), held: at("held"), hold: `: >${q(at("held"))}; until [ -e ${q(at("cancelled"))} ]; do sleep 0.01; done` };
+  };
+  /** The live processes a wrapper started, whatever their group: they run in the sandbox's directory (their environment would
+   * tell it too, but reads as empty during an exec). */
+  const running = (box: GitSandbox): number[] => {
+    const dir = realpathSync(box.dir);
+    return readdirSync("/proc").map(Number).filter((pid) => {
+      try {
+        return pid > 0 && readlinkSync(`/proc/${pid}/cwd`) === dir;
+      } catch {
+        return false; // ended meanwhile, or another user's
+      }
+    });
+  };
+  const until = async (done: () => boolean): Promise<void> => {
+    for (let i = 0; i < 250 && !done(); i++) await new Promise((r) => setTimeout(r, 20));
+  };
+  /** What is left once the wrapper's processes have had time to end: none in two scans, since one scan misses a process that
+   * is forked during it by one that then ends. */
+  const left = async ({ box, tmp }: Held): Promise<{ files: number; processes: number }> => {
+    let processes = 0;
+    let clear = 0;
+    await until(() => {
+      processes = running(box).length;
+      clear = processes === 0 ? clear + 1 : 0;
+      return clear === 2;
+    });
+    return { files: readdirSync(tmp).length, processes };
+  };
+  const sweep = ({ box, tmp }: Held): void => {
+    for (const pid of running(box)) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // ended meanwhile
+      }
+    }
+    for (const f of readdirSync(tmp)) rmSync(join(tmp, f));
+  };
+  const NOTHING = { files: 0, processes: 0 };
+
+  /** Runs a hanging command under `wrapper` with `tool` replaced by `script`, cancels it while the script holds, then lets the script go on. */
+  const cancelWhile = async (wrapper: Wrapper, tool: string, script: (s: Held) => string): Promise<{ files: number; processes: number }> => {
+    const s = sandbox();
+    try {
+      writeAt(s.box.dir, ["new.txt", "n\n"]);
+      writeFileSync(join(s.bin, tool), `#!/bin/sh\n${script(s)}\n`, { mode: 0o755 });
+      const ac = new AbortController();
+      const done = s.box.exec(wrapper("exec sleep 60"), { signal: ac.signal, env: { TMPDIR: s.tmp, PATH: `${s.bin}:${PATH}` } }).then(() => null, (e: unknown) => e);
+      await until(() => existsSync(s.held));
+      assert.ok(existsSync(s.held), `${tool} is held`);
+      assert.ok(running(s.box).length > 0, "control: the wrapper's processes are seen");
+      ac.abort(); // the TERM is sent when this returns
+      writeFileSync(join(s.box.base, "cancelled"), "");
+      assert.equal(((await done) as { code?: string }).code, "CANCELLED");
+      return await left(s);
+    } finally {
+      sweep(s);
+      s.box.remove();
+    }
+  };
+
+  for (const [name, wrapper, nth] of [["checkCmd", check, 1], ["userCheckCmd", userCheck, 1], ["readCmd, first file", read, 1], ["readCmd, second file", read, 2]] as const) {
+    test(`${name}: a cancel while mktemp has made the file and not yet printed its name`, async () => {
+      const made = await cancelWhile(wrapper, "mktemp", ({ tmp, hold }) =>
+        `f=$(PATH=${q(PATH)} mktemp) || exit\nif [ "$(ls ${q(tmp)} | wc -l)" -eq ${nth} ]; then ${hold}; fi\necho "$f"`);
+      assert.deepEqual(made, NOTHING);
+    });
+  }
+
+  for (const [name, wrapper] of [["checkCmd", check], ["userCheckCmd", userCheck]] as const) {
+    // ignoring the TERM: a forked child that has not reset the wrapper's trap yet misses the signal (dash)
+    test(`${name}: a cancel that the check's process misses, before \`timeout\` has made its own group`, async () => {
+      const missed = await cancelWhile(wrapper, "timeout", ({ hold }) => `trap '' TERM\n${hold}\nPATH=${q(PATH)} exec timeout "$@"`);
+      assert.deepEqual(missed, NOTHING);
+    });
+  }
+
+  // bash expands PS4 before each step it traces: a PS4 that sends the TERM puts it exactly between two steps
+  for (const [name, wrapper] of [["checkCmd", check], ["userCheckCmd", userCheck], ["readCmd", read]] as const) {
+    test(`${name}: a TERM before each step of the wrapper in turn`, async (t) => {
+      const s = sandbox();
+      try {
+        const [count, up] = [join(s.box.base, "count"), join(s.box.base, "up")];
+        /** Runs `cmd` with the TERM sent before step `k` of the wrapper's own shell (0: never), once a check in the background
+         * (`$!`) is up; the steps it traced. */
+        const termBefore = async (k: number, cmd: string): Promise<string[]> => {
+          writeAt(s.box.dir, [`new-${cmd}-${k}.txt`, "n\n"]);
+          writeFileSync(count, "");
+          rmSync(up, { force: true });
+          const term = `[ -z "$!" ] || until [ -e ${q(up)} ]; do sleep 0.01; done; kill -TERM 0`;
+          const PS4 = `$([ "$PPID" = ${process.pid} ] && [ "$BASH_SUBSHELL" = 1 ] && { echo '#step'; echo >>${q(count)}; [ "$(wc -l <${q(count)})" -ne ${k} ] || { ${term}; }; })+ `;
+          const r = await s.box.exec(wrapper(`: >${q(up)}; ${cmd}`), { env: { TMPDIR: s.tmp, SHELLOPTS: "xtrace", PS4 } });
+          return [...r.stderr.matchAll(/^#step\+ (.*)/gm)].map((m) => m[1].replaceAll(/\/\S*\/tmp\/[^\s']+/g, "FILE"));
+        };
+        const steps = await termBefore(0, "exit 0");
+        if (steps.length === 0) return t.skip("/bin/sh does not trace by SHELLOPTS and PS4");
+        // a check that hangs shows an orphan, up to the step that waits for it; one that ends at once lets the TERM reach the steps after it
+        const waits = steps.findIndex((step) => step.startsWith("wait ")) + 1;
+        assert.equal(waits > 0, wrapper !== read, "a check is waited for");
+        const leaks: string[] = [];
+        for (const [cmd, last] of [["exec sleep 60", waits], ["exit 0", steps.length]] as const) {
+          for (let k = 1; k <= last; k++) {
+            await termBefore(k, cmd);
+            assert.ok(readFileSync(count, "utf8").length >= k, `step ${k} was reached`);
+            const after = await left(s);
+            if (after.files + after.processes > 0) leaks.push(`${after.files} files, ${after.processes} processes: ${cmd}, before ${steps[k - 1]}`);
+            sweep(s);
+          }
+        }
+        assert.deepEqual(leaks, []);
+      } finally {
+        sweep(s);
+        s.box.remove();
+      }
+    });
+  }
 });
 
 // --- M6.31: the guardian, the ledger and the adjustment slice on a real repository (spec §5.6, §9, §15; AC16, AC17) ---
