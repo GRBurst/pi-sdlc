@@ -26,7 +26,7 @@ import { utf8Bytes } from "../src/core/text.ts";
 import type { CheckRecord, Design, Effect, EffectResult, Flag, LedgerEntry, Requirement, Review, ReviewGate, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
 import { defaultConfig as fullConfig } from "./support/config-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
-import { REVIEWED_TREE as TREE, staged } from "./support/sim.ts";
+import { REVIEWED_TREE as TREE, partialCmd, staged } from "./support/sim.ts";
 import { USAGE } from "./support/usage-fixture.ts";
 
 /** The config of these tests: the ladder is one local rung and `localRetryCap` is 1, so `R` is two local rungs and the
@@ -1506,8 +1506,8 @@ describe("a slice starts from the last accepted one, whichever the plan names be
       return p.kind === "branch" ? p.build().cmd : p.kind;
     };
     const slices = [outcome("beta"), outcome("alpha")];
-    assert.equal(cmd({ slices, integration }), `git branch 'sdlc/context-flag-partial' '${"ab".repeat(20)}'`);
-    assert.equal(cmd({ slices }), `git branch 'sdlc/context-flag-partial' '${branchOf("alpha")}'`);
+    assert.equal(cmd({ slices, integration }), partialCmd("ab".repeat(20)));
+    assert.equal(cmd({ slices }), partialCmd(branchOf("alpha")));
     assert.equal(cmd({ integration }), "none");
   });
 

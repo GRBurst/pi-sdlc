@@ -17,7 +17,7 @@ import { finish, handOver, initialFacts } from "../src/core/state.ts";
 import type { Advance, Phase, RunFacts, RunState } from "../src/core/state.ts";
 import type { CheckRecord, Design, Effect, EffectResult, Finding, Flag, Review, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
-import { staged } from "./support/sim.ts";
+import { partialCmd, staged } from "./support/sim.ts";
 import { USAGE } from "./support/usage-fixture.ts";
 
 const INPUT: RunInput = { task: "Add a --context flag to /sdlc-hybrid", slug: "context-flag", seed: "ab12cd34", nonce: "n-1", startContext: [] };
@@ -606,7 +606,7 @@ describe("not_red: the next attempt is red-first, on a tree reset to the slice's
     const { result, trace, effects } = drive({ "red-check:beta:0": shell(0, "passes\n"), "verify:beta:1": shell(0, headOut("refs/heads/other", shaOf("alpha"))) }, { plan: TWO });
     assert.equal(result.status, "human_stop");
     assert.deepEqual(trace.slice(-3), [sh("verify:beta:1", "beta"), "shell partial:beta:0 @-", "usage"]);
-    assert.equal(shellOf(effects, "partial:beta:0").cmd, `git branch 'sdlc/context-flag-partial' '${branchOf("alpha")}'`);
+    assert.equal(shellOf(effects, "partial:beta:0").cmd, partialCmd(branchOf("alpha")));
     assert.equal(result.partialBranch, "sdlc/context-flag-partial");
     assert.equal(result.message, `checkout of slice beta before attempt 1: the checkout left branch ${branchOf("beta")} (attempt 0 failed with not_red: passes)`);
   });
@@ -831,7 +831,7 @@ describe("human_stop and the partial branch (spec §9)", () => {
     const { trace, effects, result } = drive(second(4), { plan: TWO });
     assert.deepEqual(trace.slice(-2), ["shell partial:beta:4 @-", "usage"]);
     assert.deepEqual(shellOf(effects, "partial:beta:4"), {
-      kind: "shell", label: "partial:beta:4", worktree: null, ...gitCmd(`git branch 'sdlc/context-flag-partial' '${branchOf("alpha")}'`),
+      kind: "shell", label: "partial:beta:4", worktree: null, ...gitCmd(partialCmd(branchOf("alpha"))),
     });
     assert.equal(result.status, "human_stop");
     assert.equal(result.partialBranch, "sdlc/context-flag-partial");
@@ -843,7 +843,7 @@ describe("human_stop and the partial branch (spec §9)", () => {
   test("the branch is the last accepted slice's, whichever slice stops: slice 3 of 3 takes slice 2's branch", () => {
     const three: TddPlan = { slices: [ALPHA, BETA, slice("gamma", { dependsOn: ["beta"] })], suiteCheck: "npm test" };
     const { effects, result } = drive(failing(4, "gamma"), { plan: three });
-    assert.equal(shellOf(effects, "partial:gamma:4").cmd, `git branch 'sdlc/context-flag-partial' '${branchOf("beta")}'`);
+    assert.equal(shellOf(effects, "partial:gamma:4").cmd, partialCmd(branchOf("beta")));
     assert.deepEqual(result.slices.map((s) => s.id), ["alpha", "beta"]);
   });
 

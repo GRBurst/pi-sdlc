@@ -305,7 +305,7 @@ const ending = (id: string, end: End): Script => {
 };
 const partialOf = (d: Driven): string | null => {
   const e = d.t.effects.find((x) => x.kind === "shell" && x.label.startsWith("partial:"));
-  return e?.kind === "shell" ? `${e.label} ${e.cmd.split("; ").at(-1) ?? ""}` : null;
+  return e?.kind === "shell" ? `${e.label} ${/^git branch '[^']*' '[^']*'/.exec(e.cmd)?.[0] ?? e.cmd}` : null;
 };
 
 describe("every end of a branch beside every other (C9, C10)", () => {

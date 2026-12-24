@@ -86,6 +86,10 @@ const headOut = (ref: string, head: string): string => `${ref}\n${head}\n1\n`;
 /** The tree the staged diff read prints on its first line (v0.2.1, spec §3 R3 (e): `git write-tree` of the index the gates
  * review, which the commit must find again), 40 hex digits. */
 export const REVIEWED_TREE = "7e57".repeat(10);
+/** The command that makes the partial branch from `start`: a branch that is there already, at the same commit, is the one it wants. */
+export const partialCmd = (start: string): string =>
+  `git branch 'sdlc/context-flag-partial' '${start}' || { s=$?; a=$(git rev-parse -q --verify 'refs/heads/sdlc/context-flag-partial^{commit}') && ` +
+  `[ "$a" = "$(git rev-parse -q --verify '${start}^{commit}')" ] || exit $s; }`;
 /** The stdout of the staged diff read (label `diff:`): the tree, then the diff. A fix's read (`fix-diff:`) prints the diff alone. */
 export const staged = (diff: string, tree: string = REVIEWED_TREE): string => `${tree}\n${diff}`;
 export const fileDiff = (path: string, lines: number): string =>

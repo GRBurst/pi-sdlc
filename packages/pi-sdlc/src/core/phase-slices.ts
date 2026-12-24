@@ -100,9 +100,10 @@ const partialName = (cfg: SdlcConfig, run: RunFacts): string => `${featureBranch
 
 /** The partial branch of a `human_stop` (spec §9), for this phase and the adjust phase (M6.22): `none` when no slice was accepted
  * (the run stops without one), `lost` when the state has no worktree for the last accepted slice, else the command
- * `git branch <prefix><slug>-partial <start>` (run outside every scope; a builder, so that a text
- * that cannot be quoted fails the run where the caller asks for it, RangeError). The start is the integration's commit when the run has
- * an integration worktree (it holds every accepted slice; the branch may be ahead of it), else the branch of the last accepted slice. */
+ * `git branch <prefix><slug>-partial <start>`, run outside every scope, which also succeeds when that branch is at that commit
+ * already: pew runs a shell again that was cut (a builder, so that a text that cannot be quoted fails the run where the caller asks
+ * for it, RangeError). The start is the integration's commit when the run has an integration worktree (it holds every accepted
+ * slice; the branch may be ahead of it), else the branch of the last accepted slice. */
 export type PartialBranch =
   | { readonly kind: "none" }
   | { readonly kind: "lost"; readonly fact: string }
@@ -113,7 +114,10 @@ export function partialBranch(cfg: SdlcConfig, run: RunFacts): PartialBranch {
   const start = run.integration?.commit ?? run.worktrees.find((x) => x.id === last.id)?.branch;
   if (start === undefined) return { kind: "lost", fact: `worktree of slice ${last.id}` };
   const name = partialName(cfg, run);
-  return { kind: "branch", build: () => gitCmd(`git branch ${q(name)} ${q(start)}`) };
+  const made = (): string =>
+    `git branch ${q(name)} ${q(start)} || { s=$?; a=$(git rev-parse -q --verify ${q(`refs/heads/${name}^{commit}`)}) && ` +
+    `[ "$a" = "$(git rev-parse -q --verify ${q(`${start}^{commit}`)})" ] || exit $s; }`;
+  return { kind: "branch", build: () => gitCmd(made()) };
 }
 
 /** The run's end once the partial branch's `git branch` answered `out` (spec §9): `status` with `message` and the branch;
