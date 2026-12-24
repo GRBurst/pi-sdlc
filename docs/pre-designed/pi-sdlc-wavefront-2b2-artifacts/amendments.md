@@ -48,6 +48,7 @@ Written after the pre-flight checks and corrected after the plan review (Opus, a
 - **B4 Facts.** `RunFacts` gains `integration: IntegrationTip | null` and `waves: number` (waves dispatched, the next `waveIndex`; it goes on in
   the adjustment slice). The integration worktree is **not** in `run.worktrees`; `runWorktrees(run)` gives the slices' and then the
   integration's, for `resultOf` and finalize. Its `id` is `@integration` (no `SLICE_ID` can be that), its `name` `integration`.
+  `schedule` holds the ids of the packed waves: the plan is packed once, an extended scope does not change it.
 - **B5 `run.slices` is in order of acceptance**; `resultOf` lists them in plan order. Finalize asks for the same set, not the same order.
   `at(-1)` stays "the last accepted". `tipWorktree(run)` in `state.ts` is the worktree with all slices: the integration's, else the last accepted
   slice's. Every reader of "the last slice's worktree" uses it: finalize (`:135`, `:224`, `:455`), `phase-adjust.ts:229`, `consult.ts:340`.
@@ -91,7 +92,7 @@ Written after the pre-flight checks and corrected after the plan review (Opus, a
   `ffIntegrationCmd` has no user left and goes.
   **The slice has landed once the CAS succeeded**: a re-attach that fails afterwards stops the run, but the slice stays in `run.slices` and in `integration.commit`.
   `SliceOutcome.commit` is the slice's own commit (it has a diff to show); `integration.commit` is the merge.
-- **C9 Barrier.** In this order: (1) each branch's facts in ASCII order: questions registered, then warnings, evidence, flags; (2) iff no branch failed, the
+- **C9 Barrier.** In this order: (1) each branch's facts in ASCII order: questions registered, then warnings, evidence, flags; (2) iff no branch failed or stopped, the
   consults in ASCII order; (3) landable or invalidated; (4) the merge queue; (5) stop or go on. A consult that stops the run skips
   the later consults, not the landing. Questions that no consult took are entered unassessed (`enterAsked`).
 - **C10 Ends.** A ladder end or a consult's stop: `human_stop`. An infrastructure failure (a branch `failed`, the queue's `infraError`): `failed`. Both first land
