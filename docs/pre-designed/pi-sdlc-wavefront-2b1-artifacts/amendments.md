@@ -26,8 +26,16 @@ These override `spec.md`, `plan.md` and `instructions.md` where they differ. The
   class in §2.2.2 is `[\x00-\x1f\x7f]`. Sources and tests write escapes (`"\u0000"`), never the raw byte: git and grep
   take a file with one for binary.
 - **§2.3 ls-files entries:** the path group also matches line ends (`s` flag); with `-z` a path is raw.
+- **§2.3 exit 1 without a tree is no conflict.** An unknown branch or OID also exits 1 (git 2.56.1), with an empty stdout
+  and `merge-tree: <ref> - not something we can merge` on stderr. So: exit 1 and no valid OID in `tokens[0]` →
+  `{ kind: "infra_error", exitCode: 1, message: <stderr, else a fixed text> }`. A conflict always has its tree:
+  `treeOid: string`, not `string | null`. Exit 1 **with** an OID is always a conflict, also with empty file info.
+- **§2.4 `failureSignature` without paths:** the type of the first message whose `conflictType` starts with `CONFLICT`
+  (`messages[0]` can be `Auto-merging`), else `tree`. git's strings vary: `CONFLICT(directory rename unclear split)` has
+  no space.
 - **§2.3 test:** besides hand-written strings, the parser and `mergeTreeCmd` are checked against the real `git merge-tree`
-  (clean, content conflict, a path with a space or a non-ASCII letter, a bad ref) in a scratch repository
+  (clean, content conflict, a path with a space or a non-ASCII letter, a directory-rename split with empty file info, a
+  bad ref → `infra_error`) in a scratch repository
   (`test/support/git.ts`).
 - **§3.1.1 session ownership is decided from the ids, not by who comes first.** A `sessionOwner` map filled while the wave
   runs refuses whichever branch comes second: that depends on the timing, and a replay of the journal may refuse the
@@ -36,23 +44,37 @@ These override `spec.md`, `plan.md` and `instructions.md` where they differ. The
   that asks for it is refused with `INVALID_WAVE_EFFECT` before `interpret`. Two ids that both own a session by prefix
   are never of equal length, so the owner is unique and every collision is covered. With branches `a` and `a-b`,
   `a-b-a0` is always `a-b`'s, in either order. The core's names (`<id>-a<n>`, `<id>-f<n>`) are never refused by it.
+- **The shared-label check** counts turn tokens, and an agent's token is `session ?? label` (`interpreter.ts:182`):
+  `usesLabel(e.session ?? e.label)`.
 - **§3.1.1 `breach`** takes the worktree name today, not the branch; its signature changes as needed.
 - **§3.1.2 `CANCELLED` does not survive pew's `parallel`.** `hostParallel` (`pew:host-runtime.ts:226-248`, copied by
   `fake-ctx.ts`) turns every error that is no pew `WorkflowError` into `INTERNAL_ERROR`, and waits for the siblings. A
   `WaveCancelledError` thrown by a branch would come back as a failed wave. So `executeWave` keeps the first
   cancellation a branch threw beside the call and, when `ctx.parallel` rejects, rethrows that. A cancelled wave starts no
   further effect in the other branches either: `answer` and `enter` check it where they check the signal.
+  In `answer`, `signal?.throwIfAborted()` stays before the `CANCELLED` check (`test/workflow.test.ts` relies on it). A
+  sibling already waiting for a lane may still reach pew; the promise is "no further effect is asked for".
 - **§3.1.2 `enter`:** its own `catch` turns a `CANCELLED` from `withWorktree` into a failed outcome; it rethrows too.
 - **§3.2 the record of the allowance** is a failing one, the larger case: both records of a slice with a 64-hex
   `artifactSha256`, a 9-digit `durationMs`, `command` and `skipReason` null, the longest status its scope can have and a
-  `failureSignature` of 128 bytes.
+  `failureSignature` of 128 bytes and a `gateId` of 64 (JSON bytes, both). It fits: about 85 KB of the 90112 bytes.
+- **§3.2 delivery:** nothing cuts the result, but pew sends a result over 50 KiB (pretty-printed) as a descriptor with its
+  `resultPath` instead of inline (`pew:host-delivery.ts:194-200`). `state.ts` says so next to the constant.
 - **§3.3 `fieldsOf`:** AC15 compares runs with the guardian on and off without prompts, evidence contents or file contents.
   The branch trace there puts each effect through `fieldsOf` itself; only `nondeterminism` compares the whole effects.
   `traceWaveEffect` is exported from `test/support/ac4-properties.ts`. An `advance` that throws on a synthetic answer is a
-  step of the trace (`threw: <message>`), not a failure of the harness.
+  step of the trace (`threw: <message>`), not a failure of the harness. Of a finish, `fieldsOf` takes only status and code.
+- **§3.3 the synthetic answers** depend on the effect, not on the step number: a real branch ends at once on an answer of
+  the wrong shape, and the trace would show nothing. `traceWaveEffect(effect, answer?)` takes a function
+  `(e: Effect) => EffectResult`, by default a deterministic one with an answer of the right shape per effect kind and
+  agent schema (reuse `sim.ts`'s happy world where it can be had without an import cycle). The step cap is 64, not 16: a
+  slice of today takes 15 effects when all goes well. Each effect is copied when it is recorded, the answers are frozen,
+  and the default trace is kept per effect object (`WeakMap`), so that a check never steps a branch again.
 
 ## Prerequisites for 2B-2
 
 - `classifyMergeTreeCheck` puts a path into `failureSignature` unclipped. Whoever writes a `CheckRecord` into the result
-  must bound `failureSignature` to 128 bytes and `gateId` to the allowance in `state.ts`.
+  must bound `failureSignature` to 128 and `gateId` to 64 JSON bytes (the allowance in `state.ts`).
+- A slice that pauses in one wave and goes on in a later one must not use its session name again: `handleFor` returns the
+  handle of the first wave, and pew refuses a send from another structural path (`pew:host-runtime.ts:388-389`).
 - `phase-finalize.ts:218` still says "50 KiB" in a comment (the file is out of scope here).
