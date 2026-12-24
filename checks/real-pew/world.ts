@@ -248,6 +248,7 @@ exec ${realGit} "$@"
   const cli = join(MODULES, "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
   const alive = new Set<Pi>();
   const lives: Pi[] = [];
+  let closed = false;
 
   /** The processes whose environment names this directory, with their command lines. */
   const processes = (): string[] =>
@@ -258,6 +259,7 @@ exec ${realGit} "$@"
     });
 
   function start(): Pi {
+    if (closed) throw new Error("the world is closed");
     const child = spawn(process.execPath, [cli, "--mode", "rpc", "--model", "local/fast", "--session-id", SESSION], { cwd: repo, env, detached: true, stdio: ["pipe", "pipe", "pipe"] }); // its own group: a git of pew's own ends no more than it
     writeFileSync(at("pi.pid"), String(child.pid));
     const records: Record<string, unknown>[] = [];
@@ -327,6 +329,7 @@ exec ${realGit} "$@"
       }
     },
     async close() {
+      closed = true;
       for (const pi of alive) {
         pi.child.kill("SIGKILL");
         await pi.exited;

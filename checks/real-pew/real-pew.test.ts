@@ -53,6 +53,9 @@ type Stop = GitStop | AskedStop;
 
 interface Played { readonly w: World; readonly requests: string[][]; readonly states: string[]; readonly head: string }
 
+/** Between two looks at something; it keeps no process alive. */
+const pause = (): Promise<void> => new Promise((done) => void setTimeout(done, 20).unref());
+
 const worlds: World[] = [];
 /** A run that hangs fails, with its log. It measures nothing: a run takes seconds, or minutes on a busy machine. */
 const HANGS_MS = 1_200_000;
@@ -138,7 +141,7 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
       const [step, id, at] = told(r).split(":");
       if (step !== "implement" || at !== "2.0" || !["left", "middle"].includes(id)) return;
       green.add(id);
-      while (green.size < 2) await new Promise((done) => setTimeout(done, 20));
+      while (green.size < 2) await pause();
     });
     cut = play([
       { when: "after", args: "*commit -q -m *: Do left*" }, // in the first wave: left is committed, middle's model is silent, right has asked
@@ -150,7 +153,7 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
     ], async (r, w, life) => {
       if (life > 1 || r.step !== "implement" || r.send !== 2 || r.calls > 0) return;
       if (about(r) === "middle") await new Promise(() => undefined);
-      if (about(r) === "left") while (!(w.journaled("right-a0w0/turn") && w.requests.some((x) => told(x) === "implement:middle:2.0"))) await new Promise((done) => setTimeout(done, 20));
+      if (about(r) === "left") while (!(w.journaled("right-a0w0/turn") && w.requests.some((x) => told(x) === "implement:middle:2.0"))) await pause();
     });
     // a failure is each test's to report
     whole.catch(() => undefined);
