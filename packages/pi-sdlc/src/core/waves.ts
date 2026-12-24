@@ -50,7 +50,7 @@ export function normalizeOwnedPath(path: string): string {
 }
 
 /** The unique normalized owned paths of a slice: `files` then `tests`, normalized (AC-11). */
-function ownedPaths(s: Slice): Set<string> {
+export function ownedPaths(s: Slice): Set<string> {
   return new Set([...s.files, ...s.tests].map(normalizeOwnedPath));
 }
 
