@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CONFIG_VERSION, MAX_CONCURRENCY, launchConcurrency, parseConfig } from "../src/core/config.ts";
+import { CONFIG_VERSION, MAX_CONCURRENCY, batchWidth, launchConcurrency, parseConfig } from "../src/core/config.ts";
 import type { ConfigResult } from "../src/core/config.ts";
 import { DEFAULT_CELLS, DEFAULT_LADDER, FIXTURE_SLOTS, defaultConfig } from "./support/config-fixture.ts";
 
@@ -581,6 +581,46 @@ test("launchConcurrency is the sum of both lanes", () => {
   assert.equal(launchConcurrency(c), 4);
   hy(c).concurrency = { local: 2, cloud: 5 };
   assert.equal(launchConcurrency(c), 7);
+});
+
+/** The default config with `slices.maxParallel` (2B-2 amendments C16). */
+const limited = (value: unknown): Json => {
+  const c: Json = defaultConfig();
+  c.slices.maxParallel = value;
+  return c;
+};
+
+test("slices.maxParallel: a file without it is valid and stays as it is; null and 1 to 16 parse", () => {
+  const old: Json = defaultConfig();
+  assert.equal(Object.hasOwn(old.slices, "maxParallel"), false);
+  assert.deepEqual(parseConfig(old), { ok: true, value: defaultConfig() });
+  for (const value of [null, 1, 2, 16]) assert.deepEqual(parseConfig(limited(value)), { ok: true, value: limited(value) }, String(value));
+});
+
+test("slices.maxParallel: anything else is one error at its path", () => {
+  for (const value of [0, -1, 17, 1.5, "1", true, [], {}]) {
+    const errors = [{ path: "slices.maxParallel", message: "must be an integer in 1..16" }];
+    assert.deepEqual(parseConfig(limited(value)), { ok: false, errors }, JSON.stringify(value));
+  }
+});
+
+test("slices.maxParallel is the only key of slices that may be absent; one spelled wrong is unknown", () => {
+  const c: Json = limited(1);
+  delete c.slices.maxFiles;
+  c.slices.maxParalel = 1;
+  const errors = [{ path: "slices.maxParalel", message: "unknown key" }, { path: "slices.maxFiles", message: "missing" }];
+  assert.deepEqual(parseConfig(c), { ok: false, errors });
+});
+
+test("batchWidth is the smaller of slices.maxParallel and both lanes together; launchConcurrency does not read the limit", () => {
+  const cases: [limit: number | null | undefined, local: number, cloud: number, width: number][] = [
+    [undefined, 1, 3, 4], [null, 1, 3, 4], [1, 1, 3, 1], [2, 1, 3, 2], [4, 1, 3, 4], [5, 1, 3, 4], [16, 1, 1, 2], [null, 8, 8, 16], [16, 8, 8, 16],
+  ];
+  for (const [limit, local, cloud, width] of cases) {
+    const c: Json = limit === undefined ? defaultConfig() : limited(limit);
+    hy(c).concurrency = { local, cloud };
+    assert.deepEqual([batchWidth(c), launchConcurrency(c)], [width, local + cloud], `${String(limit)} with ${local} + ${cloud}`);
+  }
 });
 
 test("riskFloor is an unknown key", () => {

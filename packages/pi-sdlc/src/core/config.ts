@@ -101,6 +101,7 @@ export interface SdlcConfig {
     maxImplLines: number;
     mechanicalFactor: number;
     onExceed: (typeof ON_EXCEED)[number];
+    maxParallel?: number | null; // 1..16, the most slices built at the same time; absent or null: as many as `concurrency` allows
   };
   review: {
     chunkLines: number;
@@ -121,6 +122,11 @@ export interface SdlcConfig {
 /** The concurrency of a launch: both lanes together. */
 export function launchConcurrency(cfg: SdlcConfig): number {
   return cfg.workflows.hybrid.concurrency.local + cfg.workflows.hybrid.concurrency.cloud;
+}
+
+/** The most slices built at the same time: both lanes together, or `slices.maxParallel` when that is less. At 1 no two are. */
+export function batchWidth(cfg: SdlcConfig): number {
+  return Math.min(cfg.slices.maxParallel ?? MAX_CONCURRENCY, launchConcurrency(cfg));
 }
 
 /** The path of the document itself. */
@@ -181,15 +187,16 @@ function list(item: Check, min = 0, max = Infinity): Check {
   };
 }
 
-/** An object with exactly these keys: unknown keys and missing keys are errors. */
-function strict(fields: Record<string, Check>): Check {
+/** An object with exactly these keys: unknown keys and missing keys are errors, but for a missing one of `optional`. */
+function strict(required: Record<string, Check>, optional: Record<string, Check> = {}): Check {
+  const fields = { ...required, ...optional };
   return (v, p) => {
     if (!isRecord(v)) return fail(p, "must be an object");
     const unknown = Object.keys(v).filter((k) => !Object.hasOwn(fields, k));
     return [
       ...unknown.flatMap((k) => fail(at(p, k), "unknown key")),
       ...Object.entries(fields).flatMap(([k, check]) =>
-        Object.hasOwn(v, k) ? check(v[k], at(p, k)) : fail(at(p, k), "missing")
+        Object.hasOwn(v, k) ? check(v[k], at(p, k)) : Object.hasOwn(optional, k) ? [] : fail(at(p, k), "missing")
       ),
     ];
   };
@@ -315,7 +322,7 @@ function fields(known: Set<string> | null): Check {
       maxImplLines: int(1),
       mechanicalFactor: holds((v) => isNum(v) && v >= 1, "must be a number ≥ 1"),
       onExceed: oneOf(ON_EXCEED),
-    }),
+    }, { maxParallel: nullOr(int(1, MAX_CONCURRENCY)) }), // optional: a file rendered before the option is valid
     review: strict({
       chunkLines: int(20),
       testPathMarkers: list(text),
