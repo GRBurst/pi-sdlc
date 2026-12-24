@@ -531,11 +531,12 @@ export function consultPrompt(
 }
 
 /** One batch of the queue consult (spec §5.6, M11): at most `QUEUE_BATCH_MAX` ledger entries. `earlierAdjustment` is the
- * ids earlier batches disposed `adjustment` (told to the last batch only, whose `adjustment` must cover them). */
+ * ids earlier batches disposed `adjustment` (told to the last batch only, whose `adjustment` must cover them); `tipWorktree`
+ * the path of the worktree that holds all accepted slices. */
 export function queuePrompt(
   batch: readonly Pick<LedgerEntry, "qid" | "question" | "sources">[],
   accepted: readonly { readonly id: string; readonly commit: string }[],
-  lastWorktree: string,
+  tipWorktree: string,
   adjustmentAllowed: boolean,
   last: boolean,
   earlierAdjustment: readonly string[] = [],
@@ -550,7 +551,7 @@ export function queuePrompt(
     : "`adjustment` must be null" +
       (last ? ": an adjustment slice is not allowed here, so dispose nothing `adjustment`." : ": only the last batch may set it.");
   return promptText(
-    `The slices are done; assess queued questions the workers asked in passing. The last slice's worktree (all slices stacked; read it by absolute path, never write): ${lastWorktree}\n` +
+    `The slices are done; assess queued questions the workers asked in passing. The worktree that holds all accepted slices (read it by absolute path, never write): ${tipWorktree}\n` +
       `Accepted commits: ${accepted.length === 0 ? "none" : accepted.map((a) => `${a.id} ${a.commit}`).join(", ")}.`,
     `Queued questions:\n${batch.flatMap((e) => [...questionLines(e.qid, e.question), `  Asked in: ${e.sources.map(sourceLine).join("; ")}`]).join("\n")}`,
     `Answer with one ruling for each of ${ids}, exactly once each, and one disposition {id, disposition, why} for each, ` +

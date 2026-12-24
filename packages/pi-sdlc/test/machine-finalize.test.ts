@@ -18,7 +18,7 @@ import { ledgerJson, ledgerMarkdown } from "../src/core/ledger.ts";
 import { renderReport, reportFacts } from "../src/core/report.ts";
 import { cleanupPrompt } from "../src/core/prompts.ts";
 import { finish, handOver, initialFacts } from "../src/core/state.ts";
-import type { Advance, Phase, RunFacts, RunState } from "../src/core/state.ts";
+import type { Advance, Phase, RunFacts, RunState, SliceWorktree } from "../src/core/state.ts";
 import { utf8Bytes } from "../src/core/text.ts";
 import type { Design, Effect, EffectResult, LedgerEntry, LedgerEvent, LedgerSource, Question, RunInput, Ruling, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
@@ -314,10 +314,11 @@ describe("the phase", () => {
     assert.deepEqual(trace, ["usage"]);
   });
 
-  test("accepted slices out of plan order fail the run as well", () => {
-    const swapped = [...(accepted().slices ?? [])].reverse();
-    const { result } = drive({}, { facts: { slices: swapped } });
+  test("a slice accepted twice does not stand for the one that is missing", () => {
+    const [alpha] = accepted().slices ?? [];
+    const { result, trace } = drive({}, { facts: { slices: [alpha, alpha] } });
     assert.equal(result.message, "finalize phase: started before every slice of the plan was accepted");
+    assert.deepEqual(trace, ["usage"]);
   });
 
   test("a phase effect that fails fails the run, naming it; every worktree is kept and no branch is created", () => {
@@ -2537,6 +2538,416 @@ describe("M6.25 the moved-HEAD worktree against a real repository", () => {
       assert.equal(existsSync(r.wt("alpha")) || existsSync(r.wt("beta")), false);
     } finally {
       box.remove();
+    }
+  });
+});
+
+// ---------------------------------------------------------------- 2B-2: slices accepted out of plan order, and the integration worktree
+
+describe("slices accepted out of plan order, the branches stacked: `last` is the one accepted last (2B-2 amendments F3, B5)", () => {
+  const outcomes = (...ids: string[]): Partial<RunFacts> => {
+    const all = accepted({ slices: [ALPHA, BETA, GAMMA], suiteCheck: null }).slices ?? [];
+    return { slices: ids.flatMap((id) => all.filter((s) => s.id === id)) };
+  };
+  const TWO: TddPlan = { slices: [ALPHA, slice("beta")], suiteCheck: null };
+  const THREE: TddPlan = { slices: [ALPHA, slice("beta"), slice("gamma")], suiteCheck: null };
+  const later = (t: string): boolean => /^shell (ancestry|branch|remove|delete-branch)/.test(t);
+
+  test("beta, then alpha: the cleanup runs in alpha's scope on alpha's commit, beta is asked for as its ancestor, the feature branch starts from alpha", () => {
+    const { trace, effects, result } = drive({}, { plan: TWO, facts: outcomes("beta", "alpha") });
+    assert.deepEqual(trace, [
+      "phase finalize", "agent cleanup:-:0 @slice-alpha", "shell cleanup-head:-:0 @slice-alpha", "shell cleanup-status:-:0 @slice-alpha",
+      "shell cleanup-check:alpha:0 @slice-alpha", "shell cleanup-check:beta:0 @slice-alpha", "shell cleanup-staged:-:0 @slice-alpha",
+      "shell cleanup-commit:-:0 @slice-alpha", "shell cleanup-commit-id:-:0 @slice-alpha", "shell caller:-:0 @-",
+      "shell ancestry:beta:0 @-", "shell branch:-:0 @-",
+      "shell remove:alpha:0 @-", "shell delete-branch:alpha:0 @-", "shell remove:beta:0 @-", "shell delete-branch:beta:0 @-", "usage",
+    ]);
+    assert.equal(shellOf(effects, "cleanup-head:-:0").cmd, HEAD_READ(shaOf("alpha")).cmd);
+    assert.equal(shellOf(effects, "ancestry:beta:0").cmd, ANCESTRY(branchOf("beta"), branchOf("alpha")).cmd);
+    assert.equal(shellOf(effects, "branch:-:0").cmd, BRANCH("sdlc/context-flag", branchOf("alpha")).cmd);
+    assert.equal(result.status, "completed", result.message);
+    assert.deepEqual(result.checks, [ALPHA.check, BETA.check], "the checks stay in the plan's order");
+    assert.deepEqual(result.slices.map((s) => s.id), ["alpha", "beta"]);
+  });
+
+  test("the last accepted in the middle of the plan: the slices around it are checked, in the plan's order", () => {
+    const { trace, effects } = drive({}, { plan: THREE, facts: outcomes("gamma", "alpha", "beta") });
+    assert.deepEqual(trace.filter(later), [
+      "shell ancestry:alpha:0 @-", "shell ancestry:gamma:0 @-", "shell branch:-:0 @-",
+      ...["alpha", "beta", "gamma"].flatMap((id) => [`shell remove:${id}:0 @-`, `shell delete-branch:${id}:0 @-`]),
+    ]);
+    assert.equal(shellOf(effects, "ancestry:gamma:0").cmd, ANCESTRY(branchOf("gamma"), branchOf("beta")).cmd);
+  });
+
+  test("a failing ancestry check lists the checks it skips: never one of the last accepted slice", () => {
+    const { result } = drive({ "ancestry:alpha:0": shell(1) }, { plan: THREE, facts: outcomes("gamma", "alpha", "beta") });
+    assert.equal(result.message, [
+      `the branch ${branchOf("alpha")} of slice alpha is not an ancestor of ${branchOf("beta")} (slice beta)`,
+      "skipped: the ancestry check of slice gamma, the feature branch sdlc/context-flag, removing the worktrees",
+    ].join("\n"));
+    const last = drive({ "ancestry:alpha:0": shell(1) }, { plan: TWO, facts: outcomes("alpha", "beta") });
+    assert.equal(last.result.message.split("\n")[1], "skipped: the feature branch sdlc/context-flag, removing the worktrees");
+  });
+
+  test("a discarded cleanup returns to the last accepted slice's commit, on its branch", () => {
+    const { effects } = drive({ "cleanup-check:alpha:0": shell(1) }, { plan: TWO, facts: outcomes("beta", "alpha") });
+    const reset = shellOf(effects, "cleanup-reset:-:0");
+    assert.deepEqual([reset.worktree, reset.cmd], ["slice-alpha", RESET(branchOf("alpha"), shaOf("alpha")).cmd]);
+  });
+});
+
+/** The integration worktree as the slices phase opens it (2B-2 amendments B4), its branch at a merge of every slice. */
+const INTEGRATION: SliceWorktree = { id: "@integration", name: "integration", path: "/runs/r1/integration", branch: "pi-extensible-workflows/r1/integration" };
+const MERGE = "3e".repeat(20);
+const INTEGRATION_KEPT = { name: INTEGRATION.name, path: INTEGRATION.path, branch: INTEGRATION.branch };
+
+/** A run whose slices landed on the integration worktree, accepted in another order than the plan's. */
+const integrated = (over: Partial<RunFacts> = {}, o: Options = {}): Options => ({
+  plan: { slices: [ALPHA, slice("beta")], suiteCheck: "npm test" }, ...o,
+  facts: { integration: { worktree: INTEGRATION, commit: MERGE }, waves: 1, slices: [...(accepted(o.plan).slices ?? [])].reverse(), ...over },
+});
+
+describe("a run with an integration worktree: it holds every slice (2B-2 amendments C12)", () => {
+  const CLEANUP = [
+    "agent cleanup:-:0", "shell cleanup-head:-:0", "shell cleanup-status:-:0", "shell cleanup-check:alpha:0", "shell cleanup-check:beta:0",
+    "shell cleanup-suite:-:0", "shell cleanup-staged:-:0", "shell cleanup-commit:-:0", "shell cleanup-commit-id:-:0",
+  ].map((t) => `${t} @integration`);
+  const REMOVALS = [
+    "shell remove:alpha:0 @-", "shell delete-branch:alpha:0 @-", "shell remove:beta:0 @-", "shell delete-branch:beta:0 @-",
+    "shell remove:@integration:0 @-", "shell delete-branch:@integration:0 @-",
+  ];
+
+  test("the trace: the cleanup in its scope, every slice an ancestor of it, the feature branch, then the slices' worktrees and its own removed", () => {
+    const { trace, result } = drive({}, integrated());
+    assert.deepEqual(trace, [
+      "phase finalize", ...CLEANUP, "shell caller:-:0 @-", "shell ancestry:alpha:0 @-", "shell ancestry:beta:0 @-", "shell branch:-:0 @-", ...REMOVALS, "usage",
+    ]);
+    assert.deepEqual(result, HAPPY_RESULT);
+  });
+
+  test("the commands name its branch, its path and the merged commit", () => {
+    const { effects } = drive({}, integrated());
+    const cmd = (label: string): string => shellOf(effects, label).cmd;
+    assert.equal(cmd("cleanup-head:-:0"), HEAD_READ(MERGE).cmd);
+    assert.equal(cmd("ancestry:alpha:0"), ANCESTRY(branchOf("alpha"), INTEGRATION.branch).cmd);
+    assert.equal(cmd("ancestry:beta:0"), ANCESTRY(branchOf("beta"), INTEGRATION.branch).cmd);
+    assert.equal(cmd("branch:-:0"), BRANCH("sdlc/context-flag", INTEGRATION.branch).cmd);
+    assert.equal(cmd("remove:@integration:0"), REMOVE(INTEGRATION.path, INTEGRATION.branch).cmd);
+    assert.equal(cmd("delete-branch:@integration:0"), DELETE_BRANCH(INTEGRATION.branch).cmd);
+  });
+
+  test("the artifacts are written and committed in it", () => {
+    const { effects } = drive({}, integrated({}, { cfg: ARTIFACTS() }));
+    assert.equal(writeOf(effects, "worktree").worktree, "integration");
+    assert.equal(shellOf(effects, "artifacts-commit:-:0").worktree, "integration");
+  });
+
+  test("a discarded cleanup and a refused artifacts commit go back to the merged commit, only on its branch", () => {
+    const { effects, result } = drive({ "cleanup-check:beta:0": shell(1), "artifacts-commit:-:0": shell(1) }, integrated({}, { cfg: ARTIFACTS() }));
+    for (const label of ["cleanup-reset:-:0", "artifacts-reset:-:0"]) {
+      const reset = shellOf(effects, label);
+      assert.deepEqual([reset.worktree, reset.cmd], ["integration", RESET(INTEGRATION.branch, MERGE).cmd], label);
+    }
+    assert.equal(result.status, "completed", result.message);
+  });
+
+  test("the caller moved: every worktree is kept and listed, the integration's last", () => {
+    const { trace, result } = drive({ "caller:-:0": shell(0, `${MOVED}\n`) }, integrated());
+    assert.equal(trace.some((t) => t.startsWith("shell remove") || t.startsWith("shell delete-branch")), false);
+    assert.deepEqual(result.worktrees, [...KEPT, INTEGRATION_KEPT]);
+  });
+
+  const NOT_REMOVED = "feature branch sdlc/context-flag created";
+  const FAILURES: [string, EffectResult, string[]][] = [
+    ["cleanup-head:-:0", shell(1, "", "boom"), ["checkout of the integration worktree after the cleanup exited 1: boom"]],
+    ["cleanup-head:-:0", shell(0, headOut("refs/heads/other", MERGE)), [
+      `cleanup: the checkout of the integration worktree left branch ${INTEGRATION.branch}; nothing was reset, every worktree and branch is kept`,
+    ]],
+    ["caller:-:0", err("CANCELLED", "stopped"), [
+      "the caller's checkout: CANCELLED: stopped", "skipped: the ancestry checks, the feature branch sdlc/context-flag, removing the worktrees",
+    ]],
+    ["ancestry:alpha:0", shell(1), [
+      `the branch ${branchOf("alpha")} of slice alpha is not an ancestor of ${INTEGRATION.branch} (the integration worktree)`,
+      "skipped: the ancestry check of slice beta, the feature branch sdlc/context-flag, removing the worktrees",
+    ]],
+    ["ancestry:beta:0", shell(1), [
+      `the branch ${branchOf("beta")} of slice beta is not an ancestor of ${INTEGRATION.branch} (the integration worktree)`,
+      "skipped: the feature branch sdlc/context-flag, removing the worktrees",
+    ]],
+    ["branch:-:0", shell(128), ["the feature branch sdlc/context-flag was not created: git branch exited 128", "skipped: removing the worktrees"]],
+  ];
+  for (const [label, answer, lines] of FAILURES) {
+    test(`${label} fails: ${lines[0].slice(0, 60)}…; nothing is removed`, () => {
+      const { trace, result } = drive({ [label]: answer }, integrated());
+      assert.equal(result.status, "failed");
+      assert.deepEqual(result.message.split("\n"), lines);
+      assert.equal(trace.some((t) => t.startsWith("shell remove")), false);
+      assert.deepEqual(result.worktrees, [...KEPT, INTEGRATION_KEPT]);
+    });
+  }
+
+  test("the fold and the resets that fail name the integration worktree", () => {
+    const ahead = { "cleanup-head:-:0": shell(0, headOut(`refs/heads/${INTEGRATION.branch}`, MOVED)) };
+    assert.equal(drive({ ...ahead, "cleanup-fold:-:0": shell(1) }, integrated()).result.message, "folding the cleanup's commits of the integration worktree exited 1");
+    assert.equal(drive({ "cleanup-check:beta:0": shell(1), "cleanup-reset:-:0": shell(1) }, integrated()).result.message, "reset of the integration worktree after the cleanup exited 1");
+    const late = drive({ "artifacts-commit:-:0": shell(1), "artifacts-reset:-:0": shell(1) }, integrated({}, { cfg: ARTIFACTS() }));
+    assert.equal(late.result.message, "reset of the integration worktree after the artifacts exited 1");
+  });
+
+  test("its removal refused by git: kept and listed, its branch not deleted, the slices' gone; failed", () => {
+    const { trace, result } = drive({ "remove:@integration:0": shell(1, "", "locked") }, integrated());
+    assert.equal(trace.includes("shell delete-branch:@integration:0 @-"), false);
+    assert.deepEqual(result.message.split("\n"), ["removing the integration worktree failed: git exited 1: locked", NOT_REMOVED]);
+    assert.deepEqual([result.status, result.worktrees], ["failed", [INTEGRATION_KEPT]]);
+  });
+
+  test("its branch not deleted: the line names the branch, no worktree is listed", () => {
+    const { result } = drive({ "delete-branch:@integration:0": shell(1, "", "locked") }, integrated());
+    assert.deepEqual(result.message.split("\n"), [`the integration worktree was removed; deleting its branch ${INTEGRATION.branch} failed: git exited 1: locked`, NOT_REMOVED]);
+    assert.deepEqual([result.status, result.worktrees], ["failed", []]);
+  });
+
+  test("a removal effect that fails names what it skips: the slices' worktrees left, the integration worktree, the archive", () => {
+    const at = (label: string, o: Options = {}): string[] => drive({ [label]: err("CANCELLED", "stopped") }, integrated({}, o)).result.message.split("\n");
+    assert.deepEqual(at("remove:alpha:0", { cfg: ARCHIVE() }), [
+      "removal of the worktree of slice alpha: CANCELLED: stopped",
+      "skipped: removing the worktree of slice beta, removing the integration worktree, the archive", NOT_REMOVED,
+    ]);
+    assert.deepEqual(at("delete-branch:beta:0"), [
+      `the worktree of slice beta was removed; deleting its branch ${branchOf("beta")}: CANCELLED: stopped`, "skipped: removing the integration worktree", NOT_REMOVED,
+    ]);
+    assert.deepEqual(at("remove:@integration:0"), ["removal of the integration worktree: CANCELLED: stopped", NOT_REMOVED]);
+    assert.deepEqual(at("delete-branch:@integration:0"), [
+      `the integration worktree was removed; deleting its branch ${INTEGRATION.branch}: CANCELLED: stopped`, NOT_REMOVED,
+    ]);
+  });
+
+  // An adjustment slice whose worktree opened at a moved HEAD is in no plan and holds none of the run's work.
+  test("a moved-HEAD adjustment worktree: no ancestor is asked of it; it is removed after the slices', before the integration's", () => {
+    const branch = `${PEW_BRANCH_ROOT}/r1/0123456789abcdef`;
+    const worktrees = [...(accepted().worktrees ?? []), { id: "gamma", name: "slice-gamma", path: pathOf("gamma"), branch }];
+    const { trace, result } = drive({}, integrated({ worktrees }));
+    assert.equal(trace.some((t) => t.startsWith("shell ancestry:gamma")), false);
+    assert.deepEqual(trace.filter((t) => /^shell (remove|delete-branch)/.test(t)), [
+      ...REMOVALS.slice(0, 4), "shell remove:gamma:0 @-", "shell delete-branch:gamma:0 @-", ...REMOVALS.slice(4),
+    ]);
+    assert.equal(result.status, "completed", result.message);
+    const cut = drive({ "remove:alpha:0": err("CANCELLED", "stopped") }, integrated({ worktrees }));
+    assert.equal(cut.result.message.split("\n")[1], "skipped: removing the worktrees of slices beta, gamma, removing the integration worktree");
+  });
+
+  test("a sub-state's removal index past the integration worktree fails with the missing fact (a replayed state)", () => {
+    const m = machineFor();
+    const FIN = { cleanup: "committed", tip: CLEAN, mismatch: null, featureBranch: "sdlc/context-flag", removed: [], problems: [], usage: null };
+    const run: RunFacts = { ...initialFacts(INPUT, true), ...accepted(), ...integrated().facts } as RunFacts;
+    const next = (index: number): Advance => m.advance({ phase: "finalize", run, sub: { step: "remove", fin: FIN, index } } as RunState, shell(0), defaultConfig());
+    assert.equal(tag(next(2).effect as Effect), "shell delete-branch:@integration:0 @-");
+    let adv = next(3);
+    while (adv.effect !== null) adv = m.advance(adv.state, happyAnswer(adv.effect), defaultConfig());
+    assert.equal(adv.result.message, "finalize phase: the state has no slice #4");
+  });
+});
+
+describe("the integration worktree is removed only by its exact name, id and branch form (2B-2 amendments C12)", () => {
+  /** The run ends failed, with no removal of `w`, which stays listed. */
+  const refused = (w: SliceWorktree, line: string): void => {
+    const { effects, result } = drive({}, integrated({ integration: { worktree: w, commit: MERGE } }, { cfg: NO_CLEANUP() }));
+    assert.equal(effects.some((e) => e.kind === "shell" && /worktree remove|branch -D/.test(e.cmd) && (e.cmd.includes(q1(w.path)) || e.cmd.includes(q1(w.branch)))), false);
+    assert.equal(result.status, "failed");
+    assert.equal(result.message.split("\n")[0], line);
+    assert.deepEqual(result.worktrees, [{ name: w.name, path: w.path, branch: w.branch }]);
+  };
+  const q1 = (s: string): string => `'${s}'`;
+
+  for (const branch of [
+    "main", "integration", "pi-extensible-workflows/integration", "pi-extensible-workflows//integration", "pi-extensible-workflows/a/b/integration",
+    "other/r1/integration", "pi-extensible-workflows/r1/@integration", "pi-extensible-workflows/r1/slice-integration", "pi-extensible-workflows/r1/integration/x",
+    "pi-extensible-workflows/r1/xintegration", "pi-extensible-workflows/r1/0a1b2c3d4e5f607",
+  ]) {
+    test(`a branch of another form (${branch}) is never removed`, () => {
+      refused({ ...INTEGRATION, branch }, `the integration worktree was not removed: its branch ${branch} is not one this run created`);
+    });
+  }
+
+  test("pew's 16-hex branch is removed", () => {
+    const hex = `${PEW_BRANCH_ROOT}/r1/0123456789abcdef`;
+    const { effects, result } = drive({}, integrated({ integration: { worktree: { ...INTEGRATION, branch: hex }, commit: MERGE } }, { cfg: NO_CLEANUP() }));
+    assert.equal(shellOf(effects, "delete-branch:@integration:0").cmd, DELETE_BRANCH(hex).cmd);
+    assert.equal(result.status, "completed", result.message);
+  });
+
+  test("another scope name under its id is refused: also the one a slice of that id would have", () => {
+    for (const name of ["slice-@integration", "slice-integration", "@integration"]) {
+      const w = { ...INTEGRATION, name, branch: `${PEW_BRANCH_ROOT}/r1/${name}` };
+      refused(w, `the integration worktree was not removed: its branch ${w.branch} is not one this run created`);
+    }
+  });
+
+  test("a branch that a slice records already goes once, with the slice's worktree", () => {
+    const hex = `${PEW_BRANCH_ROOT}/r1/0123456789abcdef`;
+    const worktrees = (accepted().worktrees ?? []).map((w) => (w.id === "beta" ? { ...w, branch: hex } : w));
+    const { trace, result } = drive({}, integrated({ worktrees, integration: { worktree: { ...INTEGRATION, branch: hex }, commit: MERGE } }, { cfg: NO_CLEANUP() }));
+    assert.equal(trace.includes("shell remove:@integration:0 @-"), false);
+    assert.equal(result.message.split("\n")[0], `the integration worktree was not removed: slice beta records the same branch ${hex} (a duplicate record)`);
+  });
+
+  // `integration` is a valid slice id: its scope is `slice-integration`, so neither stands for the other.
+  test("a slice called `integration` beside it: two worktrees, two branches, each removed once, each named for what it is", () => {
+    const plan: TddPlan = { slices: [ALPHA, slice("integration")], suiteCheck: null };
+    const o = integrated({}, { plan, cfg: NO_CLEANUP() });
+    const happy = drive({}, o);
+    assert.deepEqual(happy.trace.filter((t) => /^shell (ancestry|remove|delete-branch)/.test(t)), [
+      "shell ancestry:alpha:0 @-", "shell ancestry:integration:0 @-", "shell remove:alpha:0 @-", "shell delete-branch:alpha:0 @-",
+      "shell remove:integration:0 @-", "shell delete-branch:integration:0 @-", "shell remove:@integration:0 @-", "shell delete-branch:@integration:0 @-",
+    ]);
+    assert.equal(shellOf(happy.effects, "remove:integration:0").cmd, REMOVE(pathOf("integration"), branchOf("integration")).cmd);
+    assert.equal(happy.result.status, "completed", happy.result.message);
+    const kept = drive({ "remove:integration:0": shell(1) }, o);
+    assert.equal(kept.result.message.split("\n")[0], "removing the worktree of slice integration failed: git exited 1");
+    assert.deepEqual(kept.result.worktrees, [{ name: "slice-integration", path: pathOf("integration"), branch: branchOf("integration") }]);
+  });
+
+  test("a slice's record with the integration's scope name is not one the run created", () => {
+    const plan: TddPlan = { slices: [ALPHA, slice("integration")], suiteCheck: null };
+    const worktrees = (accepted(plan).worktrees ?? []).map((w) => (w.id === "integration" ? { ...INTEGRATION, id: "integration" } : w));
+    const { trace, result } = drive({}, { plan, facts: { worktrees }, cfg: NO_CLEANUP() });
+    assert.equal(trace.includes("shell remove:integration:0 @-"), false);
+    assert.equal(result.message.split("\n")[0], `the worktree of slice integration was not removed: its branch ${INTEGRATION.branch} is not one this run created`);
+  });
+});
+
+describe("destructive git in a run with an integration worktree, over every way finalize ends", () => {
+  const PAIRS: [string, string, string][] = [
+    ["alpha", pathOf("alpha"), branchOf("alpha")], ["beta", pathOf("beta"), branchOf("beta")], ["@integration", INTEGRATION.path, INTEGRATION.branch],
+  ];
+  const EXTRA: typeof MATRIX = [
+    ["the integration's removal fails", { "remove:@integration:0": shell(1) }, defaultConfig()],
+    ["the integration's branch deletion fails", { "delete-branch:@integration:0": shell(1) }, defaultConfig()],
+  ];
+  for (const [name, script, cfg] of [...MATRIX, ...EXTRA]) {
+    test(`${name}: resets only in its scope behind its branch guard, removals only of the run's own pairs after the feature branch, no "slice @integration"`, () => {
+      const { effects, trace, result } = drive(script, integrated({}, { cfg }));
+      assert.equal(trace[0], "phase finalize", "the run started");
+      const shells = effects.flatMap((e) => (e.kind === "shell" ? [e] : []));
+      for (const e of shells.filter((s) => s.cmd.includes("reset -q --hard") || s.cmd.includes("git clean"))) {
+        assert.equal(e.worktree, "integration", e.label);
+        assert.ok(e.cmd.startsWith(`[ "$(git symbolic-ref -q HEAD)" = 'refs/heads/${INTEGRATION.branch}' ] || `), e.label);
+      }
+      const allowed = new Map(PAIRS.flatMap(([id, path, branch]) => [[`remove:${id}:0`, REMOVE(path, branch).cmd], [`delete-branch:${id}:0`, DELETE_BRANCH(branch).cmd]]));
+      const destructive = shells.filter((s) => /worktree remove|branch -D/.test(s.cmd));
+      for (const e of destructive) assert.deepEqual([e.worktree, e.cmd], [null, allowed.get(e.label)], e.label);
+      assert.equal(new Set(destructive.map((e) => e.label)).size, destructive.length);
+      if (destructive.length > 0) assert.ok(trace.indexOf("shell branch:-:0 @-") < trace.indexOf(`shell ${destructive[0].label} @-`));
+      for (const [id] of PAIRS) {
+        if (trace.includes(`shell delete-branch:${id}:0 @-`)) assert.ok(trace.indexOf(`shell remove:${id}:0 @-`) < trace.indexOf(`shell delete-branch:${id}:0 @-`), id);
+      }
+      assert.equal(JSON.stringify([result.message, result.warnings]).includes("slice @integration"), false, result.message);
+      const copied = drive(script, integrated({}, { cfg, copy: true }));
+      assert.deepEqual([copied.effects, copied.result], [effects, result], "on a state copied through JSON");
+    });
+  }
+});
+
+/** `realRepo`, but beta starts at the launch commit like alpha, and both are merged, each with two parents, on the branch of
+ * a third linked worktree `runs/integration`. */
+function integratedRepo(box: GitSandbox, name: string): RealRepo & { readonly path: string; readonly merged: string } {
+  const r = realRepo(box, name);
+  const inB = box.git(r.wt("beta"));
+  inB("reset", "-q", "--hard", r.launch);
+  mkdirSync(join(r.wt("beta"), "src"), { recursive: true });
+  writeFileSync(join(r.wt("beta"), "src/beta.ts"), "export const b = 2;\n");
+  inB("add", "-A");
+  inB("commit", "-q", "-m", "beta");
+  const path = join(r.top, "runs", "integration");
+  r.git("worktree", "add", "-q", "-b", INTEGRATION.branch, path, r.launch);
+  const inI = box.git(path);
+  for (const id of ["beta", "alpha"]) inI("merge", "-q", "--no-ff", "-m", `land ${id}`, branchOf(id));
+  const merged = inI("rev-parse", "HEAD");
+  const commitOf = (id: string): string => box.git(r.wt(id))("rev-parse", "HEAD");
+  const slices = ["beta", "alpha"].map((id) => ({ id, commit: commitOf(id), implLines: 1, audited: false, attempts: 1, finalModel: "local/fast:high", checks: [] }));
+  const facts: Partial<RunFacts> = { ...r.facts, slices, waves: 1, integration: { worktree: { ...INTEGRATION, path }, commit: merged } };
+  return { ...r, beta: commitOf("beta"), facts, path, merged };
+}
+
+describe("the integration worktree against a real repository: siblings merged, no slice's branch holds the other", () => {
+  const linked = (r: RealRepo): number => r.git("worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length;
+
+  test("the feature branch is the merge of both with the cleanup and the artifacts on top; every worktree and branch of the run is gone, the caller untouched", () => {
+    const box = gitSandbox("sdlc-finalize-integration-");
+    try {
+      const r = integratedRepo(box, "it's a \"dir\" with $HOME");
+      assert.equal(r.git("rev-list", "--parents", "-n", "1", r.merged).split(" ").length, 3, "the tip has two parents");
+      const { result, effects } = driveReal(r, ARTIFACTS());
+      assert.equal(result.status, "completed", result.message);
+      assert.equal(result.cleanup, "committed");
+      assert.deepEqual(result.worktrees, []);
+      assert.deepEqual(effects.map(tag).filter((t) => t.startsWith("shell ancestry")), ["shell ancestry:alpha:0 @-", "shell ancestry:beta:0 @-"]);
+      assert.equal(r.git("log", "--first-parent", "--format=%s", "sdlc/context-flag"),
+        "sdlc(context-flag): overview, design and plan\nsdlc(context-flag): cleanup\nland alpha\nland beta\nlaunch");
+      assert.equal(r.git("rev-parse", "sdlc/context-flag~2"), r.merged);
+      assert.equal(r.git("show", "sdlc/context-flag:src/alpha.ts"), "export const a = 1;");
+      assert.equal(r.git("show", "sdlc/context-flag:src/beta.ts"), "export const b = 2;");
+      assert.equal(r.git("branch", "--list", "pi-extensible-workflows/*"), "");
+      assert.equal(existsSync(r.path) || existsSync(r.wt("alpha")) || existsSync(r.wt("beta")), false);
+      assert.equal(linked(r), 1);
+      assert.deepEqual([r.git("rev-parse", "HEAD"), r.git("symbolic-ref", "HEAD"), r.git("status", "--porcelain")], [r.launch, "refs/heads/main", ""]);
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("a discarded cleanup leaves the merge as it was: both slices' work is on the feature branch", () => {
+    const box = gitSandbox("sdlc-finalize-integration-discard-");
+    try {
+      const r = integratedRepo(box, "discard");
+      const { result } = driveReal(r, defaultConfig(), { agent: (cwd) => writeFileSync(join(cwd, "stray.txt"), "stray\n") });
+      assert.equal(result.status, "completed", result.message);
+      assert.equal(result.cleanup, "discarded");
+      assert.equal(r.git("rev-parse", "sdlc/context-flag"), r.merged);
+      assert.equal(r.git("ls-tree", "-r", "--name-only", "sdlc/context-flag"), ".gitignore\nsrc/alpha.ts\nsrc/beta.ts");
+    } finally {
+      box.remove();
+    }
+  });
+
+  test("a slice that never landed: no feature branch, nothing removed", () => {
+    const box = gitSandbox("sdlc-finalize-integration-missing-");
+    try {
+      const r = integratedRepo(box, "missing");
+      box.git(r.path)("reset", "-q", "--hard", "HEAD^"); // before `land alpha`
+      const { result } = driveReal(r, NO_CLEANUP());
+      assert.equal(result.status, "failed");
+      assert.equal(result.message.split("\n")[0], `the branch ${branchOf("alpha")} of slice alpha is not an ancestor of ${INTEGRATION.branch} (the integration worktree)`);
+      assert.equal(branches(r, "sdlc/*").length, 0);
+      assert.deepEqual(branches(r, "pi-extensible-workflows/*"), [INTEGRATION.branch, branchOf("alpha"), branchOf("beta")]);
+      assert.equal(linked(r), 4);
+    } finally {
+      box.remove();
+    }
+  });
+
+  // Whatever the state says of its path, only a worktree on the integration branch is removed.
+  test("its worktree detached, or another one at its path in the state: refused, the branch and both directories stay", () => {
+    for (const name of ["detached", "foreign"]) {
+      const box = gitSandbox(`sdlc-finalize-integration-${name}-`);
+      try {
+        const r = integratedRepo(box, name);
+        const mine = join(r.top, "mine");
+        r.git("worktree", "add", "-q", "-b", "mine", mine, r.launch);
+        writeFileSync(join(mine, "work.txt"), "uncommitted work\n");
+        if (name === "detached") box.git(r.path)("checkout", "-q", "--detach");
+        const path = name === "detached" ? r.path : mine;
+        const { result } = driveReal(r, NO_CLEANUP(), { facts: { integration: { worktree: { ...INTEGRATION, path }, commit: r.merged } } });
+        assert.equal(result.status, "failed", name);
+        assert.equal(result.message.split("\n")[0], `removing the integration worktree failed: git exited 1: ${removalStderr(`the worktree ${path} is not on ${INTEGRATION.branch}: nothing was removed`)}`);
+        assert.deepEqual(result.worktrees, [{ ...INTEGRATION_KEPT, path }]);
+        assert.deepEqual(branches(r, "pi-extensible-workflows/*"), [INTEGRATION.branch], "the slices' branches went, its own stays");
+        assert.equal(existsSync(r.path), true);
+        assert.equal(readFileSync(join(mine, "work.txt"), "utf8"), "uncommitted work\n");
+        assert.equal(r.git("rev-parse", "sdlc/context-flag"), r.merged);
+      } finally {
+        box.remove();
+      }
     }
   });
 });

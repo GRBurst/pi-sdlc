@@ -11,7 +11,7 @@ import { ledgerWrite } from "./ledger.ts";
 import { normPath } from "./plan.ts";
 import { proposalMarkdown, shiftCheckpoint } from "./proposal.ts";
 import type { AdjustItem } from "./proposal.ts";
-import { approvedDesign, withEvidence } from "./state.ts";
+import { approvedDesign, tipWorktree, withEvidence } from "./state.ts";
 import type { Overview, RunFacts } from "./state.ts";
 import { firstLine, oneLine } from "./text.ts";
 import type {
@@ -339,12 +339,12 @@ function send(run: RunFacts, cfg: SdlcConfig, cs: ConsultState, retry: boolean):
     if (typeof at === "string") return fault(run, cs, at);
     body = consultPrompt(cs.asked, cs.source, at.path);
   } else {
-    const at = sliceAt(run, f.plan, f.plan.slices[f.plan.slices.length - 1]?.id ?? "");
-    if (typeof at === "string") return fault(run, cs, at);
+    const tip = tipWorktree(run);
+    if (tip === null) return fault(run, cs, "no worktree holds the accepted slices");
     const entries = (cs.batches[cs.batch] ?? []).flatMap((id) => entryOf(run, id) ?? []);
     const allowed = cs.kind === "queue" && cfg.workflows.hybrid.guardian.adjustment && f.plan.slices.length < cfg.maxSlices;
     const earlier = cs.items.filter((i) => i.disposition === "adjustment").map((i) => i.qid);
-    body = queuePrompt(entries, accepted(run), at.path, allowed, cs.batch === cs.batches.length - 1, earlier);
+    body = queuePrompt(entries, accepted(run), tip.path, allowed, cs.batch === cs.batches.length - 1, earlier);
   }
   const g0 = run.guardian;
   const reason = retry ? "failure" : shouldRotate(g0, cfg);

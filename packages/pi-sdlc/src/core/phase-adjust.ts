@@ -40,10 +40,10 @@ import { adjustCheckpoint, adjustProposal } from "./proposal.ts";
 import type { AdjustItem } from "./proposal.ts";
 import { adjustmentPlanPrompt, adjustmentReviewPrompt, findingLine } from "./prompts.ts";
 import type { AdjustmentFacts } from "./prompts.ts";
-import { failedEffect, finish, freshAgent, handOver, openedPlan, proceed, sliceWorktreeName, withEvidence } from "./state.ts";
+import { failedEffect, finish, freshAgent, handOver, openedPlan, proceed, sliceWorktreeName, tipWorktree, withEvidence } from "./state.ts";
 import type { OpenedPlan, Phase, PhaseAdvance, RunFacts, RunState } from "./state.ts";
 import { DISPOSITION_KINDS } from "./types.ts";
-import type { Adjustment, DispositionKind, EffectResult, LedgerEntry, TddPlan } from "./types.ts";
+import type { Adjustment, DispositionKind, EffectResult, LedgerEntry, Slice, TddPlan } from "./types.ts";
 
 /** The proposal's name in the launch dir (spec §5.6 (3)); the assess-only stage's has its own, so that both are kept (§5.6 (8)). */
 const proposalName = (run: RunFacts): string => (run.adjust === "assess" ? "proposals/adjust-assess.md" : "proposals/adjust.md");
@@ -223,16 +223,17 @@ function adjusting(run: RunFacts, cfg: SdlcConfig, adjustment: Adjustment | null
   return dirty ? ledgerThen(run, { next: "plan", adjustment }) : askPlanner(run, cfg, adjustment);
 }
 
-/** What the adjustment slice's planner and reviewer read (spec §5.6 (4), (5)): the opened plan and the adjustment's facts. */
+/** What the adjustment slice's planner and reviewer read (spec §5.6 (4), (5)): the opened plan and the adjustment's facts, the
+ * worktree that holds all accepted slices among them. */
 function factsFor(run: RunFacts, adjustment: Adjustment): { opened: OpenedPlan; facts: AdjustmentFacts } | null {
   const opened = openedPlan(run);
-  const last = opened?.worktrees.at(-1);
-  if (opened === null || last === undefined) return null;
+  const tip = tipWorktree(run);
+  if (opened === null || tip === null) return null;
   const questions = run.ledger
     .filter((e) => adjustment.ids.includes(e.qid))
     .map((e) => ({ qid: e.qid, askedIn: [...new Set(e.sources.map((s) => s.sliceId))], question: e.question.question }));
   const commits = run.slices.map(({ id, commit }) => ({ id, commit }));
-  return { opened, facts: { goal: adjustment.goal, rationale: adjustment.rationale, questions, plan: opened.plan, commits, lastWorktree: last.path } };
+  return { opened, facts: { goal: adjustment.goal, rationale: adjustment.rationale, questions, plan: opened.plan, commits, tipWorktree: tip.path } };
 }
 
 /** Spec §5.6 (4): the plan agent `plan:-:adj`, a fresh session outside every scope at the run's tier, with the plan step's
@@ -243,6 +244,17 @@ function askPlanner(run: RunFacts, cfg: SdlcConfig, adjustment: Adjustment): Pha
   if (f === null) return lost(state, "opened plan");
   const prompt = adjustmentPlanPrompt(run.input, f.opened.design, cfg, f.opened.tier, f.facts);
   return proceed(state, freshAgent(cfg, "plan", "plan", f.opened.tier, "adj", prompt, guidesFor("plan", run.languages, cfg)));
+}
+
+/** The slices for the validation alone: each accepted one depends on all accepted before it, the adjustment slice on them all. The
+ * accepted slices stand together in one tree by now, so a path that two of them hold (a scope the guardian extended), or that the
+ * adjustment slice shares with one, is no conflict. */
+function inSequence(run: RunFacts, approved: readonly Slice[], adjustment: Slice): Slice[] {
+  const order = run.slices.map((s) => s.id);
+  return [
+    ...approved.map((s) => ({ ...s, dependsOn: order.slice(0, Math.max(0, order.indexOf(s.id))) })),
+    { ...adjustment, dependsOn: approved.map((s) => s.id) },
+  ];
 }
 
 /** The planner's answer: exactly one slice, and `validatePlan(planned ++ [new])` with the approved suiteCheck (the planner's
@@ -258,13 +270,11 @@ function planned(state: RunState<Sub>, cfg: SdlcConfig, adjustment: Adjustment, 
   const plan: TddPlan = { slices: [...approved.slices, ...proposal.slices], suiteCheck: approved.suiteCheck };
   const n = proposal.slices.length;
   const slice = proposal.slices[0];
-  // The adjustment slice runs after every accepted slice, on top of their commits, so the validation copy
-  // depends on all of them and may list their paths; the stored `plan`, `proposed` and the review prompt
-  // keep the slice exactly as the planner wrote it.
+  // The stored `plan`, `proposed` and the prompts keep every slice exactly as the planner wrote it.
   const verdict = n !== 1 || slice === undefined
     ? { ok: false, errors: [`the adjustment plan has ${n} slices (need exactly 1)`], warnings: [] }
     : validatePlan(
-        { slices: [...approved.slices, { ...slice, dependsOn: approved.slices.map((s) => s.id) }], suiteCheck: approved.suiteCheck },
+        { slices: inSequence(state.run, approved.slices, slice), suiteCheck: approved.suiteCheck },
         cfg, f.opened.tier, f.opened.design.requirements.map((q) => q.id),
       );
   if (!verdict.ok || slice === undefined) {
@@ -377,9 +387,9 @@ function written(state: RunState<Sub>, cfg: SdlcConfig, then: AfterLedger, r: Ef
   }
 }
 
-/** The phase's ordinary stop (spec §9 human_stop): the partial branch of the last accepted slice (the last planned one, or the
- * adjustment slice in the assess-only stage), labelled `partial:<sliceId>:<a>` with that slice's last attempt (no attempt
- * failed in this phase). */
+/** The phase's ordinary stop (spec §9 human_stop): the partial branch of the accepted slices, labelled
+ * `partial:<sliceId>:<a>` with the slice accepted last (the adjustment slice in the assess-only stage) and its last attempt (no
+ * attempt failed in this phase). */
 function stop(state: RunState<Sub>, cfg: SdlcConfig, message: string): PhaseAdvance {
   const last = state.run.slices.at(-1);
   const p = partialBranch(cfg, state.run);

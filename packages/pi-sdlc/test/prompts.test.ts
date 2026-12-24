@@ -262,9 +262,23 @@ describe("every prompt carries its inputs", () => {
       assert.ok(p.includes(dependsRule), tier);
       assert.ok(p.includes('"dependsOn" (optional array of slice ids)'), tier);
     }
-    const adjFacts: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], lastWorktree: "/runs/r1/last" };
+    const adjFacts: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], tipWorktree: "/runs/r1/last" };
     const adj = adjustmentPlanPrompt(INPUT, DESIGN, cfg, "standard", adjFacts);
     assert.ok(adj.includes("The adjustment slice may list paths of the accepted slices: it runs after all of them."));
+  });
+
+  test("plan: independent slices do not see each other, and a check prepares what git ignores (2B-2 amendments C13)", () => {
+    const ruleOf = (p: string, start: string): string => {
+      const found = p.split("\n").filter((l) => l.startsWith(`- ${start}`));
+      assert.equal(found.length, 1, p);
+      return found[0];
+    };
+    const PREPARES = " The check itself prepares whatever it needs that git ignores (`node_modules`): it may also run in a worktree where no agent worked.";
+    const p = planPrompt(INPUT, DESIGN, cfg, "standard");
+    assert.ok(ruleOf(p, "`dependsOn`").endsWith(" Slices that do not depend on each other are built at the same time, each without the other's changes."), p);
+    assert.ok(ruleOf(p, "`check` is").endsWith(PREPARES), p);
+    const adj: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], tipWorktree: "/runs/r1/last" };
+    assert.ok(ruleOf(adjustmentPlanPrompt(INPUT, DESIGN, cfg, "standard", adj), "`check` is").endsWith(PREPARES));
   });
 
   test("plan: the size numbers come from the config, not from literals (T3)", () => {
@@ -716,7 +730,7 @@ describe("findingLine: one finding as every prompt and message prints it", () =>
 // ---- v0.2.2: a scope path is one line of plain text (AC-9; ledger q1, q2) ----
 
 describe("scope paths are one line of plain text (v0.2.2)", () => {
-  const ADJ: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], lastWorktree: "/runs/r1/last" };
+  const ADJ: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], tipWorktree: "/runs/r1/last" };
   const ECHO = "The last plan (JSON): ";
   /** Raw in a prompt only as its own line break: C0 but "\n", DEL and C1, U+2028/U+2029, the bidi overrides and isolates. */
   const RAW_UNSAFE = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
@@ -792,7 +806,7 @@ describe("scope paths are one line of plain text (v0.2.2)", () => {
 // ---- v0.2.2 review M1, L2 (i): model text that reaches a prompt as a path or a finding forges no line ----
 
 describe("v0.2.2 review: findings and the design JSON are escaped in prompts", () => {
-  const ADJ: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], lastWorktree: "/runs/r1/last" };
+  const ADJ: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], tipWorktree: "/runs/r1/last" };
   /** Raw in a prompt only as its own line break: C0 but "\n", DEL and C1, U+2028/U+2029, the bidi overrides and isolates. */
   const RAW_UNSAFE = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
   /** Every line break a reader may honour. */

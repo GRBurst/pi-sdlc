@@ -331,7 +331,7 @@ describe("(2) the queue consult in batches, outside every scope (spec §5.6 (2),
     assert.equal(g.schema, "queueRuling");
     assert.equal(g.session, "guardian-g1");
     assert.deepEqual(batchIds(g.prompt), ["q1", "q2", "q3"]);
-    assert.ok(g.prompt.includes("The last slice's worktree (all slices stacked; read it by absolute path, never write): /runs/r1/slice-beta"), g.prompt);
+    assert.ok(g.prompt.includes("The worktree that holds all accepted slices (read it by absolute path, never write): /runs/r1/slice-beta"), g.prompt);
     assert.ok(g.prompt.includes(`Accepted commits: alpha ${"61".repeat(20)}, beta ${"62".repeat(20)}.`), g.prompt);
     assert.deepEqual(decisions(d), [["q1", "guardian", "backlog", "guardian"], ["q2", "guardian", "moot", "guardian"], ["q3", "guardian", "as_built", "guardian"]]);
     assert.deepEqual(entry(d, "q2"), { ...queued(2, "beta"), ruling: R("q2"), shift: 1, route: "guardian", decision: "moot", decidedBy: "guardian", consult: 1, generation: 1 });
@@ -637,7 +637,7 @@ describe("the adjustment slice: planned, reviewed, opened, run from |planned| (s
       "q3 (asked in alpha): What about item 3?",
       `Accepted slices (JSON): ${JSON.stringify(PLAN.slices)}`,
       `Accepted commits: alpha ${"61".repeat(20)}, beta ${"62".repeat(20)}.`,
-      "The last slice's worktree (all slices stacked; read it by absolute path, never write): /runs/r1/slice-beta",
+      "The worktree that holds all accepted slices (read it by absolute path, never write): /runs/r1/slice-beta",
       "Plan exactly one slice, the adjustment slice",
       "differs from the accepted slices' ids (alpha, beta)",
       "the machine keeps the approved one (npm test)",
@@ -695,6 +695,65 @@ describe("the adjustment slice: planned, reviewed, opened, run from |planned| (s
     assert.deepEqual(d.run.warnings, []);
     assert.ok(d.reachedFinalize);
     assert.equal(d.result.status, "completed");
+  });
+
+  // The slices below are approved, accepted and hold one path both: a scope the guardian extended (F14). The run starts at
+  // the adjust phase, so that no slices phase judges the plan first.
+  const SHARED: TddPlan = {
+    slices: [
+      sim.slice("alpha", { covers: ["AC-1"], files: ["src/alpha.ts", "src/shared.ts"] }),
+      sim.slice("beta", { covers: ["AC-2"], files: ["src/beta.ts", "src/shared.ts"] }),
+    ],
+    suiteCheck: "npm test",
+  };
+  const SHA: Readonly<Record<string, string>> = { alpha: "61".repeat(20), beta: "62".repeat(20) };
+  const outcome = (id: string) => ({ id, commit: SHA[id], implLines: 3, audited: false, attempts: 1, finalModel: "m", checks: [] });
+  /** The effects from the adjust phase on, up to the open of the adjustment slice (or the hand-over to finalize), and the last state. */
+  function untilOpen(facts: Partial<RunFacts>, proposed: TddPlan["slices"][number] = GAMMA): { effects: Effect[]; state: RunState } {
+    const m = createMachine({ design: { ...stubPlan({ ...opened(), ...withQueue(3), ...facts }), next: "adjust" }, adjust: phaseAdjust, finalize: recordingFinalize([]) });
+    const happy = sim.happyWorld({ plan: PLAN, design: DESIGN }, new Map());
+    const effects: Effect[] = [];
+    let adv = m.start(INPUT, defaultConfig());
+    while (adv.effect !== null && adv.effect.kind !== "openWorktree") {
+      const e = adv.effect;
+      effects.push(e);
+      const answer = e.kind !== "agent" ? happy(e) : e.step === "guardian" ? toAdjust()(e) : e.step === "plan" ? ok({ slices: [proposed], suiteCheck: "npm test" }) : happy(e);
+      adv = m.advance(adv.state, answer, defaultConfig());
+    }
+    if (adv.effect !== null) effects.push(adv.effect);
+    return { effects, state: adv.state };
+  }
+
+  test("two accepted slices that hold one path after a scope extension do not refuse the adjustment slice; plan and prompts keep the planner's text (2B-2 F14, C15)", () => {
+    for (const slices of [["alpha", "beta"], ["beta", "alpha"]]) {
+      const { effects, state } = untilOpen({ plan: SHARED, slices: slices.map(outcome) });
+      assert.deepEqual(state.run.warnings, [], slices.join());
+      assert.equal(tag(effects.at(-1) as Effect), "open slice-gamma");
+      assert.deepEqual((state.sub as { plan: TddPlan }).plan, { slices: [...SHARED.slices, GAMMA], suiteCheck: "npm test" });
+      assert.deepEqual(state.run.plan, SHARED);
+      const prompts = effects.flatMap((e) => (e.kind === "agent" && e.step !== "guardian" ? [e.prompt] : []));
+      assert.equal(prompts.length, 2);
+      for (const p of prompts) assert.ok(p.includes(`Accepted slices (JSON): ${JSON.stringify(SHARED.slices)}`), p);
+    }
+  });
+
+  test("the overlap of accepted slices is all that is forgiven: another error of the plan still refuses it", () => {
+    const { effects, state } = untilOpen({ plan: SHARED, slices: ["alpha", "beta"].map(outcome) }, sim.slice("gamma", { covers: ["AC-9"] }));
+    assert.equal(effects.some((e) => e.kind === "openWorktree"), false);
+    assert.deepEqual(state.run.warnings, ['adjustment slice plan invalid: slice #3 (gamma): covers: unknown requirement id "AC-9" (the design has AC-1, AC-2); q1, q3 go to the backlog']);
+  });
+
+  test("the guardian and the planner are pointed at the worktree that holds every slice: the integration's, else the last accepted slice's (2B-2 B5)", () => {
+    const integration = { worktree: { id: "@integration", name: "integration", path: "/runs/r1/integration", branch: "pi-extensible-workflows/r1/integration" }, commit: "3e".repeat(20) };
+    const slices = ["beta", "alpha"].map(outcome);
+    for (const [facts, path] of [[{ slices, integration }, "/runs/r1/integration"], [{ slices }, "/runs/r1/slice-alpha"]] as const) {
+      const { effects } = untilOpen(facts);
+      const prompts = effects.flatMap((e) => (e.kind === "agent" && e.step !== "plan_review" ? [e.prompt] : []));
+      assert.equal(prompts.length, 2);
+      for (const p of prompts) {
+        assert.ok(p.includes(`The worktree that holds all accepted slices (read it by absolute path, never write): ${path}\nAccepted commits: beta ${SHA.beta}, alpha ${SHA.alpha}.`), p);
+      }
+    }
   });
 
   test("the adjustment slice counts toward maxSlices: allowed at |planned| = maxSlices − 1, the merged plan at maxSlices", () => {
@@ -878,7 +937,7 @@ describe("inside and after the adjustment slice (spec §5.6 (7), (8), Consult co
     assert.equal(g[1].schema, "queueRuling");
     assert.deepEqual(batchIds(g[1].prompt), ["q4"]);
     assert.ok(g[1].prompt.includes("an adjustment slice is not allowed here, so dispose nothing `adjustment`."), g[1].prompt);
-    assert.ok(g[1].prompt.includes("The last slice's worktree (all slices stacked; read it by absolute path, never write): /runs/r1/slice-gamma"), g[1].prompt);
+    assert.ok(g[1].prompt.includes("The worktree that holds all accepted slices (read it by absolute path, never write): /runs/r1/slice-gamma"), g[1].prompt);
     assert.deepEqual(entry(d, "q4").sources, [src("gamma")]);
     assert.deepEqual([entry(d, "q4").route, entry(d, "q4").decision, entry(d, "q4").decidedBy], ["guardian", "as_built", "guardian"]);
     assert.deepEqual(d.run.queue, []);
@@ -976,7 +1035,8 @@ describe("the adjust phase's second entry and its new sub-states (spec §13, §5
   });
 
   test("after the adjustment slice with a queue: the assess-only consult's first send at once (no phase adjust)", () => {
-    const adv = phaseAdjust.start({ ...base(), ...withQueue(1), adjust: "slice" }, defaultConfig());
+    const slices = ["alpha", "beta"].map((id) => ({ id, commit: HEAD, implLines: 3, audited: false, attempts: 1, finalModel: "m", checks: [] }));
+    const adv = phaseAdjust.start({ ...base(), ...withQueue(1), slices, adjust: "slice" }, defaultConfig());
     assert.ok(adv.effect?.kind === "agent" && adv.effect.step === "guardian" && adv.effect.schema === "queueRuling", JSON.stringify(adv.effect));
     assert.equal(adv.state.run.adjust, "assess");
   });
@@ -1334,6 +1394,15 @@ describe("M6.22 review: survivors", () => {
     return createMachine(PHASES).advance(adv.state, ok({ usage: USAGE, usageError: null }), defaultConfig());
   };
   const LEDGER_OK = ok({ dir: LAUNCH_DIR, files: [`${LAUNCH_DIR}ledger.json`, `${LAUNCH_DIR}ledger.md`] });
+
+  test("the partial branch's label names the last accepted slice, out of plan order and with an integration worktree too (2B-2 B5)", () => {
+    const integration = { worktree: { id: "@integration", name: "integration", path: "/runs/r1/integration", branch: "pi-extensible-workflows/r1/integration" }, commit: "3e".repeat(20) };
+    const last = { ...accepted("alpha"), attempts: 3 };
+    for (const over of [{}, { integration }]) {
+      const adv = createMachine(PHASES).advance(stopping({ slices: [accepted("beta"), last], ...over }), LEDGER_OK, defaultConfig());
+      assert.equal(adv.effect === null ? "" : tag(adv.effect), "shell partial:alpha:2 @-");
+    }
+  });
 
   // R6, R27: the last accepted slice without a worktree is a lost fact, never a stop without the branch
   test("the stop with no worktree for the last accepted slice: failed, naming the lost fact (and partialBranch says lost)", () => {

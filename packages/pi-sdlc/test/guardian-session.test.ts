@@ -530,9 +530,11 @@ describe("queuePrompt (M11: batches of ≤ QUEUE_BATCH_MAX)", () => {
   const batch = (k: number) => Array.from({ length: k }, (_, i) => entry(i + 1));
   const accepted = [{ id: "s1", commit: "abc123" }, { id: "s2", commit: "def456" }];
   const q = (k: number, allowed: boolean, last: boolean, earlier: string[] = []) => queuePrompt(batch(k), accepted, "/wt/slice-s2", allowed, last, earlier);
-  test("names the ids, the accepted commits and the last slice's worktree", () => {
+  test("names the ids, the accepted commits and the worktree that holds them all, stacked or merged (2B-2 B5)", () => {
     const p = q(3, true, true);
-    for (const s of ["q1", "q2", "q3", "abc123", "def456", "/wt/slice-s2", "Which unit?"]) assert.ok(p.includes(s), s);
+    for (const s of ["q1", "q2", "q3", "abc123", "def456", "Which unit?"]) assert.ok(p.includes(s), s);
+    assert.ok(p.includes("The worktree that holds all accepted slices (read it by absolute path, never write): /wt/slice-s2\nAccepted commits: s1 abc123, s2 def456."), p);
+    assert.ok(!/stacked|last slice/.test(p), p);
   });
   test("a batch of 1 and a batch of QUEUE_BATCH_MAX are fine; one over, and none, are a RangeError", () => {
     assert.ok(q(1, true, true).length > 0);

@@ -266,11 +266,13 @@ const LISTS_RULE = "`files` holds the non-test files and `tests` the test files;
 const DEPENDS_RULE =
   "`dependsOn` (optional) lists the ids of the slices this slice builds on: each the id of another slice of the " +
   "plan, at most once, and no cycle; two slices may list the same path only when one depends on the other, " +
-  "directly or through other slices.";
+  "directly or through other slices. Slices that do not depend on each other are built at the same time, each " +
+  "without the other's changes.";
 const CHECK_RULE =
   "`check` is one non-empty shell command, run from the repository's top level in a fresh worktree: it runs the " +
   "slice's own tests, it must fail before the slice's code exists (a check that already passes is not red) and " +
-  "pass once the slice is done.";
+  "pass once the slice is done. The check itself prepares whatever it needs that git ignores (`node_modules`): it " +
+  "may also run in a worktree where no agent worked.";
 const EST_RULE = "`estImplLines` is a non-negative integer.";
 const startAtCloudRule = (cfg: SdlcConfig, tier: Tier): string =>
   startAtCloudInvited(cfg, tier) ? 'A slice may set "startAtCloud": true to begin its implementation on the cloud model.' : 'Do not set "startAtCloud".';
@@ -369,8 +371,8 @@ export interface AdjustmentFacts {
   /** The approved plan: its slices are accepted, its suiteCheck is kept. */
   readonly plan: TddPlan;
   readonly commits: readonly { readonly id: string; readonly commit: string }[];
-  /** The last slice's worktree, all slices stacked. */
-  readonly lastWorktree: string;
+  /** The path of the worktree that holds all accepted slices (`tipWorktree`, state.ts). */
+  readonly tipWorktree: string;
 }
 
 /** One line each, clipped as the fix turn clips a question (`QUESTION_LINE_BYTES`: the guardian's text fields are at most 1000
@@ -384,7 +386,7 @@ const questionLines = (a: AdjustmentFacts): string =>
 const acceptedLine = (a: AdjustmentFacts): string => `Accepted slices (JSON): ${json(a.plan.slices)}`;
 
 /** The adjustment slice's plan prompt (spec §5.6 (4), label `plan:-:adj`): the task, the design, the adjustment with its
- * questions, the accepted slices with their commits and the last slice's worktree, the sizing guidance, and the rules of one
+ * questions, the accepted slices with their commits and the worktree that holds them, the sizing guidance, and the rules of one
  * slice that `validatePlan(planned ++ [new])` checks. No starting context (the listing reaches recon, design, brief and the
  * plan phase's plan alone, AC4), no re-plan (one round). */
 export function adjustmentPlanPrompt(input: TaskOnly, design: Design, cfg: SdlcConfig, tier: Tier, a: AdjustmentFacts): string {
@@ -398,7 +400,7 @@ export function adjustmentPlanPrompt(input: TaskOnly, design: Design, cfg: SdlcC
     adjustmentLines(a),
     questionLines(a),
     acceptedLine(a),
-    `The last slice's worktree (all slices stacked; read it by absolute path, never write): ${a.lastWorktree}\n` +
+    `The worktree that holds all accepted slices (read it by absolute path, never write): ${a.tipWorktree}\n` +
       `Accepted commits: ${a.commits.length === 0 ? "none" : a.commits.map((c) => `${c.id} ${c.commit}`).join(", ")}.`,
     sizeGuidance(cfg),
     `Plan rules:\n${bullets([

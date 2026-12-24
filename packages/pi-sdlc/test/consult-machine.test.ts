@@ -840,15 +840,36 @@ describe("the queue consult in batches of ≤ QUEUE_BATCH_MAX (spec §5.6 Queue 
     assert.equal(t.end.run.guardian.consults, 2);
     assert.equal(t.end.run.guardian.sends, 2);
   });
-  test("each batch: schema queueRuling, outside every scope, the ids in ledger order, the last slice's worktree, the accepted commits", () => {
+  test("each batch: schema queueRuling, outside every scope, the ids in ledger order, the last accepted slice's worktree, the accepted commits", () => {
     const entries = (ids: string[]) => ids.map((id) => run7.ledger.find((e) => e.qid === id) as LedgerEntry);
     const accepted = [{ id: "s1", commit: "c0ffee1" }];
     const first = agentAt(t, 0);
     assert.equal(first.schema, "queueRuling");
     assert.equal(first.worktree, null);
     assert.ok(first.prompt.startsWith("## 1. Role contract\n"));
-    assert.ok(first.prompt.endsWith(`\n\n${queuePrompt(entries(qids(1, 5)), accepted, "/wt/s2", true, false, [])}`), first.prompt);
-    assert.equal(agentAt(t, 3).prompt, queuePrompt(entries(qids(6, 7)), accepted, "/wt/s2", true, true, ["q1"]), "the last batch is told the earlier adjustment");
+    assert.ok(first.prompt.endsWith(`\n\n${queuePrompt(entries(qids(1, 5)), accepted, "/wt/s1", true, false, [])}`), first.prompt);
+    assert.equal(agentAt(t, 3).prompt, queuePrompt(entries(qids(6, 7)), accepted, "/wt/s1", true, true, ["q1"]), "the last batch is told the earlier adjustment");
+  });
+  test("the guardian reads the worktree that holds all accepted slices: the integration's, else the one accepted last, wherever the plan has it (2B-2 B5)", () => {
+    const outcome = (id: string) => ({ ...facts().slices[0], id });
+    const integration = { worktree: { id: "@integration", name: "integration", path: "/wt/integration", branch: "b/i" }, commit: "beef" };
+    for (const kind of ["queue", "assess"] as const) {
+      for (const [over, path] of [
+        [{ slices: [outcome("s1"), outcome("s2")] }, "/wt/s2"], [{ slices: [outcome("s2"), outcome("s1")] }, "/wt/s1"],
+        [{ slices: [outcome("s1"), outcome("s2")], integration }, "/wt/integration"],
+      ] as const) {
+        const s = beginConsult(queued(1, facts(over)), cfg, kind);
+        assert.ok(s.kind === "effect" && s.effect.kind === "agent");
+        assert.ok(s.effect.prompt.includes(`The worktree that holds all accepted slices (read it by absolute path, never write): ${path}\n`), s.effect.prompt);
+      }
+    }
+  });
+  test("no accepted slice, or none with a worktree: a core fault, nothing sent", () => {
+    for (const over of [{ slices: [] }, { worktrees: [] }]) {
+      const s = beginConsult(queued(1, facts(over)), cfg, "queue");
+      assert.ok(s.kind === "failed");
+      assert.equal(s.message, "guardian consult: no worktree holds the accepted slices");
+    }
   });
   test("done: every item with its ruling, route and disposition, in ledger order; the adjustment of the last batch", () => {
     assert.ok(t.end.kind === "done" && t.end.outcome.kind === "resolved");
