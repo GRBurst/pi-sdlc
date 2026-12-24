@@ -2,6 +2,9 @@
 // the strict `-z` parser of `git merge-tree --write-tree`. Pure: it imports from commands.ts only (no node, pi or pew
 // imports), and every shell string it returns goes through `gitCmd` and `q`.
 import { gitCmd, q } from "./commands.ts";
+import { makeCheckRecord } from "./verification.ts";
+import { packWaves } from "./waves.ts";
+import type { CheckRecord, CheckRecordResult, CheckScope, PackWavesOptions, Slice, WavePackResult } from "./types.ts";
 
 export interface MergeTreeMessage {
   readonly paths: readonly string[];
@@ -37,6 +40,29 @@ export interface CasUpdateRefCmdInput {
   readonly ref: string;
   readonly newOid: string;
   readonly expectedOldOid: string;
+}
+
+/** One shell gate's run, as the runner measured it; `timedOut` and `infraError` win over the exit code. */
+export interface ShellGateInput {
+  readonly gateId: string;
+  readonly scope: CheckScope;
+  readonly exitCode: number | null;
+  readonly durationMs: number;
+  readonly timedOut?: boolean;
+  readonly infraError?: boolean;
+  readonly artifactSha256?: string | null;
+  readonly failureSignature?: string | null;
+}
+
+export interface MergeTreeCheckInput {
+  readonly gateId: string;
+  readonly outcome: MergeTreeOutcome;
+  readonly durationMs: number;
+  readonly artifactSha256?: string | null;
+}
+
+export interface PackPlanWavesOptions extends PackWavesOptions {
+  readonly acceptedSliceCount?: number;
 }
 
 const GIT_OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -181,4 +207,94 @@ export function parseMergeTreeResult(exitCode: number, stdout: string, stderr: s
       : infra(1, stderr, "merge-tree exited 1 without a tree OID");
   }
   return infra(exitCode, stderr, `git merge-tree failed with exit code ${String(exitCode)}`);
+}
+
+/** The compact record of a gate run: `command` and `skipReason` are always null, so a record is a few hundred bytes. */
+type GateFields = Omit<CheckRecord, "command" | "skipReason">;
+
+function compactRecord(fields: GateFields): CheckRecordResult {
+  return makeCheckRecord({ ...fields, command: null, skipReason: null });
+}
+
+/** What names a conflict: the submodule, else its first path, else the first message's conflict type. */
+function mergeConflictSignature(outcome: Extract<MergeTreeOutcome, { kind: "conflict" }>): string {
+  if (outcome.hasSubmoduleConflict) return "merge-conflict:submodule";
+  const [first] = outcome.conflictedPaths;
+  if (first !== undefined) return `merge-conflict:${first}`;
+  return `merge-conflict:${outcome.messages[0]?.conflictType || "tree"}`;
+}
+
+/** The post-merge record of a landing's `merge-tree` run (spec §2.4). */
+export function classifyMergeTreeCheck(input: MergeTreeCheckInput): CheckRecordResult {
+  const common = {
+    gateId: input.gateId,
+    scope: "post_merge" as const,
+    durationMs: input.durationMs,
+    artifactSha256: input.artifactSha256 ?? null,
+  };
+  const outcome = input.outcome;
+  switch (outcome.kind) {
+    case "clean":
+      return compactRecord({ ...common, status: "PASS", exitCode: 0, failureSignature: null });
+    case "conflict":
+      return compactRecord({
+        ...common,
+        status: "FAIL_MERGE_CONFLICT",
+        exitCode: 1,
+        failureSignature: mergeConflictSignature(outcome),
+      });
+    case "infra_error":
+      return compactRecord({
+        ...common,
+        status: "INFRA_ERROR",
+        exitCode: outcome.exitCode,
+        failureSignature: `merge-tree-infra:${String(outcome.exitCode)}`,
+      });
+    default:
+      return outcome satisfies never;
+  }
+}
+
+/** The status, exit code and signature of a shell gate, by precedence: timeout, infra error, exit 0, no exit code,
+ * then a non-zero exit (FAIL_INTEGRATION after the merge, FAIL_CODE before it). */
+function shellGateFields(input: ShellGateInput): Pick<GateFields, "status" | "exitCode" | "failureSignature"> {
+  if (input.timedOut === true) {
+    return { status: "TIMED_OUT", exitCode: input.exitCode, failureSignature: input.failureSignature ?? "timed-out" };
+  }
+  if (input.infraError === true) {
+    return { status: "INFRA_ERROR", exitCode: input.exitCode, failureSignature: input.failureSignature ?? "infra-error" };
+  }
+  if (input.exitCode === 0) return { status: "PASS", exitCode: 0, failureSignature: null };
+  if (input.exitCode === null) {
+    return { status: "NOT_RUN", exitCode: null, failureSignature: input.failureSignature ?? "no-exit-code" };
+  }
+  return {
+    status: input.scope === "post_merge" ? "FAIL_INTEGRATION" : "FAIL_CODE",
+    exitCode: input.exitCode,
+    failureSignature: input.failureSignature ?? `exit-${String(input.exitCode)}`,
+  };
+}
+
+/** The record of one shell gate run (spec §2.4). */
+export function classifyShellGateCheck(input: ShellGateInput): CheckRecordResult {
+  return compactRecord({
+    gateId: input.gateId,
+    scope: input.scope,
+    durationMs: input.durationMs,
+    artifactSha256: input.artifactSha256 ?? null,
+    ...shellGateFields(input),
+  });
+}
+
+/** packWaves over the plan, after the q10 override: each slice past the first `acceptedSliceCount` depends on every
+ * accepted id (as phase-adjust.ts does). The input slices are not mutated. */
+export function packPlanWaves(slices: readonly Slice[], opts?: PackPlanWavesOptions): WavePackResult {
+  const accepted = opts?.acceptedSliceCount;
+  if (accepted === undefined) return packWaves(slices, opts);
+  if (!Number.isSafeInteger(accepted) || accepted < 0 || accepted > slices.length) {
+    return { ok: false, errors: [`acceptedSliceCount must be a safe integer in 0..${String(slices.length)}`] };
+  }
+  const acceptedIds = slices.slice(0, accepted).map((slice) => slice.id);
+  const normalized = slices.map((slice, index) => (index < accepted ? slice : { ...slice, dependsOn: [...acceptedIds] }));
+  return packWaves(normalized, opts);
 }

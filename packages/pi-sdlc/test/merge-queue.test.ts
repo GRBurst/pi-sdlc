@@ -16,7 +16,10 @@ import {
   mergeTreeCmd,
   parseMergeTreeResult,
 } from "../src/core/merge-queue.ts";
+import { classifyMergeTreeCheck, classifyShellGateCheck, packPlanWaves } from "../src/core/merge-queue.ts";
 import type { MergeTreeOutcome } from "../src/core/merge-queue.ts";
+import { packWaves } from "../src/core/waves.ts";
+import type { Slice } from "../src/core/types.ts";
 import { gitSandbox } from "./support/git.ts";
 import type { GitSandbox } from "./support/git.ts";
 
@@ -432,3 +435,200 @@ function mkdirAt(sb: GitSandbox, name: string): string {
   mkdirSync(path, { recursive: true });
   return path;
 }
+
+describe("classifyMergeTreeCheck", () => {
+  const base = { gateId: "merge-tree", durationMs: 12, artifactSha256: null };
+  const conflict = (over: Partial<Extract<MergeTreeOutcome, { kind: "conflict" }>>): MergeTreeOutcome => ({
+    kind: "conflict",
+    treeOid: OID40,
+    conflictedPaths: [],
+    messages: [],
+    hasSubmoduleConflict: false,
+    ...over,
+  });
+
+  test("a clean merge is a post_merge PASS with exit 0 and no command", () => {
+    assert.deepEqual(classifyMergeTreeCheck({ ...base, outcome: { kind: "clean", treeOid: OID40 } }), {
+      ok: true,
+      value: {
+        gateId: "merge-tree",
+        scope: "post_merge",
+        status: "PASS",
+        exitCode: 0,
+        durationMs: 12,
+        command: null,
+        skipReason: null,
+        artifactSha256: null,
+        failureSignature: null,
+      },
+    });
+  });
+
+  test("a content conflict is FAIL_MERGE_CONFLICT, signed by its first path", () => {
+    const out = classifyMergeTreeCheck({ ...base, outcome: conflict({ conflictedPaths: ["a.txt", "b.txt"] }) });
+    assert.equal(out.ok && out.value.status, "FAIL_MERGE_CONFLICT");
+    assert.equal(out.ok && out.value.exitCode, 1);
+    assert.equal(out.ok && out.value.failureSignature, "merge-conflict:a.txt");
+  });
+
+  test("a submodule conflict is signed as the submodule, whatever the paths", () => {
+    const out = classifyMergeTreeCheck({ ...base, outcome: conflict({ conflictedPaths: ["sub"], hasSubmoduleConflict: true }) });
+    assert.equal(out.ok && out.value.failureSignature, "merge-conflict:submodule");
+  });
+
+  test("a directory-rename split with no path is signed by its first message's conflict type", () => {
+    const messages = [{ paths: ["d"], conflictType: "CONFLICT (directory rename unclear split)", message: "m" }];
+    const out = classifyMergeTreeCheck({ ...base, outcome: conflict({ messages }) });
+    assert.equal(out.ok && out.value.status, "FAIL_MERGE_CONFLICT");
+    assert.equal(out.ok && out.value.failureSignature, "merge-conflict:CONFLICT (directory rename unclear split)");
+  });
+
+  test("a conflict with neither paths nor messages is signed as the tree", () => {
+    const out = classifyMergeTreeCheck({ ...base, outcome: conflict({}) });
+    assert.equal(out.ok && out.value.failureSignature, "merge-conflict:tree");
+  });
+
+  test("an infra_error is INFRA_ERROR with the merge-tree exit code in the signature", () => {
+    const out = classifyMergeTreeCheck({ ...base, outcome: { kind: "infra_error", exitCode: 128, message: "fatal" } });
+    assert.deepEqual(out.ok && out.value && { s: out.value.status, c: out.value.exitCode, f: out.value.failureSignature }, {
+      s: "INFRA_ERROR",
+      c: 128,
+      f: "merge-tree-infra:128",
+    });
+  });
+
+  test("the artifact digest is carried; a malformed one, a blank gate id or a bad duration fail closed", () => {
+    const sha = "b".repeat(64);
+    const ok = classifyMergeTreeCheck({ ...base, artifactSha256: sha, outcome: { kind: "clean", treeOid: OID40 } });
+    assert.equal(ok.ok && ok.value.artifactSha256, sha);
+    assert.equal(classifyMergeTreeCheck({ ...base, artifactSha256: "XYZ", outcome: { kind: "clean", treeOid: OID40 } }).ok, false);
+    assert.equal(classifyMergeTreeCheck({ ...base, gateId: " ", outcome: { kind: "clean", treeOid: OID40 } }).ok, false);
+    assert.equal(classifyMergeTreeCheck({ ...base, durationMs: -1, outcome: { kind: "clean", treeOid: OID40 } }).ok, false);
+  });
+});
+
+describe("classifyShellGateCheck", () => {
+  const base = { gateId: "tests", scope: "slice_gate" as const, durationMs: 5 };
+
+  test("exit 0 is PASS with no signature and no command", () => {
+    assert.deepEqual(classifyShellGateCheck({ ...base, exitCode: 0 }), {
+      ok: true,
+      value: {
+        gateId: "tests",
+        scope: "slice_gate",
+        status: "PASS",
+        exitCode: 0,
+        durationMs: 5,
+        command: null,
+        skipReason: null,
+        artifactSha256: null,
+        failureSignature: null,
+      },
+    });
+  });
+
+  test("a timeout is TIMED_OUT before anything else, signed timed-out unless given", () => {
+    const out = classifyShellGateCheck({ ...base, exitCode: null, timedOut: true, infraError: true, failureSignature: "t" });
+    assert.deepEqual(out.ok && { s: out.value.status, f: out.value.failureSignature, c: out.value.exitCode }, { s: "TIMED_OUT", f: "t", c: null });
+    const plain = classifyShellGateCheck({ ...base, exitCode: 0, timedOut: true });
+    assert.deepEqual(plain.ok && { s: plain.value.status, f: plain.value.failureSignature }, { s: "TIMED_OUT", f: "timed-out" });
+  });
+
+  test("an infra error is INFRA_ERROR (after a timeout), signed infra-error unless given", () => {
+    const out = classifyShellGateCheck({ ...base, exitCode: 127, infraError: true });
+    assert.deepEqual(out.ok && { s: out.value.status, c: out.value.exitCode, f: out.value.failureSignature }, {
+      s: "INFRA_ERROR",
+      c: 127,
+      f: "infra-error",
+    });
+  });
+
+  test("a null exit code without a timeout or an infra error is NOT_RUN", () => {
+    const out = classifyShellGateCheck({ ...base, exitCode: null });
+    assert.deepEqual(out.ok && { s: out.value.status, c: out.value.exitCode, f: out.value.failureSignature }, {
+      s: "NOT_RUN",
+      c: null,
+      f: "no-exit-code",
+    });
+  });
+
+  test("a non-zero exit is FAIL_CODE in a slice gate and FAIL_INTEGRATION after the merge", () => {
+    const slice = classifyShellGateCheck({ ...base, exitCode: 2 });
+    assert.deepEqual(slice.ok && { s: slice.value.status, f: slice.value.failureSignature }, { s: "FAIL_CODE", f: "exit-2" });
+    const post = classifyShellGateCheck({ ...base, scope: "post_merge", exitCode: 3, failureSignature: "boom" });
+    assert.deepEqual(post.ok && { s: post.value.status, c: post.value.exitCode, f: post.value.failureSignature }, {
+      s: "FAIL_INTEGRATION",
+      c: 3,
+      f: "boom",
+    });
+  });
+
+  test("every record has command null, the scope and gate id given, and the digest carried", () => {
+    const sha = "c".repeat(64);
+    const out = classifyShellGateCheck({ ...base, scope: "post_merge", exitCode: 0, artifactSha256: sha });
+    assert.deepEqual(out.ok && { g: out.value.gateId, sc: out.value.scope, cmd: out.value.command, a: out.value.artifactSha256 }, {
+      g: "tests",
+      sc: "post_merge",
+      cmd: null,
+      a: sha,
+    });
+  });
+
+  test("an invalid duration fails closed", () => {
+    assert.equal(classifyShellGateCheck({ ...base, durationMs: 1.5, exitCode: 0 }).ok, false);
+  });
+});
+
+describe("packPlanWaves", () => {
+  const slice = (id: string, over: Partial<Slice> = {}): Slice => ({
+    id,
+    goal: `goal ${id}`,
+    files: [`src/${id}.ts`],
+    tests: [`test/${id}.test.ts`],
+    check: "true",
+    estImplLines: 10,
+    covers: ["AC-1"],
+    ...over,
+  });
+  const three = [slice("a"), slice("b"), slice("c", { dependsOn: ["zz"] })];
+
+  test("without acceptedSliceCount it is packWaves, unchanged", () => {
+    assert.deepEqual(packPlanWaves(three), packWaves(three));
+    assert.deepEqual(packPlanWaves(three, { maxWaveWidth: 1 }), packWaves(three, { maxWaveWidth: 1 }));
+  });
+
+  test("trailing adjustment slices depend on every accepted id, in order, and the input is not mutated", () => {
+    const before = structuredClone(three);
+    const out = packPlanWaves(three, { acceptedSliceCount: 1 });
+    assert.deepEqual(out, packWaves([slice("a"), slice("b", { dependsOn: ["a"] }), slice("c", { dependsOn: ["a"] })]));
+    assert.deepEqual(three, before);
+    assert.equal(out.ok && out.value.waves.length, 2);
+    assert.deepEqual(out.ok && out.value.waves.map((w) => w.sliceIds), [["a"], ["b", "c"]]);
+  });
+
+  test("the override replaces an earlier dependsOn with all accepted ids", () => {
+    const out = packPlanWaves(three, { acceptedSliceCount: 2 });
+    assert.deepEqual(out, packWaves([slice("a"), slice("b"), slice("c", { dependsOn: ["a", "b"] })]));
+  });
+
+  test("zero accepted slices gives every slice an empty dependsOn; all accepted changes nothing", () => {
+    assert.deepEqual(packPlanWaves(three, { acceptedSliceCount: 0 }), packWaves(three.map((s) => ({ ...s, dependsOn: [] }))));
+    assert.deepEqual(packPlanWaves(three, { acceptedSliceCount: 3 }), packWaves(three.map((s) => (s.id === "c" ? { ...s, dependsOn: ["zz"] } : s))));
+  });
+
+  test("the packer's own options still apply to the normalized slices", () => {
+    const out = packPlanWaves(three, { acceptedSliceCount: 1, maxWaveWidth: 1 });
+    assert.deepEqual(out.ok && out.value.waves.map((w) => w.sliceIds), [["a"], ["b"], ["c"]]);
+  });
+
+  test("an out-of-range, negative, fractional or non-finite count is refused with the range", () => {
+    const expected = { ok: false, errors: ["acceptedSliceCount must be a safe integer in 0..3"] };
+    for (const n of [-1, 4, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.deepEqual(packPlanWaves(three, { acceptedSliceCount: n }), expected, String(n));
+    }
+  });
+
+  test("an empty slice list is packWaves' refusal", () => {
+    assert.deepEqual(packPlanWaves([], { acceptedSliceCount: 0 }), { ok: false, errors: ["slices must be non-empty"] });
+  });
+});
