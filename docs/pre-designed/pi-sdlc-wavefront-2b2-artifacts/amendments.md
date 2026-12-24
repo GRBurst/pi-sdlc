@@ -111,6 +111,12 @@ Written after the pre-flight checks and corrected after the plan review (Opus, a
   what it needs and git ignores (`node_modules`): the merged tree is checked in a worktree where no agent worked.
 - **C15 `phase-adjust.ts`** gives each approved slice, in the copy it validates only, the ids accepted before it as `dependsOn` (F14).
 - **C14 Test plans** with several slices that mean a serial run say so with `dependsOn`.
+- **C16 `slices.maxParallel`** (the owner's decision after the final review): the most slices built at the same time. Null or absent, in the module
+  the default: as C4 (`concurrency.local + cloud`). An integer from 1 to 16: the width of a batch is the smaller of the two; the schedule does not
+  change. At 1 the plan is packed with `maxWaveWidth: 1`, so every wave holds one slice and runs inline: no integration worktree, no merge queue,
+  no second check record; checks run in the worktree the slice was built in, as in 0.3. The plan and plan review prompts then say that
+  slices are built one after the other and that their checks never overlap; without the limit they are unchanged. The option is optional in
+  `config.json`, whose version stays 4: a file rendered before it is valid.
 
 ## D. Records and versions
 
