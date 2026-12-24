@@ -44,12 +44,14 @@ git repository at its root (not a dotfile repository) with a commit and a clean
 tree, a free feature branch, the local server answering, a git identity.
 
 **Keep the checkout unchanged until the run ends** (no commits, no edits, no
-branch switch). The slice worktrees are created from your checkout once, when
-the plan review has passed (under pew's run directory, not in
-`<repo>/.worktrees`), and finalize compares the checkout with the commit the run
-started from. A run takes hours and does not re-check along the way: a moved
-checkout fails the run instead of stacking work on a moved base. The run never
-modifies your checkout or branch.
+branch switch). The run creates its worktrees from your checkout (under pew's run
+directory, not in `<repo>/.worktrees`): one per planned slice once the plan review
+has passed; then, if slices are built in parallel, one on which they are merged;
+and one for an adjustment slice, after the planned ones. Finalize compares the
+checkout with the commit the run started from. A run takes hours and checks your
+checkout only when it opens a worktree and in finalize: a moved checkout fails
+the run instead of stacking work on a moved base. The run never modifies your
+checkout or branch.
 
 It also activates `grep`, `find`, `ls` in the main session if inactive: one
 tool-set change, a prompt-cache miss for providers that cannot patch a prompt
@@ -78,10 +80,11 @@ mid-conversation.
    run's tier is set. When the scored tier and the design's tier fall on
    different sides of the standard/critical line, checkpoint **C3**
    (`sdlc-confirm-tier`) asks one yes/no question.
-4. **Slices**, in plan order, each in its own worktree. Before slice 1 the plan's
-   suite check runs once in slice 1's fresh worktree; if it is already red the
-   run fails instead of blaming the slices. Per slice: a **red** turn (its check
-   must fail), a **green** turn, then the gates in order: scope (only the slice's
+4. **Slices**, each in its own worktree, in waves that follow the plan's
+   `dependsOn`. Before the first one the plan's suite check runs once in the
+   first planned slice's fresh worktree; if it is already red the run fails
+   instead of blaming the slices. Per slice: a **red** turn (its check must
+   fail), a **green** turn, then the gates in order: scope (only the slice's
    files changed), the slice's check, the suite check, the tier's review gates.
    The machine commits, never an agent. A worker may end its turn with questions
    (see "Questions and the guardian"). A failing attempt moves up the
@@ -91,16 +94,38 @@ mid-conversation.
    regression, a false "tests pass" claim or a repeated failure skips the
    remaining local attempts. When the ladder ends the run stops for a human; if
    any slice was accepted it leaves a partial branch (`<prefix><slug>-partial`).
+
+   **Slices in parallel.** A wave holds slices whose dependencies have all been
+   accepted; the next wave starts when all of its slices have been. The slices of
+   a wave are built at the same time, at most `concurrency.local +
+   concurrency.cloud` at once, and those built at the same time do not see each
+   other's changes. Of the slices that list a shared manifest or lockfile, a wave
+   holds one. As long as each wave holds one slice, a slice starts on top of the
+   one before it. From the first wave of two or more on, each finished slice is
+   merged with an integration branch in turn. The branch takes the merge, and the
+   slice is accepted, only if its check and the suite check pass again on the
+   merged tree. A failure there is a regression: a failed attempt, fixed on the
+   next rung. A check that cannot run there (exit 125 to 127) fails the run. A
+   slice that no longer merges begins again on the new tip, on the same rung.
+   From that wave on, a run that ends `failed` while it builds slices leaves the
+   partial branch too, if any slice was accepted.
+
+   The checks and suite checks of slices built at the same time run at the same
+   time on one machine, so neither may need what only one process there can have
+   (a fixed port, one database, a lock or a file outside the worktree). The
+   planner is told to chain such slices with `dependsOn`. A check also prepares
+   whatever it needs that git ignores (`node_modules`): the merged tree is checked
+   in a worktree where no agent worked.
 5. **Adjustment** (only if questions were queued and the guardian is on). The
    queued non-blocking questions get a disposition in a batched consult; at most
    one extra slice may result, none if the plan is full (see "Owner proposals
    and the adjustment slice").
 6. **Finalize.** Optional cleanup (re-checked against every slice's check and
    the suite; the adjustment slice is a slice like the others), optional
-   committed artifacts, the feature branch, removal of the slice worktrees (and
-   of the worktree of an adjustment slice that could not be opened because the
-   checkout had moved; its branch is deleted even when nothing else points at
-   its commit, which your reflog keeps), the usage report.
+   committed artifacts, the feature branch, removal of the slice and integration
+   worktrees (and of the worktree of an adjustment slice that could not be opened
+   because the checkout had moved; its branch is deleted even when nothing else
+   points at its commit, which your reflog keeps), the usage report.
 
 ## Routing
 
@@ -221,13 +246,15 @@ A worker (implement or fix) or a reviewer can end its turn with questions (at
 most 5 for a worker, 3 for a reviewer), each with its kind (`clarify`, `gap`,
 `conflict`, `scope`), the evidence and what it would do by default. A
 **blocking** question stops the turn: the machine consults the guardian, routes
-each ruling, then sends the answer to the same worker session, which continues
-the turn (at most `guardian.maxRoundsPerTurn` rounds, default 2; a question
-still blocking after that fails the attempt). A **non-blocking** one (every
-reviewer question) is queued, the worker continues with its default, and the
-adjustment phase resolves the queue. A worker's `scope` question always blocks.
-Questions beyond `guardian.queueMax` (20) are counted and named in one warning,
-not queued.
+each ruling, then sends the answer to the worker, which continues the turn: in
+the same session or, from the first wave of two or more slices on (see
+"Phases"), in a new one that is told the questions and answers and finds the
+unfinished work in its worktree (at most `guardian.maxRoundsPerTurn` rounds,
+default 2; a question still blocking after that fails the attempt). A
+**non-blocking** one (every reviewer question) is queued, the worker continues
+with its default, and the adjustment phase resolves the queue. A worker's
+`scope` question always blocks. Questions beyond `guardian.queueMax` (20) are
+counted and named in one warning, not queued.
 
 The guardian is a read-only agent (role `guardian`, no web) that reads the
 asking slice's worktree. It ranks each question as a **shift**: S1 stays inside
@@ -290,10 +317,10 @@ guardian proposes **one** slice (at most one per run; it counts toward
 off). The plan and plan-review agents draft it; it must keep the plan valid and
 the approved suite check, otherwise its items go to the backlog. Rulings routed
 to you are bundled in `proposals/adjust.md` behind one checkpoint,
-`sdlc-adjust`; No stops the run (partial branch of the last accepted slice, as above). The slice then runs like any other, on the same
-ladder; if it exhausts the ladder the run stops with the partial branch. The
-backlog (every `backlog` and unassessed item) is listed in the ledger and the
-report.
+`sdlc-adjust`; No stops the run (partial branch of the accepted slices, as
+above). The slice then runs like any other, on the same ladder; if it exhausts
+the ladder the run stops with the partial branch. The backlog (every `backlog`
+and unassessed item) is listed in the ledger and the report.
 
 ## The ledger and the report
 
@@ -326,9 +353,10 @@ proposal's path, and counts questions by shift and those the owner decided.
   progress starts again. Only a person can resume, **in the TUI**: the model's
   `workflow_resume` is refused, and pi's RPC mode exits at startup when that
   prompt is raised. A run whose state cannot be replayed stops with an error
-  that says to relaunch. A run started under an earlier pi-sdlc version cannot
-  be resumed after an upgrade (a 0.2.0 run on 0.2.1 fails at its first replayed
-  staged diff read): relaunch it.
+  that says to relaunch. Do not resume a run that an earlier pi-sdlc version
+  started; relaunch it. Such a run may be refused (a 0.2.0 run on 0.2.1 fails at
+  its first replayed staged diff read) or be taken on and fail later (see
+  "Upgrading from 0.3").
 - **Known limit: a run stopped in finalize** (by a crash too) may not resume.
   Finalize creates the feature branch, then removes the slices' worktrees. Once
   the first worktree is removed, or if the stop hits just as the branch is
@@ -368,6 +396,22 @@ proposal's path, and counts questions by shift and those the owner decided.
   hooks run; a hook that changes the committed tree (say, a formatter that
   stages its edits) gets its commit undone and is refused the same way, so a
   slice commit is always exactly the reviewed tree.
+
+## Upgrading from 0.3
+
+- **Finish every open run before the upgrade**, or stop and delete it in
+  `/workflow` (Delete also removes its worktrees and their branches). Nothing
+  refuses to resume a 0.3 run on 0.4, and resuming one with independent slices
+  can reset the finished slices' branches, build and pay for every slice again,
+  and still end `failed` without a feature branch.
+- **Checks of independent slices now overlap.** 0.3 built one slice at a time;
+  0.4 builds independent slices at the same time. A check or suite check that
+  needs what only one process on the machine can have may now fail. If your
+  tests need such a thing, say so in the task or a `--context` file: the planner
+  is told to chain such slices.
+- **A check prepares what git ignores.** A check that needs a git-ignored file
+  which its agent made (`node_modules`, build output) passed in 0.3. The merged
+  tree of parallel slices is checked where no agent worked, so it can fail there.
 
 ## Install (Home Manager)
 
@@ -439,8 +483,9 @@ on, and `startAtCloud` is off (v0.1 allowed the slice flag at `critical`).
 
 **Concurrency.** `workflows.hybrid.concurrency.local` (default 1, for
 `localProviders`) and `.cloud` (default 3) limit the agents running at once per
-lane; each is 1..16, together at most 16.
-Their sum is the `concurrency` of pew's `settings.json`.
+lane; each is 1..16, together at most 16. Their sum is the `concurrency` of
+pew's `settings.json` and the most slices built at the same time. The lanes
+limit agents only, not checks.
 
 **Other options.** `workflows.hybrid.*` (models, ladder, reviews, caps,
 `askRaiseToCritical`, `finalizeCleanup`, `startAtCloud`, `scoring.*`,
@@ -476,17 +521,18 @@ per pi process).
   `ledger.json`, `ledger.md` and `proposals/`) is kept.
 - `artifacts.commit = true` also commits `overview.md`, `design.md` (with the
   design's assumptions, rejected alternatives and risk signals), `plan.md` (each
-  slice's `covers`; the adjustment slice marked) and a non-empty `ledger.md` to
-  the feature branch under `artifacts.dir/<slug>/` (default `docs/sdlc`; off by
-  default).
+  slice's `covers` and `dependsOn`; the adjustment slice marked) and a non-empty
+  `ledger.md` to the feature branch under `artifacts.dir/<slug>/` (default
+  `docs/sdlc`; off by default).
 - `artifacts.archiveDir` (absolute, default null) archives those texts, the
   ledger and `proposals/`, every kept review record and check output and the
   report to `<archiveDir>/<slug>-<runId>/`.
 - The result is the branch `<featureBranchPrefix><slug>` (`<slug>`: the task
   text reduced to `[a-z0-9-]`, at most 40 characters). A run that stops for a
-  human after accepting slices leaves `<prefix><slug>-partial`; worktrees of a run
-  that did not complete are kept and listed. The report totals tokens and cost
-  by step, model, and local or cloud.
+  human after accepting slices leaves `<prefix><slug>-partial`, and so does one
+  that fails while it builds slices from the first wave of two or more on;
+  worktrees of a run that did not complete are kept and listed. The report totals
+  tokens and cost by step, model, and local or cloud.
 
 ## Extension points
 
@@ -517,7 +563,9 @@ pi 1.10.0 and pew 6.4.0 (this flake pins pew), `git`, and GNU coreutils (`timeou
 - F6: a labelled corpus of real tasks as a regression harness.
 
 - Normal git repositories only: no dotfile repositories, none without a commit.
-- A run's phases start one agent at a time; parallel slices are a follow-up.
+- Only slices are built in parallel: the other phases, and the turns and reviews
+  of one slice, run one agent at a time. No option turns parallel slices off:
+  each lane is at least 1.
 - Starting context is files only. A chat export, starting from a given plan, and
   context for review and fix prompts are not supported yet.
 - A free-text note channel at a proposal's checkpoint (an ask tool) and design
