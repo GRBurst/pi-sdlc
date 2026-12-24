@@ -148,7 +148,7 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
       { asked: [GUARDIAN] }, // the wave is over, its consult has no answer
       { when: "after", args: "*update-ref*" }, // left has landed, nobody has heard of it
       { when: "quit", args: "*checkout*--detach*" }, // SIGTERM: the merged tree of middle is about to be checked
-      { when: "before", args: "*cherry-pick*" }, // the second wave: a tree has been reset to the tip, its work is not on it yet
+      { when: "before", args: "*cherry-pick*", in: "slice-middle" }, // the second wave: middle's tree has been reset to the tip, its work is not on it yet
       { asked: ["fix:middle:1.0", "implement:right:2.0"] }, // middle's rework and right's green turn are under way
     ], async (r, w, life) => {
       if (life > 1 || r.step !== "implement" || r.send !== 2 || r.calls > 0) return;
@@ -190,6 +190,8 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
   test("the same run, ended six times: the same commits and result, only what a model had not answered is asked again", async () => {
     const [a, b] = await Promise.all([whole, cut]);
     assert.deepEqual(b.states, ["running", "running", "running", "interrupted", "running", "running", "completed"]);
+    // the slice whose commit it was, the landing (twice), the one slice of the second wave that has work to lose
+    assert.deepEqual(b.w.kills(), ["slice-left", "integration", "integration", "slice-middle"]);
     const tip = (p: Played): string => p.w.box.git(p.w.repo)("rev-parse", FEATURE).trim();
     assert.equal(tip(b), tip(a));
     assert.deepEqual(essence(b.w.result()), essence(a.w.result()));

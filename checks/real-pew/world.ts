@@ -12,7 +12,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, sy
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { defaultConfig } from "../../packages/pi-sdlc/test/support/config-fixture.ts";
 import { gitSandbox } from "../../packages/pi-sdlc/test/support/git.ts";
@@ -133,6 +133,8 @@ export interface World {
   readonly repo: string;
   readonly requests: Request[];
   stopAt(stop: GitStop): void;
+  /** Where each git call that ended pi ran, in order: the name of the worktree in the run, for any other directory its own. */
+  kills(): string[];
   /** Starts pi on the one session; a run that is interrupted is resumed. */
   start(): Pi;
   /** Launches with the command; ends when the process does or the run has ended. */
@@ -162,6 +164,9 @@ export interface GitStop {
   /** `before` it runs or `after` it has: pi and the shell are killed. `quit`: pi is asked to end (SIGTERM) and the command hangs until pew cancels its shell. */
   readonly when: "before" | "after" | "quit";
   readonly args: string;
+  /** Only in this worktree, which the run has opened in an earlier life. A command that matches in another one waits until pi has
+   * ended and ends with it, so that no other slice goes on in the meantime. */
+  readonly in?: string;
 }
 
 /** Every commit of two runs with the same content has the same id. */
@@ -228,14 +233,21 @@ export async function world(o: WorldOptions): Promise<World> {
   put(at("bin", "git"), `#!/bin/sh
 printf '%s\\t%s\\n' "\${PWD##*/}" "$(printf '%s' "$*" | tr '\\n' ' ')" >>${at("git.log")}
 if [ -f ${at("kill")} ]; then
-  { read -r when; read -r pattern; } <${at("kill")}
-  case "$*" in $pattern) if rm ${at("kill")} 2>/dev/null; then
+  { read -r when; read -r dir; read -r pattern; } <${at("kill")}
+  case "$*" in $pattern)
     pi=$(cat ${at("pi.pid")})
-    if [ "$when" = quit ]; then kill -TERM "$pi"; exec sleep 600; fi
-    [ "$when" = before ] || ${realGit} "$@"
-    kill -9 "$pi"
-    kill -9 0
-  fi;; esac
+    case "\${PWD##*/}" in $dir) ;; *)
+      while kill -0 "$pi" 2>/dev/null; do sleep 0.05; done
+      kill -9 0;;
+    esac
+    if rm ${at("kill")} 2>/dev/null; then
+      printf '%s\\n' "\${PWD##*/}" >>${at("killed")}
+      if [ "$when" = quit ]; then kill -TERM "$pi"; exec sleep 600; fi
+      [ "$when" = before ] || ${realGit} "$@"
+      kill -9 "$pi"
+      kill -9 0
+    fi;;
+  esac
 fi
 exec ${realGit} "$@"
 `);
@@ -303,6 +315,11 @@ exec ${realGit} "$@"
     return null;
   }
 
+  /** The run's worktrees: the name each was opened by, and its directory (pew keeps the record when git has removed it). */
+  const worktrees = (): { name: string; dir: string }[] =>
+    (JSON.parse(readFileSync(join(run()?.dir ?? "", "worktrees.json"), "utf8")) as { owner: string; path: string }[])
+      .map(({ owner, path }) => ({ name: decodeURIComponent(basename(owner)), dir: basename(path) }));
+
   const log = (): string => [
     `run ${JSON.stringify(run())}`,
     `requests ${requests.map((r) => `${r.step}:${r.send}.${r.calls}`).join(" ")}`,
@@ -317,7 +334,12 @@ exec ${realGit} "$@"
       const file = join(run()?.dir ?? "", "journal.json");
       return existsSync(file) && Object.keys((JSON.parse(readFileSync(file, "utf8")) as { completed: object }).completed).some((path) => path.includes(part));
     },
-    stopAt: ({ when, args }) => writeFileSync(at("kill"), `${when}\n${args}\n`),
+    stopAt: ({ when, args, in: name }) => {
+      const dir = name === undefined ? "*" : worktrees().find((w) => w.name === name)?.dir;
+      if (dir === undefined) throw new Error(`the run has no worktree ${name}`);
+      writeFileSync(at("kill"), `${when}\n${dir}\n${args}\n`);
+    },
+    kills: () => (existsSync(at("killed")) ? readFileSync(at("killed"), "utf8").trimEnd().split("\n") : []).map((dir) => worktrees().find((w) => w.dir === dir)?.name ?? dir),
     launch: (pi, task) => pi.say({ type: "prompt", message: `/sdlc-hybrid ${task}` }),
     result: () => JSON.parse(readFileSync(join(run()?.dir ?? "", "result.json"), "utf8")) as SdlcResult,
     async until(what, pi, holds) {
