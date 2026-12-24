@@ -160,6 +160,75 @@ test("the usage is the settled read's, not the partial first one", async () => {
   assert.equal(r.usage[0]!.accounting?.input, 10);
 });
 
+// --- the sends of one handle: pew's records as a run of the pinned pi and pew leaves them (checks/real-pew) ---
+
+const tokens = (input: number, cost = input / 1000) => ({ input, output: input / 10, cacheRead: input * 2, cacheWrite: 0, cost });
+/** An attempt as pew keeps it: `counted` is what its session holds, zero until pew has settled the record. */
+const attempt = (sessionId: string | null, counted: number, error?: string) => ({
+  attempt: 1, transport: "local", setup: {}, accounting: tokens(counted),
+  ...(sessionId === null ? {} : { session: { transport: "local", sessionId, locator: { sessionFile: `/s/${sessionId}.jsonl` } } }),
+  ...(error === undefined ? {} : { error: { code: error, message: "" } }),
+});
+const send = (turn: number, counted: number, attempts: ReturnType<typeof attempt>[], over: Record<string, unknown> = {}) =>
+  agent({ label: "implement:a:0", handle: "h", turn, accounting: tokens(counted), attempts: attempts.length, attemptDetails: attempts, ...over });
+const inputs = async (agents: unknown[]): Promise<unknown[]> => {
+  const r = await readUsage({ ...base, RunStore: fake([{ agents }]).Fake });
+  assert.ok(r.usage);
+  return r.usage.map((u) => u.accounting?.input);
+};
+
+test("a later send of a handle counts what it added: its session holds the sends before it", async () => {
+  const f = fake([{ agents: [send(1, 200, [attempt("s", 200)]), agent({ attemptDetails: [attempt("t", 10)] }), send(2, 500, [attempt("s", 500)]), send(3, 900, [attempt("s", 900)])] }]);
+  const r = await readUsage({ ...base, RunStore: f.Fake });
+  assert.ok(r.usage);
+  assert.deepEqual(r.usage.map((u) => u.accounting?.input), [200, 10, 300, 400]);
+  assert.deepEqual(r.usage[2]?.accounting, { input: 300, output: 30, cacheRead: 600, cacheWrite: 0, cost: 0.3 });
+});
+
+test("a send that failed or was cut is not what the next one continues: both count from the last completed send", async () => {
+  assert.deepEqual(await inputs([send(1, 200, [attempt("s", 200)]), send(2, 350, [attempt("s", 350, "AGENT_FAILED")], { state: "failed" }), send(3, 400, [attempt("s", 400)])]), [200, 150, 200]);
+  // cut by the end of pi: the record has the last progress, its attempt zero; the send is made again under the same turn
+  assert.deepEqual(await inputs([send(1, 200, [attempt("s", 200)]), send(2, 300, [attempt("s", 0)], { state: "cancelled" }), send(2, 400, [attempt("s", 400)]), send(3, 500, [attempt("s", 500)])]), [200, 100, 200, 100]);
+  // cut in its second attempt: the last progress is that of one attempt
+  assert.deepEqual(await inputs([send(1, 200, [attempt("s", 200)]), send(2, 300, [attempt("s", 0, "AGENT_FAILED"), attempt("s", 0)], { state: "cancelled" })]), [200, 100]);
+  // a turn that never completed is no source, whatever follows it
+  assert.deepEqual(await inputs([send(1, 200, [attempt("s", 200)]), send(2, 300, [attempt("s", 0)], { state: "cancelled" }), send(3, 500, [attempt("s", 500)])]), [200, 100, 300]);
+  // cut before its first request was answered, and after pew had settled it
+  assert.deepEqual(await inputs([send(1, 200, [attempt("s", 200)]), send(2, 200, [attempt("s", 0)], { state: "cancelled" }), send(2, 400, [attempt("s", 400)])]), [200, 0, 200]);
+  assert.deepEqual(await inputs([send(1, 200, [attempt("s", 200)]), send(2, 400, [attempt("s", 400)], { state: "cancelled" }), send(2, 450, [attempt("s", 450)])]), [200, 200, 250]);
+});
+
+test("every attempt of a later send began with a copy of the session: each counts what it added", async () => {
+  assert.deepEqual(await inputs([send(1, 200, [attempt("s", 200)]), send(2, 750, [attempt("s", 250, "AGENT_FAILED"), attempt("s", 500)])]), [200, 350]);
+  // an attempt that got no session has added nothing
+  assert.deepEqual(await inputs([send(1, 200, [attempt("s", 200)]), send(2, 500, [attempt(null, 0, "AGENT_FAILED"), attempt("s", 500)])]), [200, 300]);
+  // the attempts of a first send have sessions of their own; the next send continues the one that was completed
+  assert.deepEqual(await inputs([send(1, 300, [attempt("r", 100, "AGENT_FAILED"), attempt("s", 200)]), send(2, 500, [attempt("s", 500)])]), [300, 300]);
+});
+
+test("a later send whose session holds less than the send before it did not continue it: it counts whole", async () => {
+  assert.deepEqual(await inputs([send(1, 200, [attempt("s", 200)]), send(2, 150, [attempt("s", 150)])]), [200, 150]);
+  // in one number alone too
+  const odd = { ...tokens(500), cacheRead: 3 };
+  const r = await readUsage({ ...base, RunStore: fake([{ agents: [send(1, 200, [attempt("s", 200)]), send(2, 500, [{ ...attempt("s", 500), accounting: odd }], { accounting: odd })] }]).Fake });
+  assert.deepEqual(r.usage?.[1]?.accounting, odd);
+});
+
+test("records without a session, a turn or an attempt count as they are", async () => {
+  const s1 = send(1, 200, [attempt("s", 200)]);
+  assert.deepEqual(await inputs([s1, send(2, 500, [attempt(null, 500)]), send(2, 500, []), send(2, 500, [attempt("s", 500)], { turn: undefined }), send(2, 500, [attempt("s", 500)], { attemptDetails: undefined })]), [200, 500, 500, 500, 500]);
+  assert.deepEqual(await inputs([s1, send(2, 500, [attempt("u", 500)])]), [200, 500], "another session");
+  assert.deepEqual(await inputs([s1, send(2, 500, [], { attemptDetails: ["?", null, { session: 3 }, { session: { sessionId: 4 } }] })]), [200, 500], "not pew's shape");
+});
+
+test("sums of costs that differ in the last bit are no fall", async () => {
+  const cost = (counted: number, x: number) => ({ ...tokens(counted), cost: x });
+  const one = { ...attempt("s", 200), accounting: cost(200, 0.1) };
+  const [a, b] = [{ ...attempt("s", 200, "AGENT_FAILED"), accounting: cost(200, 0.1) }, { ...attempt("s", 300), accounting: cost(300, 0.1) }];
+  const r = await readUsage({ ...base, RunStore: fake([{ agents: [send(1, 200, [one], { accounting: one.accounting }), send(2, 500, [a, b], { accounting: cost(500, 0.19999999999999998) })] }]).Fake });
+  assert.deepEqual(r.usage?.[1]?.accounting, { input: 100, output: 10, cacheRead: 200, cacheWrite: 0, cost: 0 });
+});
+
 test("maxReads and intervalMs are validated", async () => {
   for (const maxReads of [NaN, 0, -1, 1.5, Infinity]) {
     await assert.rejects(readUsage({ ...base, RunStore: fake([{ agents: [] }]).Fake, maxReads }), RangeError);

@@ -1,6 +1,7 @@
 // The usage reader (spec §11, runtime-facts "RunStore"): the run's agent records from pew's RunStore, mapped to
-// `UsageRecord`s. The store class is injected (this module imports nothing from pew). pew gives no freshness
-// guarantee, so records are read only once no agent is unsettled: a bounded poll, else no usage and a reason.
+// `UsageRecord`s, each with the usage of its own send. The store class is injected (this module imports nothing
+// from pew). pew gives no freshness guarantee, so records are read only once no agent is unsettled: a bounded poll,
+// else no usage and a reason.
 import type { SdlcConfig } from "../core/config.ts";
 import { summarizeUsage, type UsageRecord } from "../core/report.ts";
 import type { UsageReport } from "../core/types.ts";
@@ -42,11 +43,58 @@ function modelRef(m: unknown): string {
   return typeof m.thinking === "string" && m.thinking !== "" ? `${base}:${m.thinking}` : base;
 }
 
-function toRecord(a: Record<string, unknown>): UsageRecord {
-  const acc = isObj(a.accounting) ? a.accounting : {};
-  const accounting = Object.fromEntries(FIELDS.map((f) => [f, nonNeg(acc[f])]));
+type Counted = Record<(typeof FIELDS)[number], number>;
+const counted = (v: unknown): Counted => {
+  const acc = isObj(v) ? v : {};
+  return Object.fromEntries(FIELDS.map((f) => [f, nonNeg(acc[f])])) as Counted;
+};
+
+/** One attempt of an agent record: its session, what that session held when the attempt ended, whether it failed. */
+interface Attempt {
+  readonly session: string;
+  readonly held: Counted;
+  readonly failed: boolean;
+}
+const attemptsOf = (a: Record<string, unknown>): Attempt[] =>
+  (Array.isArray(a.attemptDetails) ? a.attemptDetails : []).flatMap((d) =>
+    isObj(d) && isObj(d.session) && typeof d.session.sessionId === "string"
+      ? [{ session: `${String(d.session.transport)}:${d.session.sessionId}`, held: counted(d.accounting), failed: d.error !== undefined }]
+      : []);
+
+/** What the session of a handle's later send held when the send began, null when it began empty. pew gives every attempt of turn n a
+ * copy of the session of the last completed turn before it (same id; `pew:host.ts handleTurnInput`): a turn that failed
+ * or was cut is passed over, and a turn made again after a kill has two records. */
+function heldBefore(a: Record<string, unknown>, agents: readonly Record<string, unknown>[]): Counted | null {
+  const own = attemptsOf(a).at(-1);
+  const { turn } = a;
+  if (own === undefined || typeof turn !== "number") return null;
+  let last: { readonly turn: number; readonly held: Counted } | null = null;
+  for (const b of agents) {
+    if (b.state !== "completed" || typeof b.turn !== "number" || b.turn >= turn || (last !== null && b.turn < last.turn)) continue;
+    const done = attemptsOf(b).findLast((x) => !x.failed);
+    if (done?.session === own.session) last = { turn: b.turn, held: done.held };
+  }
+  return last?.held ?? null;
+}
+
+/** Costs are sums of fractions: a fall smaller than this is none. */
+const NOISE = 1e-6;
+
+/** What the record's own send has added. pew's accounting is all that the session holds, summed over the attempts (of a send that was
+ * cut: the last progress of one). A session only grows, so one that holds less than the send before it does not
+ * continue that send, and the record counts whole. */
+function added(a: Record<string, unknown>, agents: readonly Record<string, unknown>[]): Counted {
+  const all = counted(a.accounting);
+  const before = heldBefore(a, agents);
+  if (before === null) return all;
+  const copies = Math.max(1, attemptsOf(a).filter((x) => FIELDS.some((f) => x.held[f] > 0)).length);
+  const rest = FIELDS.map((f) => [f, all[f] - copies * before[f]] as const);
+  return rest.some(([, n]) => n < -NOISE) ? all : (Object.fromEntries(rest.map(([f, n]) => [f, Math.max(0, n)])) as Counted);
+}
+
+function toRecord(a: Record<string, unknown>, _i: number, agents: readonly Record<string, unknown>[]): UsageRecord {
   const label = typeof a.label === "string" && a.label !== "" ? a.label : String(a.name ?? a.id ?? "");
-  return { label, model: modelRef(a.model), accounting };
+  return { label, model: modelRef(a.model), accounting: added(a, agents) };
 }
 
 export async function readUsage(deps: ReadUsageDeps): Promise<UsageRead> {

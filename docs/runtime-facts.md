@@ -56,6 +56,13 @@ The U rows are v0.1.0's probes (M0), the P rows and G v0.2.0's (M6.0: the guardi
   thinking}`, `attempts`, `accounting {input, output, cacheRead, cacheWrite, cost,
   speed}`, `attemptDetails[]`. `loadSummary()`: `{state, agents[{id, name, label, state, attempts}], usage {tokens,
   costUsd, durationMs, agentLaunches}}`.
+- **`accounting` holds the whole session, not the send** (pew 6.4.0, seen in `checks/real-pew`): pi's session statistics
+  (`pew:agent-execution.ts:1205`), summed over the record's attempts (`pew:execution.ts:747`). Turn n of a handle runs on a copy
+  of the session of the last *completed* turn before it, with the same session id (`pew:host.ts handleTurnInput`; every retry
+  makes its own copy); a failed or cut turn is passed over. So a send's own usage is its count less that turn's. Records are in
+  admission order. A send that pi's death cut stays as a `cancelled` record with the last progress it wrote (its
+  `attemptDetails` are zero), and the send made again is a second record of the same turn. What such a send was still waiting
+  for is counted nowhere.
 - **No freshness guarantee.** A store serializes writes per instance only (`pew:store.ts:51-52`: "cross-process run
   sharing remains unsupported"); a second instance in the function is unordered against pew's own writes. Read usage
   only once every agent of the run is settled (completed|failed|cancelled, pew `types.ts` `SETTLED_AGENT_STATES`) (a bounded re-read of `loadStatus()`, which is a poll, not a sync: a
