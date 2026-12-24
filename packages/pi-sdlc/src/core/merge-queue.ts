@@ -1,7 +1,12 @@
 // The merge queue's pure core (spec §2.1–§2.4): OID and ref guards, the byte-identical landing git commands, and
-// the strict `-z` parser of `git merge-tree --write-tree`. Pure: it imports from commands.ts, verification.ts, waves.ts
-// and types.ts only (no node, pi or pew imports), and every shell string it returns goes through `gitCmd` and `q`.
+// the strict `-z` parser of `git merge-tree --write-tree`. Every command is safe to run twice, whole or after a run that was
+// cut: pew may run the shell in flight again after a stop. Pure: it imports from commands.ts, config.ts, text.ts,
+// verification.ts, waves.ts and types.ts only (no node, pi or pew imports), and every shell string it returns goes through
+// `gitCmd` and `q`.
 import { gitCmd, q } from "./commands.ts";
+import type { ShellCommand } from "./commands.ts";
+import { MAX_TIMER_MS } from "./config.ts";
+import { utf8Bytes } from "./text.ts";
 import { makeCheckRecord } from "./verification.ts";
 import { packWaves } from "./waves.ts";
 import type { CheckRecord, CheckRecordResult, CheckScope, PackWavesOptions, Slice, WavePackResult } from "./types.ts";
@@ -27,7 +32,7 @@ export type MergeTreeOutcome =
 export interface MergeTreeCmdInput {
   readonly baseCommit: string;
   readonly tipCommit: string;
-  readonly sliceBranch: string;
+  readonly sliceCommit: string;
 }
 
 export interface CommitTreeCmdInput {
@@ -65,6 +70,17 @@ export interface PackPlanWavesOptions extends PackWavesOptions {
   readonly acceptedSliceCount?: number;
 }
 
+/** What the re-attach reads back: the branch HEAD is on, HEAD and its parents. */
+export interface Checkout {
+  readonly ref: string;
+  readonly head: string;
+  readonly parents: readonly string[];
+}
+
+/** A record's share of the result's size cap (`state.ts` `WARNINGS_MAX_BYTES`), in bytes of the JSON string. */
+export const MAX_GATE_ID_JSON_BYTES = 64;
+export const MAX_FAILURE_SIGNATURE_JSON_BYTES = 128;
+
 const GIT_OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const ZERO_OID = /^0+$/;
 const NUL = "\u0000";
@@ -91,16 +107,32 @@ export function isSafeBranchRef(ref: string): boolean {
   return suffix.split("/").every((component) => component !== "" && !component.startsWith(".") && !component.endsWith(".lock"));
 }
 
-/** The landing's conflict probe. `--attr-source` and the empty attributes file pin the attributes to the base, and
- * `--merge-base` is never passed: git then computes its virtual merge base (spec §2.2). */
-export function mergeTreeCmd(input: MergeTreeCmdInput): ReturnType<typeof gitCmd> {
-  if (!isGitOid(input.baseCommit) || !isGitOid(input.tipCommit)) throw new RangeError("mergeTreeCmd: commits must be OIDs");
-  // a full ref or an OID: a short name would let a tag of the same name win (spec §2.2)
-  if (!isSafeBranchRef(input.sliceBranch) && !isGitOid(input.sliceBranch)) {
-    throw new RangeError(`mergeTreeCmd: slice must be a refs/heads/ ref or an OID: ${JSON.stringify(input.sliceBranch)}`);
+/** The bytes of `value` as a JSON string in UTF-8, its two quotes and every escape counted. */
+export function utf8JsonBytes(value: string): number {
+  return utf8Bytes(JSON.stringify(value));
+}
+
+/** `value`, or its longest prefix of whole code points that takes at most `maxJsonBytes` as a JSON string. */
+export function clipJsonBytes(value: string, maxJsonBytes: number): string {
+  if (!Number.isSafeInteger(maxJsonBytes) || maxJsonBytes < 2) throw new RangeError(`clipJsonBytes: no room for a JSON string: ${maxJsonBytes}`);
+  let out = "";
+  let used = 2;
+  for (const ch of value) {
+    used += utf8JsonBytes(ch) - 2;
+    if (used > maxJsonBytes) break;
+    out += ch;
   }
+  return out;
+}
+
+/** The landing's conflict probe. `--attr-source` and the empty attributes file pin the attributes to the base, and
+ * `--merge-base` is never passed: git then computes its virtual merge base (spec §2.2). The slice is its commit, not its
+ * branch: a branch can move, and a tag can shadow its name. */
+export function mergeTreeCmd(input: MergeTreeCmdInput): ReturnType<typeof gitCmd> {
+  const { baseCommit, tipCommit, sliceCommit } = input;
+  if (!isGitOid(baseCommit) || !isGitOid(tipCommit) || !isGitOid(sliceCommit)) throw new RangeError("mergeTreeCmd: commits must be OIDs");
   return gitCmd(
-    `git --attr-source=${q(input.baseCommit)} -c core.attributesFile=/dev/null merge-tree --write-tree -z --messages --name-only ${q(input.tipCommit)} ${q(input.sliceBranch)}`,
+    `git --attr-source=${q(baseCommit)} -c core.attributesFile=/dev/null merge-tree --write-tree -z --messages --name-only ${q(tipCommit)} ${q(sliceCommit)}`,
   );
 }
 
@@ -112,26 +144,55 @@ export function commitTreeCmd(input: CommitTreeCmdInput): ReturnType<typeof gitC
   return gitCmd(`git commit-tree ${q(input.treeOid)} -p ${q(first)} -p ${q(second)} -m ${q(input.message)}`);
 }
 
-/** Checks out a commit by OID, detached. */
+/** Removes what git neither tracks nor ignores; the second `-f` takes nested repositories too, which git else keeps (and a
+ * later `git add -A` would record as gitlinks). */
+const CLEAN = "git clean -ffdq";
+
+/** A clean, detached checkout of a commit by OID, whatever a check left: files, or HEAD on some branch. No `reset --hard`,
+ * which would move that branch. */
 export function detachCheckoutCmd(commitOid: string): ReturnType<typeof gitCmd> {
   if (!isGitOid(commitOid)) throw new RangeError("detachCheckoutCmd: not an OID");
-  return gitCmd(`git checkout --detach ${q(commitOid)}`);
+  return gitCmd(`git checkout -q --force --detach ${q(commitOid)} && ${CLEAN}`);
 }
 
-/** Moves a branch from `expectedOldOid` to `newOid`: git refuses the update when the ref holds another value. */
+/** `check` on a clean checkout of `commitOid`, in one shell: a check that was cut may have left another tree or another HEAD,
+ * and its second run would judge that. A checkout that fails is exit 125: the check could not run. */
+export function gateCmd(commitOid: string, check: ShellCommand): ShellCommand {
+  const checkout = detachCheckoutCmd(commitOid);
+  return {
+    cmd: `{ ${checkout.cmd}; } || exit 125; ${check.cmd}`,
+    timeoutMs: Math.min(checkout.timeoutMs + check.timeoutMs, MAX_TIMER_MS),
+  };
+}
+
+/** Puts the checkout on `branch` (its short name; git prefers it to a tag's) and prints what `parseCheckout` reads. Forced: a
+ * run that was cut leaves half a switch. The clean comes after it: what the commit before ignored may be untracked now. */
+export function checkoutBranchCmd(branch: string): ReturnType<typeof gitCmd> {
+  if (branch.startsWith("-") || branch.startsWith("refs/") || !isSafeBranchRef(BRANCH_REF_PREFIX + branch)) {
+    throw new RangeError(`checkoutBranchCmd: unsafe branch ${JSON.stringify(branch)}`);
+  }
+  return gitCmd(`git checkout -q --force ${q(branch)} && ${CLEAN} && git symbolic-ref HEAD && git rev-list --parents -n 1 HEAD`);
+}
+
+/** The two lines of `checkoutBranchCmd`: the branch's full ref, then HEAD and its parents. Null for any other text. */
+export function parseCheckout(text: string): Checkout | null {
+  const lines = text.split("\n");
+  if (lines.length !== 3 || lines[2] !== "") return null;
+  const [head = "", ...parents] = (lines[1] ?? "").split(" ");
+  return [head, ...parents].every(isGitOid) ? { ref: lines[0] ?? "", head, parents } : null;
+}
+
+/** Moves a branch from `expectedOldOid` to `newOid`: git refuses the update when the ref holds another value. A ref that is at
+ * `newOid` already is a success: the run before a resume has moved it. */
 export function casUpdateRefCmd(input: CasUpdateRefCmdInput): ReturnType<typeof gitCmd> {
   if (!isSafeBranchRef(input.ref)) throw new RangeError(`casUpdateRefCmd: unsafe ref ${JSON.stringify(input.ref)}`);
   if (!isGitOid(input.newOid) || !isGitOid(input.expectedOldOid)) throw new RangeError("casUpdateRefCmd: values must be OIDs");
   // an all-zero new value would delete the ref; an all-zero old value means the ref must not exist yet (allowed)
   if (ZERO_OID.test(input.newOid)) throw new RangeError("casUpdateRefCmd: newOid is all zero (would delete the ref)");
   // --no-deref: a branch that is a symbolic ref is replaced itself, not the ref it points to
-  return gitCmd(`git update-ref --no-deref ${q(input.ref)} ${q(input.newOid)} ${q(input.expectedOldOid)}`);
-}
-
-/** Fast-forwards the integration checkout to a commit; a merge that is not a fast-forward is refused by git. */
-export function ffIntegrationCmd(integrationCommit: string): ReturnType<typeof gitCmd> {
-  if (!isGitOid(integrationCommit)) throw new RangeError("ffIntegrationCmd: not an OID");
-  return gitCmd(`git merge --ff-only ${q(integrationCommit)}`);
+  return gitCmd(
+    `git update-ref --no-deref ${q(input.ref)} ${q(input.newOid)} ${q(input.expectedOldOid)} || [ "$(git rev-parse -q --verify ${q(input.ref)})" = ${q(input.newOid)} ]`,
+  );
 }
 
 /** The bare path of an ls-files entry, or the token itself (`--name-only`). */
@@ -211,11 +272,19 @@ export function parseMergeTreeResult(exitCode: number, stdout: string, stderr: s
   return infra(exitCode, stderr, `git merge-tree failed with exit code ${String(exitCode)}`);
 }
 
-/** The compact record of a gate run: `command` and `skipReason` are always null, so a record is a few hundred bytes. */
+/** The compact record of a gate run: `command` and `skipReason` are always null and the two texts are cut to their share, so a
+ * record is a few hundred bytes. */
 type GateFields = Omit<CheckRecord, "command" | "skipReason">;
 
 function compactRecord(fields: GateFields): CheckRecordResult {
-  return makeCheckRecord({ ...fields, command: null, skipReason: null });
+  const { gateId, failureSignature } = fields;
+  return makeCheckRecord({
+    ...fields,
+    gateId: clipJsonBytes(gateId.trim(), MAX_GATE_ID_JSON_BYTES),
+    failureSignature: failureSignature === null ? null : clipJsonBytes(failureSignature, MAX_FAILURE_SIGNATURE_JSON_BYTES),
+    command: null,
+    skipReason: null,
+  });
 }
 
 /** What names a conflict: the submodule, else its first path, else the first CONFLICT message's type (`Auto-merging`

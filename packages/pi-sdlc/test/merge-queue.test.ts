@@ -5,16 +5,23 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { GIT_TIMEOUT_MS } from "../src/core/commands.ts";
+import { GIT_TIMEOUT_MS, userCheckCmd } from "../src/core/commands.ts";
+import { CHECK_GRACE_MS, MAX_TIMER_MS } from "../src/core/config.ts";
 import {
+  MAX_FAILURE_SIGNATURE_JSON_BYTES,
+  MAX_GATE_ID_JSON_BYTES,
   casUpdateRefCmd,
+  checkoutBranchCmd,
+  clipJsonBytes,
   commitTreeCmd,
   detachCheckoutCmd,
-  ffIntegrationCmd,
+  gateCmd,
   isGitOid,
   isSafeBranchRef,
   mergeTreeCmd,
+  parseCheckout,
   parseMergeTreeResult,
+  utf8JsonBytes,
 } from "../src/core/merge-queue.ts";
 import { classifyMergeTreeCheck, classifyShellGateCheck, packPlanWaves } from "../src/core/merge-queue.ts";
 import type { MergeTreeOutcome } from "../src/core/merge-queue.ts";
@@ -67,42 +74,25 @@ describe("isSafeBranchRef", () => {
 
 describe("mergeTreeCmd", () => {
   test("emits the byte-identical landing command: attributes pinned to the base, -z, messages, names only", () => {
-    const cmd = mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40_B, sliceBranch: "refs/heads/slice-a" });
+    const cmd = mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40_B, sliceCommit: OID40 });
     assert.equal(
       cmd.cmd,
-      `git --attr-source='${OID40}' -c core.attributesFile=/dev/null merge-tree --write-tree -z --messages --name-only '${OID40_B}' 'refs/heads/slice-a'`,
+      `git --attr-source='${OID40}' -c core.attributesFile=/dev/null merge-tree --write-tree -z --messages --name-only '${OID40_B}' '${OID40}'`,
     );
     assert.equal(cmd.timeoutMs, GIT_TIMEOUT_MS);
   });
 
   test("never passes --merge-base", () => {
-    assert.equal(mergeTreeCmd({ baseCommit: OID64, tipCommit: OID64, sliceBranch: "refs/heads/s" }).cmd.includes("--merge-base"), false);
+    assert.equal(mergeTreeCmd({ baseCommit: OID64, tipCommit: OID64, sliceCommit: OID64 }).cmd.includes("--merge-base"), false);
   });
 
-  test("quotes a branch with a single quote as one shell word", () => {
-    const cmd = mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40, sliceBranch: "refs/heads/it's" });
-    assert.ok(cmd.cmd.endsWith(`'${OID40}' 'refs/heads/it'\\''s'`), cmd.cmd);
-  });
-
-  test("rejects an invalid base or tip OID", () => {
-    assert.throws(() => mergeTreeCmd({ baseCommit: "main", tipCommit: OID40, sliceBranch: "s" }), RangeError);
-    assert.throws(() => mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40.toUpperCase(), sliceBranch: "s" }), RangeError);
-  });
-
-  test("rejects a blank branch, whitespace, control characters and a leading dash", () => {
-    for (const bad of ["", "  ", "a b", "a\nb", "a\u0000b", "-x", "a\tb"]) {
-      assert.throws(() => mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40, sliceBranch: bad }), RangeError, JSON.stringify(bad));
+  test("takes OIDs only: a branch can move, and a tag can shadow its name", () => {
+    const ok = { baseCommit: OID40, tipCommit: OID40, sliceCommit: OID40 };
+    for (const bad of ["", "main", "slice-a", "refs/heads/slice-a", OID40.toUpperCase(), "-x"]) {
+      for (const field of ["baseCommit", "tipCommit", "sliceCommit"] as const) {
+        assert.throws(() => mergeTreeCmd({ ...ok, [field]: bad }), RangeError, `${field} ${JSON.stringify(bad)}`);
+      }
     }
-  });
-
-  test("the slice is a full refs/heads/ ref or an OID: a short name, which a tag can shadow, is refused", () => {
-    for (const short of ["slice-a", "heads/slice-a", "tags/slice-a", "refs/tags/slice-a", "refs/heads/main"]) {
-      assert.throws(() => mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40, sliceBranch: short }), RangeError, short);
-    }
-  });
-
-  test("an OID is accepted as the slice", () => {
-    assert.equal(mergeTreeCmd({ baseCommit: OID40, tipCommit: OID40, sliceBranch: OID40_B }).cmd.endsWith(`'${OID40}' '${OID40_B}'`), true);
   });
 });
 
@@ -124,23 +114,60 @@ describe("commitTreeCmd", () => {
   });
 });
 
-describe("detachCheckoutCmd and ffIntegrationCmd", () => {
-  test("detach checks out the commit by OID", () => {
-    assert.equal(detachCheckoutCmd(OID40).cmd, `git checkout --detach '${OID40}'`);
+describe("the checkouts: detachCheckoutCmd, gateCmd, checkoutBranchCmd", () => {
+  test("detach forces the commit by OID, then removes what is untracked, nested repositories too", () => {
+    assert.equal(detachCheckoutCmd(OID40).cmd, `git checkout -q --force --detach '${OID40}' && git clean -ffdq`);
     assert.throws(() => detachCheckoutCmd("HEAD"), RangeError);
   });
 
-  test("fast-forward integration takes an OID only", () => {
-    assert.equal(ffIntegrationCmd(OID64).cmd, `git merge --ff-only '${OID64}'`);
-    assert.throws(() => ffIntegrationCmd("main"), RangeError);
+  test("a gate starts on a clean checkout of its commit, in the same shell; without one the check has not run (125)", () => {
+    const check = userCheckCmd("npm test", 1000);
+    const gate = gateCmd(OID40, check);
+    assert.equal(gate.cmd, `{ ${detachCheckoutCmd(OID40).cmd}; } || exit 125; ${check.cmd}`);
+    assert.equal(gate.timeoutMs, 1000 + CHECK_GRACE_MS + GIT_TIMEOUT_MS, "the timer covers the checkout");
+  });
+
+  test("a gate's timer stays a valid timer", () => {
+    assert.equal(gateCmd(OID40, userCheckCmd("true", MAX_TIMER_MS - CHECK_GRACE_MS)).timeoutMs, MAX_TIMER_MS);
+  });
+
+  test("the re-attach forces the branch, cleans, and prints the branch, HEAD and its parents", () => {
+    const cmd = checkoutBranchCmd("pew/r1/integration");
+    assert.equal(
+      cmd.cmd,
+      "git checkout -q --force 'pew/r1/integration' && git clean -ffdq && git symbolic-ref HEAD && git rev-list --parents -n 1 HEAD",
+    );
+    assert.equal(cmd.timeoutMs, GIT_TIMEOUT_MS);
+  });
+
+  test("the re-attach refuses a protected branch, a full ref, an option and every unsafe name", () => {
+    for (const bad of ["main", "master", "refs/heads/x", "-f", "a..b", "a b", "a\u0001", "x.lock", "", "a/"]) {
+      assert.throws(() => checkoutBranchCmd(bad), RangeError, JSON.stringify(bad));
+    }
+  });
+});
+
+describe("parseCheckout", () => {
+  test("reads the branch, HEAD and its parents", () => {
+    assert.deepEqual(parseCheckout(`refs/heads/x\n${OID40} ${OID40_B} ${OID40}\n`), { ref: "refs/heads/x", head: OID40, parents: [OID40_B, OID40] });
+    assert.deepEqual(parseCheckout(`refs/heads/x\n${OID64}\n`), { ref: "refs/heads/x", head: OID64, parents: [] });
+  });
+
+  test("any other text is null", () => {
+    for (const bad of ["", "refs/heads/x\n", `refs/heads/x\n${OID40}`, `${OID40}\n`, `refs/heads/x\n${OID40} x\n`, `refs/heads/x\n${OID40}\n\n`]) {
+      assert.equal(parseCheckout(bad), null, JSON.stringify(bad));
+    }
   });
 });
 
 describe("casUpdateRefCmd", () => {
   const ok = { ref: "refs/heads/pi-extensible-workflows/run-1", newOid: OID40_B, expectedOldOid: OID40 };
 
-  test("emits update-ref with the ref, the new value and the expected old value (compare-and-swap)", () => {
-    assert.equal(casUpdateRefCmd(ok).cmd, `git update-ref --no-deref '${ok.ref}' '${OID40_B}' '${OID40}'`);
+  const cas = (oldOid: string): string =>
+    `git update-ref --no-deref '${ok.ref}' '${OID40_B}' '${oldOid}' || [ "$(git rev-parse -q --verify '${ok.ref}')" = '${OID40_B}' ]`;
+
+  test("emits update-ref with the ref, the new and the expected old value, or finds the ref at the new value", () => {
+    assert.equal(casUpdateRefCmd(ok).cmd, cas(OID40));
   });
 
   test("refuses main, master and every unsafe or non-heads ref", () => {
@@ -160,8 +187,8 @@ describe("casUpdateRefCmd", () => {
   });
 
   test("an all-zero expected old value (the ref must not exist yet) is allowed", () => {
-    assert.equal(casUpdateRefCmd({ ...ok, expectedOldOid: "0".repeat(40) }).cmd, `git update-ref --no-deref '${ok.ref}' '${OID40_B}' '${"0".repeat(40)}'`);
-    assert.equal(casUpdateRefCmd({ ...ok, expectedOldOid: "0".repeat(64) }).cmd.endsWith(`'${"0".repeat(64)}'`), true);
+    assert.equal(casUpdateRefCmd({ ...ok, expectedOldOid: "0".repeat(40) }).cmd, cas("0".repeat(40)));
+    assert.equal(casUpdateRefCmd({ ...ok, expectedOldOid: "0".repeat(64) }).cmd, cas("0".repeat(64)));
   });
 });
 
@@ -325,8 +352,12 @@ describe("conformance with the real git merge-tree", () => {
   }
 
   /** Runs the landing command through `sh -c` in the repository, as the adapter would, and parses what it resolves. */
-  function landing(sb: GitSandbox, base: string, tip: string, slice: string): MergeTreeOutcome {
-    const cmd = mergeTreeCmd({ baseCommit: base, tipCommit: tip, sliceBranch: `refs/heads/${slice}` });
+  function landing(sb: GitSandbox, base: string, tip: string, branch: string): MergeTreeOutcome {
+    return landingOf(sb, base, tip, sb.git()("rev-parse", `refs/heads/${branch}`));
+  }
+
+  function landingOf(sb: GitSandbox, base: string, tip: string, sliceCommit: string): MergeTreeOutcome {
+    const cmd = mergeTreeCmd({ baseCommit: base, tipCommit: tip, sliceCommit });
     // LC_ALL=C: git's messages are English whatever the host's locale
     const r = sb.sh(`LC_ALL=C ${cmd.cmd}`);
     assert.notEqual(r.status, null, `killed by a signal: ${r.stderr}`);
@@ -445,39 +476,17 @@ describe("conformance with the real git merge-tree", () => {
     }
   });
 
-  test("an unknown slice branch is infra_error with exit 1 and git's message, not a conflict", () => {
+  test("an unknown slice commit is infra_error with exit 1 and git's message, not a conflict", () => {
     const sb = scratchRepo("mq-badref-");
     try {
       write(sb, "f.txt", "base\n");
       const base = commitAll(sb, "base");
 
-      const out = landing(sb, base, base, "no-such-branch");
+      const out = landingOf(sb, base, base, OID40);
       assert.equal(out.kind, "infra_error");
       if (out.kind !== "infra_error") return;
       assert.equal(out.exitCode, 1);
       assert.match(out.message, /not something we can merge/);
-    } finally {
-      sb.remove();
-    }
-  });
-  test("a tag named like the slice branch does not win: the slice ref is merged", () => {
-    const sb = scratchRepo("mq-tag-");
-    try {
-      write(sb, "f.txt", "base\n");
-      const base = commitAll(sb, "base");
-      sb.git()("checkout", "-q", "-b", "s1");
-      write(sb, "s.txt", "slice\n");
-      commitAll(sb, "s1");
-      sb.git()("checkout", "-q", "main");
-      write(sb, "m.txt", "main\n");
-      const main = commitAll(sb, "main");
-      sb.git()("tag", "s1", base);
-      assert.throws(() => mergeTreeCmd({ baseCommit: base, tipCommit: main, sliceBranch: "s1" }), RangeError);
-
-      const out = landing(sb, base, main, "s1");
-      assert.equal(out.kind, "clean");
-      if (out.kind !== "clean") return;
-      assert.deepEqual(sb.git()("ls-tree", "-r", "--name-only", out.treeOid).split("\n"), ["f.txt", "m.txt", "s.txt"]);
     } finally {
       sb.remove();
     }
@@ -503,12 +512,116 @@ describe("conformance with the real git merge-tree", () => {
   });
 });
 
+describe("the ref update and the re-attach on real git", () => {
+  const INTEG = "pew/r1/integration";
+  const REF = `refs/heads/${INTEG}`;
+
+  /** The integration branch at `tip`, a slice of it and a merge commit of the two; HEAD is detached at `tip`. */
+  function landable(prefix: string): { sb: GitSandbox; tip: string; slice: string; merge: string } {
+    const sb = gitSandbox(prefix);
+    const git = sb.git();
+    git("init", "-q", "-b", "main");
+    writeFileSync(join(sb.dir, "f.txt"), "base\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "base");
+    const tip = git("rev-parse", "HEAD");
+    git("branch", INTEG);
+    writeFileSync(join(sb.dir, "s.txt"), "slice\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "s1");
+    const slice = git("rev-parse", "HEAD");
+    const merge = git("commit-tree", `${slice}^{tree}`, "-p", tip, "-p", slice, "-m", "merge");
+    git("checkout", "-q", "--detach", tip);
+    return { sb, tip, slice, merge };
+  }
+
+  test("the ref update run twice succeeds twice; another writer's value is refused and kept", () => {
+    const { sb, tip, slice, merge } = landable("mq-cas-");
+    try {
+      const { cmd } = casUpdateRefCmd({ ref: REF, newOid: merge, expectedOldOid: tip });
+      assert.equal(sb.sh(cmd).status, 0);
+      assert.equal(sb.sh(cmd).status, 0, "the run before the resume has moved it");
+      assert.equal(sb.git()("rev-parse", REF), merge);
+
+      sb.git()("update-ref", REF, slice);
+      const lost = sb.sh(cmd);
+      assert.notEqual(lost.status, 0);
+      assert.match(lost.stderr, /cannot lock ref/);
+      assert.equal(sb.git()("rev-parse", REF), slice);
+    } finally {
+      sb.remove();
+    }
+  });
+
+  test("a tag with the branch's name does not win the re-attach, which reads back HEAD and both parents", () => {
+    const { sb, tip, slice, merge } = landable("mq-attach-");
+    try {
+      sb.git()("tag", INTEG, slice);
+      sb.git()("update-ref", REF, merge);
+      const r = sb.sh(checkoutBranchCmd(INTEG).cmd);
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual(parseCheckout(r.stdout), { ref: REF, head: merge, parents: [tip, slice] });
+      assert.equal(sb.git()("status", "--porcelain"), "");
+    } finally {
+      sb.remove();
+    }
+  });
+});
+
 /** Creates `<repo>/<name>/` (once) and returns its path. */
 function mkdirAt(sb: GitSandbox, name: string): string {
   const path = join(sb.dir, name);
   mkdirSync(path, { recursive: true });
   return path;
 }
+
+describe("utf8JsonBytes and clipJsonBytes", () => {
+  // the bytes a host counts; the core has no encoder
+  const hostBytes = (s: string): number => Buffer.byteLength(JSON.stringify(s), "utf8");
+  const LONE = "\ud83d";
+  const TEXTS = ["", "abc", 'a"b\\c', "a\nb\u0001\u007f", "é€", "\u{1f600}x", LONE, `a${LONE}b`, "\u2028"];
+
+  test("counts the UTF-8 bytes of the JSON string: quotes, escapes, 2 to 4 byte letters, a lone surrogate", () => {
+    for (const s of TEXTS) assert.equal(utf8JsonBytes(s), hostBytes(s), JSON.stringify(s));
+    assert.equal(utf8JsonBytes(""), 2);
+  });
+
+  test("a text that fits is returned as it is, at the exact bound too", () => {
+    for (const s of TEXTS) assert.equal(clipJsonBytes(s, hostBytes(s)), s);
+  });
+
+  test("a longer text is cut to its longest prefix of whole code points that fits", () => {
+    const text = TEXTS.join("");
+    const points = Array.from(text);
+    for (let max = 2; max < hostBytes(text); max++) {
+      const out = clipJsonBytes(text, max);
+      const n = Array.from(out).length;
+      assert.equal(out, points.slice(0, n).join(""), `${max}: a prefix of whole code points`);
+      assert.ok(hostBytes(out) <= max, `${max}`);
+      assert.ok(hostBytes(points.slice(0, n + 1).join("")) > max, `${max}: one more would not fit`);
+    }
+  });
+
+  test("a bound that cannot hold the two quotes, or is no safe integer, is refused", () => {
+    for (const bad of [1, 0, -1, 2.5, Number.NaN, Number.POSITIVE_INFINITY]) assert.throws(() => clipJsonBytes("a", bad), RangeError, String(bad));
+  });
+
+  test("both classifiers cut the gate id and the signature to their share of the result", () => {
+    const long = '"é\u{1f600}'.repeat(100);
+    const conflict: MergeTreeOutcome = { kind: "conflict", treeOid: OID40, conflictedPaths: [long], messages: [], hasSubmoduleConflict: false };
+    const records = [
+      classifyMergeTreeCheck({ gateId: ` ${long}`, durationMs: 0, outcome: conflict }),
+      classifyShellGateCheck({ gateId: ` ${long}`, scope: "post_merge", durationMs: 0, exitCode: 1, failureSignature: long }),
+    ];
+    assert.deepEqual([MAX_GATE_ID_JSON_BYTES, MAX_FAILURE_SIGNATURE_JSON_BYTES], [64, 128]);
+    for (const r of records) {
+      assert.ok(r.ok);
+      assert.equal(r.value.gateId, clipJsonBytes(long, 64));
+      const signature = hostBytes(r.value.failureSignature ?? "");
+      assert.ok(signature <= 128 && signature > 128 - 4, `cut, not dropped: ${signature}`);
+    }
+  });
+});
 
 describe("classifyMergeTreeCheck", () => {
   const base = { gateId: "merge-tree", durationMs: 12, artifactSha256: null };
