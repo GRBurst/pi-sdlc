@@ -18,6 +18,7 @@ import type { SdlcConfig } from "../src/core/config.ts";
 import { buildLaunchCall } from "../src/core/launch.ts";
 import { STATUS_CMD, commitCmd, parseStatus } from "../src/core/phase-slices.ts";
 import { contextListing } from "../src/core/prompts.ts";
+import { RESULT_MAX_BYTES } from "../src/core/state.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import { stepTools } from "../src/core/steps.ts";
 import type { Design, RunInput, SdlcResult, Slice, TddPlan } from "../src/core/types.ts";
@@ -1963,6 +1964,196 @@ describe('M6.31: `review.tamper = "fail"` on a real diff (spec §3 R3 (c′), §
       assert.ok(pre !== undefined && pre.prompt.includes("test_deleted"), pre?.prompt);
       assert.equal(s.git("show", `${FEATURE}:src/alpha.txt`), "alpha ok");
       assert.equal(s.box.sh(`git cat-file -e ${FEATURE}:${OLD}`, s.repo).status !== 0, true, "the deletion is on the feature branch");
+    });
+  });
+});
+
+// --- Package 2B-2: slices that do not depend on each other are built at the same time ---
+// The branches run in pew's `parallel` as `fake-ctx.ts` has it; `checks/real-pew` runs a wave under pew itself.
+
+/** alpha, then beta and gamma, which both need alpha alone. */
+const WIDE = (plan: TddPlan): void => void plan.slices.push({ ...structuredClone(GAMMA), dependsOn: ["alpha"] });
+/** The commit subjects of `branch` since the launch, along its first parents: what was put on it, one by one. */
+const mainLine = (s: Scenario, branch: string): string[] => lines(s.git("log", "--first-parent", "--reverse", "--format=%s", `${s.launchHead}..${branch}`));
+const did = (id: string): string => `sdlc(${SLUG}/${id}): Do ${id}`;
+const merged = (id: string): string => `sdlc(${SLUG}): merge ${id}`;
+const recordsOf = (r: SdlcResult): [string, number, string[]][] => r.slices.map((x) => [x.id, x.attempts, x.checks.map((c) => `${c.scope} ${c.gateId} ${c.status}`)]);
+const INLINE = ["slice_gate slice_gate PASS"];
+const LANDED = [...INLINE, "post_merge suiteCheck PASS"];
+/** The files of `branch`, and its suite in a clone of the caller's repository. */
+function assertBuilt(s: Scenario, branch: string, files: string[]): void {
+  assert.deepEqual(lines(s.git("ls-tree", "-r", "--name-only", branch)), files);
+  const clone = join(s.box.base, "fresh");
+  s.git("clone", "-q", "-b", branch, s.repo, clone);
+  assert.equal(s.box.sh(SUITE, clone).status, 0, "the suite passes in a fresh clone");
+}
+const filePaths = (...ids: string[]): string[] => [...ids.map((id) => `src/${id}.txt`), ...ids.map((id) => `test/${id}.sh`)];
+function assertNothingLeft(s: Scenario, r: SdlcResult): void {
+  assert.deepEqual(r.worktrees, []);
+  assert.deepEqual(worktreePaths(s.git), [s.repo]);
+  assert.deepEqual(heads(s.git), ["refs/heads/main", `refs/heads/${FEATURE}`]);
+  assertCallerUnchanged(s);
+}
+/** Completed with three slices, and nothing had to be put right on the way. */
+function assertCompleted(r: SdlcResult): void {
+  assert.equal(r.status, "completed", r.message);
+  assert.equal(r.message, `Feature branch ${FEATURE}: 3 slices accepted, cleanup skipped.`);
+  assert.deepEqual(r.warnings, ["cleanup made no change"]);
+  assertStrict(r);
+}
+
+describe("2B-2: parallel slices end to end", () => {
+  // the timeout is for slices that wait for each other in vain
+  test("a foundation, two slices at the same time, finalize: the merges on the integration branch become the feature branch, with the artifacts on top", { timeout: 300_000 }, async () => {
+    // neither green turn ends before the other has begun
+    const begun = new Set<string>();
+    let both!: () => void;
+    const together = new Promise<void>((done) => { both = done; });
+    const agent: Options["agent"] = (c, n) => {
+      const id = c.label.split(":")[1];
+      if (c.step !== "implement" || n !== 2 || id === "alpha") return undefined;
+      if (begun.add(id).size === 2) both();
+      return together.then(() => {
+        writeAt(c.cwd, filesOf(3)[id].impl);
+        return { claimedPassed: false, summary: "wrote the code" };
+      });
+    };
+    const cfg = (c: SdlcConfig): void => {
+      ARTIFACTS(c);
+      Object.assign(c.workflows.hybrid.concurrency, { local: 2 });
+    };
+    await e2e({ plan: WIDE, agent, archive: true, cfg }, async (s) => {
+      const r = await s.run();
+      assertCompleted(r);
+      assert.ok(Buffer.byteLength(JSON.stringify(r)) <= RESULT_MAX_BYTES);
+      assert.deepEqual(recordsOf(r), [["alpha", 1, INLINE], ["beta", 1, LANDED], ["gamma", 1, LANDED]]);
+      assert.deepEqual(r.checks, ["sh test/alpha.sh", "sh test/beta.sh", "sh test/gamma.sh", SUITE]);
+      assert.equal(r.usage?.total.input, 10 * s.g.log.filter((l) => l.op === "agent").length);
+
+      assert.deepEqual(mainLine(s, FEATURE), [did("alpha"), merged("beta"), merged("gamma"), `sdlc(${SLUG}): overview, design and plan`]);
+      // both were built on alpha: a merge's second parent is the slice's own commit, a child of alpha's
+      const alpha = s.git("rev-parse", `${FEATURE}~3`);
+      for (const [merge, id] of [[`${FEATURE}~2`, "beta"], [`${FEATURE}~1`, "gamma"]]) {
+        assert.equal(s.git("log", "-1", "--format=%s", `${merge}^2`), did(id));
+        assert.equal(s.git("rev-parse", `${merge}^2~1`), alpha);
+      }
+      assertBuilt(s, FEATURE, ["README.md", ...["design", "overview", "plan"].map((x) => `docs/sdlc/${SLUG}/${x}.md`), ...filePaths("alpha", "beta", "gamma")]);
+
+      // every worktree was made at the launch HEAD; a slice's calls ran in its own, the landings in the integration's
+      assert.deepEqual(s.g.created.map((c) => [c.name, c.base]), ["slice-alpha", "slice-beta", "slice-gamma", "integration"].map((name) => [name, s.launchHead]));
+      for (const c of s.calls) if (["implement", "pre_review", "final_review"].includes(c.step)) assert.equal(c.scope, `slice-${c.label.split(":")[1]}`, c.label);
+      const landings = s.g.log.flatMap((l) => (l.op === "shell" && / (merge-tree|update-ref) /.test(l.command) ? [l.scope] : []));
+      assert.deepEqual(landings, Array.from({ length: 4 }, () => "integration"));
+      assert.ok(r.archive !== null && existsSync(join(r.archive, "report.md")));
+      assertNothingLeft(s, r);
+    });
+  });
+
+  test("a slice of a wave asks: its sibling lands, the guardian answers outside every worktree, the slice goes on where it was, on top of its sibling", async () => {
+    let resumed: string | null = null;
+    const agent: Options["agent"] = (c, n) => {
+      if (c.label !== BETA_IMPL) return undefined;
+      if (n === 2) {
+        writeAt(c.cwd, ["src/beta.txt", "half\n"]);
+        return asks();
+      }
+      if (n === 3) {
+        resumed = c.prompt;
+        assert.equal(readFileSync(join(c.cwd, "src/beta.txt"), "utf8"), "half\n");
+        assert.equal(readFileSync(join(c.cwd, "src/gamma.txt"), "utf8"), "gamma ok\n");
+      }
+      return undefined;
+    };
+    await e2e({ plan: WIDE, agent, cfg: ARTIFACTS }, async (s) => {
+      const r = await s.run();
+      assertCompleted(r);
+      assert.deepEqual(recordsOf(r), [["alpha", 1, INLINE], ["beta", 1, LANDED], ["gamma", 1, LANDED]]);
+      assert.ok(String(resumed).includes("- Seconds or milliseconds?\n  Answer: "), String(resumed));
+      const [guardian] = s.calls.filter((c) => c.step === "guardian");
+      assert.deepEqual([guardian.scope, guardian.cwd], [null, s.repo]);
+      const sessions = s.calls.filter((c) => c.label === BETA_IMPL).map((c) => c.handle);
+      assert.deepEqual([sessions[0] === sessions[1], sessions[1] === sessions[2]], [true, false], "the turn goes on in a new session");
+      assert.deepEqual(mainLine(s, FEATURE), [did("alpha"), merged("gamma"), merged("beta"), `sdlc(${SLUG}): overview, design, plan and ledger`]);
+      assert.deepEqual(ledgerOf(launchDirOf(s)).entries.map((e) => [e.qid, e.route, e.decision]), [["q1", "guardian", "answered"]]);
+      assertBuilt(s, FEATURE, ["README.md", ...["design", "ledger", "overview", "plan"].map((x) => `docs/sdlc/${SLUG}/${x}.md`), ...filePaths("alpha", "beta", "gamma")]);
+      assertNothingLeft(s, r);
+    });
+  });
+
+  test("two slices that pass alone and fail together: the second is told what the suite said on the merged tree, its fix lands", async () => {
+    // beta's test forbids a word that gamma's first code has; neither slice sees the other's before the merge
+    const told: string[] = [];
+    const agent: Options["agent"] = (c, n) => {
+      if (c.label === BETA_IMPL && n === 1) {
+        writeAt(c.cwd, ["test/beta.sh", "! grep -q loud src/*.txt || { echo 'beta: too loud'; exit 1; }\ngrep -q 'beta ok' src/beta.txt\n"]);
+        return { claimedPassed: false, summary: "wrote the test" };
+      }
+      if (c.label === "implement:gamma:0" && n === 2) {
+        writeAt(c.cwd, ["src/gamma.txt", "gamma ok, loud\n"]);
+        return { claimedPassed: false, summary: "wrote the code" };
+      }
+      if (c.step === "fix") told.push(c.label, c.prompt);
+      return undefined;
+    };
+    await e2e({ plan: WIDE, agent }, async (s) => {
+      const r = await s.run();
+      assertCompleted(r);
+      assert.deepEqual(recordsOf(r), [["alpha", 1, INLINE], ["beta", 1, LANDED], ["gamma", 2, LANDED]]);
+      assert.equal(told[0], "fix:gamma:1");
+      assert.ok(told[1].includes("beta: too loud"), told[1]);
+      assert.deepEqual(mainLine(s, FEATURE), [did("alpha"), merged("beta"), merged("gamma")]);
+      assert.equal(s.git("show", `${FEATURE}:src/gamma.txt`), "gamma ok");
+      assertBuilt(s, FEATURE, ["README.md", ...filePaths("alpha", "beta", "gamma")]);
+      assertNothingLeft(s, r);
+    });
+  });
+
+  test("an adjustment slice after a wave: opened at the launch HEAD, built on both that landed, landed itself", async () => {
+    let found: boolean[] = [];
+    const options = adjusting((c, n) => {
+      if (c.label === "implement:gamma:0" && n === 1) found = ["alpha", "beta"].map((id) => existsSync(join(c.cwd, `src/${id}.txt`)));
+      if (c.label !== BETA_IMPL || n !== 1) return undefined;
+      writeAt(c.cwd, ["test/beta.sh", "grep -q 'beta ok' src/beta.txt\n"]); // without alpha, which it does not see
+      return { claimedPassed: false, summary: "wrote the test" };
+    });
+    const plan = (p: TddPlan): void => { p.slices[1] = { ...p.slices[1], dependsOn: [] }; };
+    await e2e({ ...options, plan }, async (s) => {
+      const r = await s.run();
+      assertCompleted(r);
+      assert.deepEqual(recordsOf(r), [["alpha", 1, LANDED], ["beta", 1, LANDED], ["gamma", 1, LANDED]]);
+      assert.deepEqual(found, [true, true]);
+      assert.equal(r.shifts?.adjustment, "gamma");
+      assert.deepEqual(s.g.created.map((c) => [c.name, c.base]), ["slice-alpha", "slice-beta", "integration", "slice-gamma"].map((name) => [name, s.launchHead]));
+      assert.deepEqual(mainLine(s, FEATURE), [merged("alpha"), merged("beta"), merged("gamma")]);
+      assertBuilt(s, FEATURE, ["README.md", ...filePaths("alpha", "beta", "gamma")]);
+      assertNothingLeft(s, r);
+    });
+  });
+
+  test("a slice of a wave at the end of its ladder: human_stop; its sibling still lands and is in the partial branch, the worktrees stay", async () => {
+    const agent: Options["agent"] = (c, n) => {
+      if (c.label.split(":")[1] !== "beta" || !["implement", "fix"].includes(c.step) || (c.step === "implement" && n === 1)) return undefined;
+      writeAt(c.cwd, ["src/beta.txt", "half\n"]);
+      return { claimedPassed: true, summary: "done, I think" };
+    };
+    const cfg = (c: SdlcConfig): void => {
+      c.workflows.hybrid.ladder.standard = c.workflows.hybrid.ladder.standard.slice(0, 1);
+      c.workflows.hybrid.localRetryCap = 1;
+    };
+    await e2e({ plan: WIDE, agent, cfg }, async (s) => {
+      const r = await s.run();
+      assert.equal(r.status, "human_stop", r.message);
+      assertStrict(r);
+      assert.match(r.message, /slice beta/);
+      assert.equal(r.featureBranch, null);
+      assert.equal(r.partialBranch, PARTIAL);
+      assert.deepEqual(recordsOf(r), [["alpha", 1, INLINE], ["gamma", 1, LANDED]]);
+      assert.deepEqual(mainLine(s, PARTIAL), [did("alpha"), merged("gamma")]);
+      assertBuilt(s, PARTIAL, ["README.md", ...filePaths("alpha", "gamma")]);
+      assert.deepEqual(r.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta", "slice-gamma", "integration"]);
+      assert.deepEqual(worktreePaths(s.git).slice(1).sort(), r.worktrees.map((w) => w.path).sort());
+      assert.equal(readFileSync(join(r.worktrees[1].path, "src/beta.txt"), "utf8"), "half\n");
+      assertCallerUnchanged(s);
     });
   });
 });
