@@ -146,6 +146,9 @@ const scopeSays = (shiftTier: 1 | 2 | 3): EffectResult =>
 const withExtra = (id: string): EffectResult => shell(0, [`src/${id}.ts`, sim.EXTRA_PATH, `test/${id}.test.ts`].map((p) => `?? ${p}\u0000`).join(""));
 const extraDiff = (id: string): EffectResult => shell(0, sim.staged(fileDiff(`src/${id}.ts`, 3) + fileDiff(sim.EXTRA_PATH, 3) + fileDiff(`test/${id}.test.ts`, 3)));
 
+/** `git merge-tree` of a slice that conflicts with those that have landed. */
+const CONFLICT = shell(1, `${"3e9e".repeat(10)}\u0000src/shared.ts\u0000\u0000`);
+
 const SCENARIOS: Scenario[] = [
   // design, brief, C1, C2
   { name: "low tier, one slice, no suite", status: "completed", tier: "low", plan: { slices: [slice("alpha")], suiteCheck: null }, has: ["write archive"] },
@@ -295,6 +298,19 @@ const SCENARIOS: Scenario[] = [
   {
     name: "a wave: the suite is red on the merged tree: the fix lands with the next wave", status: "completed", plan: WIDE,
     script: { "merge-suite:gamma:0": shell(1, "FAIL: together\n") }, has: ["fix:gamma:1", "merge-ref:gamma:1"], hasNot: ["merge-ref:gamma:0"],
+  },
+  {
+    name: "a wave: gamma does not merge with beta, which has landed: it begins again as its next attempt and lands with the next wave", status: "completed", plan: WIDE,
+    policy: (_e, key, nth) => (key === "merge-tree:gamma:0" && nth === 0 ? CONFLICT : undefined),
+    has: ["merge-ref:beta:0", "runWave 1", "start:gamma:1", "red-check:gamma:1", "merge-ref:gamma:1"], hasNot: ["merge-ref:gamma:0", "carry:gamma:0", "runWave 2"],
+  },
+  {
+    name: "a wave: a ruling gives beta a path of gamma, which has finished: gamma begins again once beta has landed", status: "completed", plan: WIDE,
+    script: {
+      "implement:beta:0": (n) => (n === 0 ? EXTRA_Q : IMPLEMENTED),
+      "guardian:-:1": guardianSays({ shiftTier: 2, flags: { ...S3_FLAGS, changesAcceptance: false, needsScope: true }, addPaths: [{ path: "src/gamma.ts", role: "file" }] }),
+    },
+    has: ["carry:beta:0", "merge-ref:beta:0", "runWave 2", "start:gamma:1", "red-check:gamma:1", "merge-ref:gamma:1"], hasNot: ["merge-tree:gamma:0", "carry:gamma:0", "runWave 3"],
   },
   { name: "a wave: one slice exhausts the ladder: human_stop, its sibling lands", status: "human_stop", plan: WIDE, policy: failing("check:beta"), has: ["merge-ref:gamma:0"], hasPrefix: ["partial:beta:"], hasNot: ["merge-tree:beta:0"] },
   {
@@ -1164,7 +1180,8 @@ const WAVE_RUNS = 200;
 describe(`generated runs with waves (${WAVE_RUNS}, seeded: the same generator, slices that need any of those before them)`, () => {
   const runs = Array.from({ length: WAVE_RUNS }, (_, n) => {
     const { info, policy } = genRun(runRng(n), n, "any");
-    return { n, trace: sim.runScripted(info, {}, policy, n) };
+    const merges = new Rng(SEED ^ Math.imul(n + 1, 0x1b873593)); // a stream of its own: now and then a slice does not merge with those that have landed
+    return { n, trace: sim.runScripted(info, {}, (e, k, nth) => (k.startsWith("merge-tree:") && merges.chance(0.15) ? CONFLICT : policy(e, k, nth)), n) };
   });
 
   test("every property holds on every run, inside its branches too, and every run replays", () => {
@@ -1188,6 +1205,7 @@ describe(`generated runs with waves (${WAVE_RUNS}, seeded: the same generator, s
       ["failed", having(status("failed")), 18],
       ["a slice inline before the wave", having((t) => t.effects.some(labelled(/^sync:/))), 9],
       ["a resumed slice", having((t) => inBranch(t, isResume)), 13],
+      ["a slice that begins again", having((t) => inBranch(t, labelled(/^start:\w+:[1-9]/))), 12],
       ["a scope extended for a slice of a wave", having((t) => t.run.ledger.some((e) => e.scopeDelta.length > 0 && inBranch(t, labelled(new RegExp(`^start:${e.sources[0].sliceId}:`))))), 1],
       ["a gate of two or more chunks in a branch", having((t) => inBranch(t, (e) => e.kind === "agent" && (GATE_STEPS as readonly string[]).includes(e.step) && Number(e.label.split(":")[3]) >= 2)), 23],
       ["a fix in a branch", having((t) => inBranch(t, (e) => e.kind === "agent" && e.step === "fix")), 13],

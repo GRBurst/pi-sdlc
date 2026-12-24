@@ -1321,10 +1321,10 @@ describe("a wave through the registered function: the real run loop, wave runner
       await rm(tmp, { recursive: true, force: true });
     }
   };
-  /** Beta asks in its red turn; gamma does not merge at first. */
+  /** Beta asks in its red turn; gamma does not merge the first time. */
   const policy: Policy = (e, key, nth) => {
     if (key === "implement:beta:0" && nth === 0) return asks(Q("unit"));
-    return key === "merge-tree:gamma:0" ? CONFLICT : undefined;
+    return key === "merge-tree:gamma:0" && nth === 0 ? CONFLICT : undefined;
   };
   const world = (tmp: string, o: Partial<WorldOptions> = {}): World => makeWorld({ tmp, plan: THREE, policy, ...o });
 
