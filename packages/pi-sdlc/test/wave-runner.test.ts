@@ -764,6 +764,161 @@ describe("a stopped run: the wave throws, no branch goes on", () => {
   });
 });
 
+describe("CANCELLED before the signal aborts (pew marks a run stopped first): the wave throws it, it is no branch's outcome", () => {
+  const W = "slice-a";
+  const cancelled = (message = "Workflow cancelled"): Error => workflowError("CANCELLED", message);
+  /** `spec`, telling `heard` of every answer its machine gets. */
+  const overheard = (spec: WaveBranchSpec, heard: string[]): WaveBranchSpec => ({
+    ...spec,
+    advance: (state, r) => (heard.push(`${spec.id} ${r.ok ? "ok" : r.code}`), spec.advance(state, r)),
+  });
+  /** A branch that opens its worktree, runs the agent `id` and would go on. */
+  const work = (id: string): WaveBranchSpec => branch(id, [open(`slice-${id}`), agent(`slice-${id}`, id), shell(`slice-${id}`, "never")]);
+  const shells = (ctx: FakeCtx): string[] => ctx.calls.flatMap((c) => (c.op === "shell" ? [c.command] : []));
+
+  for (const [name, effect] of Object.entries({ "an agent": agent(W, "l"), "a send": agent(W, "l", { session: "a-a0" }), "a shell": shell(W), evidence: evidence("e") })) {
+    test(`as the answer to ${name}: rejected with its code, which pew's parallel does not keep; the machine never hears of it`, async () => {
+      const s = rig({
+        respond: (c) => {
+          if (c.op === "withWorktree") return null;
+          throw cancelled();
+        },
+      });
+      const heard: string[] = [];
+      await assert.rejects(s.wave([overheard(branch("a", [open(W), effect, evidence("never")]), heard), branch("b", [])]), { code: "CANCELLED", message: "Workflow cancelled" });
+      assert.equal(s.ctx.run.signal?.aborted, false);
+      assert.deepEqual([heard, s.interpreted.length], [["a ok"], 1], "the openWorktree answer alone");
+    });
+  }
+
+  test("a sibling in the middle of an effect asks for no further one, before and behind the cancelled branch; one that ended is no result either", async () => {
+    for (const [stopped, working] of [["a", "b"], ["b", "a"]]) {
+      const h = held();
+      const s = rig({
+        respond: async (c) => {
+          const answer = await h.respond(c);
+          if (c.op === "agent" && c.prompt === stopped) throw cancelled();
+          return answer;
+        },
+      });
+      const heard: string[] = [];
+      const wave = assert.rejects(s.wave([overheard(work("a"), heard), overheard(work("b"), heard), sibling("c")]), { code: "CANCELLED", message: "Workflow cancelled" });
+      await settle();
+      h.release(stopped);
+      await settle();
+      h.release(working);
+      await wave;
+      assert.deepEqual(heard, ["a ok", "b ok"], "the openWorktree answers alone");
+      assert.deepEqual(shells(s.ctx), ["sibling c"]);
+    }
+  });
+
+  test("a sibling that has just taken its answer asks for nothing and enters no worktree", async () => {
+    for (const next of [evidence("never"), open(W)]) {
+      const gates: (() => void)[] = [];
+      const s = rig({
+        respond: async (c) => {
+          if (c.op !== "evidence") return null;
+          await new Promise<void>((go) => void gates.push(go));
+          if ((c.content as { label: string }).label === "stop") throw cancelled();
+          return null;
+        },
+      });
+      const heard: string[] = [];
+      const wave = assert.rejects(s.wave([overheard(branch("a", [evidence("e"), next]), heard), branch("b", [evidence("stop")])]), { code: "CANCELLED" });
+      await settle();
+      for (const go of gates) go(); // both answers in one turn, a's first: b's comes between a's answer and its next effect
+      await settle();
+      for (const go of gates) go();
+      await wave;
+      assert.deepEqual(heard, ["a ok"], "a's machine went on");
+      assert.deepEqual([s.interpreted.length, entries(s.ctx)], [2, []]);
+    }
+  });
+
+  test("a sibling whose worktree is being made does not open it", async () => {
+    let made = (): void => undefined;
+    const s = rig({
+      respond: async (c) => {
+        if (c.op === "withWorktree") return new Promise((go) => void (made = () => go(null)));
+        throw cancelled();
+      },
+    });
+    const wave = assert.rejects(s.wave([sibling("a"), branch("b", [evidence("stop")])]), { code: "CANCELLED" });
+    await settle();
+    made();
+    await wave;
+    assert.deepEqual([entries(s.ctx), [...s.opened], s.interpreted.map((e) => e.kind)], [[`withWorktree ${W} @-`], [], ["evidence"]]);
+  });
+
+  test("thrown by withWorktree: pew's own error, at once; the sibling still at work asks for nothing more", async () => {
+    const own = cancelled("Run is stopped");
+    let refuse = (): void => undefined;
+    const h = held(async (c) => {
+      if (c.op === "withWorktree" && c.name === W) await new Promise((_, no) => void (refuse = () => no(own)));
+      return null;
+    });
+    const s = rig({ respond: h.respond });
+    const wave = s.wave([sibling("a"), work("b")]);
+    await settle();
+    refuse();
+    await assert.rejects(wave, (err) => err === own);
+    h.release("b");
+    await settle();
+    assert.deepEqual([shells(s.ctx), s.interpreted.map((e) => e.kind)], [[], ["agent"]]);
+  });
+
+  test("thrown inside a branch by something else than pew: it passes as it is", async () => {
+    const foreign = Object.assign(new Error("gone"), { code: "CANCELLED" });
+    const finish = (): never => {
+      throw foreign;
+    };
+    await assert.rejects(rig().wave([branch("a", [], { finish }), sibling("b")]), (err) => err === foreign);
+    await assert.rejects(rig().wave([sibling("a"), branch("b", [open("slice-b")], { finish })]), (err) => err === foreign);
+  });
+
+  test("thrown by pew's parallel itself", async () => {
+    const own = cancelled();
+    const parallel = async (): Promise<never> => {
+      throw own;
+    };
+    await assert.rejects(rig({ ctx: { parallel } }).wave([sibling("a")]), (err) => err === own);
+  });
+
+  test("the first one is the wave's: neither a sibling's nor the abort that follows replaces it", async () => {
+    const h = held();
+    const s = rig({
+      respond: async (c) => {
+        const answer = await h.respond(c);
+        if (c.op === "agent" && c.prompt !== "c") throw cancelled(`${c.prompt} cancelled`);
+        return answer;
+      },
+    });
+    const wave = assert.rejects(s.wave([work("a"), work("b"), work("c")]), { code: "CANCELLED", message: "b cancelled" });
+    await settle();
+    h.release("b");
+    await settle();
+    h.release("a");
+    await settle();
+    s.stop();
+    h.release("c");
+    await wave;
+    assert.deepEqual(shells(s.ctx), []);
+
+    let refuse = (): void => undefined;
+    const late = rig({
+      respond: async (c) => {
+        if (c.op === "withWorktree") return new Promise((_, no) => void (refuse = () => no(cancelled("a cancelled"))));
+        throw cancelled("b cancelled");
+      },
+    });
+    const other = assert.rejects(late.wave([sibling("a"), branch("b", [evidence("stop")])]), { code: "CANCELLED", message: "b cancelled" });
+    await settle();
+    refuse();
+    await other;
+  });
+});
+
 describe("the lanes in a wave", () => {
   test("a local and a cloud agent of two branches run at once, a second local one waits, a shell never does", async () => {
     const h = held();
