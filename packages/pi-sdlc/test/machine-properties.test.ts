@@ -21,12 +21,12 @@ import { raiseOffered } from "../src/core/routing.ts";
 import { GATE_STEPS, TIERS } from "../src/core/types.ts";
 import type { Effect, EffectResult, LedgerEntry, LedgerSource, Question, ReviewGate, RunWaveEffect, ScopePath, Slice, Status, TddPlan, Tier, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../src/core/types.ts";
 import type { RunState } from "../src/core/state.ts";
-import { CONSULT_PROPERTIES, SYNC_PROPERTIES, WAVE_SCRIPTS, describe as tag, fieldsOf, traceWaveEffect } from "./support/ac4-properties.ts";
+import { CONSULT_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, WAVE_SCRIPTS, describe as tag, fieldsOf, traceWaveEffect } from "./support/ac4-properties.ts";
 import type { WaveAnswer } from "./support/ac4-properties.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import * as sim from "./support/sim.ts";
 import type { ListingKind, RunInfo, Script, Trace } from "./support/sim.ts";
-import { Rng, SENTINEL, chaosPolicy, err, fileDiff, ok, shell, slice } from "./support/sim.ts";
+import { Rng, SENTINEL, branchSteps, chaosPolicy, err, fileDiff, ok, shell, slice } from "./support/sim.ts";
 
 const PLAN: TddPlan = { slices: [slice("alpha"), slice("beta", { dependsOn: ["alpha"] })], suiteCheck: "npm test" };
 const MOVED = "fedcba9876543210fedcba9876543210fedcba98";
@@ -36,9 +36,16 @@ const blocker = (message: string, file = "src/alpha.ts"): EffectResult =>
 /** Every property of AC4 over one run, and its replay on the same results (plain, and on a state copied through JSON). */
 function violations(t: Trace): string[] {
   const out: string[] = [];
-  for (const [name, check] of Object.entries({ ...SYNC_PROPERTIES, ...CONSULT_PROPERTIES })) for (const v of check(t)) out.push(`${name}: ${v}`);
+  for (const [name, check] of Object.entries({ ...SYNC_PROPERTIES, ...CONSULT_PROPERTIES, ...WAVE_PROPERTIES })) for (const v of check(t)) out.push(`${name}: ${v}`);
   out.push(...nondeterminism(t));
   return out;
+}
+
+/** The run with each wave replaced by the steps of its branches, slice by slice: for the checks that read every effect in its order. */
+function flat(t: Trace): Trace {
+  if (t.run.waves === 0) return t;
+  const steps = t.steps.flatMap((s): sim.Step[] => (s.effect.kind === "runWave" ? branchSteps(t, s.effect) : [s]));
+  return { ...t, steps, effects: steps.map((s) => s.effect) };
 }
 
 /** The effects as the replay compares them: a `runWave` by its traced branches under `answers` (its functions are not in JSON),
@@ -95,6 +102,11 @@ const failing = (kind: string): sim.Policy => (e) => (e.kind === "shell" && e.la
 const THREE: TddPlan = {
   slices: [slice("alpha"), slice("beta", { mechanical: true, dependsOn: ["alpha"] }), slice("gamma", { startAtCloud: true, dependsOn: ["beta"] })],
   suiteCheck: null,
+};
+/** A foundation, then two slices that do not need each other: a wave. */
+const WIDE: TddPlan = {
+  slices: [slice("alpha"), slice("beta", { mechanical: true, dependsOn: ["alpha"] }), slice("gamma", { dependsOn: ["alpha"] })],
+  suiteCheck: "npm test",
 };
 const twoFinals = (c: SdlcConfig, tiers: readonly Tier[] = ["critical"]): void => {
   const gate = (name: string, step: ReviewGate["step"], role: string, when: ReviewGate["when"] = "every_attempt", sample = 1): ReviewGate =>
@@ -262,6 +274,35 @@ const SCENARIOS: Scenario[] = [
     script: { "implement:alpha:0": (n) => (n === 0 ? EXTRA_Q : IMPLEMENTED), "guardian:-:1": scopeSays(2), "status:alpha:0": withExtra("alpha"), "diff:alpha:0": extraDiff("alpha") },
     has: ["checkpoint sdlc-shift-q1", "fix:alpha:1"], hasNot: ["check:alpha:0"],
   },
+  // slices that do not depend on each other: waves (2B-2)
+  { name: "a wave of two after a foundation: both land", status: "completed", plan: WIDE, has: ["sync:alpha:0", "runWave 0", "merge-suite:beta:0", "merge-ref:gamma:0", "remove:@integration:0"], hasNot: ["runWave 1"] },
+  { name: "independent slices only, no suite", status: "completed", plan: { slices: [slice("alpha"), slice("beta")], suiteCheck: null }, has: ["runWave 0", "merge-check:beta:0"], hasNot: ["sync:alpha:0", "merge-suite:beta:0"] },
+  {
+    name: "a wave, critical: a second final review blocks in one branch, its fix passes there",
+    status: "completed", tier: "critical", cfg: twoFinals, plan: WIDE, script: { "final2:beta:0:1": blocker("a swallowed error", "src/beta.ts") },
+    has: ["final2:beta:1:1", "final2:gamma:0:1"], hasNot: ["pre_review:beta:1:1", "runWave 1"],
+  },
+  {
+    name: "a wave: a scope ruling extends beta, which goes on in the next wave and may edit the added path", status: "completed", plan: WIDE,
+    script: { "implement:beta:0": (n) => (n === 0 ? EXTRA_Q : IMPLEMENTED), "guardian:-:1": scopeSays(2), "status:beta:0": withExtra("beta"), "diff:beta:0": extraDiff("beta") },
+    has: ["runWave 1", "carry:beta:0", "check:beta:0"], hasNot: ["fix:beta:1"],
+  },
+  {
+    name: "a wave: the owner's No to one slice's shift: human_stop, its sibling is in the partial branch", status: "human_stop", plan: WIDE,
+    script: { "implement:beta:0": asksQ(true), "guardian:-:1": guardianSays({ shiftTier: 3, flags: S3_FLAGS }), "checkpoint sdlc-shift-q1": ok({ approved: false, viewWarning: null }) },
+    has: ["merge-ref:gamma:0", "partial:beta:0"], hasNot: ["runWave 1", "phase finalize"],
+  },
+  {
+    name: "a wave: the suite is red on the merged tree: the fix lands with the next wave", status: "completed", plan: WIDE,
+    script: { "merge-suite:gamma:0": shell(1, "FAIL: together\n") }, has: ["fix:gamma:1", "merge-ref:gamma:1"], hasNot: ["merge-ref:gamma:0"],
+  },
+  { name: "a wave: one slice exhausts the ladder: human_stop, its sibling lands", status: "human_stop", plan: WIDE, policy: failing("check:beta"), has: ["merge-ref:gamma:0"], hasPrefix: ["partial:beta:"], hasNot: ["merge-tree:beta:0"] },
+  {
+    name: "a wave: questions of a review and of a turn are queued, consulted after the slices", status: "completed", plan: WIDE,
+    script: { "implement:beta:0": (n) => (n === 0 ? asksQ(false) : IMPLEMENTED), "pre_review:gamma:0:1": ok({ verdict: "pass", findings: [], questions: [{ id: "r", blocking: false, kind: "gap", question: "Why?", evidence: "", proposedDefault: "as is" }] }) },
+    has: ["phase adjust", "evidence guardian:queue:1"], hasNot: ["runWave 1"],
+  },
+  { name: "the caller's checkout changed during a wave: failed, worktrees kept", status: "failed", plan: WIDE, script: { "caller:-:0": shell(0, `${MOVED}\n`) }, hasNot: ["remove:beta:0", "remove:@integration:0"] },
   // finalize
   { name: "the cleanup's check is red: discarded", status: "completed", script: { "cleanup-check:alpha:0": shell(1, "FAIL\n") }, has: ["cleanup-reset:-:0"] },
   { name: "the cleanup commit fails: discarded, with a warning", status: "completed", script: { "cleanup-commit:-:0": shell(1, "", "fatal\n") }, has: ["cleanup-reset:-:0"] },
@@ -278,12 +319,12 @@ describe("scripted runs of the real machine (M1.11 to M1.14)", () => {
     test(s.name, () => {
       const t = sim.runScripted(infoOf(s), s.script, s.policy);
       assert.equal(t.result.status, s.status, report(t, `status ${t.result.status}, expected ${s.status}`));
-      const keys = new Set(t.effects.map(sim.keyOf));
+      const keys = new Set([...t.effects, ...flat(t).effects].map(sim.keyOf));
       for (const k of s.has ?? []) assert.ok(keys.has(k), report(t, `the run never asked for ${k}`));
       for (const k of s.hasPrefix ?? []) assert.ok([...keys].some((x) => x.startsWith(k)), report(t, `the run never asked for ${k}…`));
       for (const k of s.hasNot ?? []) assert.ok(!keys.has(k), report(t, `the run asked for ${k}`));
       assert.deepEqual(violations(t), [], report(t, "AC4 properties"));
-      assert.deepEqual(consultViolations(t), [], report(t, "consult properties"));
+      assert.deepEqual(consultViolations(flat(t)), [], report(t, "consult properties"));
       s.then?.(t);
     });
   }
@@ -332,7 +373,10 @@ interface Listed {
   kind: ListingKind | null;
 }
 
-function genRun(rng: Rng, n: number): { info: RunInfo; policy: sim.Policy; listed: Listed; asked: sim.AskLog } {
+/** The plans of the generated runs: each slice depends on the one before it (serial), or on any of those before it (waves). */
+type Graph = "chain" | "any";
+
+function genRun(rng: Rng, n: number, graph: Graph = "chain"): { info: RunInfo; policy: sim.Policy; listed: Listed; asked: sim.AskLog } {
   const cfg = defaultConfig();
   for (const tier of TIERS) {
     cfg.workflows.hybrid.reviews[tier] = genGates(rng);
@@ -350,10 +394,10 @@ function genRun(rng: Rng, n: number): { info: RunInfo; policy: sim.Policy; liste
   // the risk signals and rules come from a stream of their own: the draws of the rest of a run stay what they were
   const risk = new Rng(SEED ^ Math.imul(n + 1, 0x85ebca6b));
   risk.chance(0.5); // the draw of the removed riskFloor rules: the later draws of this stream stay what they were
-  // each slice depends on the one before it: these runs are serial (2B-2 C14), the waves have their own in machine-wave.test.ts
-  const slices: Slice[] = IDS.slice(0, rng.int(1, 3)).map((id, i, ids) =>
+  const deps = new Rng(SEED ^ Math.imul(n + 1, 0x52dce729)); // a stream of its own, as above
+  const slices: Slice[] = IDS.slice(0, graph === "chain" ? rng.int(1, 3) : 3).map((id, i, ids) =>
     slice(id, {
-      dependsOn: i === 0 ? undefined : [ids[i - 1]],
+      dependsOn: i === 0 ? undefined : graph === "chain" ? [ids[i - 1]] : ids.slice(0, i).filter(() => deps.chance(0.5)),
       estImplLines: rng.int(5, 100),
       mechanical: rng.chance(0.3) ? true : undefined,
       startAtCloud: tier === "critical" && rng.chance(0.4) ? true : undefined,
@@ -531,6 +575,7 @@ const isGuardianAgent = (e: Effect): e is AgentEffect => e.kind === "agent" && e
 /** A worker's turn: the red or the green turn (step implement), or the fix turn (M6.21b), and the answers sent to them. */
 const isWorkerAgent = (e: Effect): e is AgentEffect => e.kind === "agent" && (e.step === "implement" || e.step === "fix");
 const isAnswerSend = (e: Effect): e is AgentEffect => isWorkerAgent(e) && e.prompt.startsWith(ANSWER_HEAD);
+const isResume = (e: Effect): e is AgentEffect => isWorkerAgent(e) && e.prompt.includes("\nAn earlier session of this turn asked, and was answered:\n");
 const isLedgerPair = (e: Effect | undefined): boolean =>
   e?.kind === "writeFiles" && e.target === "launch" && e.worktree === null && Object.keys(e.files).sort().join() === "ledger.json,ledger.md";
 /** An effect of a consult between its guardian send and its end: another send, a launch write, a shift checkpoint, its evidence. */
@@ -658,13 +703,17 @@ function questionViolations(t: Trace): string[] {
   return out;
 }
 
-/** The rounds of a turn (spec R7): at most `guardian.maxRoundsPerTurn` answer sends per turn of an attempt. */
+/** The rounds of a turn (spec R7): at most `guardian.maxRoundsPerTurn` answers per turn of an attempt, each an answer send, or in a
+ * wave a new session that is told them. */
 function roundViolations(t: Trace): string[] {
   const max = t.info.cfg.workflows.hybrid.guardian.maxRoundsPerTurn;
   const per = new Map<string, number>();
+  const checked = new Set<string>();
   for (const e of t.effects) {
-    if (!isAnswerSend(e)) continue;
-    const k = `${e.label} ${/Continue the (\S+) turn/.exec(e.prompt)?.[1] ?? "?"}`;
+    if (e.kind === "shell" && e.label.startsWith("red-check:")) checked.add(e.label.slice("red-check:".length));
+    if (!isAnswerSend(e) && !isResume(e)) continue;
+    const turn = /Continue the (\S+) turn/.exec(e.prompt)?.[1] ?? (e.step === "fix" ? "fix" : checked.has(e.label.slice("implement:".length)) ? "green" : "red");
+    const k = `${e.label} ${turn}`;
     per.set(k, (per.get(k) ?? 0) + 1);
   }
   return [...per].filter(([, n]) => n > max).map(([k, n]) => `${n} answer sends at ${k} with maxRoundsPerTurn ${max}`);
@@ -770,7 +819,8 @@ const statusPaths = (stdout: string): string[] => stdout.split("\u0000").filter(
  * was sent before `upto` (the answer follows the consult's evidence `guardian:<n>`, whose entries carry `consult: n`): a
  * ruling's added paths that the slice does not hold yet, all of them iff the slice's files stay within slices.maxFiles
  * (× mechanicalFactor for a mechanical slice; test paths do not count), else none. Also the delta each such entry should
- * carry. Null when the run approved no plan. */
+ * carry. A slice of a wave gets no answer send, it goes on in the next wave: its consult counts from its evidence on, when
+ * nothing in it was refused. Null when the run approved no plan. */
 function scopeModel(t: Trace, id: string, upto: number): { slice: Slice; deltas: Map<string, ScopePath[]> } | null {
   const evidence = t.effects.find((e) => e.kind === "evidence" && e.label === "plan");
   if (evidence?.kind !== "evidence") return null;
@@ -782,9 +832,12 @@ function scopeModel(t: Trace, id: string, upto: number): { slice: Slice; deltas:
   const approved = [...(JSON.parse(json) as TddPlan).slices, ...adjustment].find((s) => s.id === id);
   if (approved === undefined) return null;
   const answered = new Set<number>();
+  const taken = (n: number): boolean => t.run.ledger.every((e) => e.consult !== n || e.decision === "answered" || e.decision === "approved");
+  let branched = false; // the slice has begun in a wave
   t.effects.forEach((e, i) => {
+    if (e.kind === "shell" && e.label.startsWith(`start:${id}:`)) branched = true;
     const n = e.kind === "evidence" ? /^guardian:([0-9]+)$/.exec(e.label)?.[1] : undefined;
-    if (n !== undefined && i + 1 < upto && isAnswerSend(t.effects[i + 1])) answered.add(Number(n));
+    if (n !== undefined && i + 1 < upto && (isAnswerSend(t.effects[i + 1]) || (branched && taken(Number(n))))) answered.add(Number(n));
   });
   const { maxFiles, mechanicalFactor } = t.info.cfg.slices;
   const limit = approved.mechanical === true ? maxFiles * mechanicalFactor : maxFiles;
@@ -1104,6 +1157,48 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
       const { info, policy } = genRun(runRng(n), n);
       assert.deepEqual(sim.runScripted(info, {}, policy).effects, runs[n].trace.effects);
     }
+  });
+});
+
+const WAVE_RUNS = 200;
+describe(`generated runs with waves (${WAVE_RUNS}, seeded: the same generator, slices that need any of those before them)`, () => {
+  const runs = Array.from({ length: WAVE_RUNS }, (_, n) => {
+    const { info, policy } = genRun(runRng(n), n, "any");
+    return { n, trace: sim.runScripted(info, {}, policy, n) };
+  });
+
+  test("every property holds on every run, inside its branches too, and every run replays", () => {
+    const bad = runs.flatMap(({ n, trace }) => {
+      const each = flat(trace);
+      const v = [...violations(trace), ...tierViolations(trace), ...guideViolations(each), ...sessionViolations(each), ...consultViolations(each)];
+      return v.length === 0 ? [] : [report(trace, `run #${n} (seed ${trace.info.input.seed}): ${v.join("; ")}`)];
+    });
+    assert.deepEqual(bad.slice(0, 3), []);
+  });
+
+  test("the generator reaches the ends and the detours of a wave", () => {
+    const having = (p: (t: Trace) => boolean): number => runs.filter((r) => r.trace.run.waves > 0 && p(r.trace)).length;
+    const inBranch = (t: Trace, p: (e: Effect) => boolean): boolean => t.effects.some((e) => branchSteps(t, e).some((s) => p(s.effect)));
+    const labelled = (re: RegExp) => (e: Effect): boolean => (e.kind === "shell" || e.kind === "agent") && re.test(e.label);
+    const status = (s: Status) => (t: Trace): boolean => t.result.status === s;
+    const counted: [string, number, number][] = [
+      ["runs with a wave", having(() => true), 60],
+      ["completed", having(status("completed")), 18],
+      ["human_stop", having(status("human_stop")), 10],
+      ["failed", having(status("failed")), 18],
+      ["a slice inline before the wave", having((t) => t.effects.some(labelled(/^sync:/))), 9],
+      ["a resumed slice", having((t) => inBranch(t, isResume)), 13],
+      ["a scope extended for a slice of a wave", having((t) => t.run.ledger.some((e) => e.scopeDelta.length > 0 && inBranch(t, labelled(new RegExp(`^start:${e.sources[0].sliceId}:`))))), 1],
+      ["a gate of two or more chunks in a branch", having((t) => inBranch(t, (e) => e.kind === "agent" && (GATE_STEPS as readonly string[]).includes(e.step) && Number(e.label.split(":")[3]) >= 2)), 23],
+      ["a fix in a branch", having((t) => inBranch(t, (e) => e.kind === "agent" && e.step === "fix")), 13],
+      ["a branch with other guides than its sibling's", having((t) => inBranch(t, (e) => e.kind === "agent" && e.step === "implement" && e.guides.includes("nix"))), 1],
+      ["a partial branch", having((t) => t.result.partialBranch !== null), 19],
+      ["a queue consult after a wave", having((t) => t.effects.some((e) => isGuardianAgent(e) && e.schema === "queueRuling")), 8],
+      ["an adjustment slice in a wave", having((t) => inBranch(t, labelled(new RegExp(`^start:${sim.ADJ_SLICE_ID}:`)))), 1],
+      ["a cleanup committed on the integration's merge", having((t) => t.effects.some(labelled(/^cleanup-commit:/))), 13],
+      ["the archive written after a wave", having((t) => t.effects.some((e) => e.kind === "writeFiles" && e.target === "archive")), 11],
+    ];
+    assert.deepEqual(counted.filter(([, n, min]) => n < min), [], counted.map(([what, n]) => `${what}: ${n}`).join("\n"));
   });
 });
 
