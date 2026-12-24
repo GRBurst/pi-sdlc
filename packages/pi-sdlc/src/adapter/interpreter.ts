@@ -99,6 +99,10 @@ async function prepare(root: string, rel: string): Promise<void> {
 
 const fault = (code: string, message: string): Error => Object.assign(new Error(message), { code });
 
+/** pew's words for a checkpoint of a run it has marked stopped or interrupted (`host-runtime.ts:75`). Its code there is `RESUME_INCOMPATIBLE`;
+ * every other call of such a run is `CANCELLED`, and the run's signal may not have aborted yet. */
+const ENDED_RUN = /^Cannot await input for (stopped|interrupted) run$/;
+
 const resumeState = (message: string): EffectResult => ({ ok: false, code: "RESUME_STATE", message: `contextTokens: ${message}` });
 const why = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -221,7 +225,9 @@ export function makeInterpreter(ctx: PewContext, deps: InterpreterDeps): Interpr
       }
     }
     // pew's input is exactly {name, prompt, context}: the view and the overview text never go in.
-    const approved = await ctx.checkpoint({ name: e.name, prompt: e.prompt, context: e.context });
+    const approved = await ctx.checkpoint({ name: e.name, prompt: e.prompt, context: e.context }).catch((err: unknown) => {
+      throw err instanceof Error && ENDED_RUN.test(err.message) ? fault("CANCELLED", err.message) : err;
+    });
     return ok({ approved, viewWarning });
   }
 

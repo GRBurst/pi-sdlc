@@ -4,7 +4,7 @@
 // shell or a checkpoint is the simulated world's (`happyWorld` of sim.ts, then the test's `policy`); `writeFiles` is real, into
 // a scratch directory (the launch dir, the ledger, the proposals). Every effect is logged with the scope the fake ctx was in.
 // Two kinds of context: the plain fake ctx, and `pewProcess` (fake-pew.ts: a journal that outlives a KILL, the setup hook), so
-// that a crash and a cold resume run the same world in a second process. `deps.launches.consume` always answers ok, so G2's
+// that a crash or an orderly shutdown and a cold resume run the same world in a second process. `deps.launches.consume` always answers ok, so G2's
 // cold-resume refusals (the launch store) are not exercised here; M6.28b's tests cover them. `run` closes the ctx it used when the
 // function returns, as pew does. Test support only.
 import { join } from "node:path";
@@ -20,7 +20,7 @@ import type { Effect, EffectResult, RunInput, SdlcResult, TddPlan } from "../../
 import { defaultConfig } from "./config-fixture.ts";
 import { makeFakeCtx, workflowError } from "./fake-ctx.ts";
 import type { FakeCall, FakeCtx } from "./fake-ctx.ts";
-import { Killed, pewProcess, sendEvents } from "./fake-pew.ts";
+import { Killed, invokeFunction, pewProcess, sendEvents } from "./fake-pew.ts";
 import type { ChildAnswer, ChildSend, PewDisk, PewProcessLog } from "./fake-pew.ts";
 import { baseInput, designOf, happyWorld, keyOf, slice } from "./sim.ts";
 import type { Policy } from "./sim.ts";
@@ -52,6 +52,10 @@ export interface WorldOptions {
   readonly ref?: (name: string, entry: number) => WorktreeRef | undefined;
   /** pi is KILLed right after the `n`-th interpreted effect (1-based): the loop's call rejects with `Killed`. */
   readonly killAfter?: (effect: Effect, n: number) => boolean;
+  /** pi shuts down in an orderly way during this effect, named as `effects()` does without the scope, or this scope entry (`withWorktree <name>`);
+   * `nth` (0-based) counts its like. The run's signal aborts and pew cancels the call in flight; an effect that is no pew call ends as it would.
+   * For a pew process. */
+  readonly interruptAt?: (at: string, nth: number) => boolean;
   /** A scripted machine instead of the real one (the loop alone, over this world's answers). */
   readonly machine?: Machine;
   /** A pew process on a disk that outlives it (the journal): the context is `pewProcess`'s. Absent: the plain fake ctx. */
@@ -117,6 +121,21 @@ export function makeWorld(o: WorldOptions): World {
   };
   const tokensOf = (r: EffectResult): number | null => (r.ok && typeof (r as { contextTokens?: unknown }).contextTokens === "number" ? (r as { contextTokens: number }).contextTokens : null);
 
+  const stopper = new AbortController();
+  const reached = new Map<string, number>();
+  let interrupted = false;
+  const reach = (at: string): void => {
+    const nth = reached.get(at) ?? 0;
+    reached.set(at, nth + 1);
+    if (o.interruptAt?.(at, nth) === true) interrupted = true;
+  };
+  /** Called while a pew call is in flight: an interruption cancels it. */
+  const inFlight = (): void => {
+    if (!interrupted) return;
+    stopper.abort();
+    throw workflowError("CANCELLED", "Workflow cancelled");
+  };
+
   const entered = new Map<string, number>();
   const entries = makeContextTokenEntries();
   const budgetMarks = makeBudgetMarks();
@@ -126,6 +145,8 @@ export function makeWorld(o: WorldOptions): World {
     return o.ref === undefined ? refs[name] : (o.ref(name, entry) ?? refs[name]);
   };
   const other = (call: FakeCall): unknown => {
+    if (call.op === "withWorktree") reach(`withWorktree ${call.name}`);
+    inFlight();
     switch (call.op) {
       case "withWorktree": return refFor(call.name);
       case "shell": return valueOf(decide());
@@ -160,12 +181,13 @@ export function makeWorld(o: WorldOptions): World {
   else {
     const hook = makeTurnBudgetHook({ contextTokens: entries, budgetMarks, cfg: async () => ({ ok: true, value: cfg }) });
     const child = (s: ChildSend): ChildAnswer => {
+      inFlight();
       const r = decide();
       if (!r.ok) return { events: [], fail: { code: r.code, message: r.message } };
       const tokens = s.options.sdlcStep === "guardian" ? tokensOf(r) : null;
       return { events: tokens === null ? [] : sendEvents(Math.round(tokens * 0.8), tokens), value: r.value };
     };
-    const made = pewProcess({ disk: o.pew.disk, hook, child, name: o.pew.name, runId, args: structuredClone(args), other });
+    const made = pewProcess({ disk: o.pew.disk, hook, child, name: o.pew.name, runId, args: structuredClone(args), signal: stopper.signal, other });
     ctx = made.ctx;
     log = made.log;
   }
@@ -190,7 +212,9 @@ export function makeWorld(o: WorldOptions): World {
       return async (e) => {
         enter(e);
         const scope = (c as FakeCtx).scope;
+        reach(label(e));
         const result = await real(e);
+        if (interrupted) stopper.abort();
         interpreted.push({ effect: e, scope, result });
         if (o.killAfter?.(e, interpreted.length) === true) throw new Killed(`pi was killed after the effect ${keyOf(e)}`);
         return result;
@@ -216,8 +240,9 @@ export function makeWorld(o: WorldOptions): World {
       counts.clear(); // an invocation starts the world's counters again (the policy's `nth`, `ref`'s entries), as a resumed function does
       entered.clear();
       const used = c ?? ctx;
+      const invoke = (): Promise<SdlcResult> => fn.run(structuredClone(input), used);
       try {
-        return await fn.run(structuredClone(input), used);
+        return await (o.pew === undefined ? invoke() : invokeFunction(o.pew.disk, invoke));
       } finally {
         (used as Partial<FakeCtx>).close?.(); // pew closes every handle when the invocation returns (host-runtime.ts:428)
       }

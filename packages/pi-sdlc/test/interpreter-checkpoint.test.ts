@@ -94,6 +94,20 @@ test("checkpoint: a dialog error is a failed effect with pew's code", async () =
   await r.done();
 });
 
+test("checkpoint: a run that pew has ended already is CANCELLED, as at every other call; the code's other causes stay", async () => {
+  const { workflowError } = await import("./support/fake-ctx.ts");
+  // pew's texts: host-runtime.ts:75, host.ts:939
+  for (const [message, code] of [
+    ["Cannot await input for interrupted run", "CANCELLED"],
+    ["Cannot await input for stopped run", "CANCELLED"],
+    ["Foreground checkpoints require UI", "RESUME_INCOMPATIBLE"],
+  ]) {
+    const r = await rig({ respond: () => { throw workflowError("RESUME_INCOMPATIBLE", message); } });
+    assert.deepEqual(await r.interpret(cp()), { ok: false, code, message });
+    await r.done();
+  }
+});
+
 test("the fake has teeth: a 6 KiB overview as a raw-string context is rejected, the real context is what the core builds", async () => {
   assert.ok(Buffer.byteLength(OVERVIEW) > 4096);
   const r = await rig();

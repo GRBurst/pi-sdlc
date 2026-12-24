@@ -11,7 +11,10 @@
 // interpreter's, one map per invocation of this function: pew refuses a send on a handle after its invocation returned
 // (`host-runtime.ts:384,428`) and a resumed invocation makes every handle again by name.
 // A `runWave` runs outside every scope as `null` does (`wave-runner.ts`), its branches over the same interpreter, worktrees and
-// prefix guard; it rejects only when the run was stopped, and then so does this function.
+// prefix guard; it rejects only when the run was stopped.
+// A stopped run never ends with a result: `run` rejects with `CANCELLED`, the machine gets no answer that shows the stop, and no
+// further effect is asked for (`throwIfStopped`). pew stores what this function returns and replays it on a resume
+// (`host-runtime.ts:428-430`), so the `failed` the core makes of a `CANCELLED` would be the end of an interrupted run.
 // Adapter: no pew or typebox import; `WorkflowContext` is the structural part of pew's function context it touches
 // (pi-extensible-workflows 6.4.0, `src/types.ts:243-246`).
 import { join } from "node:path";
@@ -116,16 +119,25 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
     const refuse = (why: string): SdlcResult => ({
       ...resultOf(initialFacts(input as RunInput, false), "failed", why), warnings: [], usageError: NO_USAGE,
     });
-    const { cwd, sessionId, runId, workflow } = ctx.run;
+    const { cwd, sessionId, runId, workflow, signal } = ctx.run;
+    /** Throws `CANCELLED` once the run is stopped. Its signal shows that, or the answer `r`: pew marks a run and cancels its calls
+     * before it aborts the signal (`host.ts:878-879,1613-1614`). The signal's own reason has no pew code. */
+    const throwIfStopped = (r?: EffectResult): void => {
+      const said = r !== undefined && !r.ok && r.code === "CANCELLED" ? r.message : undefined;
+      if (said === undefined && !signal?.aborted) return;
+      throw Object.assign(new Error(said ?? "Workflow cancelled"), { code: "CANCELLED" });
+    };
     if (workflow.name !== LAUNCH_NAME) return refuse(g2(`this run is the workflow ${JSON.stringify(workflow.name)}, not ${LAUNCH_NAME}`));
     deps.runs.add(runId); // before consume: G3 blocks a retry of a run that G2 fails
     if (!safeRunId(runId)) return refuse(`the run id ${JSON.stringify(runId)} is not a single path segment of [A-Za-z0-9._-]+: pew's worktree branches would not carry it as it is`);
     if (!sameCall(input, ctx.run.args)) return refuse(g2("the function's input is not the run's args"));
     const verdict = await deps.launches.consume(input, runId);
+    throwIfStopped();
     if (verdict.status !== "ok") {
       return refuse(g2(verdict.reason === undefined ? G2_WHY[verdict.status] : `${G2_WHY[verdict.status]}: ${verdict.reason}`));
     }
     const loaded = await loadConfig(deps.io);
+    throwIfStopped();
     if (!loaded.ok) return refuse(`config: ${loaded.error}`);
     const cfg = loaded.value;
     const args = input as RunInput;
@@ -171,42 +183,55 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
     const notOpened = (scope: string): EffectResult => worktreeFailed(`the worktree ${scope} was not opened by this run: no openWorktree answered it`);
 
     let step: Advance = machine.start(args, cfg);
+    /** Every answer reaches the machine here. */
+    const advance = (r: EffectResult): void => {
+      throwIfStopped(r);
+      step = machine.advance(step.state, r, cfg);
+    };
     while (step.effect !== null) {
+      throwIfStopped(); // leaving a scope took time
       if (step.effect.kind === "runWave") {
-        step = machine.advance(step.state, await executeWave(step.effect, { ctx, interpret, opened, openAnswer }), cfg);
+        const answer = await executeWave(step.effect, { ctx, interpret, opened, openAnswer }).catch((err: unknown) => {
+          throwIfStopped(failure(err));
+          throw err;
+        });
+        advance(answer);
         continue;
       }
       const scope = placement(step.effect);
       if (typeof scope !== "string") {
-        step = machine.advance(step.state, await interpret(step.effect), cfg);
+        advance(await interpret(step.effect));
         continue;
       }
       if (step.effect.kind !== "openWorktree" && !opened.has(scope)) {
-        step = machine.advance(step.state, notOpened(scope), cfg); // never enter it: pew would make a worktree and a branch
+        advance(notOpened(scope)); // never enter it: pew would make a worktree and a branch
         continue;
       }
       let entered = false;
       try {
         await ctx.withWorktree(scope, async (ref) => {
           entered = true;
+          throwIfStopped();
           const known = opened.get(scope);
           if (known !== undefined && known !== ref.path) {
             // a re-entry must find the worktree where it was opened: the writes go to the recorded path, the agents and shells run here
-            step = machine.advance(step.state, worktreeFailed(`the worktree ${scope} is at ${ref.path}, it was opened at ${known}`), cfg);
+            advance(worktreeFailed(`the worktree ${scope} is at ${ref.path}, it was opened at ${known}`));
             return null;
           }
           for (let e = step.effect; e !== null && (placement(e) === scope || placement(e) === undefined); e = step.effect) {
-            step = machine.advance(step.state, placement(e) === undefined ? await interpret(e) : await answerIn(scope, ref, e), cfg);
+            advance(placement(e) === undefined ? await interpret(e) : await answerIn(scope, ref, e));
           }
           return null;
         });
       } catch (err) {
+        throwIfStopped(failure(err));
         if (entered) throw err;
-        step = machine.advance(step.state, failure(err), cfg); // the scope could not be entered: the effect that named it fails
+        advance(failure(err)); // the scope could not be entered: the effect that named it fails
         continue;
       }
-      if (!entered) step = machine.advance(step.state, worktreeFailed(`withWorktree(${scope}) returned without entering its callback`), cfg);
+      if (!entered) advance(worktreeFailed(`withWorktree(${scope}) returned without entering its callback`));
     }
+    throwIfStopped();
     return step.result;
   }
 

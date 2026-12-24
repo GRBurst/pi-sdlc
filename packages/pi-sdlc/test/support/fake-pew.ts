@@ -11,6 +11,8 @@
 // a journal entry only on an `ok` outcome (`pew:host.ts:1152-1153`), so after a resume it runs live again, as the same turn (a
 // turn is counted per invocation, after the send's validations, `pew:host-runtime.ts:384-410`). A plain `ctx.agent` (variant F)
 // is prepared per call, its setup identity has no handle. Test support only: it models what the adapter can observe, not pew's code.
+// An orderly shutdown of pi aborts the run's `signal`: every later call is `CANCELLED`, before the journal is asked (`pew:host.ts:586,1118-1125`,
+// `pew:host-runtime.ts:62`). `invokeFunction` is pew's call of the registered function, whose returned result is stored and replayed.
 // It has no repository: pew's worktree snapshot after every agent in a worktree scope (a `git add -A` and a commit, v0.2.1) is
 // modelled by `git-ctx.ts`, the context of the end-to-end tests on real git.
 import type { TurnBudgetHook, TurnSession, TurnSetupContext, TurnTransport } from "../../src/adapter/turn-budget.ts";
@@ -21,8 +23,17 @@ import type { FakeCall, FakeCtx } from "./fake-ctx.ts";
 export interface PewDisk {
   readonly journal: Map<string, unknown>;
   readonly prepared: Map<string, unknown>;
+  /** The function's own journal entry, apart from the sends': the result it returned, once it has. */
+  readonly completed: { result?: unknown };
 }
-export const pewDisk = (): PewDisk => ({ journal: new Map(), prepared: new Map() });
+export const pewDisk = (): PewDisk => ({ journal: new Map(), prepared: new Map(), completed: {} });
+
+/** pew's `invokeFunction` (`host-runtime.ts:324,428-430`, `registry.ts:181-195`): a stored result is answered and the function does not run;
+ * a returned one is stored, whatever the run's state by then; a throw stores nothing. */
+export async function invokeFunction<T>({ completed }: PewDisk, run: () => Promise<T>): Promise<T> {
+  if (completed.result === undefined) completed.result = structuredClone(await run());
+  return structuredClone(completed.result) as T;
+}
 
 /** One live send as the child sees it. `ordinal`: the run's agent sends so far, this one included (journal size + 1). */
 export interface ChildSend {
@@ -59,6 +70,8 @@ export interface PewProcessOptions {
   readonly runId?: string;
   /** The run's args (`ctx.run.args`), for a run of the registered function (G2 compares them with its input). */
   readonly args?: unknown;
+  /** The run's signal (`ctx.run.signal`). */
+  readonly signal?: AbortSignal;
   /** KILL pi right after pew journaled this ordinal: the send's call throws, nothing after it runs in this process. */
   readonly killAfterJournal?: number;
   /** The answer of a call that is no agent send (shell, checkpoint, `withWorktree`, evidence); this fake journals none of them (pew does: host.ts:640 for shells, :941
@@ -118,6 +131,7 @@ export function pewProcess(opts: PewProcessOptions): { ctx: FakeCtx; log: PewPro
   }
 
   const respond = async (call: FakeCall): Promise<unknown> => {
+    if (opts.signal?.aborted) throw workflowError("CANCELLED", "Run is interrupted");
     if (call.op !== "send" && call.op !== "agent") {
       if (opts.other !== undefined) return opts.other(call);
       return call.op === "checkpoint" ? true : call.op === "evidence" ? { ref: "ref:sha256:0" } : null;
@@ -141,7 +155,7 @@ export function pewProcess(opts: PewProcessOptions): { ctx: FakeCtx; log: PewPro
     }
     return live(key, id, turn, call);
   };
-  ctx = makeFakeCtx({ respond, run: { runId: opts.runId ?? "r1", ...(opts.args === undefined ? {} : { args: opts.args }) } });
+  ctx = makeFakeCtx({ respond, run: { runId: opts.runId ?? "r1", signal: opts.signal, ...(opts.args === undefined ? {} : { args: opts.args }) } });
   return { ctx, log };
 }
 

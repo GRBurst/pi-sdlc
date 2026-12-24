@@ -708,7 +708,7 @@ describe("a wave in the run loop (Package 2A spec §3.3)", () => {
       throw workflowError("CANCELLED", "Workflow cancelled");
     };
     const s = setup({ ctx: { respond, run: { signal: stopper.signal } }, deps: { machine: m.machine } });
-    await assert.rejects(s.run(), { message: "This operation was aborted" });
+    await assert.rejects(s.run(), { code: "CANCELLED", message: "Workflow cancelled" });
     assert.deepEqual(m.seen, []);
     assert.deepEqual([agentsOf(s.ctx), shellsOf(s.ctx)], [["a"], []]);
   });
@@ -1160,5 +1160,175 @@ describe("M6.29: KILL and cold resume in the middle of a consult (P6b): the hand
         assert.equal(consults(p2), consults(ref), "the resumed process runs the same script: the same consults");
       });
     });
+  });
+});
+
+describe("an orderly shutdown of pi during a run, then a resume (pew stores a returned result as the function's and replays it: host-runtime.ts:324,428-430)", () => {
+  const policy = asking({ [IMPL_ALPHA]: [0] });
+  const pathless = (x: unknown, tmp: string): string => JSON.stringify(x).replaceAll(tmp, "<tmp>"); // the result names the launch dir
+
+  // [what is in flight, how many of its like came before, the last effect that may have been asked for]
+  for (const [at, nth, last] of [
+    ["checkpoint sdlc-approve-design", 0, "checkpoint sdlc-approve-design @-"],
+    [`withWorktree ${A}`, 0, "evidence score @-"],
+    ["agent guardian:-:1", 0, "agent guardian:-:1 @-"],
+    ["writeFiles launch ledger.json,ledger.md", 0, "writeFiles launch ledger.json,ledger.md @-"],
+    [`withWorktree ${A}`, 2, "evidence guardian:1 @-"],
+    [`agent ${IMPL_ALPHA}`, 2, `agent ${IMPL_ALPHA} @${A}`],
+    ["shell check:alpha:0", 0, `shell check:alpha:0 @${A}`],
+    ["evidence review:pre_review:alpha:0", 0, `evidence review:pre_review:alpha:0 @${A}`],
+    ["shell branch:-:0", 0, "shell branch:-:0 @-"],
+    ["usage", 0, "usage @-"],
+  ] as const) {
+    test(`interrupted during ${at} #${String(nth)}: the run rejects with CANCELLED, stores no result, and ends after the resume as the uninterrupted one`, async () => {
+      await scratch(async (tmp0) => {
+        const ref = makeWorld({ tmp: tmp0, policy, pew: { disk: pewDisk(), name: "p0" } });
+        const done = await ref.run();
+        assert.equal(done.status, "completed", done.message);
+        await scratch(async (tmp) => {
+          const disk = pewDisk();
+          const p1 = makeWorld({ tmp, policy, pew: { disk, name: "p1" }, interruptAt: (x, n) => x === at && n === nth });
+          const ended: unknown = await p1.run().catch((err: unknown) => err);
+          const p2 = makeWorld({ tmp, policy, pew: { disk: { ...disk, completed: { ...disk.completed } }, name: "p2" } });
+          const resumed = await p2.run();
+          assert.equal(`${resumed.status}: ${resumed.message}`, `${done.status}: ${done.message}`, "the resumed run goes on");
+          assert.equal(pathless(resumed, tmp), pathless(done, tmp0), "the same result");
+          assert.equal(await readFile(join(p2.launchDir, "ledger.json"), "utf8"), await readFile(join(ref.launchDir, "ledger.json"), "utf8"), "the same ledger");
+          assert.equal((ended as { code?: unknown }).code, "CANCELLED", JSON.stringify(ended));
+          assert.deepEqual(disk.completed, {});
+          assert.equal(p1.effects().at(-1), last);
+          assert.deepEqual(p1.effects(), ref.effects().slice(0, p1.effects().length), "it asked for nothing the uninterrupted run did not");
+        });
+      });
+    });
+  }
+});
+
+describe("a stopped run: `run` rejects with CANCELLED, the machine gets no answer that shows the stop, and no further effect is asked for", () => {
+  const write: Effect = { kind: "writeFiles", target: "launch", worktree: null, files: { "ledger.json": "{}\n" } };
+  const open: Effect = { kind: "openWorktree", worktree: A };
+  type Stop = () => void;
+  interface Stopped {
+    readonly effects: readonly Effect[];
+    /** Answers a pew call; it may stop the run (`stop` aborts the signal). */
+    readonly on?: (call: FakeCall, stop: Stop) => unknown;
+    /** Runs after an effect was interpreted. */
+    readonly after?: (e: Effect, stop: Stop) => void;
+    readonly deps?: (stop: Stop) => Partial<SdlcHybridDeps>;
+    readonly wrap?: (ctx: FakeCtx, stop: Stop) => void;
+  }
+  /** A run of `effects` that is stopped on the way: what it rejected with, the answers the machine got, the interpreted effects, pew's calls. */
+  async function stopped({ effects, on, after, deps, wrap }: Stopped) {
+    const stopper = new AbortController();
+    const stop: Stop = () => stopper.abort();
+    const m = scripted(effects);
+    const asked: string[] = [];
+    const s = setup({
+      ctx: { respond: (call) => on?.(call, stop) ?? null, run: { signal: stopper.signal } },
+      deps: {
+        machine: m.machine,
+        makeInterpreter: (c, d) => {
+          const real = makeInterpreter(c, d);
+          return async (e) => {
+            asked.push(e.kind);
+            const r = await real(e);
+            after?.(e, stop);
+            return r;
+          };
+        },
+        ...deps?.(stop),
+      },
+    });
+    wrap?.(s.ctx, stop);
+    const err: unknown = await s.run().then((r) => assert.fail(`it ended with a result: ${r.status}, ${r.message}`), (e: unknown) => e);
+    assert.ok(err instanceof Error);
+    return { code: (err as { code?: unknown }).code, message: err.message, seen: m.seen.map((x) => x.result.ok), asked, trace: s.ctx.trace, starts: m.starts() };
+  }
+  const cancelled = (): never => {
+    throw workflowError("CANCELLED", "Run is interrupted");
+  };
+  const failed = (code: string): never => {
+    throw workflowError(code, "it failed");
+  };
+  const ENTRY = `withWorktree ${A} @-`;
+
+  // `silent`: pew marks the run and cancels its calls before it aborts the signal (host.ts:878-879,1613-1614).
+  for (const [how, on, message] of [
+    ["the answer is CANCELLED, the signal still silent", cancelled, "Run is interrupted"],
+    ["the signal aborts, the answer is ok", (stop: Stop) => stop(), "Workflow cancelled"],
+    ["the signal aborts, the answer has another code", (stop: Stop) => (stop(), failed("SHELL_FAILED")), "Workflow cancelled"],
+  ] as const) {
+    test(`outside every scope: ${how}`, async () => {
+      const r = await stopped({ effects: [sh("x", null), write, sh("never", null)], on: (_call, stop) => on(stop) });
+      assert.deepEqual(r, { code: "CANCELLED", message, seen: [], asked: ["shell"], trace: ["shell @-"], starts: 1 });
+    });
+
+    test(`inside a scope: ${how}`, async () => {
+      const r = await stopped({ effects: [open, sh("x", A), sh("never", A), write], on: (call, stop) => (call.op === "shell" ? on(stop) : null) });
+      assert.deepEqual(r, { code: "CANCELLED", message, seen: [true], asked: ["shell"], trace: [ENTRY, `shell @${A}`], starts: 1 });
+    });
+
+    test(`at a scope's entry: ${how}`, async () => {
+      const r = await stopped({ effects: [open, write, sh("never", null)], on: (_call, stop) => on(stop) });
+      assert.deepEqual(r, { code: "CANCELLED", message, seen: [], asked: [], trace: [ENTRY], starts: 1 });
+    });
+
+    test(`at a scope's re-entry: ${how}`, async () => {
+      let entries = 0;
+      const r = await stopped({ effects: [open, sh("y", null), sh("x", A), write], on: (call, stop) => (call.op === "withWorktree" && ++entries === 2 ? on(stop) : null) });
+      assert.deepEqual(r, { code: "CANCELLED", message, seen: [true, true], asked: ["shell"], trace: [ENTRY, "shell @-", ENTRY], starts: 1 });
+    });
+  }
+
+  test("during an effect that is no pew call (a write): the next one is not asked for", async () => {
+    const r = await stopped({ effects: [write, write, sh("never", null)], after: (_e, stop) => stop() });
+    assert.deepEqual([r.code, r.seen, r.asked, r.trace], ["CANCELLED", [], ["writeFiles"], []]);
+  });
+
+  test("while a scope is left: neither the next effect nor the machine's result", async () => {
+    const leaving = (ctx: FakeCtx, stop: Stop): void => {
+      const real = ctx.withWorktree;
+      ctx.withWorktree = async (name, cb) => {
+        const value = await real(name, cb);
+        stop();
+        return value;
+      };
+    };
+    const next = await stopped({ effects: [open, write], wrap: leaving });
+    assert.deepEqual([next.code, next.seen, next.asked], ["CANCELLED", [true], []]);
+    const end = await stopped({ effects: [open], wrap: leaving });
+    assert.deepEqual([end.code, end.seen, end.asked], ["CANCELLED", [true], []]);
+  });
+
+  test("a withWorktree that returns without its callback, or fails after it, in a stopped run", async () => {
+    const without = await stopped({ effects: [open, write], wrap: (ctx, stop) => void (ctx.withWorktree = async () => (stop(), undefined as never)) });
+    assert.deepEqual([without.code, without.seen, without.asked], ["CANCELLED", [], []]);
+    const closing = (ctx: FakeCtx, stop: Stop): void => {
+      const real = ctx.withWorktree;
+      ctx.withWorktree = async (name, cb) => {
+        await real(name, cb);
+        stop();
+        throw new Error("the scope could not be closed");
+      };
+    };
+    const after = await stopped({ effects: [open, write], wrap: closing });
+    assert.deepEqual([after.code, after.seen, after.asked], ["CANCELLED", [true], []]);
+  });
+
+  test("a wave: also when only the signal shows the stop, whose reason has no pew code", async () => {
+    const wave: Effect = { kind: "runWave", waveIndex: 0, branches: [branchOf("alpha", A, [open, sh("x", A), sh("never", A)])] };
+    const r = await stopped({ effects: [wave, write, sh("never", null)], on: (call, stop) => (call.op === "shell" ? stop() : null) });
+    assert.deepEqual([r.code, r.message, r.seen, r.asked], ["CANCELLED", "Workflow cancelled", [], ["shell"]]);
+  });
+
+  test("before the first effect, while the launch is checked or the config read: the machine does not start, and a refusal is no result", async () => {
+    const verdicts: ConsumeResult[] = [{ status: "ok" }, { status: "unpersisted", reason: "EROFS" }];
+    for (const verdict of verdicts) {
+      const r = await stopped({ effects: [write], deps: (stop) => ({ launches: { agentDir: "/a", consume: async () => (stop(), verdict) } }) });
+      assert.deepEqual([r.code, r.asked, r.starts], ["CANCELLED", [], 0], verdict.status);
+    }
+    const readFile = (stop: Stop) => async (): Promise<string> => (stop(), Promise.reject(new Error("ENOENT")));
+    const r = await stopped({ effects: [write], deps: (stop) => ({ io: { env: {}, home: "/home/u", readFile: readFile(stop) } }) });
+    assert.deepEqual([r.code, r.asked, r.starts], ["CANCELLED", [], 0]);
   });
 });
