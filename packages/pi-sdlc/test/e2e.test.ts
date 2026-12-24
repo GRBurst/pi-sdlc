@@ -13,7 +13,7 @@ import { createLaunchDir } from "../src/adapter/launch-dir.ts";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
 import { makeSdlcHybrid } from "../src/adapter/workflow.ts";
 import type { SdlcHybridDeps } from "../src/adapter/workflow.ts";
-import { CHECK_OUTPUT_BYTES, READ_CAP, READ_STDERR_BYTES, READ_TIMEOUT_MS, checkCmd, classifyCheck, q, readCmd, userCheckCmd } from "../src/core/commands.ts";
+import { CHECK_GRACE_MS, CHECK_OUTPUT_BYTES, READ_CAP, READ_STDERR_BYTES, READ_TIMEOUT_MS, checkCmd, classifyCheck, q, readCmd, userCheckCmd } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { buildLaunchCall } from "../src/core/launch.ts";
 import { STATUS_CMD, commitCmd, parseStatus } from "../src/core/phase-slices.ts";
@@ -24,7 +24,7 @@ import { stepTools } from "../src/core/steps.ts";
 import type { Design, RunInput, SdlcResult, Slice, TddPlan } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { makeGitCtx } from "./support/git-ctx.ts";
-import type { AgentCall, GitCtx, GitCtxOptions } from "./support/git-ctx.ts";
+import type { AgentCall, GitCtx, GitCtxOptions, ShellCall } from "./support/git-ctx.ts";
 import { gitSandbox } from "./support/git.ts";
 import type { GitSandbox } from "./support/git.ts";
 import { jsonValue, validateCheckpoint } from "./support/pew-validation.ts";
@@ -231,6 +231,10 @@ async function scenario(o: Options = {}): Promise<Scenario> {
   }
 }
 
+/** A command that hangs: a sleep of 30 s that leaves the file `woke` in the sandbox's `base` when nobody has ended it. */
+const hanging = (base: string): string => `sleep 30; : >${q(join(base, "woke"))}`;
+const assertEnded = (s: Scenario): void => assert.equal(existsSync(join(s.box.base, "woke")), false, "the command that hangs was ended before its sleep was over");
+
 /** One scenario for the body, removed afterwards. */
 async function e2e(o: Options, body: (s: Scenario) => Promise<void>): Promise<void> {
   const s = await scenario(o);
@@ -423,6 +427,20 @@ describe("AC7: a whole run on a real repository", () => {
 // --- AC7: a hanging check ends as a slice failure ---
 
 describe("AC7: a hanging check", () => {
+  /** checkMs = 1000 bounds every check and commit of a run, and a busy machine may stall any of them for longer. So the wrapper is run
+   * as the core wrote it for the checks that hang (`hangs`), and with a minute for the others. `limits`: what bounds those that
+   * hang, in seconds. */
+  const BOUND = /(timeout -k \d+) (\S+) (?=\/bin\/sh -c )/;
+  const onlyHanging = (hangs: (call: ShellCall) => boolean) => {
+    const limits: (string | undefined)[] = [];
+    const shell = (call: ShellCall): { command: string; timeoutMs: number } | undefined => {
+      if (hangs(call)) limits.push(BOUND.exec(call.command)?.[2]);
+      else if (BOUND.test(call.command)) return { command: call.command.replace(BOUND, "$1 60 "), timeoutMs: 60_000 + CHECK_GRACE_MS };
+      return undefined;
+    };
+    return { limits, shell };
+  };
+
   /** checkMs 1 s; the ladder cut to the local first rung and one cloud rung, no local retry: a check that always hangs ends in
    * two attempts. */
   const quick = (cfg: SdlcConfig): void => {
@@ -431,15 +449,15 @@ describe("AC7: a hanging check", () => {
     for (const tier of ["low", "standard", "critical"] as const) cfg.workflows.hybrid.ladder[tier] = cfg.workflows.hybrid.ladder[tier].slice(1, 2);
   };
 
-  test("`sleep 30` with checkMs = 1000 ends the slice as `human_stop` with `timeout after 1 s`, in seconds, not the run as `failed`", async () => {
-    await e2e({ alpha: { check: "sleep 30" }, cfg: quick }, async (s) => {
-      const t0 = Date.now();
+  test("`sleep 30` with checkMs = 1000 ends the slice as `human_stop` with `timeout after 1 s`, before its sleep does, not the run as `failed`", async () => {
+    const { limits, shell } = onlyHanging((call) => call.command.includes("sleep 30"));
+    await e2e({ plan: (plan, base) => { plan.slices[0].check = hanging(base); }, cfg: quick, shell }, async (s) => {
       const r = await s.run();
-      const seconds = (Date.now() - t0) / 1000;
-      assert.ok(seconds < 15, `the check was bounded by its timer: the run took ${seconds} s`);
       assert.equal(r.status, "human_stop", r.message);
       assert.ok(r.message.startsWith("slice alpha: attempt 1 failed with "), r.message);
       assert.ok(r.message.includes("timeout after 1 s"), r.message);
+      assertEnded(s);
+      assert.deepEqual(limits, ["1", "1", "1"], "the red check and the check of each attempt");
       assert.deepEqual(r.slices, [], "no slice was accepted");
       assert.equal(r.featureBranch, null);
       assert.deepEqual(r.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta"], "the worktrees are kept for the owner");
@@ -453,22 +471,28 @@ describe("AC7: a hanging check", () => {
 
   test("a check that hangs once is a failed attempt: the fix turn is told `timeout after 1 s`, the run goes on and completes", async () => {
     // alpha's check sleeps while the fix marker is absent; the fix turn writes the marker (a test path of the slice)
+    const at = (call: ShellCall, path: string): boolean => existsSync(join(call.cwd, path));
+    const { limits, shell } = onlyHanging((call) => call.command.includes("sleep 30") && at(call, "src/alpha.txt") && !at(call, "test/fixed"));
     await e2e({
-      alpha: { tests: ["test/alpha.sh", "test/fixed"], check: "if [ -f src/alpha.txt ] && [ ! -f test/fixed ]; then sleep 30; fi; sh test/alpha.sh" },
+      alpha: { tests: ["test/alpha.sh", "test/fixed"] },
+      plan: (plan, base) => {
+        plan.slices[0].check = `if [ -f src/alpha.txt ] && [ ! -f test/fixed ]; then ${hanging(base)}; fi; sh test/alpha.sh`;
+      },
       cfg: (cfg) => {
         cfg.timeouts.checkMs = 1000;
       },
+      shell,
       agent: (c) => {
         if (c.step !== "fix") return undefined;
         writeAt(c.cwd, ["test/fixed", "fixed\n"]);
         return { claimedPassed: false, summary: "removed the hang" };
       },
     }, async (s) => {
-      const t0 = Date.now();
       const r = await s.run();
-      assert.ok((Date.now() - t0) / 1000 < 15);
       assert.equal(r.status, "completed", r.message);
       assert.deepEqual(r.slices.map((x) => [x.id, x.attempts]), [["alpha", 2], ["beta", 1]]);
+      assertEnded(s);
+      assert.deepEqual(limits, ["1"]);
       const fix = s.calls.find((c) => c.step === "fix");
       assert.ok(fix !== undefined && fix.prompt.includes("timeout after 1 s"), fix?.prompt);
       assert.equal(s.git("show", `${FEATURE}:test/fixed`), "fixed");
@@ -626,18 +650,17 @@ describe("the run's failures at a git step", () => {
     const hung = q(STATUS_CMD);
     const timers: (number | undefined)[] = [];
     await e2e({
-      shell: (call) => {
+      shell: (call, g) => {
         if (call.scope !== "slice-alpha" || !call.command.includes(hung)) return undefined;
         timers.push(call.timeoutMs);
-        return { command: call.command.replace(hung, q("sleep 30")), timeoutMs: 300 };
+        return { command: call.command.replace(hung, q(hanging(dirname(g.repo)))), timeoutMs: 300 };
       },
     }, async (s) => {
-      const t0 = Date.now();
       const r = await s.run();
-      assert.ok((Date.now() - t0) / 1000 < 10);
       assert.deepEqual(timers, [READ_TIMEOUT_MS], "the read effect carries pew's timer (the test shortens it for the hung command only)");
       assert.equal(r.status, "failed");
       assert.ok(r.message.startsWith("git status of slice alpha (attempt 0): SHELL_FAILED: Shell command timed out after 300ms"), r.message);
+      assertEnded(s);
       assert.deepEqual(r.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta"], "every worktree is kept");
       assert.equal(s.git("branch", "--list", FEATURE), "", "no feature branch");
       assertStrict(r);
