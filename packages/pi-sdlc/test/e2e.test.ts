@@ -2068,7 +2068,7 @@ describe("2B-2: parallel slices end to end", () => {
       const r = await s.run();
       assertCompleted(r);
       assert.deepEqual(recordsOf(r), [["alpha", 1, INLINE], ["beta", 1, LANDED], ["gamma", 1, LANDED]]);
-      assert.ok(String(resumed).includes("- Seconds or milliseconds?\n  Answer: "), String(resumed));
+      assert.ok(/- unit \(q1\): Seconds or milliseconds\?\n {2}Proposed default: seconds\n {2}Answer: \S/.test(String(resumed)), String(resumed));
       const [guardian] = s.calls.filter((c) => c.step === "guardian");
       assert.deepEqual([guardian.scope, guardian.cwd], [null, s.repo]);
       const sessions = s.calls.filter((c) => c.label === BETA_IMPL).map((c) => c.handle);

@@ -575,7 +575,7 @@ const isGuardianAgent = (e: Effect): e is AgentEffect => e.kind === "agent" && e
 /** A worker's turn: the red or the green turn (step implement), or the fix turn (M6.21b), and the answers sent to them. */
 const isWorkerAgent = (e: Effect): e is AgentEffect => e.kind === "agent" && (e.step === "implement" || e.step === "fix");
 const isAnswerSend = (e: Effect): e is AgentEffect => isWorkerAgent(e) && e.prompt.startsWith(ANSWER_HEAD);
-const isResume = (e: Effect): e is AgentEffect => isWorkerAgent(e) && e.prompt.includes("\nAn earlier session of this turn asked, and was answered:\n");
+const isResume = (e: Effect): e is AgentEffect => isWorkerAgent(e) && e.prompt.includes("\nAn earlier session of this attempt asked these questions");
 const isLedgerPair = (e: Effect | undefined): boolean =>
   e?.kind === "writeFiles" && e.target === "launch" && e.worktree === null && Object.keys(e.files).sort().join() === "ledger.json,ledger.md";
 /** An effect of a consult between its guardian send and its end: another send, a launch write, a shift checkpoint, its evidence. */

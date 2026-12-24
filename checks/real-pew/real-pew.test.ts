@@ -23,7 +23,7 @@ const told = (r: Request): string => `${r.step}:${about(r)}:${r.send}.${r.calls}
 
 const result = (value: unknown): Answer => ({ tool: "workflow_result", args: value });
 const QUESTION = { id: "unit", blocking: true, kind: "gap", question: "Seconds or milliseconds?", evidence: "", proposedDefault: "seconds" };
-const RESUMED = "An earlier session of this turn asked, and was answered:";
+const RESUMED = "An earlier session of this attempt asked these questions";
 
 function answer(r: Request, plan: TddPlan): Answer {
   switch (r.step) {
