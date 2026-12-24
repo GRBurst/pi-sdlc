@@ -249,7 +249,7 @@ export function usageRead(r: EffectResult): { usage: UsageReport | null; usageEr
 }
 
 /** The longest text of a tool or adapter that goes into the result, in UTF-8 bytes (the result is
- * capped at 50 KiB, spec §11; a design-phase result holds a handful of such texts). */
+ * capped at 96 KiB, spec §11; a design-phase result holds a handful of such texts). */
 export const CLIP_BYTES = 1024;
 
 /** `text` within `max` UTF-8 bytes: whole, else a prefix of whole code points plus `…` (counted). */

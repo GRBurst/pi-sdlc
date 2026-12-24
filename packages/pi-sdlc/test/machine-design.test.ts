@@ -1303,7 +1303,7 @@ describe("a brief's length is not checked from above (pew counts graphemes and h
   });
 });
 
-describe("messages that quote a tool are clipped (spec §11: the result stays within 50 KiB)", () => {
+describe("messages that quote a tool are clipped (spec §11: the result stays within 96 KiB)", () => {
   const CAP = 1024;
   const wholePoints = (text: string): boolean => [...text].every((ch) => {
     const cp = ch.codePointAt(0) as number;

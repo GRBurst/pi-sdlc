@@ -242,9 +242,9 @@ describe("capWarnings (spec §11, §14.3; M6.24 review M1): the warnings within 
   const KB = (c: string): string => c.repeat(1000);
   const numbered = (n: number): string[] => Array.from({ length: n }, (_, i) => `${i}`.padEnd(1000, "w"));
 
-  test("the limits: 8 KiB of warnings in a result of 50 KiB", () => {
+  test("the limits: 8 KiB of warnings in a result of 96 KiB", () => {
     assert.equal(WARNINGS_MAX_BYTES, 8192);
-    assert.equal(RESULT_MAX_BYTES, 51200);
+    assert.equal(RESULT_MAX_BYTES, 98304);
   });
   test("warnings that fit are kept as they are: none, a few, and a list that fills the budget exactly", () => {
     assert.deepEqual(capWarnings([]), []);

@@ -9,8 +9,9 @@ import { initialFacts, resultOf, RESULT_MAX_BYTES, WARNINGS_MAX_BYTES } from "..
 import { Rng } from "./support/sim.ts";
 import { normalise } from "../src/core/consult.ts";
 import { utf8Bytes } from "../src/core/text.ts";
+import { makeCheckRecord } from "../src/core/verification.ts";
 import type { RunFacts } from "../src/core/state.ts";
-import type { LedgerEntry, LedgerSource, Question, Ruling, Tier, TierQuestion, TierScore, Witness } from "../src/core/types.ts";
+import type { CheckRecord, CheckScope, CheckStatus, LedgerEntry, LedgerSource, Question, Ruling, Tier, TierQuestion, TierScore, Witness } from "../src/core/types.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import type { SdlcResult, UsageReport, UsageRow, UsageTotals } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
@@ -744,7 +745,7 @@ describe("reportFacts (spec §11: the facts taken from the state)", () => {
   });
 });
 
-describe("AC22: SdlcResult ≤ 50 KiB with queueMax questions of maximal length (spec §11, §14.3; M6.24 review M1)", () => {
+describe("AC22: SdlcResult ≤ 96 KiB with queueMax questions of maximal length (spec §11, §14.3; M6.24 review M1)", () => {
   const big = (i: number): string => `${i} `.padEnd(1000, "\u{1F600}").slice(0, 1000);
   const sliceId = (i: number): string => `s${i}`.padEnd(24, "x");
   const path = (n: number): string => `/${"p".repeat(n - 1)}`;
@@ -753,12 +754,26 @@ describe("AC22: SdlcResult ≤ 50 KiB with queueMax questions of maximal length 
   /** 18 step rows and 8 model rows of 212 bytes each, three totals: at the usage allowance (6656 bytes, the table in state.ts). */
   const usage: UsageReport = { keys: Array.from({ length: 18 }, (_, i) => row(`key${i}`)), models: Array.from({ length: 8 }, (_, i) => row(`model${i}`)), local: totals, cloud: totals, total: totals };
 
-  /** Every field but `warnings` at its allowance (state.ts, `WARNINGS_MAX_BYTES`: 51 slices, 51 kept worktrees, a message of 6000
-   * bytes, the usage above, 51 checks and evidence labels, seven paths and two branches), built as finalize builds its result. */
+  /** A record at its allowance: a failing one (the larger case), 64 bytes of `gateId`, 128 of `failureSignature`, a 64-hex
+   * artifact, a 9-digit duration, a 3-digit exit code, no command and no skip reason. */
+  const record = (scope: CheckScope, status: CheckStatus): CheckRecord => {
+    const made = makeCheckRecord({
+      gateId: "g".repeat(64), scope, status, exitCode: 255, durationMs: 999999999, command: null, skipReason: null,
+      artifactSha256: "a".repeat(64), failureSignature: "f".repeat(128),
+    });
+    if (!made.ok) throw new Error(made.error);
+    return made.value;
+  };
+  /** A slice's two records, each with the longest status its scope can have. */
+  const sliceRecords: readonly CheckRecord[] = [record("slice_gate", "BLOCKED_UPSTREAM"), record("post_merge", "FAIL_MERGE_CONFLICT")];
+
+  /** Every field but `warnings` at its allowance (state.ts, `WARNINGS_MAX_BYTES`: 51 slices with the two records above, 51 kept
+   * worktrees, a message of 6000 bytes, the usage above, 51 checks and evidence labels, seven paths and two branches), built as
+   * finalize builds its result. */
   function atAllowance(run: RunFacts): SdlcResult {
     const withFields: RunFacts = {
       ...run, launchDir: path(300), ledgerFile: path(300), proposal: path(300), overview: { path: path(300), text: "" },
-      slices: Array.from({ length: 51 }, (_, i) => ({ id: sliceId(i), commit: "c", implLines: 999999999, audited: false, attempts: 999999999, finalModel: "m".repeat(64), checks: [] })),
+      slices: Array.from({ length: 51 }, (_, i) => ({ id: sliceId(i), commit: "c", implLines: 999999999, audited: false, attempts: 999999999, finalModel: "m".repeat(64), checks: sliceRecords })),
       worktrees: Array.from({ length: 51 }, (_, i) => ({ id: sliceId(i), name: `slice-${sliceId(i)}`.slice(0, 30), path: path(96), branch: "b".repeat(48) })),
       evidence: Array.from({ length: 51 }, (_, i) => ({ label: `e${i}`.padEnd(37, "l"), content: "" })),
     };
@@ -771,22 +786,29 @@ describe("AC22: SdlcResult ≤ 50 KiB with queueMax questions of maximal length 
   test("the other fields at their allowances leave the warnings' 8 KiB: the arithmetic of WARNINGS_MAX_BYTES", () => {
     const rest = atAllowance(initialFacts({ task: "t", slug: "s", seed: "ab12cd34", nonce: "n", startContext: [] }, true));
     assert.equal(rest.warnings.length, 0);
-    assert.deepEqual(rest.slices[0], { id: sliceId(0), attempts: 999999999, finalModel: "m".repeat(64), audited: false, implLines: 999999999, checks: [] });
+    assert.deepEqual(rest.slices[0], { id: sliceId(0), attempts: 999999999, finalModel: "m".repeat(64), audited: false, implLines: 999999999, checks: [...sliceRecords] });
     const bytes = utf8Bytes(JSON.stringify(rest));
     assert.ok(bytes <= RESULT_MAX_BYTES - WARNINGS_MAX_BYTES, `${bytes} bytes without warnings, ${RESULT_MAX_BYTES - WARNINGS_MAX_BYTES} allowed`);
     assert.deepEqual(schemaErrors(SCHEMAS.sdlcResult, rest), []);
   });
 
-  test("the allowance comment in state.ts reads the new budget: slices 51 × 185 = 9435, total 41035, 41035 + 8192 = 49227 ≤ 51200, headroom 1973 (AC-24)", () => {
+  test("the allowance comment in state.ts is exact: the records as measured, each row's product, the rows' sum, the warnings' share and the headroom (AC-24)", () => {
     const src = readFileSync(new URL("../src/core/state.ts", import.meta.url), "utf8");
-    assert.ok(src.includes("51 × 185"), "the slices allowance reads 51 × 185");
-    assert.ok(src.includes("9435"), "the slices total reads 9435");
-    assert.ok(src.includes("41035"), "the fields total reads 41035");
-    assert.ok(src.includes("49227"), "the sum with the warnings share reads 49227");
-    assert.ok(src.includes("1973"), "the headroom reads 1973");
+    const comment = src.slice(src.indexOf("/** The bytes the warnings may take"), src.indexOf("export const WARNINGS_MAX_BYTES"));
+    const fields = [...comment.matchAll(/^ \*   [a-z].*? (\d+)   \(/gm)].reduce((n, m) => n + Number(m[1]), 0);
+    const sum = fields + WARNINGS_MAX_BYTES;
+    const perSlice = utf8Bytes(JSON.stringify(sliceRecords)) - 2; // the brackets are in the slices row's `checks`
+    assert.match(comment, /^ \*   slices +51 × 185 +9435 /m);
+    assert.match(comment, new RegExp(`^ \\*   records +51 × ${perSlice} +${51 * perSlice} `, "m"));
+    for (const [, count, each, total] of comment.matchAll(/(\d+) × (\d+) +(\d+)/g)) assert.equal(Number(count) * Number(each), Number(total));
+    assert.match(comment, new RegExp(`^ \\* +${fields}$`, "m"), `the rows sum to ${fields}`);
+    const last = `and ${fields} + ${WARNINGS_MAX_BYTES} = ${sum} ≤ ${RESULT_MAX_BYTES} leaves ${RESULT_MAX_BYTES - sum} bytes of headroom`;
+    assert.ok(comment.includes(last), last);
+    const built = utf8Bytes(JSON.stringify(atAllowance(initialFacts({ task: "t", slug: "s", seed: "ab12cd34", nonce: "n", startContext: [] }, true))));
+    assert.ok(built <= fields, `${built} bytes built, ${fields} in the table`);
   });
 
-  test("random runs (seeded): queueMax questions of maximal length, up to 300 warnings of every kind, every other field at its allowance: ≤ 51200 bytes", () => {
+  test("random runs (seeded): queueMax questions of maximal length, up to 300 warnings of every kind, every other field at its allowance: ≤ 98304 bytes", () => {
     const kinds = ["a", "\n", "\u0001", "\u{1F600}", '"', "\\", "é"];
     let capped = 0;
     for (let seed = 1; seed <= 80; seed++) {

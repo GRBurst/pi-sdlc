@@ -294,26 +294,31 @@ export function handOver(state: RunState): Handover {
   return { state, effect: null, result: null };
 }
 
-/** The result's size cap (spec §11, §14.3, RC §Q1): 50 KiB of JSON. */
-export const RESULT_MAX_BYTES = 50 * 1024;
+/** The result's size cap (spec §11, §14.3, RC §Q1): 96 KiB of JSON. Delivery cuts nothing, but pew sends a result whose
+ * `result.json` (pretty-printed) is over 50 KiB not inline but as a descriptor with its `resultPath`
+ * (`pew:host-delivery.ts:194-200`). */
+export const RESULT_MAX_BYTES = 96 * 1024;
 
 /** The bytes the warnings may take in the serialised result: 8 KiB. `warnings` is the one field the core does not bound
  * in count (a ruling's out-of-bound paths, a queue that was full, a decode warning: one clipped line each, 1 KiB at most),
- * so it gets a fixed share of the 51200 bytes and every other field the rest. The others are bounded by the plan and the
+ * so it gets a fixed share of the 98304 bytes and every other field the rest. The others are bounded by the plan and the
  * config (at most 50 slices and the adjustment slice, ids of 24 bytes: `SLICE_ID`) and by `clip` (1024 bytes) or by their own
- * line caps (a removal's stderr, 200); the allowances (JSON bytes, 51 slices; the usage and message ones are design
+ * line caps (a removal's stderr, 200); the allowances (JSON bytes, 51 slices; the records, usage and message ones are design
  * limits, `AC22`'s test builds a result at each):
  *   slices      51 × 185            9435   (id 24, finalModel 64, two 9-digit counts, `checks` 12 bytes)
+ *   records     51 × 866           44166   (in `checks`: `slice_gate` BLOCKED_UPSTREAM and `post_merge` FAIL_MERGE_CONFLICT)
  *   worktrees   51 × 208           10608   (name 30, path 96, branch 48; kept: a run that does not complete, a removal that failed)
  *   message                         6144   (a finalize failure lists one clipped line per slice that failed)
  *   usage                           6656   (26 rows of 212 bytes and three totals; `usageError` ≤ 1024 excludes it)
  *   checks                          3072   (51 plan checks of 56 bytes)
  *   evidence                        2048   (51 labels of 37 bytes)
  *   the paths, branches, the rest   3072   (status, tier, shifts, 5 paths of 300 bytes, 2 branches of 100)
- *                                  41035
- * and 41035 + 8192 = 49227 ≤ 51200 leaves 1973 bytes of headroom. The bytes of a warning are those of its JSON string (an
- * escape costs its bytes: a control character 6) and a comma. The caller that appends a warning to an ended result
- * (the end flush) builds the list again with `capWarnings`. */
+ *                                  85201
+ * and 85201 + 8192 = 93393 ≤ 98304 leaves 4911 bytes of headroom. A record's allowance is a `gateId` of 64 and a
+ * `failureSignature` of 128 bytes, a 64-hex `artifactSha256`, a 9-digit `durationMs`, a 3-digit `exitCode`, `command` and
+ * `skipReason` null; the core does not enforce it, so whoever writes a record into the result bounds it. The bytes of a
+ * warning are those of its JSON string (an escape costs its bytes: a control character 6) and a comma. The caller that
+ * appends a warning to an ended result (the end flush) builds the list again with `capWarnings`. */
 export const WARNINGS_MAX_BYTES = 8192;
 
 /** Room for the last line `… <n> more warnings not shown` (about 40 bytes, a comma among them). */
@@ -370,7 +375,7 @@ export function finish(state: RunState, status: Status, message: string): Finish
 }
 
 /** A run that fails because an effect it asked for failed (spec §15): `what` names the effect. The
- * adapter's message is clipped (the result is capped at 50 KiB, spec §11). */
+ * adapter's message is clipped (the result is capped at 96 KiB, spec §11). */
 export function failedEffect(state: RunState, what: string, r: Extract<EffectResult, { ok: false }>): Finished {
   return finish(state, "failed", `${what}: ${clip(`${r.code}: ${r.message}`)}`);
 }
