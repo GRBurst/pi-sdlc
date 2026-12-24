@@ -10,7 +10,8 @@
 // overview.md, design.md and plan.md, and ledger.md iff the ledger is non-empty, written into the worktree and committed;
 // a write or a commit that fails is reset, with a warning. Then, outside every scope: (1) the caller's
 // HEAD and tree (a change, or a read that cannot be trusted, is recorded, the run goes on, nothing is removed), (2)
-// the accepted commit and the branch of every other slice of the plan ancestors of the last, (3) the feature branch,
+// the accepted commit and the branch of every other slice of the plan ancestors of the last, (3) the feature branch, iff
+// the last still holds the commit with the accepted work (the cleanup's once committed),
 // (4) iff (1) held, each worktree of the run removed (`runWorktrees`: the slices', then the moved-HEAD worktree of an
 // adjustment slice that could not be opened, which is in no plan, spec §5.6 (6), then the integration worktree), then its
 // branch deleted (two effects; the branch only once its worktree is gone, and a failure of either half is named as that
@@ -486,6 +487,14 @@ const heldCmd = (h: Held, into: string): ShellCommand =>
       `[ $s -ne 1 ] || printf '%s\\n' "$r"; [ $s -eq 0 ] || exit $s; done`,
   );
 
+/** The feature branch `name` from `last`, but only when `last` holds `tip`. Exit 1 with `tip` on stdout when it does not: no
+ * branch is made, so nothing is removed after it either. */
+const branchCmd = (name: string, last: string, tip: string): ShellCommand =>
+  gitCmd(
+    `git merge-base --is-ancestor ${q(tip)} ${q(last)} || { s=$?; [ $s -ne 1 ] || printf '%s\\n' ${q(tip)}; exit $s; }; ` +
+      `git branch --no-track ${q(name)} ${q(last)}`,
+  );
+
 /** What `heldCmd` printed as missing, as the failure names it. */
 function missingOf(h: Held, stdout: string): string {
   const { branch } = h.worktree;
@@ -501,7 +510,7 @@ function askAncestry(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, from: num
   const next = c.held.find((h) => h.index >= from);
   if (next === undefined) {
     const name = featureName(cfg, run);
-    return outside(run, { step: "branch", fin }, c, cfg, "branch:-:0", () => gitCmd(`git branch --no-track ${q(name)} ${q(c.last.branch)}`));
+    return outside(run, { step: "branch", fin }, c, cfg, "branch:-:0", () => branchCmd(name, c.last.branch, fin.tip));
   }
   return outside(
     run, { step: "ancestry", fin, index: next.index }, c, cfg, `ancestry:${next.worktree.id}:0`,
@@ -782,7 +791,10 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
     case "branch": {
       const name = featureName(cfg, run);
       if (out.exitCode !== 0) {
-        return failed(state, c, fin, exitLine(`the feature branch ${name} was not created: git branch`, out), skippedAfter("branch", c, cfg, run, fin));
+        const line = out.exitCode === 1 && out.stdout.trim() === fin.tip
+          ? `the feature branch ${name} was not created: the commit ${fin.tip} with the accepted work is not an ancestor of ${c.last.branch} (${ownerOf(c.last)})`
+          : exitLine(`the feature branch ${name} was not created: git branch`, out);
+        return failed(state, c, fin, line, skippedAfter("branch", c, cfg, run, fin));
       }
       const next = { ...fin, featureBranch: name };
       return next.mismatch === null ? askRemove(run, cfg, c, next, 0) : proceed(at(run, { step: "usage", fin: next }), { kind: "usage" });

@@ -230,7 +230,10 @@ const ANCESTRY = (id: string, into: string) => gitCmd(
 );
 /** That shell's answer when `ref` is no ancestor. */
 const lacks = (ref: string): EffectResult => shell(1, `${ref}\n`);
-const BRANCH = (name: string, last: string) => gitCmd(`git branch --no-track '${name}' '${last}'`);
+/** The feature branch from `last`, once `tip`, the commit with the accepted work, is an ancestor of it; else `tip` is printed. */
+const BRANCH = (name: string, last: string, tip = CLEAN) => gitCmd(
+  `git merge-base --is-ancestor '${tip}' '${last}' || { s=$?; [ $s -ne 1 ] || printf '%s\\n' '${tip}'; exit $s; }; git branch --no-track '${name}' '${last}'`,
+);
 /** The worktree's removal behind its guard: the path must be the worktree of the branch (M1.14 review F1). The branch
  * is deleted by an effect of its own, only after this one succeeded (M2.11, M1.14 review F11). */
 const REMOVE = (path: string, branch: string) => gitCmd(
@@ -1353,6 +1356,20 @@ describe("finalize (3): the feature branch (spec §9)", () => {
   test("with an archive configured it is listed as skipped too", () => {
     const { result } = drive({ "branch:-:0": shell(128) }, { cfg: ARCHIVE() });
     assert.equal(result.message, "the feature branch sdlc/context-flag was not created: git branch exited 128\nskipped: removing the worktrees, the archive");
+  });
+
+  test("the commit with the accepted work is not on the last branch: failed, saying so; the rest skipped, nothing removed", () => {
+    for (const [cfg, tip] of [[defaultConfig(), CLEAN], [NO_CLEANUP(), shaOf("beta")]] as const) {
+      const { effects, result, trace } = drive({ "branch:-:0": shell(1, `${tip}\n`) }, { cfg });
+      assert.equal(shellOf(effects, "branch:-:0").cmd, BRANCH("sdlc/context-flag", branchOf("beta"), tip).cmd);
+      assert.equal(result.status, "failed");
+      assert.deepEqual(result.message.split("\n"), [
+        `the feature branch sdlc/context-flag was not created: the commit ${tip} with the accepted work is not an ancestor of ${branchOf("beta")} (slice beta)`,
+        "skipped: removing the worktrees",
+      ]);
+      assert.equal(trace.at(-2), "shell branch:-:0 @-");
+      assert.deepEqual(result.worktrees, KEPT);
+    }
   });
 
   test("a failing (3) after a (1) mismatch lists only the archive (the removal would not have run)", () => {
@@ -2937,6 +2954,41 @@ describe("a slice's accepted commit against a real repository: its branch alone 
       refused(r, {}, `the branch ${branchOf("alpha")} of slice alpha is not an ancestor of ${INTEGRATION.branch} (the integration worktree)`,
         [INTEGRATION.branch, branchOf("alpha"), branchOf("beta")]);
     });
+  });
+
+  const noBranch = (tip: string, last: string): string =>
+    `the feature branch sdlc/context-flag was not created: the commit ${tip} with the accepted work is not an ancestor of ${last}`;
+
+  test("serial: the last slice's branch is back at the commit of the one before it", () => {
+    withRepo("lost-last", realRepo, (r, inSlice) => {
+      inSlice("beta")("reset", "-q", "--hard", branchOf("alpha"));
+      refused(r, {}, noBranch(r.beta, `${branchOf("beta")} (slice beta)`), [branchOf("alpha"), branchOf("beta")]);
+    });
+  });
+
+  test("integration: its branch holds every slice, but not the accepted merge", () => {
+    withRepo("lost-merge", integratedRepo, (r, inSlice) => {
+      inSlice("integration")("commit", "-q", "--amend", "-m", "another merge of the same slices");
+      refused(r, {}, noBranch(r.facts.integration?.commit ?? "none", `${INTEGRATION.branch} (the integration worktree)`), [INTEGRATION.branch, branchOf("alpha"), branchOf("beta")]);
+    });
+  });
+
+  test("the cleanup's commit is accepted work too: the branch moved back behind it is refused, serial and integration", () => {
+    for (const [name, make, scope] of [["lost-cleanup", realRepo, "beta"], ["lost-cleanup-i", integratedRepo, "integration"]] as const) {
+      withRepo(name, make, (r, inSlice) => {
+        const last = scope === "beta" ? `${branchOf("beta")} (slice beta)` : `${INTEGRATION.branch} (the integration worktree)`;
+        const kept = [...(scope === "beta" ? [] : [INTEGRATION.branch]), branchOf("alpha"), branchOf("beta")];
+        // the id is read off the reflog: it is the commit the branch is moved away from
+        const back = (e: Effect): void => {
+          if (e.kind === "shell" && e.label === "caller:-:0") inSlice(scope)("reset", "-q", "--hard", "HEAD^");
+        };
+        const { result } = driveReal(r, defaultConfig(), { after: back });
+        const tip = inSlice(scope)("rev-parse", "HEAD@{1}");
+        assert.equal(r.git("log", "-1", "--format=%s", tip), "sdlc(context-flag): cleanup");
+        assert.equal(result.message.split("\n")[0], noBranch(tip, last));
+        assert.deepEqual([result.status, branches(r, "sdlc/*"), branches(r, "pi-extensible-workflows/*")], ["failed", [], kept]);
+      });
+    }
   });
 
   test("a commit git does not know: git's own error, nothing created or removed", () => {
