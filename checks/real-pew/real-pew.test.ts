@@ -219,13 +219,34 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
     });
   }
 
-  // Two defects of finalize, older than the waves. A `todo` runs and is reported, and does not fail the check: take it out with the fix.
-  for (const [where, args, todo] of [
-    ["when the feature branch has just been made", "branch --no-track *", "the `git branch` that runs again finds the branch and the run ends failed"],
-    ["when a worktree has just been removed", "worktree remove *", "pew cannot open the removed worktree again (WORKTREE_FAILED) and the run ends failed"],
+  // Two defects of finalize, older than the waves: the run ends failed, its work is safe. Of each, one run and two tests: what holds
+  // today, and what should, a `todo`, which is reported and does not fail the check. A fix turns the first one red: take that out then,
+  // and the `todo` off the second.
+  for (const [where, args, message, todo] of [
+    ["when the feature branch has just been made", "branch --no-track *",
+      /^the feature branch sdlc\/add-a-context-flag was not created: git branch exited 128: fatal: a branch named 'sdlc\/add-a-context-flag' already exists\nskipped: removing the worktrees$/,
+      "the `git branch` that runs again finds the branch and the run ends failed"],
+    ["when a worktree has just been removed", "worktree remove *",
+      /^openWorktree slice-base: WORKTREE_FAILED: ENOENT: no such file or directory, access '[^']*\/worktrees\/[0-9a-f]{16}'$/,
+      "pew cannot open the removed worktree again (WORKTREE_FAILED) and the run ends failed"],
   ] as const) {
+    let played: Promise<Played> | undefined;
+    const cutOnce = (): Promise<Played> => (played ??= play([{ when: "after", args }], () => Promise.resolve(), { slices: [sliceOf("base", [])], suiteCheck: SUITE }));
+
+    test(`a run of one slice, ended ${where}, fails with the known message, its work on the feature branch`, async () => {
+      const { w, head } = await cutOnce();
+      assert.deepEqual(w.kills(), ["work"]); // the owner's checkout
+      const git = w.box.git(w.repo);
+      assert.equal(git("log", "--format=%s", `${head}..${FEATURE}`), "sdlc(add-a-context-flag/base): Do base");
+      assert.deepEqual(git("ls-tree", "-r", "--name-only", FEATURE).split("\n"), ["README.md", "src/base.txt", "test/base.sh"]);
+      assert.equal(git("show", `${FEATURE}:src/base.txt`), "base ok");
+      assert.equal(git("show", `${FEATURE}:test/base.sh`), "grep -q 'base ok' src/base.txt");
+      assert.equal(w.result().status, "failed");
+      assert.match(w.result().message, message);
+    });
+
     test(`a run of one slice, ended ${where}, completes`, { todo }, async () => {
-      const { w } = await play([{ when: "after", args }], () => Promise.resolve(), { slices: [sliceOf("base", [])], suiteCheck: SUITE });
+      const { w } = await cutOnce();
       assert.equal(w.result().status, "completed", w.result().message);
       nothingLeft(w);
     });
