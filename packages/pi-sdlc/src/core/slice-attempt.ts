@@ -478,8 +478,8 @@ const turnPrompt = (cfg: SdlcConfig, c: AttemptCtx, turn: "red" | "green", redOu
   implementPrompt(c.input, c.design, c.slice, turn, c.suiteCheck, redOutput, extrasOf(cfg, c, null));
 
 /** The fix turn's prompt (spec §3 row 7, R4): the failure's kind and detail, the findings of every blocking chunk and the
- * staged diff (`null`: too large to read). After a `test_tamper` it carries the flags of the diff it shows (the tree is the one
- * the failed attempt left, so they are the flags that failed it); after a round cap the questions still blocking, by their text. */
+ * staged diff (`null`: too large to read). After a `test_tamper` it carries the flags of the diff it shows: those that
+ * failed the attempt, or, for a turn that is asked again, what is left of them; after a round cap the questions still blocking, by their text. */
 function fixText(cfg: SdlcConfig, c: AttemptCtx, f: AttemptFailure, diff: string | null): string {
   const flags = f.kind === "test_tamper" && diff !== null ? diffFlags(diff, cfg.review, c.slice) : null;
   const failure = { kind: f.kind, detail: f.detail, blocking: f.blocking ?? [] };

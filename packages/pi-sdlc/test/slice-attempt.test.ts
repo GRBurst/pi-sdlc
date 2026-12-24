@@ -291,6 +291,15 @@ describe("going on with a turn that asked", () => {
     assert.deepEqual(ends(w, "asked").turn, { ...asked, w: { ...asked.w, ...later }, round: 2 });
   });
 
+  test("a turn resumed in its second round that asks again is in its third: the round cap counts over the waves", () => {
+    const again = { "fix-diff:alpha:1": shell(0, DIFF), "implement:alpha:0": asks(Q("b")), "fix:alpha:1": asks(Q("b")) };
+    for (const turn of ["red", "green", "fix"] as const) {
+      const asked = { ...askedAt(turn), round: 2 };
+      const w = walk(resumeTurn(CFG, C, { ...asked, w: { ...asked.w, ...later } }, "\nYes.\n"), again);
+      assert.equal(ends(w, "asked").turn.round, 3, turn);
+    }
+  });
+
   test("capTurn: the turn failed on the questions still open, by the names the caller gives; the checkout is read first", () => {
     const open = [{ name: "q7", text: "Which?" }, { name: "q8", text: "Why?" }];
     const red = capTurn(CFG, C, { ...askedAt("red"), round: 3 }, open);
