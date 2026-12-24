@@ -58,7 +58,7 @@ const DESIGN: Design = {
   tierRationale: "The task names no tier.",
 };
 const LAUNCH_DIR = "/agent/pi-sdlc/launch/n-1/";
-const PLAN: TddPlan = { slices: [sim.slice("alpha", { covers: ["AC-1"] }), sim.slice("beta", { covers: ["AC-2"] })], suiteCheck: "npm test" };
+const PLAN: TddPlan = { slices: [sim.slice("alpha", { covers: ["AC-1"] }), sim.slice("beta", { covers: ["AC-2"], dependsOn: ["alpha"] })], suiteCheck: "npm test" };
 const PARTIAL = "sdlc/context-flag-partial";
 
 const opened = (): Partial<RunFacts> => ({

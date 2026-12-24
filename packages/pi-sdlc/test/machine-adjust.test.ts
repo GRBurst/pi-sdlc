@@ -54,7 +54,7 @@ const DESIGN: Design = {
 };
 const LAUNCH_DIR = "/agent/pi-sdlc/launch/n-1/";
 const PROPOSAL = `${LAUNCH_DIR}proposals/adjust.md`;
-const PLAN: TddPlan = { slices: [sim.slice("alpha", { covers: ["AC-1"] }), sim.slice("beta", { covers: ["AC-2"] })], suiteCheck: "npm test" };
+const PLAN: TddPlan = { slices: [sim.slice("alpha", { covers: ["AC-1"] }), sim.slice("beta", { covers: ["AC-2"], dependsOn: ["alpha"] })], suiteCheck: "npm test" };
 const PARTIAL = "sdlc/context-flag-partial";
 
 type GuardianCfg = SdlcConfig["workflows"]["hybrid"]["guardian"];
@@ -1205,7 +1205,7 @@ describe("the adjust phase's state is plain data (spec §13): a cold resume runs
 // ---- the real phase table ----
 
 describe("runs of the real phase table (PHASES): the adjust phase in the order of the phases, every AC4 property held", () => {
-  const info = (cfg: SdlcConfig = defaultConfig()): sim.RunInfo => ({ input: sim.baseInput(), cfg, design: sim.designOf("standard"), plan: { slices: [sim.slice("alpha"), sim.slice("beta")], suiteCheck: "npm test" } });
+  const info = (cfg: SdlcConfig = defaultConfig()): sim.RunInfo => ({ input: sim.baseInput(), cfg, design: sim.designOf("standard"), plan: { slices: [sim.slice("alpha"), sim.slice("beta", { dependsOn: ["alpha"] })], suiteCheck: "npm test" } });
   const aside: Question = { id: "aside", blocking: false, kind: "gap", question: "Log the copy?", evidence: "", proposedDefault: "no" };
   const asking: sim.Script = { "implement:alpha:0": (n) => (n === 0 ? ok({ claimedPassed: false, summary: "wrote the tests", questions: [aside] }) : ok({ claimedPassed: false, summary: "implemented" })) };
   const check = (t: sim.Trace): void => {

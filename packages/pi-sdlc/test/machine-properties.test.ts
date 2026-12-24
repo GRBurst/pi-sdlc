@@ -28,7 +28,7 @@ import * as sim from "./support/sim.ts";
 import type { ListingKind, RunInfo, Script, Trace } from "./support/sim.ts";
 import { Rng, SENTINEL, chaosPolicy, err, fileDiff, ok, shell, slice } from "./support/sim.ts";
 
-const PLAN: TddPlan = { slices: [slice("alpha"), slice("beta")], suiteCheck: "npm test" };
+const PLAN: TddPlan = { slices: [slice("alpha"), slice("beta", { dependsOn: ["alpha"] })], suiteCheck: "npm test" };
 const MOVED = "fedcba9876543210fedcba9876543210fedcba98";
 const blocker = (message: string, file = "src/alpha.ts"): EffectResult =>
   ok({ verdict: "fail", findings: [{ severity: "blocker", file, message }] });
@@ -93,7 +93,7 @@ function infoOf(s: Scenario): RunInfo {
 
 const failing = (kind: string): sim.Policy => (e) => (e.kind === "shell" && e.label.startsWith(`${kind}:`) ? shell(1, "FAIL: assertion\n") : undefined);
 const THREE: TddPlan = {
-  slices: [slice("alpha"), slice("beta", { mechanical: true }), slice("gamma", { startAtCloud: true })],
+  slices: [slice("alpha"), slice("beta", { mechanical: true, dependsOn: ["alpha"] }), slice("gamma", { startAtCloud: true, dependsOn: ["beta"] })],
   suiteCheck: null,
 };
 const twoFinals = (c: SdlcConfig, tiers: readonly Tier[] = ["critical"]): void => {

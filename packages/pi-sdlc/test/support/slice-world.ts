@@ -90,7 +90,7 @@ export function makeWorld(o: WorldOptions): World {
   const runId = o.runId ?? "r1";
   const input = baseInput();
   const cfg = o.cfg ?? defaultConfig();
-  const plan = o.plan ?? { slices: [slice("alpha"), slice("beta")], suiteCheck: "npm test" };
+  const plan = o.plan ?? { slices: [slice("alpha"), slice("beta", { dependsOn: ["alpha"] })], suiteCheck: "npm test" };
   const refs = refsOf(o.tmp, runId);
   const happy = happyWorld({ plan, design: designOf("standard") }, new Map());
   /** The happy world always names `…/r1/slice-<id>` in its git output (whatever the run id); pew's branches are the 16-hex ones. */

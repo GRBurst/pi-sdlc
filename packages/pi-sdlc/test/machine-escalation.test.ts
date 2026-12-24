@@ -40,7 +40,7 @@ const slice = (id: string, over: Partial<Slice> = {}): Slice => ({
   id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, covers: ["AC-1"], ...over,
 });
 const ALPHA = slice("alpha");
-const BETA = slice("beta");
+const BETA = slice("beta", { dependsOn: ["alpha"] }); // the plans here mean a serial run, and say so
 const ONE: TddPlan = { slices: [ALPHA], suiteCheck: "npm test" };
 const TWO: TddPlan = { slices: [ALPHA, BETA], suiteCheck: "npm test" };
 const branchOf = (id: string): string => `pi-extensible-workflows/r1/slice-${id}`;
@@ -836,7 +836,7 @@ describe("human_stop and the partial branch (spec §9)", () => {
   });
 
   test("the branch is the last accepted slice's, whichever slice stops: slice 3 of 3 takes slice 2's branch", () => {
-    const three: TddPlan = { slices: [ALPHA, BETA, slice("gamma")], suiteCheck: "npm test" };
+    const three: TddPlan = { slices: [ALPHA, BETA, slice("gamma", { dependsOn: ["beta"] })], suiteCheck: "npm test" };
     const { effects, result } = drive(failing(4, "gamma"), { plan: three });
     assert.equal(shellOf(effects, "partial:gamma:4").cmd, `git branch 'sdlc/context-flag-partial' '${branchOf("beta")}'`);
     assert.deepEqual(result.slices.map((s) => s.id), ["alpha", "beta"]);

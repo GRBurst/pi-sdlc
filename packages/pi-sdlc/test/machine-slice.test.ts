@@ -64,7 +64,7 @@ const slice = (id: string, over: Partial<Slice> = {}): Slice => ({
   id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, covers: ["AC-1"], ...over,
 });
 const ALPHA = slice("alpha");
-const BETA = slice("beta", { covers: ["INV-1", "AC-2"] });
+const BETA = slice("beta", { covers: ["INV-1", "AC-2"], dependsOn: ["alpha"] }); // the plans here mean a serial run, and say so
 const PLAN: TddPlan = { slices: [ALPHA, BETA], suiteCheck: "npm test" };
 const branchOf = (id: string): string => `pi-extensible-workflows/r1/slice-${id}`;
 /** The id a slice's commit has, 40 hex digits: the first letter's code, repeated. */
@@ -416,7 +416,7 @@ describe("stacking (spec §9)", () => {
   });
 
   test("three slices stack on the one before each", () => {
-    const plan: TddPlan = { slices: [ALPHA, BETA, slice("gamma")], suiteCheck: null };
+    const plan: TddPlan = { slices: [ALPHA, BETA, slice("gamma", { dependsOn: ["beta"] })], suiteCheck: null };
     const { effects } = finalized(happy(), { plan });
     assert.equal(shellOf(effects, "merge:beta:0").cmd, `git merge --ff-only '${branchOf("alpha")}'`);
     assert.equal(shellOf(effects, "merge:gamma:0").cmd, `git merge --ff-only '${branchOf("beta")}'`);
@@ -1722,7 +1722,7 @@ describe("the guides of the slice's agents (spec §6, M6.20)", () => {
   });
 
   test("the guides of every agent of both slices are the slice's own", () => {
-    const nixOnly = slice("beta", { files: ["beta.nix"], tests: ["checks/beta.nix"], covers: ["AC-2"] });
+    const nixOnly = slice("beta", { files: ["beta.nix"], tests: ["checks/beta.nix"], covers: ["AC-2"], dependsOn: ["alpha"] });
     const plan: TddPlan = { slices: [ALPHA, nixOnly], suiteCheck: null };
     const a: Answers = {
       ...happy(),

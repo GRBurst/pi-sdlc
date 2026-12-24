@@ -759,7 +759,7 @@ describe("two runs on one instance", () => {
 
 describe("a whole run on the real machine (spec §9, §15)", () => {
   test("completes, removes pew's worktrees, keeps every effect in its scope; the result is strict JSON and sums a cost-less usage as 0", async () => {
-    const plan = { slices: [slice("alpha"), slice("beta")], suiteCheck: "npm test" };
+    const plan = { slices: [slice("alpha"), slice("beta", { dependsOn: ["alpha"] })], suiteCheck: "npm test" };
     const happy = happyWorld({ plan, design: designOf("standard") }, new Map());
     const REFS: Record<string, WorktreeRef> = {
       [A]: { path: "/runs/r1/worktrees/a1a1a1a1a1a1a1a1", branch: "pi-extensible-workflows/r1/a1a1a1a1a1a1a1a1" },

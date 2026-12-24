@@ -37,6 +37,16 @@ export interface SliceWorktree {
 /** The scope a slice's effects run in. */
 export const sliceWorktreeName = (id: string): string => `slice-${id}`;
 
+/** The worktree the wavefront lands on: the scope it is opened as, and an id that no slice can have (`SLICE_ID`). */
+export const INTEGRATION_WORKTREE_NAME = "integration";
+export const INTEGRATION_WORKTREE_ID = "@integration";
+
+/** The integration worktree and the commit its branch is at, which holds every slice accepted so far. */
+export interface IntegrationTip {
+  readonly worktree: SliceWorktree;
+  readonly commit: string;
+}
+
 /** The suite baseline of spec §9: `skipped` without a `suiteCheck`, `green` when it passed at the launch HEAD. */
 export type Baseline = "skipped" | "green";
 
@@ -112,7 +122,11 @@ export interface RunFacts {
   readonly worktrees: readonly SliceWorktree[];
   /** Null until the plan phase has run its baseline step. */
   readonly baseline: Baseline | null;
-  /** The slices accepted so far, in plan order (the slices phase adds one per commit). */
+  /** Null in a run whose waves all have one slice: then the slices' branches are stacked. Not in `worktrees`, whose order is the plan's. */
+  readonly integration: IntegrationTip | null;
+  /** The waves dispatched so far, the next one's `waveIndex`: it never repeats in a run, so no session of a wave does. */
+  readonly waves: number;
+  /** The slices accepted so far, in the order of their acceptance, which need not be the plan's. */
   readonly slices: readonly SliceOutcome[];
   /** v0.2.0 (spec §5.6, §14.3): every question of the run, one entry each, never removed (L1: a merged duplicate adds a source). */
   readonly ledger: readonly LedgerEntry[];
@@ -151,7 +165,7 @@ export interface RunFacts {
 export function initialFacts(input: RunInput, guardianOn: boolean): RunFacts {
   return {
     input, launchHead: null, launchDir: null, overview: null, design: null, tier: null, warnings: [], evidence: [],
-    plan: null, worktrees: [], baseline: null, slices: [],
+    plan: null, worktrees: [], baseline: null, integration: null, waves: 0, slices: [],
     ledger: [], ledgerEvents: [], score: null, tierQuestion: null, queue: [], questions: 0, guardian: { ...firstGeneration(), consults: 0 }, proposal: null, proposals: [],
     languages: [], adjust: null, ledgerFile: null, guardianOn, flags: [],
   };
@@ -211,6 +225,22 @@ export function openedPlan(run: RunFacts): OpenedPlan | null {
   const worktrees = run.worktrees.slice(0, plan.slices.length);
   if (worktrees.length !== plan.slices.length || worktrees.some((w, i) => w.id !== plan.slices[i].id)) return null;
   return { ...base, plan, worktrees, baseline };
+}
+
+/** Every worktree the run opened and its result or its removal must name: the slices', then the integration's. */
+export const runWorktrees = (run: RunFacts): readonly SliceWorktree[] => (run.integration === null ? run.worktrees : [...run.worktrees, run.integration.worktree]);
+
+/** The worktree that holds all accepted slices: the integration's, else the last accepted slice's; null before the first one. */
+export function tipWorktree(run: RunFacts): SliceWorktree | null {
+  if (run.integration !== null) return run.integration.worktree;
+  const last = run.slices.at(-1);
+  return run.worktrees.find((w) => w.id === last?.id) ?? null;
+}
+
+/** The accepted slices in the plan's order; without a plan, or for a slice it does not name, in theirs, at the end. */
+function inPlanOrder(run: RunFacts): SliceOutcome[] {
+  const planned = run.plan?.slices.flatMap((p) => run.slices.filter((s) => s.id === p.id)) ?? [];
+  return [...planned, ...run.slices.filter((s) => !planned.includes(s))];
 }
 
 /** Set by the machine, never by a phase, once a phase has ended the run: the result, and whether the
@@ -307,14 +337,14 @@ export const RESULT_MAX_BYTES = 96 * 1024;
  * limits, `AC22`'s test builds a result at each):
  *   slices      51 × 185            9435   (id 24, finalModel 64, two 9-digit counts, `checks` 12 bytes)
  *   records     51 × 866           44166   (in `checks`: `slice_gate` BLOCKED_UPSTREAM and `post_merge` FAIL_MERGE_CONFLICT)
- *   worktrees   51 × 208           10608   (name 30, path 96, branch 48; kept: a run that does not complete, a removal that failed)
+ *   worktrees   52 × 208           10816   (name 30, path 96, branch 48; kept: a run that does not complete, a removal that failed)
  *   message                         6144   (a finalize failure lists one clipped line per slice that failed)
  *   usage                           6656   (26 rows of 212 bytes and three totals; `usageError` ≤ 1024 excludes it)
  *   checks                          3072   (51 plan checks of 56 bytes)
  *   evidence                        2048   (51 labels of 37 bytes)
  *   the paths, branches, the rest   3072   (status, tier, shifts, 5 paths of 300 bytes, 2 branches of 100)
- *                                  85201
- * and 85201 + 8192 = 93393 ≤ 98304 leaves 4911 bytes of headroom. A record's allowance is a `gateId` of 64 and a
+ *                                  85409
+ * and 85409 + 8192 = 93601 ≤ 98304 leaves 4703 bytes of headroom. A record's allowance is a `gateId` of 64 and a
  * `failureSignature` of 128 bytes, a 64-hex `artifactSha256`, a 9-digit `durationMs`, a 3-digit `exitCode`, `command` and
  * `skipReason` null; the core does not enforce it, so whoever writes a record into the result bounds it. The bytes of a
  * warning are those of its JSON string (an escape costs its bytes: a control character 6) and a comma. The caller that
@@ -353,8 +383,8 @@ export function resultOf(run: RunFacts, status: Status, message: string): SdlcRe
     featureBranch: null,
     partialBranch: null,
     checks: [],
-    slices: run.slices.map(({ id, attempts, finalModel, audited, implLines, checks }) => ({ id, attempts, finalModel, audited, implLines, checks: [...checks] })),
-    worktrees: status === "completed" ? [] : run.worktrees.map(({ name, path, branch }) => ({ name, path, branch })),
+    slices: inPlanOrder(run).map(({ id, attempts, finalModel, audited, implLines, checks }) => ({ id, attempts, finalModel, audited, implLines, checks: [...checks] })),
+    worktrees: status === "completed" ? [] : runWorktrees(run).map(({ name, path, branch }) => ({ name, path, branch })),
     warnings: capWarnings(run.warnings),
     cleanup: null,
     usage: null,

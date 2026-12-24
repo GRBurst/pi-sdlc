@@ -3,7 +3,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { defaultConfig } from "./support/config-fixture.ts";
-import { capWarnings, freshAgent, hasLedger, initialFacts, ledgerUnwritten, resultOf, RESULT_MAX_BYTES, WARNINGS_MAX_BYTES, withEvidence } from "../src/core/state.ts";
+import { capWarnings, freshAgent, hasLedger, initialFacts, ledgerUnwritten, resultOf, RESULT_MAX_BYTES, runWorktrees, tipWorktree, WARNINGS_MAX_BYTES, withEvidence } from "../src/core/state.ts";
 import { utf8Bytes } from "../src/core/text.ts";
 import type { RunFacts } from "../src/core/state.ts";
 import { firstGeneration, nextGeneration, shouldRotate } from "../src/core/guardian.ts";
@@ -16,6 +16,37 @@ const WORKTREES = [
   { id: "beta", name: "slice-beta", path: "/runs/r1/slice-beta", branch: "pi-extensible-workflows/r1/slice-beta" },
 ];
 const opened: RunFacts = { ...initialFacts(INPUT, true), worktrees: WORKTREES };
+
+describe("the integration worktree and the order of acceptance (2B-2)", () => {
+  const INTEGRATION = { id: "@integration", name: "integration", path: "/runs/r1/integration", branch: "pi-extensible-workflows/r1/integration" };
+  const outcome = (id: string) => ({ id, commit: "c".repeat(40), implLines: 1, audited: false, attempts: 1, finalModel: "m", checks: [] });
+  const planned = (id: string) => ({ id, goal: id, files: [id], tests: [`t/${id}`], check: "true", estImplLines: 1, covers: ["AC-1"] });
+  const plan = { slices: [planned("alpha"), planned("beta")], suiteCheck: null };
+  const wave: RunFacts = { ...opened, integration: { worktree: INTEGRATION, commit: "d".repeat(40) } };
+
+  test("a run starts without one, and no wave dispatched", () => {
+    assert.equal(initialFacts(INPUT, true).integration, null);
+    assert.equal(initialFacts(INPUT, true).waves, 0);
+  });
+
+  test("the worktrees of the run end with it, and a run that does not complete lists it", () => {
+    assert.deepEqual(runWorktrees(opened), WORKTREES);
+    assert.deepEqual(runWorktrees(wave), [...WORKTREES, INTEGRATION]);
+    assert.deepEqual(resultOf(wave, "failed", "m").worktrees.map((w) => w.name), ["slice-alpha", "slice-beta", "integration"]);
+  });
+
+  test("the worktree with all slices is the integration's, else the last accepted slice's, else none", () => {
+    assert.equal(tipWorktree(wave), INTEGRATION);
+    assert.equal(tipWorktree({ ...opened, slices: [outcome("beta"), outcome("alpha")] })?.id, "alpha");
+    assert.equal(tipWorktree(opened), null);
+  });
+
+  test("the result lists the slices in plan order, whatever the order of acceptance", () => {
+    const run: RunFacts = { ...opened, plan, slices: [outcome("beta"), outcome("alpha")] };
+    assert.deepEqual(resultOf(run, "completed", "m").slices.map((s) => s.id), ["alpha", "beta"]);
+    assert.deepEqual(resultOf({ ...run, plan: null }, "failed", "m").slices.map((s) => s.id), ["beta", "alpha"]);
+  });
+});
 
 describe("initialFacts: the v0.2.0 facts of the guardian (spec §5.6, §14.3; M6.16)", () => {
   const facts = initialFacts(INPUT, true);
@@ -51,7 +82,7 @@ describe("initialFacts: the v0.2.0 facts of the guardian (spec §5.6, §14.3; M6
   });
 
   test("every field is there with its first value, and the facts are plain JSON data (a copy round-trips)", () => {
-    for (const key of ["ledger", "ledgerEvents", "queue", "questions", "guardian", "proposal", "proposals", "languages", "adjust", "ledgerFile", "guardianOn", "flags"]) {
+    for (const key of ["ledger", "ledgerEvents", "queue", "questions", "guardian", "proposal", "proposals", "languages", "adjust", "ledgerFile", "guardianOn", "flags", "integration", "waves"]) {
       assert.ok(Object.hasOwn(facts, key), key);
     }
     assert.deepEqual(JSON.parse(JSON.stringify(facts)), facts);

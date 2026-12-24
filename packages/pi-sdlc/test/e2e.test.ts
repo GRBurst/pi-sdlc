@@ -66,7 +66,7 @@ const filesOf = (betaLines: number): Record<string, SliceFiles> => ({
 const planOf = (betaLines: number, alpha: Partial<Slice> = {}): TddPlan => ({
   slices: [
     slice("alpha", { files: ["src/alpha.txt"], tests: ["test/alpha.sh"], check: "sh test/alpha.sh", estImplLines: 1, ...alpha }),
-    slice("beta", { files: ["src/beta.txt"], tests: ["test/beta.sh"], check: "sh test/beta.sh", estImplLines: betaLines }),
+    slice("beta", { files: ["src/beta.txt"], tests: ["test/beta.sh"], check: "sh test/beta.sh", estImplLines: betaLines, dependsOn: ["alpha"] }),
   ],
   suiteCheck: SUITE,
 });

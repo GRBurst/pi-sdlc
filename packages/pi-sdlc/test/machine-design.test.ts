@@ -298,6 +298,8 @@ describe("the happy path", () => {
       languages: [],
       adjust: null,
       ledgerFile: null,
+      integration: null,
+      waves: 0,
       guardianOn: true,
       flags: [],
     });
