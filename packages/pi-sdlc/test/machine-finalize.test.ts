@@ -223,7 +223,13 @@ const ARTIFACTS_COMMIT = (dir = "docs/sdlc") => checkCmd(
   CHECK_MS,
 );
 const CALLER = readCmd("git rev-parse HEAD && git status --porcelain -z --untracked-files=normal");
-const ANCESTRY = (a: string, b: string) => gitCmd(`git merge-base --is-ancestor '${a}' '${b}'`);
+/** Slice `id`'s accepted commit and its branch, each an ancestor of `into`; the first that is not is printed, with git's code. */
+const ANCESTRY = (id: string, into: string) => gitCmd(
+  `for r in '${shaOf(id)}' '${branchOf(id)}'; do git merge-base --is-ancestor "$r" '${into}'; s=$?; ` +
+    `[ $s -ne 1 ] || printf '%s\\n' "$r"; [ $s -eq 0 ] || exit $s; done`,
+);
+/** That shell's answer when `ref` is no ancestor. */
+const lacks = (ref: string): EffectResult => shell(1, `${ref}\n`);
 const BRANCH = (name: string, last: string) => gitCmd(`git branch --no-track '${name}' '${last}'`);
 /** The worktree's removal behind its guard: the path must be the worktree of the branch (M1.14 review F1). The branch
  * is deleted by an effect of its own, only after this one succeeded (M2.11, M1.14 review F11). */
@@ -314,11 +320,14 @@ describe("the phase", () => {
     assert.deepEqual(trace, ["usage"]);
   });
 
-  test("a slice accepted twice does not stand for the one that is missing", () => {
-    const [alpha] = accepted().slices ?? [];
-    const { result, trace } = drive({}, { facts: { slices: [alpha, alpha] } });
-    assert.equal(result.message, "finalize phase: started before every slice of the plan was accepted");
-    assert.deepEqual(trace, ["usage"]);
+  test("a slice accepted twice, or one the plan does not name: not the plan's slices, whether or not one is missing", () => {
+    const [alpha, beta] = accepted().slices ?? [];
+    const ghost = { ...alpha, id: "ghost" };
+    for (const slices of [[alpha, alpha], [ghost, beta], [alpha, beta, alpha], [ghost, alpha, beta]]) {
+      const { result, trace } = drive({}, { facts: { slices } });
+      assert.equal(result.message, "finalize phase: started before every slice of the plan was accepted", slices.map((s) => s.id).join());
+      assert.deepEqual(trace, ["usage"]);
+    }
   });
 
   test("a phase effect that fails fails the run, naming it; every worktree is kept and no branch is created", () => {
@@ -392,7 +401,7 @@ describe("the happy run (cleanup on, artifacts and archive off)", () => {
       "shell delete-branch:gamma:0 @-",
     ]);
     const { cmd, timeoutMs } = shellOf(effects, "ancestry:beta:0");
-    assert.deepEqual({ cmd, timeoutMs }, ANCESTRY(branchOf("beta"), branchOf("gamma")));
+    assert.deepEqual({ cmd, timeoutMs }, ANCESTRY("beta", branchOf("gamma")));
     assert.ok(trace.includes("agent cleanup:-:0 @slice-gamma"));
   });
 
@@ -1240,12 +1249,19 @@ describe("finalize (2): every slice branch is an ancestor of the last (spec §9)
   test("one plumbing check per earlier slice, outside every scope", () => {
     const { effects } = drive();
     assert.deepEqual(shellOf(effects, "ancestry:alpha:0"), {
-      kind: "shell", label: "ancestry:alpha:0", worktree: null, ...ANCESTRY(branchOf("alpha"), branchOf("beta")),
+      kind: "shell", label: "ancestry:alpha:0", worktree: null, ...ANCESTRY("alpha", branchOf("beta")),
     });
   });
 
+  test("the accepted commit is no ancestor, or the shell does not say which of the two is: the line names what is known", () => {
+    const into = `of slice alpha is not an ancestor of ${branchOf("beta")} (slice beta)`;
+    const first = (answer: EffectResult): string => drive({ "ancestry:alpha:0": answer }).result.message.split("\n")[0];
+    assert.equal(first(lacks(shaOf("alpha"))), `the commit ${shaOf("alpha")} ${into}`);
+    assert.equal(first(shell(1)), `the commit ${shaOf("alpha")} or the branch ${branchOf("alpha")} ${into}`);
+  });
+
   test("not an ancestor (exit 1): failed, naming both branches, the rest skipped and listed; the machine reads the usage", () => {
-    const { result, trace } = drive({ "ancestry:alpha:0": shell(1) });
+    const { result, trace } = drive({ "ancestry:alpha:0": lacks(branchOf("alpha")) });
     assert.equal(result.status, "failed");
     assert.equal(result.message, [
       `the branch ${branchOf("alpha")} of slice alpha is not an ancestor of ${branchOf("beta")} (slice beta)`,
@@ -1264,7 +1280,7 @@ describe("finalize (2): every slice branch is an ancestor of the last (spec §9)
 
   test("three slices: the second failing check stops at it", () => {
     const plan: TddPlan = { slices: [ALPHA, BETA, GAMMA], suiteCheck: null };
-    const { result, trace } = drive({ "ancestry:beta:0": shell(1) }, { plan });
+    const { result, trace } = drive({ "ancestry:beta:0": lacks(branchOf("beta")) }, { plan });
     assert.ok(trace.includes("shell ancestry:alpha:0 @-"));
     assert.equal(trace.at(-2), "shell ancestry:beta:0 @-");
     assert.ok(result.message.startsWith(`the branch ${branchOf("beta")} of slice beta is not an ancestor of ${branchOf("gamma")} (slice gamma)`));
@@ -1295,7 +1311,7 @@ describe("finalize (2): every slice branch is an ancestor of the last (spec §9)
   });
 
   test("after a (1) mismatch, a failing (2) names both and does not list the removal (it would not have run)", () => {
-    const { result } = drive({ "caller:-:0": shell(0, `${MOVED}\n`), "ancestry:alpha:0": shell(1) });
+    const { result } = drive({ "caller:-:0": shell(0, `${MOVED}\n`), "ancestry:alpha:0": lacks(branchOf("alpha")) });
     assert.equal(result.message, [
       `the caller's checkout changed during the run: HEAD moved from ${HEAD} to ${MOVED}; every worktree is kept`,
       `the branch ${branchOf("alpha")} of slice alpha is not an ancestor of ${branchOf("beta")} (slice beta)`,
@@ -2563,7 +2579,7 @@ describe("slices accepted out of plan order, the branches stacked: `last` is the
       "shell remove:alpha:0 @-", "shell delete-branch:alpha:0 @-", "shell remove:beta:0 @-", "shell delete-branch:beta:0 @-", "usage",
     ]);
     assert.equal(shellOf(effects, "cleanup-head:-:0").cmd, HEAD_READ(shaOf("alpha")).cmd);
-    assert.equal(shellOf(effects, "ancestry:beta:0").cmd, ANCESTRY(branchOf("beta"), branchOf("alpha")).cmd);
+    assert.equal(shellOf(effects, "ancestry:beta:0").cmd, ANCESTRY("beta", branchOf("alpha")).cmd);
     assert.equal(shellOf(effects, "branch:-:0").cmd, BRANCH("sdlc/context-flag", branchOf("alpha")).cmd);
     assert.equal(result.status, "completed", result.message);
     assert.deepEqual(result.checks, [ALPHA.check, BETA.check], "the checks stay in the plan's order");
@@ -2576,11 +2592,11 @@ describe("slices accepted out of plan order, the branches stacked: `last` is the
       "shell ancestry:alpha:0 @-", "shell ancestry:gamma:0 @-", "shell branch:-:0 @-",
       ...["alpha", "beta", "gamma"].flatMap((id) => [`shell remove:${id}:0 @-`, `shell delete-branch:${id}:0 @-`]),
     ]);
-    assert.equal(shellOf(effects, "ancestry:gamma:0").cmd, ANCESTRY(branchOf("gamma"), branchOf("beta")).cmd);
+    assert.equal(shellOf(effects, "ancestry:gamma:0").cmd, ANCESTRY("gamma", branchOf("beta")).cmd);
   });
 
   test("a failing ancestry check lists the checks it skips: never one of the last accepted slice", () => {
-    const { result } = drive({ "ancestry:alpha:0": shell(1) }, { plan: THREE, facts: outcomes("gamma", "alpha", "beta") });
+    const { result } = drive({ "ancestry:alpha:0": lacks(branchOf("alpha")) }, { plan: THREE, facts: outcomes("gamma", "alpha", "beta") });
     assert.equal(result.message, [
       `the branch ${branchOf("alpha")} of slice alpha is not an ancestor of ${branchOf("beta")} (slice beta)`,
       "skipped: the ancestry check of slice gamma, the feature branch sdlc/context-flag, removing the worktrees",
@@ -2629,8 +2645,8 @@ describe("a run with an integration worktree: it holds every slice (2B-2 amendme
     const { effects } = drive({}, integrated());
     const cmd = (label: string): string => shellOf(effects, label).cmd;
     assert.equal(cmd("cleanup-head:-:0"), HEAD_READ(MERGE).cmd);
-    assert.equal(cmd("ancestry:alpha:0"), ANCESTRY(branchOf("alpha"), INTEGRATION.branch).cmd);
-    assert.equal(cmd("ancestry:beta:0"), ANCESTRY(branchOf("beta"), INTEGRATION.branch).cmd);
+    assert.equal(cmd("ancestry:alpha:0"), ANCESTRY("alpha", INTEGRATION.branch).cmd);
+    assert.equal(cmd("ancestry:beta:0"), ANCESTRY("beta", INTEGRATION.branch).cmd);
     assert.equal(cmd("branch:-:0"), BRANCH("sdlc/context-flag", INTEGRATION.branch).cmd);
     assert.equal(cmd("remove:@integration:0"), REMOVE(INTEGRATION.path, INTEGRATION.branch).cmd);
     assert.equal(cmd("delete-branch:@integration:0"), DELETE_BRANCH(INTEGRATION.branch).cmd);
@@ -2666,11 +2682,11 @@ describe("a run with an integration worktree: it holds every slice (2B-2 amendme
     ["caller:-:0", err("CANCELLED", "stopped"), [
       "the caller's checkout: CANCELLED: stopped", "skipped: the ancestry checks, the feature branch sdlc/context-flag, removing the worktrees",
     ]],
-    ["ancestry:alpha:0", shell(1), [
+    ["ancestry:alpha:0", lacks(branchOf("alpha")), [
       `the branch ${branchOf("alpha")} of slice alpha is not an ancestor of ${INTEGRATION.branch} (the integration worktree)`,
       "skipped: the ancestry check of slice beta, the feature branch sdlc/context-flag, removing the worktrees",
     ]],
-    ["ancestry:beta:0", shell(1), [
+    ["ancestry:beta:0", lacks(branchOf("beta")), [
       `the branch ${branchOf("beta")} of slice beta is not an ancestor of ${INTEGRATION.branch} (the integration worktree)`,
       "skipped: the feature branch sdlc/context-flag, removing the worktrees",
     ]],
@@ -2869,6 +2885,68 @@ function integratedRepo(box: GitSandbox, name: string): RealRepo & { readonly pa
   return { ...r, beta: commitOf("beta"), facts, path, merged };
 }
 
+/** The commit `run.slices` has for a slice. */
+const commitIn = (r: RealRepo, id: string): string => r.facts.slices?.find((s) => s.id === id)?.commit ?? "no such slice";
+
+describe("a slice's accepted commit against a real repository: its branch alone does not prove that the feature branch has it", () => {
+  /** The run ends failed on `line`; no feature branch, and every worktree and branch of the run is still there. */
+  const refused = (r: RealRepo, facts: Partial<RunFacts>, line: string, kept: string[]): void => {
+    const { result, effects } = driveReal(r, NO_CLEANUP(), { facts });
+    assert.equal(result.status, "failed");
+    assert.equal(result.message.split("\n")[0], line);
+    assert.equal(result.featureBranch, null);
+    assert.deepEqual(branches(r, "sdlc/*"), []);
+    assert.equal(effects.some((e) => e.kind === "shell" && /worktree remove|branch -D/.test(e.cmd)), false);
+    assert.deepEqual(branches(r, "pi-extensible-workflows/*"), kept);
+    assert.equal(r.git("worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, kept.length + 1);
+  };
+  const withRepo = (name: string, make: (box: GitSandbox, name: string) => RealRepo, body: (r: RealRepo, inSlice: (id: string) => ReturnType<GitSandbox["git"]>) => void): void => {
+    const box = gitSandbox(`sdlc-finalize-${name}-`);
+    try {
+      body(make(box, name), (id) => box.git(id === "integration" ? join(box.dir, name, "runs", id) : join(box.dir, name, "runs", `slice-${id}`)));
+    } finally {
+      box.remove();
+    }
+  };
+
+  test("integration: alpha's landing is gone and alpha's branch is back at the launch commit", () => {
+    withRepo("lost-landing", integratedRepo, (r, inSlice) => {
+      const commit = r.git("rev-parse", `${INTEGRATION.branch}^`);
+      inSlice("integration")("reset", "-q", "--hard", commit);
+      inSlice("alpha")("reset", "-q", "--hard", r.launch);
+      const integration = { worktree: r.facts.integration?.worktree ?? INTEGRATION, commit };
+      refused(r, { integration }, `the commit ${commitIn(r, "alpha")} of slice alpha is not an ancestor of ${INTEGRATION.branch} (the integration worktree)`,
+        [INTEGRATION.branch, branchOf("alpha"), branchOf("beta")]);
+    });
+  });
+
+  test("serial: beta is not stacked on alpha and alpha's branch is back at the launch commit", () => {
+    withRepo("lost-stack", realRepo, (r, inSlice) => {
+      inSlice("beta")("reset", "-q", "--hard", r.launch);
+      inSlice("beta")("commit", "-q", "--allow-empty", "-m", "beta alone");
+      inSlice("alpha")("reset", "-q", "--hard", r.launch);
+      const beta = inSlice("beta")("rev-parse", "HEAD");
+      const slices = (r.facts.slices ?? []).map((s) => (s.id === "beta" ? { ...s, commit: beta } : s));
+      refused(r, { slices }, `the commit ${commitIn(r, "alpha")} of slice alpha is not an ancestor of ${branchOf("beta")} (slice beta)`, [branchOf("alpha"), branchOf("beta")]);
+    });
+  });
+
+  test("the accepted commit landed, but the slice's branch went on: the branch is named", () => {
+    withRepo("late-commit", integratedRepo, (r, inSlice) => {
+      inSlice("alpha")("commit", "-q", "--allow-empty", "-m", "late");
+      refused(r, {}, `the branch ${branchOf("alpha")} of slice alpha is not an ancestor of ${INTEGRATION.branch} (the integration worktree)`,
+        [INTEGRATION.branch, branchOf("alpha"), branchOf("beta")]);
+    });
+  });
+
+  test("a commit git does not know: git's own error, nothing created or removed", () => {
+    withRepo("unknown-commit", integratedRepo, (r) => {
+      const slices = (r.facts.slices ?? []).map((s) => (s.id === "alpha" ? { ...s, commit: MOVED } : s));
+      refused(r, { slices }, `ancestry of slice alpha exited 128: fatal: Not a valid commit name ${MOVED}`, [INTEGRATION.branch, branchOf("alpha"), branchOf("beta")]);
+    });
+  });
+});
+
 describe("the integration worktree against a real repository: siblings merged, no slice's branch holds the other", () => {
   const linked = (r: RealRepo): number => r.git("worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length;
 
@@ -2917,7 +2995,7 @@ describe("the integration worktree against a real repository: siblings merged, n
       box.git(r.path)("reset", "-q", "--hard", "HEAD^"); // before `land alpha`
       const { result } = driveReal(r, NO_CLEANUP());
       assert.equal(result.status, "failed");
-      assert.equal(result.message.split("\n")[0], `the branch ${branchOf("alpha")} of slice alpha is not an ancestor of ${INTEGRATION.branch} (the integration worktree)`);
+      assert.equal(result.message.split("\n")[0], `the commit ${commitIn(r, "alpha")} of slice alpha is not an ancestor of ${INTEGRATION.branch} (the integration worktree)`);
       assert.equal(branches(r, "sdlc/*").length, 0);
       assert.deepEqual(branches(r, "pi-extensible-workflows/*"), [INTEGRATION.branch, branchOf("alpha"), branchOf("beta")]);
       assert.equal(linked(r), 4);

@@ -10,11 +10,11 @@
 // overview.md, design.md and plan.md, and ledger.md iff the ledger is non-empty, written into the worktree and committed;
 // a write or a commit that fails is reset, with a warning. Then, outside every scope: (1) the caller's
 // HEAD and tree (a change, or a read that cannot be trusted, is recorded, the run goes on, nothing is removed), (2)
-// the branch of every other slice of the plan an ancestor of the last, (3) the feature branch, (4) iff (1) held, each
-// worktree of the run removed (`runWorktrees`: the slices', then the moved-HEAD worktree of an adjustment slice that
-// could not be opened, which is in no plan, spec §5.6 (6), then the integration worktree), then its branch deleted (two
-// effects; the branch only once its worktree is gone, and a failure of either half is named as that half), (5) the
-// usage, (6) the archive iff `archiveDir`. A failing (2) or (3) ends the run `failed` with the rest listed; the machine
+// the accepted commit and the branch of every other slice of the plan ancestors of the last, (3) the feature branch,
+// (4) iff (1) held, each worktree of the run removed (`runWorktrees`: the slices', then the moved-HEAD worktree of an
+// adjustment slice that could not be opened, which is in no plan, spec §5.6 (6), then the integration worktree), then its
+// branch deleted (two effects; the branch only once its worktree is gone, and a failure of either half is named as that
+// half), (5) the usage, (6) the archive iff `archiveDir`. A failing (2) or (3) ends the run `failed` with the rest listed; the machine
 // reads the usage then.
 //
 // Destructive git only ever touches the run's own worktrees and branches: the resets run in the last worktree's scope
@@ -125,26 +125,36 @@ const lost = (state: RunState, fact: string): Finished => finish(state, "failed"
 
 const exited = (code: number | null): string => (code === null ? "was ended by a signal" : `exited ${code}`);
 
-/** The plan, the worktree that holds all its slices with the commit they are in, and the run's facts every step relies on. */
+/** A slice of the plan (by its position) that the last branch must hold: its worktree and its accepted commit. */
+interface Held {
+  readonly index: number;
+  readonly worktree: SliceWorktree;
+  readonly commit: string;
+}
+
+/** The plan, the worktree that holds all its slices with the commit they are in, the slices it must hold (all but the last
+ * worktree's own, in the plan's order), and the run's facts every step relies on. */
 interface Ctx {
   readonly opened: OpenedPlan;
   readonly last: SliceWorktree;
   readonly tip: string;
+  readonly held: readonly Held[];
 }
 
 /** The context of a run whose slices are all accepted, in any order; else the fact that is missing. */
 function look(run: RunFacts): Ctx | { missing: string } {
   const opened = openedPlan(run);
   if (opened === null) return { missing: "opened plan" };
-  const { slices } = opened.plan;
   const last = tipWorktree(run);
   const tip = run.integration === null ? run.slices.at(-1)?.commit : run.integration.commit;
-  if (run.slices.length !== slices.length || slices.some((p) => !run.slices.some((s) => s.id === p.id))) return { missing: "accepted slices" };
-  return last === null || tip === undefined ? { missing: "accepted slices" } : { opened, last, tip };
+  const planned = opened.worktrees.flatMap((worktree, index): Held[] => {
+    const outcome = run.slices.find((s) => s.id === worktree.id);
+    return outcome === undefined ? [] : [{ index, worktree, commit: outcome.commit }];
+  });
+  const count = opened.plan.slices.length;
+  if (run.slices.length !== count || planned.length !== count || last === null || tip === undefined) return { missing: "accepted slices" };
+  return { opened, last, tip, held: planned.filter((h) => h.worktree.id !== last.id) };
 }
-
-/** The slices of the plan whose branches the last one must hold, from position `from` on: all but the last worktree's own. */
-const heldFrom = (c: Ctx, from: number): SliceWorktree[] => c.opened.worktrees.slice(from).filter((w) => w.id !== c.last.id);
 
 const isIntegration = (w: SliceWorktree): boolean => w.id === INTEGRATION_WORKTREE_ID;
 /** A worktree as a message names it: by its slice, or as the integration worktree. */
@@ -239,9 +249,9 @@ const REMOVAL_STDERR_BYTES = 200;
 /** The steps (2)–(6) that a failure at finalize step `from` (the ancestry check of slice `index`, for `ancestry`) skips
  * (spec §9: a failing (2) or (3) lists the rest); the usage is never among them (the machine reads it). */
 function skippedAfter(from: "caller" | "ancestry" | "branch", c: Ctx, cfg: SdlcConfig, run: RunFacts, fin: Fin, index = 0): string[] {
-  const later = from === "ancestry" ? heldFrom(c, index + 1).map((w) => w.id) : [];
+  const later = from === "ancestry" ? c.held.filter((h) => h.index > index).map((h) => h.worktree.id) : [];
   return [
-    ...(from === "caller" && heldFrom(c, 0).length > 0 ? ["the ancestry checks"] : []),
+    ...(from === "caller" && c.held.length > 0 ? ["the ancestry checks"] : []),
     ...(later.length === 0 ? [] : [later.length === 1 ? `the ancestry check of slice ${later[0]}` : `the ancestry checks of slices ${later.join(", ")}`]),
     ...(from === "branch" ? [] : [`the feature branch ${featureName(cfg, run)}`]),
     ...(from === "caller" || fin.mismatch === null ? ["removing the worktrees"] : []),
@@ -468,16 +478,34 @@ function callerChange(out: ShellOutput, launchHead: string): string | null {
   return changes.length === 0 ? null : clip(`the caller's checkout changed during the run: ${changes.join("; ")}`);
 }
 
+/** Whether `into` holds the slice: its accepted commit, and its branch, which may have been moved since. Exit 1 when one of the
+ * two is no ancestor, which stdout then names; any other code is git's. */
+const heldCmd = (h: Held, into: string): ShellCommand =>
+  gitCmd(
+    `for r in ${q(h.commit)} ${q(h.worktree.branch)}; do git merge-base --is-ancestor "$r" ${q(into)}; s=$?; ` +
+      `[ $s -ne 1 ] || printf '%s\\n' "$r"; [ $s -eq 0 ] || exit $s; done`,
+  );
+
+/** What `heldCmd` printed as missing, as the failure names it. */
+function missingOf(h: Held, stdout: string): string {
+  const { branch } = h.worktree;
+  switch (stdout.trim()) {
+    case h.commit: return `the commit ${h.commit}`;
+    case branch: return `the branch ${branch}`;
+    default: return `the commit ${h.commit} or the branch ${branch}`;
+  }
+}
+
 /** Step (2) for the first slice from position `from` on that has a check, or step (3) once each has passed. */
 function askAncestry(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, from: number): PhaseAdvance {
-  const w = heldFrom(c, from)[0];
-  if (w === undefined) {
+  const next = c.held.find((h) => h.index >= from);
+  if (next === undefined) {
     const name = featureName(cfg, run);
     return outside(run, { step: "branch", fin }, c, cfg, "branch:-:0", () => gitCmd(`git branch --no-track ${q(name)} ${q(c.last.branch)}`));
   }
   return outside(
-    run, { step: "ancestry", fin, index: c.opened.worktrees.indexOf(w) }, c, cfg, `ancestry:${w.id}:0`,
-    () => gitCmd(`git merge-base --is-ancestor ${q(w.branch)} ${q(c.last.branch)}`),
+    run, { step: "ancestry", fin, index: next.index }, c, cfg, `ancestry:${next.worktree.id}:0`,
+    () => heldCmd(next, c.last.branch),
   );
 }
 
@@ -745,9 +773,9 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
     }
     case "ancestry": {
       if (out.exitCode === 0) return askAncestry(run, cfg, c, fin, sub.index + 1);
-      const w = c.opened.worktrees[sub.index];
-      const line = out.exitCode === 1
-        ? `the branch ${w.branch} of slice ${w.id} is not an ancestor of ${c.last.branch} (${ownerOf(c.last)})`
+      const asked = c.held.find((h) => h.index === sub.index);
+      const line = out.exitCode === 1 && asked !== undefined
+        ? `${missingOf(asked, out.stdout)} of slice ${asked.worktree.id} is not an ancestor of ${c.last.branch} (${ownerOf(c.last)})`
         : exitLine(what, out);
       return failed(state, c, fin, line, skippedAfter("ancestry", c, cfg, run, fin, sub.index));
     }

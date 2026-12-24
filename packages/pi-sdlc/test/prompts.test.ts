@@ -277,6 +277,7 @@ describe("every prompt carries its inputs", () => {
     const p = planPrompt(INPUT, DESIGN, cfg, "standard");
     assert.ok(ruleOf(p, "`dependsOn`").endsWith(" Slices that do not depend on each other are built at the same time, each without the other's changes."), p);
     assert.ok(ruleOf(p, "`check` is").endsWith(PREPARES), p);
+    assert.equal(ruleOf(p, "`suiteCheck` is"), "- `suiteCheck` is the whole-suite command, or null (never an empty string); like `check`, it prepares whatever it needs that git ignores.");
     const adj: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], tipWorktree: "/runs/r1/last" };
     assert.ok(ruleOf(adjustmentPlanPrompt(INPUT, DESIGN, cfg, "standard", adj), "`check` is").endsWith(PREPARES));
   });
@@ -285,12 +286,12 @@ describe("every prompt carries its inputs", () => {
     const DEPENDENCY =
       "a slice that needs another slice's code, tests or files but does not reach it through `dependsOn` (slices without such a path " +
       "between them are built at the same time, each without the other's changes)";
-    const CHECK = "a check that relies on something git ignores (`node_modules`) and does not prepare it";
+    const UNPREPARED = "relies on something git ignores (`node_modules`) and does not prepare it";
     const plan = planReviewPrompt(INPUT, DESIGN, PLAN, [], cfg);
-    assert.ok(plan.includes(` Also report ${DEPENDENCY}, and ${CHECK}.\n`), plan);
+    assert.ok(plan.includes(` Also report ${DEPENDENCY}, and a \`check\` or \`suiteCheck\` that ${UNPREPARED}.\n`), plan);
     const facts: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], tipWorktree: "/runs/r1/last" };
     const adjustment = adjustmentReviewPrompt(INPUT, DESIGN, SLICE, [], cfg, facts);
-    assert.ok(adjustment.includes(` Also report ${CHECK}.\n`), adjustment);
+    assert.ok(adjustment.includes(` Also report its check if it ${UNPREPARED}.\n`), adjustment);
     assert.ok(!adjustment.includes("built at the same time"), "the adjustment slice runs after all the others");
   });
 

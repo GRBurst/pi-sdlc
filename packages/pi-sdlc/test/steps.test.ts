@@ -215,6 +215,11 @@ describe("steps/*.md", () => {
     duty1("plan", /oracles/i, /strongest first/i, /types/i, /properties/i, /examples/i);
     duty1("plan", /contract types/i, /slice 1/);
     duty1("plan", /black-box/i, /public interface/i);
+    test("plan.md, plan_review.md: independent slices are built at the same time, so only `dependsOn` orders them (2B-2 amendments C13)", () => {
+      assert.ok(text("plan").includes("slices that do not depend on each other are built at the same time, each without the other's changes."));
+      assert.ok(text("plan_review").includes("no slice may need code of a slice that it does not reach through `dependsOn`: the two are built at the same time."));
+      for (const s of STEPS) assert.doesNotMatch(text(s), /one after the other|later slice creates/, s);
+    });
     test("plan.md: never names the optional cloud-start flag (M6)", () => assert.ok(!text("plan").includes("startAtCloud")));
     test("plan.md: the dependsOn bullets — ordering, path-disjoint independent slices, no shared-manifest spread (AC-27)", () => {
       const t = text("plan");
