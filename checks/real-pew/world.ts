@@ -258,7 +258,7 @@ exec ${realGit} "$@"
     });
 
   function start(): Pi {
-    const child = spawn(process.execPath, [cli, "--mode", "rpc", "--model", "local/fast", "--session-id", SESSION], { cwd: repo, env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [cli, "--mode", "rpc", "--model", "local/fast", "--session-id", SESSION], { cwd: repo, env, detached: true, stdio: ["pipe", "pipe", "pipe"] }); // its own group: a git of pew's own ends no more than it
     writeFileSync(at("pi.pid"), String(child.pid));
     const records: Record<string, unknown>[] = [];
     let err = "";
