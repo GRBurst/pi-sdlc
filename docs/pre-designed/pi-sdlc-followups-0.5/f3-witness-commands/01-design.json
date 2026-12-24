@@ -1,0 +1,266 @@
+{
+  "design": {
+    "title": "F3: configured witness commands in the plan-time tier score",
+    "summary": "Adds `workflows.hybrid.scoring.commands`, a list of 0 to 8 `{name, cmd}` entries set by the owner. After the plan is approved, the plan phase runs each command once in the launch checkout as a bounded read (`readCmd`). It parses stdout strictly as a versioned witness document and adds the witnesses on planned paths to the score with the new rule `command`. From there they count exactly like the built-in extractors: they set the levels, the points and the vetoes, and they show in the score evidence, the report's `## Tier` section and the C3 context. A command that fails or prints an invalid document marks the score undecided, which makes the tier `critical`; the run continues. The config version goes from 3 to 4 and the package from 0.3.0 to 0.4.0, so an old rendered file is rejected with one re-render message. The Nix module, its AC-13 mirrors, the fixtures and the README change in the same change. With no command configured, which is the default, the step sequence and the score evidence stay exactly as they are today.",
+    "design": "## What to build\n\n### 1. Config (wire contract, `packages/pi-sdlc/src/core/config.ts`)\n- `CONFIG_VERSION = 4`. Version messages, each the only error, at path `version`:\n  - V1: `config version 1 is from pi-sdlc 0.1.x: re-render it with the pi-sdlc 0.4 module (version 4)`\n  - V2: `config version 2 is from pi-sdlc 0.2.x: re-render it with the pi-sdlc 0.4 module (version 4)`\n  - new V3: `config version 3 is from pi-sdlc 0.3.x: re-render it with the pi-sdlc 0.4 module (version 4)`\n  - any other version: `must be 4`\n- Bump the package to 0.4.0 in `packages/pi-sdlc/package.json` and in `VERSION` at `src/adapter/activate.ts:40`, and update `test/activate.test.ts:439-442`, because the messages name the 0.4 module.\n- `ScoringConfig` gains `commands: WitnessCommand[]`, with `export interface WitnessCommand { name: string; cmd: string }`.\n- Field rule inside the existing `scoring` strict block: `commands: list(strict({ name, cmd }), 0, 8)`.\n  - `name` uses `matches(/^[a-z][a-z0-9-]{0,31}$/, \"a command name ^[a-z][a-z0-9-]{0,31}$\")`.\n  - `cmd` uses `holds(v => isStr(v) && v !== \"\" && !v.includes(\"\\u0000\"), \"must be a non-empty command without NUL\")`. This keeps `q()` in `readCmd` from ever throwing.\n- New cross-field rule `commandRule(raw, errors)`, added to `parseConfig`'s list and modelled on `languageRule` (`config.ts:428-445`). A name repeated across entries gets the error `duplicate command name` at `workflows.hybrid.scoring.commands.<i>.name` for every later occurrence. It reads only entries whose `name` passed its field rule and never throws.\n\n### 2. Witness document parser (new pure module `packages/pi-sdlc/src/core/witness-doc.ts`)\n- Modelled on `parseSurfaces` (`surfaces.ts:66-90`).\n- The document on stdout: `{\"version\": 1, \"witnesses\": [{\"kind\", \"level\", \"path\", \"rule\", \"detail\"}, ...]}`. Each entry is the README's witness format with `rule` fixed to `\"command\"`.\n- `parseWitnessDoc(text: string): { ok: true; witnesses: CommandWitness[] } | { ok: false; errors: string[] }`, where `CommandWitness = { kind: RiskSignalKind; level: 1 | 2; path: string; detail: string }`.\n- It imports only `./types.ts`, so core purity holds.\n- Error strings are path-prefixed with no file prefix; the caller adds `command <name>: `. They are pinned in AC-8 and AC-20.\n- Error order: document keys first (unknown keys in key order, then `version`, then `witnesses`), then entries in array order. Within an entry: unknown keys, then kind, level, path, rule, detail.\n\n### 3. Extraction (`packages/pi-sdlc/src/core/extract.ts`)\n- `commandLabel = (i) => \"score-command:-:\" + i`.\n- `commandShell(cmd, index)` returns `{kind:\"shell\", label: commandLabel(index), worktree: null, ...readCmd(cmd)}`. The command text is used verbatim, with a 120 s timeout and the 1 MiB stdout cap. It does not use `userCheckCmd`, so there is no `git add -N`.\n- `applyCommand(state, out, name)`:\n  - If the score is already undecided, it returns the state unchanged.\n  - Exit code 125: undecided with `command <name>: stdout over 1048576 bytes`.\n  - Any other non-zero exit: `command <name>: exited <code>`; a signal gives `command <name>: exited by signal`.\n  - A parse failure: `command <name>: <errors[0]>`.\n  - Otherwise, each parsed witness whose `path` is exactly one of `state.planned` becomes `{kind, level, path, rule:\"command\", detail: name + \": \" + detail}`. Witnesses on other paths are dropped silently, the same way the surfaces manifest is matched only against planned paths.\n  - Merge: if the state already holds a `command` witness with the same kind and path, the new one replaces it in place only when its level is higher; otherwise the new one is dropped. This keeps scoreOf's dedup by [kind, path, rule] from ever discarding a higher level.\n- `RULE_ORDER = {surface:0, command:1, fan_in:2, tests:3}`.\n- `ScoreState`'s shape does not change, and neither does `scoreEvidence`.\n\n### 4. Plan phase (`packages/pi-sdlc/src/core/phase-plan.ts`)\n- New `Sub` variant `{ step: \"score_command\"; index: number; score: ScoreState }`, plus:\n  - `what()` returns `score command <index>`.\n  - `isSub` accepts it via `isCount(index) && isScoreState(score)`.\n  - `RULES` gains `\"command\"`.\n  - The `advance` guard and `scoreRead` include the new step; `case \"score_command\"` returns `unexpected`.\n- `nextScoreStep(run, cfg, head, score, next)` takes a cursor: `\"surfaces\"` after the tree, a command index, or `\"refs\"`.\n- Order: tree, then surfaces (when the manifest is tracked and the score is decided), then command 0 to n−1 (each only while decided; the next index is taken from the config list), then one refs read per basename, then the score evidence.\n- `scoreRead`'s failed-effect name for a command is `command <name>`, where the name comes from `cfg…commands[index]`, or `#<index>` when the config has no entry there. CANCELLED still fails the run; any other failure marks the score undecided.\n\n### 5. Types (`packages/pi-sdlc/src/core/types.ts:455`)\n`Witness[\"rule\"]` gains `\"command\"`. The readers (`report.ts:280`, `tier-question.ts:80-85`) print it through `oneLine` and need no change.\n\n### 6. Nix (`modules/pi-sdlc.nix`)\n- `version = 4`.\n- New option `workflows.hybrid.scoring.commands`, default `[]`: a `listOf (submodule { name = strMatching \"[a-z][a-z0-9-]{0,31}\"; cmd = nonEmptyStr; })`, rendered through the existing `inherit … scoring`.\n- Two new `scoringProblems` lines:\n  - `${p}.commands: <n> commands, at most 8`\n  - `${p}.commands: command name <x> occurs more than once (names are unique)` (uses `repeatedIn`)\n- Checks:\n  - `checks/config-parse.nix`: `scoringBounds` gets `commands = []`; \"every key set\" gets 8 commands, one of them named with 32 characters; new rejected fixtures \"nine commands\" and \"a duplicate command name\".\n  - `checks/module-render.nix`: `scoringDefault` gets `commands = []` and `version = 4`.\n  - `checks/module-options.nix`: the scoring default gets `commands = []`.\n  - `checks/default.nix`: every plant edit string `version = 3;` becomes `version = 4;`, plus a new `config-parse-v4-version-3` plant. Add one config-parse plant and one module-eval plant per new assertion.\n- No agreement-table rows for command entries: the runner needs the path in the base rendering, and the default list is empty.\n\n### 7. Tests and harness\n- `test/support/config-fixture.ts`: `version: 4`, `commands: []`.\n- `test/machine-properties.test.ts:874`: the regex becomes `/^score-(tree|surfaces|command|refs):/`.\n- `test/extract.test.ts:65`: the `RULE_ORDER` mirror.\n- `test/scoring.test.ts`: the generator adds `commands: []`.\n- `test/config.test.ts` and `test/hook.test.ts`: the new messages.\n- New `test/witness-doc.test.ts`, modelled on `test/surfaces.test.ts`.\n- Command cases in `test/extract.test.ts` and in `test/machine-plan.test.ts` (via `scored()` with a cfg that has commands).\n- `sim.ts` needs no change: the default config runs no command.\n\n### 8. README\n- Line 165 paragraph: names configured witness commands as a score source.\n- Lines 479-481: the document format and rules.\n- Line 426: config version 4 / 0.4 module.\n- Delete the F3 bullet at line 493.\n\n## Not built\n- No per-command timeout.\n- No input to the command: no planned paths, no launch-HEAD variable.\n- No warning channel for dropped witnesses.\n- No optional-key mechanism in `strict`.\n- No change to `scoring.ts`, `report.ts`, `tier-question.ts` or the `ScoreState` shape.\n\n## How the requirements are met\n- Config, version and Nix: CT-1, AC-1 to AC-7.\n- Parser: CT-2, AC-8, AC-20, AC-9, AC-10, INV-1.\n- Extraction and the plan phase: CT-3, CT-4, AC-11 to AC-17, INV-2, INV-3.\n- Safety: NEG-1 to NEG-4.\n- Docs and checks: AC-18, AC-19.",
+    "requirements": [
+      {
+        "id": "CT-1",
+        "kind": "contract",
+        "text": "`ScoringConfig` (packages/pi-sdlc/src/core/config.ts) gains the required key `commands: WitnessCommand[]` with `export interface WitnessCommand { name: string; cmd: string }`. parseConfig reports a document without it as `{path: \"workflows.hybrid.scoring.commands\", message: \"missing\"}`, and an extra key in an entry as `{path: \"workflows.hybrid.scoring.commands.<i>.<key>\", message: \"unknown key\"}`."
+      },
+      {
+        "id": "AC-1",
+        "kind": "ac",
+        "text": "CONFIG_VERSION is 4. parseConfig on a document with `version: 3` returns exactly one error: `{path: \"version\", message: \"config version 3 is from pi-sdlc 0.3.x: re-render it with the pi-sdlc 0.4 module (version 4)\"}`. Versions 1 and 2 give the existing messages with the ending changed to `re-render it with the pi-sdlc 0.4 module (version 4)`. Any other version gives `must be 4`."
+      },
+      {
+        "id": "AC-2",
+        "kind": "ac",
+        "text": "A command `name` that does not match `^[a-z][a-z0-9-]{0,31}$` (for example \"\", \"Lint\", \"1a\", \"a_b\", or a name of 33 characters) is rejected at `workflows.hybrid.scoring.commands.<i>.name` with `must be a command name ^[a-z][a-z0-9-]{0,31}$`. A name of 32 characters is accepted."
+      },
+      {
+        "id": "AC-3",
+        "kind": "ac",
+        "text": "A command `cmd` that is not a string, is \"\", or contains U+0000 is rejected at `workflows.hybrid.scoring.commands.<i>.cmd` with `must be a non-empty command without NUL`."
+      },
+      {
+        "id": "AC-4",
+        "kind": "ac",
+        "text": "`workflows.hybrid.scoring.commands` must be an array of 0..8 entries. A non-array gives `must be an array`, and 9 entries give `must have 0..8 entries`, both at path `workflows.hybrid.scoring.commands`. An empty list is valid."
+      },
+      {
+        "id": "AC-5",
+        "kind": "ac",
+        "text": "When two or more entries share a `name`, every entry after the first with that name gets `{path: \"workflows.hybrid.scoring.commands.<i>.name\", message: \"duplicate command name\"}`. An entry whose name failed its field rule is not counted. A document whose `commands` or entries are malformed never makes parseConfig throw."
+      },
+      {
+        "id": "AC-6",
+        "kind": "ac",
+        "text": "modules/pi-sdlc.nix renders `version = 4`. It adds the option `programs.piSdlc.workflows.hybrid.scoring.commands`: a list of submodules {name: strMatching \"[a-z][a-z0-9-]{0,31}\"; cmd: nonEmptyStr}, default [], rendered verbatim under `workflows.hybrid.scoring.commands`. It adds two assertions with the messages `programs.piSdlc.workflows.hybrid.scoring.commands: <n> commands, at most 8` and `programs.piSdlc.workflows.hybrid.scoring.commands: command name <x> occurs more than once (names are unique)`."
+      },
+      {
+        "id": "AC-7",
+        "kind": "ac",
+        "text": "checks/config-parse.nix accepts \"scoring at its bounds\" (with `commands = []`) and \"every key set\" (with 8 commands, one of them named with 32 characters). It rejects \"nine commands\" (HM prefix `programs.piSdlc.workflows.hybrid.scoring.commands: 9 commands, at most 8`, tsPath `workflows.hybrid.scoring.commands`) and \"a duplicate command name\" (HM prefix `programs.piSdlc.workflows.hybrid.scoring.commands: command name `, tsPath `workflows.hybrid.scoring.commands.1.name`). checks/module-render.nix and checks/module-options.nix expect `commands = []` by default. checks/default.nix has one config-parse plant and one module-eval plant per new assertion, and its version plants edit `version = 4;`."
+      },
+      {
+        "id": "CT-2",
+        "kind": "contract",
+        "text": "New pure module packages/pi-sdlc/src/core/witness-doc.ts exports `parseWitnessDoc(text: string): { ok: true; witnesses: CommandWitness[] } | { ok: false; errors: string[] }` and `CommandWitness = { kind: RiskSignalKind; level: 1 | 2; path: string; detail: string }`. The accepted document is exactly `{\"version\": 1, \"witnesses\": [ {\"kind\", \"level\", \"path\", \"rule\", \"detail\"} ... ]}`, with 0..256 entries and every entry having exactly those five keys. Leading and trailing whitespace is allowed, because JSON.parse accepts it."
+      },
+      {
+        "id": "AC-8",
+        "kind": "ac",
+        "text": "parseWitnessDoc returns these exact document-level errors: `(root): not JSON` (including empty stdout), `(root): must be an object`, `<key>: unknown key`, `version: missing`, `version: must be 1`, `witnesses: missing`, and `witnesses: must have 0..256 entries` (also for a non-array). Errors are ordered with document-level errors first (unknown keys in key order, then version, then witnesses), then entries in array order."
+      },
+      {
+        "id": "AC-20",
+        "kind": "ac",
+        "text": "parseWitnessDoc returns these exact entry-level errors.\n- `witnesses.<i>: must be an object`\n- `witnesses.<i>.<key>: unknown key`\n- `witnesses.<i>.<field>: missing`\n- `witnesses.<i>.kind: must be one of high_fan_in, public_or_wire_contract, auth_security_trust, schema_serialization_migration, concurrency_unsafe_ffi, thin_or_missing_tests, destructive_irreversible`\n- `witnesses.<i>.level: must be 1 or 2`\n- `witnesses.<i>.path: must be a toplevel-relative path`\n- `witnesses.<i>.rule: must be \"command\"`\n- `witnesses.<i>.detail: must be a string of 1..256 characters`\nWithin one entry the order is unknown keys, then kind, level, path, rule, detail."
+      },
+      {
+        "id": "AC-9",
+        "kind": "ac",
+        "text": "A witness `path` is valid iff it is a string of 1..4096 UTF-16 code units that does not start with `/`, has no empty, `.` or `..` segment, and contains no character in U+0000..U+001F or U+007F. So `src/a.ts` is valid, while `./src/a.ts`, `src//a.ts`, `/src/a.ts`, `src/../a.ts` and `a\\nb` are each rejected."
+      },
+      {
+        "id": "AC-10",
+        "kind": "ac",
+        "text": "A witness `detail` is valid iff it is a string whose `.length` is between 1 and 256 inclusive. \"\" and a string of 257 code units are rejected; strings of 1 and 256 code units are accepted."
+      },
+      {
+        "id": "INV-1",
+        "kind": "inv",
+        "text": "For every input text, parseWitnessDoc returns ok:true exactly when it collects no error. On ok:true the witnesses array has the same length and order as the document's `witnesses` array, and each entry equals the input's kind, level, path and detail. On ok:false errors is non-empty."
+      },
+      {
+        "id": "CT-3",
+        "kind": "contract",
+        "text": "extract.ts exports `commandLabel(index: number): string`, returning `score-command:-:<index>` (0-based position in `scoring.commands`), and `commandShell(cmd: string, index: number)`, returning exactly `{ kind: \"shell\", label: commandLabel(index), worktree: null, ...readCmd(cmd) }`. It also exports `applyCommand(state: ScoreState, out: ShellOutput, name: string): ScoreState`."
+      },
+      {
+        "id": "AC-11",
+        "kind": "ac",
+        "text": "After the `plan` evidence, the plan phase emits in order: `score-tree:-:0`; `score-surfaces:-:0` only when the manifest is tracked and the score is decided; `score-command:-:0` .. `score-command:-:<n-1>` for the n configured commands, each only while the score is decided; `score-refs:-:<i>` per remaining basename; then evidence `score`. With `commands = []` the effect sequence, `run.score` and the `score` evidence content are identical to the current behaviour."
+      },
+      {
+        "id": "AC-12",
+        "kind": "ac",
+        "text": "For a command `<name>` that exits 0 with a valid document, applyCommand adds each witness whose `path` is exactly one of `state.planned` as `{kind, level, path, rule: \"command\", detail: \"<name>: <detail>\"}`. Witnesses on other paths are dropped without error, and a document whose witnesses all fall outside the plan leaves the score decided."
+      },
+      {
+        "id": "INV-2",
+        "kind": "inv",
+        "text": "After any sequence of applyCommand calls, state.witnesses holds at most one witness with rule \"command\" per (kind, path). Its level is the maximum level any command emitted for that pair. Among equal maxima the first one emitted wins, in config order and then document order, and it keeps the position of the pair's first insertion."
+      },
+      {
+        "id": "AC-13",
+        "kind": "ac",
+        "text": "A command read marks the score undecided and the run continues, with no `failed`, the tier `critical` and the remaining command and refs reads skipped. The undecided reason is the first line of:\n- `command <name>: stdout over 1048576 bytes` for exit 125;\n- `command <name>: exited <code>` for any other non-zero exit, or `command <name>: exited by signal` for a null exit;\n- `command <name>: <first parse error>` for an invalid document;\n- `command <name>: <code>: <message>` for a failed effect whose code is not CANCELLED (for example TIMEOUT).\n`<name>` is `#<index>` when the config has no entry at that index."
+      },
+      {
+        "id": "AC-14",
+        "kind": "ac",
+        "text": "A command read answered with code CANCELLED ends the run `failed` with message `score command <index>: CANCELLED: <message>`. A command read answered ok with a value that is not a shell result ends it `failed` with `score command <index>: unexpected result (a shell result)`."
+      },
+      {
+        "id": "AC-15",
+        "kind": "ac",
+        "text": "Command witnesses feed scoreOf like built-in ones. With the default scoring, a command emitting `{kind: \"auth_security_trust\", level: 2, path: <planned path>, rule: \"command\", detail: \"x\"}` gives levels.auth_security_trust = 2, vetoes containing auth_security_trust and tier `critical`. The `score` evidence lists that witness with `\"rule\": \"command\"` and `\"detail\": \"<name>: x\"`."
+      },
+      {
+        "id": "AC-16",
+        "kind": "ac",
+        "text": "The report's `## Tier` witness lines and the C3 (`sdlc-confirm-tier`) context lines show a command witness as `... at <path>: command <name>: <detail>`, with no change to report.ts or tier-question.ts."
+      },
+      {
+        "id": "CT-4",
+        "kind": "contract",
+        "text": "`Witness[\"rule\"]` in types.ts is `\"surface\" | \"command\" | \"fan_in\" | \"tests\"`. extract.ts uses `RULE_ORDER = { surface: 0, command: 1, fan_in: 2, tests: 3 }`, so among equal kind and planned path a surface witness sorts before a command witness, which sorts before fan_in and then tests. phase-plan.ts `RULES` accepts \"command\"."
+      },
+      {
+        "id": "AC-17",
+        "kind": "ac",
+        "text": "phase-plan.ts `isSub` accepts `{step: \"score_command\", index: <non-negative integer>, score: <valid ScoreState>}` and score states containing rule \"command\" witnesses. A score_command sub with a negative or non-integer index, or with an invalid score, ends the run `failed` with `plan phase: unknown sub-state`. A witness with rule \"guess\" is still rejected."
+      },
+      {
+        "id": "INV-3",
+        "kind": "inv",
+        "text": "Adding a command can only raise or keep each kind's level: for every ScoreState s and decided command output o, scoreOf(applyCommand(s, o, n)).levels[k] >= scoreOf(s).levels[k] for every kind k."
+      },
+      {
+        "id": "NEG-1",
+        "kind": "neg",
+        "text": "A configured command is never run through userCheckCmd (no `git add -N` marking) and never in a slice worktree (`worktree` is always null). Its text never comes from agent output, only from `scoring.commands[i].cmd`."
+      },
+      {
+        "id": "NEG-2",
+        "kind": "neg",
+        "text": "No `score-command:` effect is emitted when `scoring.commands` is empty, when the score is undecided before that command's turn, or for a rejected plan."
+      },
+      {
+        "id": "NEG-3",
+        "kind": "neg",
+        "text": "An invalid witness never partially enters the score: a command whose document has any parse error contributes no witness, including witnesses that would have been valid."
+      },
+      {
+        "id": "NEG-4",
+        "kind": "neg",
+        "text": "The ScoreState shape and the `score` evidence document's keys do not change: no new field is persisted for commands."
+      },
+      {
+        "id": "AC-18",
+        "kind": "ac",
+        "text": "README.md:\n- the scoring paragraph names configured witness commands as a score source;\n- the witness-format and planned-witness-commands paragraphs describe `scoring.commands`, the `{\"version\":1,\"witnesses\":[...]}` document, rule `command`, the `<name>: ` detail prefix, out-of-plan paths being dropped, and the 120 s / 1 MiB bounds with undecided-on-failure;\n- the config-version paragraph says version 4 and the 0.4 module;\n- the F3 bullet is removed.\nThe package version is 0.4.0 in package.json and in activate.ts VERSION."
+      },
+      {
+        "id": "AC-19",
+        "kind": "ac",
+        "text": "`cd packages/pi-sdlc && node --test --experimental-strip-types $(find test -name '*.test.ts' | sort)` passes. `nix build --option eval-cache false .#checks.x86_64-linux.<name>` passes for each of pew-layout, npm-deps, typecheck, core-purity, boundary, pew-validation, format, module-eval, config-parse and surfaces-manifest."
+      }
+    ],
+    "assumptions": [
+      "Guess: the launch checkout's working tree equals the launch HEAD while the plan phase scores, because the prechecks require a clean checkout at the repository root (P4) and the run never writes there. Commands read the working tree, not `git show <launchHead>`.",
+      "Commands are written by the owner in Nix and are as trusted as the owner's shell. The design adds no sandbox, allow-list or environment scrubbing.",
+      "Home Manager re-renders config.json together with the package from one flake, so bumping to version 4 only costs a re-render. A stale version-3 file gets the one-message rejection.",
+      "Guess: pew reports a shell that exceeds its timeoutMs either as a non-CANCELLED error (the tests already use code TIMEOUT for score reads) or as a signal exit (exitCode null). Both mark the score undecided; only an owner cancel (CANCELLED) fails the run.",
+      "A command is expected to report on the whole repository. The machine keeps only witnesses on planned paths, so commands need no input from the run.",
+      "The 120 s read bound (READ_TIMEOUT_MS) is enough for the owner's commands; a slower analysis needs a faster command or a follow-up.",
+      "Dropped witnesses (paths outside the plan) leave no trace in the evidence; the owner sees only the witnesses that count.",
+      "Bumping the package to 0.4.0 is in scope because the new version message must name the module that renders version 4.",
+      "A run started on 0.3.x and resumed on 0.4.0 is out of scope: its persisted sub-states stay valid (the new step and rule only widen the validators), but its config must be re-rendered first."
+    ],
+    "alternatives": [
+      {
+        "option": "Keep config version 3 and make `commands` an optional key (or required without a bump).",
+        "whyRejected": "`strict` has no optional-key mechanism, and one version number would then cover two document shapes. The 2→3 precedent bumped the version with a one-message re-render error."
+      },
+      {
+        "option": "Reuse rule \"surface\" for command witnesses instead of adding \"command\".",
+        "whyRejected": "The report and C3 would show command findings as manifest findings, losing provenance. The new value costs only three small edits (types.ts, RULES, RULE_ORDER) plus a test mirror."
+      },
+      {
+        "option": "Drop invalid witnesses (bad kind, level, path or detail) with a warning and keep the rest.",
+        "whyRejected": "A broken command would silently under-score the run. Failing closed to undecided (`critical`) matches how a malformed surfaces manifest is handled and makes the owner fix the command."
+      },
+      {
+        "option": "A bare JSON array or one witness per line (JSONL) on stdout.",
+        "whyRejected": "A versioned object like the surfaces manifest lets the format change later without guessing, and the parser can reuse the manifest's strict, path-prefixed error style."
+      },
+      {
+        "option": "A per-command `timeoutMs` bounded through checkCmd/userCheckCmd.",
+        "whyRejected": "The checks wrapper tails mixed stdout and stderr and marks new files with `git add -N`, which would break the stdout document and write to the index. A new bounded-read wrapper plus a new option and its Nix mirror is more than F3 needs."
+      }
+    ],
+    "riskSignals": [
+      {
+        "signal": "public_or_wire_contract",
+        "path": "packages/pi-sdlc/src/core/config.ts:17",
+        "why": "The config version goes from 3 to 4 and `scoring` gains a required key. The strict parser, the Nix renderer and options (modules/pi-sdlc.nix:204-210, 448-497) and the AC-13 mirror (modules/pi-sdlc.nix:267-300, checks/config-parse.nix) must stay in agreement."
+      },
+      {
+        "signal": "public_or_wire_contract",
+        "path": "README.md:479",
+        "why": "The witness document a command prints becomes a documented external format (`{version:1, witnesses:[...]}`) that owner scripts depend on."
+      },
+      {
+        "signal": "auth_security_trust",
+        "path": "packages/pi-sdlc/src/core/commands.ts:104",
+        "why": "Configured text becomes host-executed shell through readCmd (`/bin/sh -c`) in the owner's checkout. Its stdout is untrusted input parsed into the score and printed in the report and C3."
+      },
+      {
+        "signal": "schema_serialization_migration",
+        "path": "packages/pi-sdlc/src/core/phase-plan.ts:105",
+        "why": "The persisted plan sub-state gains the `score_command` step and the `command` rule. The replay validators (isSub, isWitness) must accept them or a resumed run fails with `plan phase: unknown sub-state`."
+      },
+      {
+        "signal": "high_fan_in",
+        "path": "packages/pi-sdlc/src/core/extract.ts:198",
+        "why": "RULE_ORDER and Witness.rule feed scoreOf, scoreEvidence, report.ts:280, tier-question.ts:80-85 and label-keyed harnesses (test/support/sim.ts:166-196, test/machine-properties.test.ts:874)."
+      },
+      {
+        "signal": "schema_serialization_migration",
+        "path": "checks/default.nix:226",
+        "why": "Plants edit the literal `version = 3;`. The bump must move every such edit string or the plants stop applying."
+      }
+    ],
+    "tier": "critical",
+    "tierRationale": "The task text gives no tier hint. I chose critical for four reasons. The change bumps the public config contract (version 4) across three implementations that must agree (public_or_wire_contract, schema_serialization_migration). It makes owner-configured text host-executed shell whose output feeds the tier decision (auth_security_trust). It widens the persisted sub-state that resumed runs replay. And a scoring mistake can silently lower the tier of every later run."
+  },
+  "proposed": "critical",
+  "floor": "standard",
+  "signalFloor": "critical",
+  "signals": [
+    {
+      "signal": "public_or_wire_contract",
+      "path": "packages/pi-sdlc/src/core/config.ts:17",
+      "why": "The config version goes from 3 to 4 and `scoring` gains a required key. The strict parser, the Nix renderer and options (modules/pi-sdlc.nix:204-210, 448-497) and the AC-13 mirror (modules/pi-sdlc.nix:267-300, checks/config-parse.nix) must stay in agreement."
+    },
+    {
+      "signal": "public_or_wire_contract",
+      "path": "README.md:479",
+      "why": "The witness document a command prints becomes a documented external format (`{version:1, witnesses:[...]}`) that owner scripts depend on."
+    },
+    {
+      "signal": "auth_security_trust",
+      "path": "packages/pi-sdlc/src/core/commands.ts:104",
+      "why": "Configured text becomes host-executed shell through readCmd (`/bin/sh -c`) in the owner's checkout. Its stdout is untrusted input parsed into the score and printed in the report and C3."
+    },
+    {
+      "signal": "schema_serialization_migration",
+      "path": "packages/pi-sdlc/src/core/phase-plan.ts:105",
+      "why": "The persisted plan sub-state gains the `score_command` step and the `command` rule. The replay validators (isSub, isWitness) must accept them or a resumed run fails with `plan phase: unknown sub-state`."
+    },
+    {
+      "signal": "high_fan_in",
+      "path": "packages/pi-sdlc/src/core/extract.ts:198",
+      "why": "RULE_ORDER and Witness.rule feed scoreOf, scoreEvidence, report.ts:280, tier-question.ts:80-85 and label-keyed harnesses (test/support/sim.ts:166-196, test/machine-properties.test.ts:874)."
+    },
+    {
+      "signal": "schema_serialization_migration",
+      "path": "checks/default.nix:226",
+      "why": "Plants edit the literal `version = 3;`. The bump must move every such edit string or the plants stop applying."
+    }
+  ]
+}
