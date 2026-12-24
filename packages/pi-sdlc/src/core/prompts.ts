@@ -3,6 +3,7 @@
 // prompt is brief.ts's (M1.10b); the machine (M1.11–M1.14) puts these into `agent` effects.
 import { fenceLines, oneLine, rawLines, utf8Bytes } from "./text.ts";
 import { clip } from "./decode.ts";
+import { batchWidth } from "./config.ts";
 import type { SdlcConfig } from "./config.ts";
 import { SLICE_ID, quoteJson, quotePath } from "./plan.ts";
 import { flagsBlock } from "./review-flags.ts";
@@ -267,12 +268,21 @@ const PATH_RULE =
 const LISTS_RULE = "`files` holds the non-test files and `tests` the test files; each list is non-empty and the two are disjoint.";
 /** What no check of slices that are built at the same time may need: one machine runs them all. */
 const EXCLUSIVE = "something that only one process on the machine can have (a fixed port, one database, a lock or a file outside the worktree that it writes)";
-const DEPENDS_RULE =
+/** Whether the run builds one slice at a time (`slices.maxParallel` 1), and what the plan prompts then say of it, up to a verb. */
+const serial = (cfg: SdlcConfig): boolean => batchWidth(cfg) === 1;
+const SERIAL =
+  "Slices are built one after the other in this run, each on top of those built before it, and no two of their checks or suite " +
+  "checks overlap: a `check` or `suiteCheck`";
+const dependsRule = (cfg: SdlcConfig): string =>
   "`dependsOn` (optional) lists the ids of the slices this slice builds on: each the id of another slice of the " +
   "plan, at most once, and no cycle; two slices may list the same path only when one depends on the other, " +
-  "directly or through other slices. Slices that do not depend on each other are built at the same time, each " +
-  "without the other's changes. Their checks and suite checks run at the same time on one machine, so no " +
-  `\`check\` or \`suiteCheck\` may need ${EXCLUSIVE}; where that cannot be avoided, chain the slices with \`dependsOn\`.`;
+  "directly or through other slices. " +
+  (serial(cfg)
+    ? `${SERIAL} may use ${EXCLUSIVE}, and needs no \`dependsOn\` for that. \`dependsOn\` still gives the order, the plan's list does ` +
+      "not: a slice that needs another slice's changes reaches it through `dependsOn`."
+    : "Slices that do not depend on each other are built at the same time, each without the other's changes. Their checks and suite " +
+      `checks run at the same time on one machine, so no \`check\` or \`suiteCheck\` may need ${EXCLUSIVE}; where that cannot be ` +
+      "avoided, chain the slices with `dependsOn`.");
 const CHECK_RULE =
   "`check` is one non-empty shell command, run from the repository's top level in a fresh worktree: it runs the " +
   "slice's own tests, it must fail before the slice's code exists (a check that already passes is not red) and " +
@@ -289,10 +299,11 @@ function planRules(cfg: SdlcConfig, tier: Tier, design: Design): string {
   return bullets([
     `A plan has 1 to ${cfg.maxSlices} slices; each slice id matches ${SLICE_ID.source} and is unique.`,
     PATH_RULE,
-    DEPENDS_RULE,
+    dependsRule(cfg),
     LISTS_RULE,
     CHECK_RULE,
-    "`suiteCheck` is the whole-suite command, or null (never an empty string); like `check`, it prepares whatever it needs that git ignores, and independent slices run it at the same time.",
+    "`suiteCheck` is the whole-suite command, or null (never an empty string); like `check`, it prepares whatever it needs that git ignores" +
+      (serial(cfg) ? "." : ", and independent slices run it at the same time."),
     EST_RULE,
     `Every slice's \`covers\` lists 1 to ${MAX_COVERS} requirement ids of the design, each of ${ids} and each at most once; every one of ${ids} is covered by at least one slice.`,
     startAtCloudRule(cfg, tier),
@@ -363,10 +374,15 @@ export function planReviewPrompt(
     "Review the plan against the design: does it cover every requirement of the design, is each slice cohesive and " +
       "within the guidance, and does every check command run the slice's own tests and fail until the slice's " +
       "code exists (the red turn writes the tests first, and the machine checks that)? Also report a slice that needs " +
-      "another slice's code, tests or files but does not reach it through `dependsOn` (slices without such a path between " +
-      `them are built at the same time, each without the other's changes), and a \`check\` or \`suiteCheck\` that ${UNPREPARED}. ` +
-      "Checks of slices without such a path also run at the same time on one machine, so report a `check` or `suiteCheck` " +
-      `that needs ${EXCLUSIVE}, unless the slices that need it are chained with \`dependsOn\`.`,
+      "another slice's code, tests or files but does not reach it through `dependsOn` (" +
+      (serial(cfg)
+        ? "the plan's list gives no order between slices without such a path"
+        : "slices without such a path between them are built at the same time, each without the other's changes") +
+      `), and a \`check\` or \`suiteCheck\` that ${UNPREPARED}. ` +
+      (serial(cfg)
+        ? `${SERIAL} that needs ${EXCLUSIVE} is no finding for that.`
+        : "Checks of slices without such a path also run at the same time on one machine, so report a `check` or `suiteCheck` " +
+          `that needs ${EXCLUSIVE}, unless the slices that need it are chained with \`dependsOn\`.`),
     `${reviewSchema(false)} A finding of severity "blocker", or a "fail" verdict, rejects the plan: it is re-planned ` +
       "with your findings.",
   );

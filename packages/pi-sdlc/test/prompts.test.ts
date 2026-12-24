@@ -300,6 +300,43 @@ describe("every prompt carries its inputs", () => {
     }
   });
 
+  describe("slices.maxParallel (2B-2 amendments C16)", () => {
+    const limited = (maxParallel: number | null, over: SdlcConfig = cfg): SdlcConfig => ({ ...over, slices: { ...over.slices, maxParallel } });
+    const EXCLUSIVE = "something that only one process on the machine can have (a fixed port, one database, a lock or a file outside the worktree that it writes)";
+    const SERIAL = "Slices are built one after the other in this run, each on top of those built before it, and no two of their checks or suite checks overlap: a `check` or `suiteCheck` ";
+    const both = (c: SdlcConfig): string[] => [planPrompt(INPUT, DESIGN, c, "standard"), planReviewPrompt(INPUT, DESIGN, PLAN, [], c)];
+
+    test("at 1 the plan prompt lets a check use a port of its own, and `dependsOn` still gives the order", () => {
+      const [p] = both(limited(1));
+      const rule = p.split("\n").find((l) => l.startsWith("- `dependsOn`"));
+      assert.equal(rule, "- `dependsOn` (optional) lists the ids of the slices this slice builds on: each the id of another slice of the " +
+        "plan, at most once, and no cycle; two slices may list the same path only when one depends on the other, " +
+        `directly or through other slices. ${SERIAL}may use ${EXCLUSIVE}, and needs no \`dependsOn\` for that. ` +
+        "`dependsOn` still gives the order, the plan's list does not: a slice that needs another slice's changes reaches it through `dependsOn`.");
+      assert.ok(p.includes("\n- `suiteCheck` is the whole-suite command, or null (never an empty string); like `check`, it prepares whatever it needs that git ignores.\n"), p);
+    });
+
+    test("at 1 the plan review reports a missing `dependsOn` and no check for what it needs alone", () => {
+      const [, review] = both(limited(1));
+      assert.ok(review.includes(
+        " Also report a slice that needs another slice's code, tests or files but does not reach it through `dependsOn` (the plan's list gives no order " +
+        "between slices without such a path), and a `check` or `suiteCheck` that relies on something git ignores (`node_modules`) and does not prepare it. " +
+        `${SERIAL}that needs ${EXCLUSIVE} is no finding for that.\n`,
+      ), review);
+    });
+
+    test("at 1 neither prompt says that slices or checks run at the same time", () => {
+      for (const p of both(limited(1))) assert.doesNotMatch(p, /at the same time|without the other's changes|chain/);
+    });
+
+    test("null and any limit above 1 leave both prompts byte for byte as they are without it; no limit touches the adjustment slice's", () => {
+      for (const n of [null, 2, 16]) assert.deepEqual(both(limited(n)), both(cfg), String(n));
+      const facts: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], tipWorktree: "/runs/r1/last" };
+      const adjustment = (c: SdlcConfig): string[] => [adjustmentPlanPrompt(INPUT, DESIGN, c, "standard", facts), adjustmentReviewPrompt(INPUT, DESIGN, SLICE, [], c, facts)];
+      for (const n of [null, 1, 2]) assert.deepEqual(adjustment(limited(n)), adjustment(cfg), String(n));
+    });
+  });
+
   test("the plan review asks for a missing dependsOn and an unprepared check, the adjustment review for the check alone (2B-2 amendments C13)", () => {
     const DEPENDENCY =
       "a slice that needs another slice's code, tests or files but does not reach it through `dependsOn` (slices without such a path " +
