@@ -105,17 +105,18 @@ mid-conversation.
    merged with an integration branch in turn. The branch takes the merge, and the
    slice is accepted, only if its check and the suite check pass again on the
    merged tree. A failure there is a regression: a failed attempt, fixed on the
-   next rung. A check that cannot run there (exit 125 to 127) fails the run. A
+   next cloud rung. A check that cannot run there (exit 125 to 127) fails the run. A
    slice that no longer merges begins again on the new tip, on the same rung.
    From that wave on, a run that ends `failed` while it builds slices leaves the
    partial branch too, if any slice was accepted.
 
    The checks and suite checks of slices built at the same time run at the same
    time on one machine, so neither may need what only one process there can have
-   (a fixed port, one database, a lock or a file outside the worktree). The
-   planner is told to chain such slices with `dependsOn`. A check also prepares
-   whatever it needs that git ignores (`node_modules`): the merged tree is checked
-   in a worktree where no agent worked.
+   (a fixed port, one database, a lock or a file outside the worktree that it
+   writes). The planner is told to chain such slices with `dependsOn`. Checks and
+   suite checks must also prepare whatever they need that git ignores
+   (`node_modules`): the merged tree is checked in a worktree where no agent
+   worked.
 5. **Adjustment** (only if questions were queued and the guardian is on). The
    queued non-blocking questions get a disposition in a batched consult; at most
    one extra slice may result, none if the plan is full (see "Owner proposals
@@ -409,7 +410,7 @@ proposal's path, and counts questions by shift and those the owner decided.
   needs what only one process on the machine can have may now fail. If your
   tests need such a thing, say so in the task or a `--context` file: the planner
   is told to chain such slices.
-- **A check prepares what git ignores.** A check that needs a git-ignored file
+- **A check must now prepare what git ignores.** A check or suite check that needs a git-ignored file
   which its agent made (`node_modules`, build output) passed in 0.3. The merged
   tree of parallel slices is checked where no agent worked, so it can fail there.
 
@@ -530,7 +531,8 @@ per pi process).
 - The result is the branch `<featureBranchPrefix><slug>` (`<slug>`: the task
   text reduced to `[a-z0-9-]`, at most 40 characters). A run that stops for a
   human after accepting slices leaves `<prefix><slug>-partial`, and so does one
-  that fails while it builds slices from the first wave of two or more on;
+  that fails while it builds slices from the first wave of two or more on, if any
+  slice was accepted;
   worktrees of a run that did not complete are kept and listed. The report totals
   tokens and cost by step, model, and local or cloud.
 

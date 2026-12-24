@@ -283,7 +283,7 @@ describe("every prompt carries its inputs", () => {
   });
 
   test("plan and plan review: checks that run at the same time share one machine; the adjustment slice runs alone", () => {
-    const EXCLUSIVE = "something that only one process on the machine can have (a fixed port, one database, a lock or a file outside the worktree)";
+    const EXCLUSIVE = "something that only one process on the machine can have (a fixed port, one database, a lock or a file outside the worktree that it writes)";
     const RULE =
       `Their checks and suite checks run at the same time on one machine, so no \`check\` or \`suiteCheck\` may need ${EXCLUSIVE}; ` +
       "where that cannot be avoided, chain the slices with `dependsOn`.";

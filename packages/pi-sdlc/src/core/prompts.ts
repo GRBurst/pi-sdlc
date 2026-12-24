@@ -266,7 +266,7 @@ const PATH_RULE =
   "once within one slice's `files` or `tests`.";
 const LISTS_RULE = "`files` holds the non-test files and `tests` the test files; each list is non-empty and the two are disjoint.";
 /** What no check of slices that are built at the same time may need: one machine runs them all. */
-const EXCLUSIVE = "something that only one process on the machine can have (a fixed port, one database, a lock or a file outside the worktree)";
+const EXCLUSIVE = "something that only one process on the machine can have (a fixed port, one database, a lock or a file outside the worktree that it writes)";
 const DEPENDS_RULE =
   "`dependsOn` (optional) lists the ids of the slices this slice builds on: each the id of another slice of the " +
   "plan, at most once, and no cycle; two slices may list the same path only when one depends on the other, " +

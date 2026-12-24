@@ -402,16 +402,17 @@ function designMarkdown(d: Design, tier: Tier): string {
 }
 
 /** plan.md: the suite check and every slice with its goal, the slices it depends on, paths, check, the requirement ids it covers,
- * and a line that marks the adjustment slice (`adjustment`: its id, null when none was opened). */
+ * and a line that marks the adjustment slice (`adjustment`: its id, null when none was opened), which stands on all the others whatever
+ * its planner listed. */
 function planMarkdown(plan: TddPlan, adjustment: string | null): string {
   const lines = ["# Plan", "", `Suite check: ${plan.suiteCheck ?? "none"}`, ""];
   for (const s of plan.slices) {
     lines.push(
-      `## Slice ${s.id}`, "", `- goal: ${inline(s.goal)}`, ...(s.dependsOn?.length ? [`- depends on: ${s.dependsOn.join(", ")}`] : []),
+      `## Slice ${s.id}`, "", `- goal: ${inline(s.goal)}`, ...(s.id !== adjustment && s.dependsOn?.length ? [`- depends on: ${s.dependsOn.join(", ")}`] : []),
       `- files: ${s.files.join(", ")}`, `- tests: ${s.tests.join(", ")}`, `- check: ${span(s.check)}`,
       `- estimated implementation lines: ${s.estImplLines}`, `- covers: ${s.covers.join(", ")}`,
       ...(s.mechanical === true ? ["- mechanical: yes"] : []), ...(s.startAtCloud === true ? ["- starts at the cloud rung: yes"] : []),
-      ...(s.id === adjustment ? ["- adjustment slice: yes"] : []), "",
+      ...(s.id === adjustment ? ["- adjustment slice: yes, built on all the others"] : []), "",
     );
   }
   return lines.join("\n");

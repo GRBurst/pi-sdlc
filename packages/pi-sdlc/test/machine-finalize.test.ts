@@ -2239,13 +2239,18 @@ describe("M6.25 plan.md lists each slice's covers and marks the adjustment slice
     assert.deepEqual(lines.slice(-5), ["- estimated implementation lines: 40", "- covers: AC-1, INV-2, AC-3", "- mechanical: yes", "- starts at the cloud rung: yes", ""]);
   });
 
+  test("what the planner of the adjustment slice listed in dependsOn is not shown: it stands on all the others", () => {
+    const text = planOf({ plan: { ...ADJ, slices: [ALPHA, BETA, { ...GAMMA, dependsOn: ["alpha"] }] }, facts: { adjust: "slice" } }).split("## Slice gamma")[1];
+    assert.ok(text.includes("- adjustment slice: yes, built on all the others\n") && !text.includes("depends on"), text);
+  });
+
   for (const stage of ["slice", "assess"] as const) {
     test(`an opened adjustment slice (run.adjust ${stage}) is marked, the planned slices are not`, () => {
       const text = planOf({ plan: ADJ, facts: { adjust: stage } });
       assert.equal(text, [
         PLAN_MD,
         "## Slice gamma", "", "- goal: Log the copy", "- files: src/gamma.ts", "- tests: test/gamma.test.ts", "- check: `node --test test/gamma.test.ts`",
-        "- estimated implementation lines: 40", "- covers: AC-2", "- adjustment slice: yes", "",
+        "- estimated implementation lines: 40", "- covers: AC-2", "- adjustment slice: yes, built on all the others", "",
       ].join("\n"));
     });
   }
@@ -2379,7 +2384,7 @@ describe("M6.25 the adjustment slice: the cleanup, the scope gate and the checks
     const { effects } = drive(GSCRIPT, { ...adj({ ...WITH_LEDGER }), cfg: ARTIFACTS() });
     const w = writeOf(effects, "worktree");
     assert.equal(w.worktree, "slice-gamma");
-    assert.ok((w.files[`${ART_DIR}/plan.md`] as string).includes("- covers: AC-2\n- adjustment slice: yes\n"));
+    assert.ok((w.files[`${ART_DIR}/plan.md`] as string).includes("- covers: AC-2\n- adjustment slice: yes, built on all the others\n"));
     assert.equal(Object.keys(w.files).length, 4);
   });
 });
@@ -3364,7 +3369,7 @@ describe("M6.25 review ready tests", () => {
     const plan: TddPlan = { slices: [ALPHA, BETA, slice("gamma", { covers: ["AC-2"], mechanical: true })], suiteCheck: null };
     const w = writeOf(drive({}, { cfg: ARTIFACTS(), plan, facts: { adjust: "assess" } }).effects, "worktree");
     const lines = (w.files[`${ART_DIR}/plan.md`] as string).split("\n");
-    assert.deepEqual(lines.slice(-4), ["- covers: AC-2", "- mechanical: yes", "- adjustment slice: yes", ""]);
+    assert.deepEqual(lines.slice(-4), ["- covers: AC-2", "- mechanical: yes", "- adjustment slice: yes, built on all the others", ""]);
   });
 
   test("R07: a proposal name written twice keeps the last text in the archive", () => {
