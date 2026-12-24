@@ -198,6 +198,18 @@ test("a send that failed or was cut is not what the next one continues: both cou
   assert.deepEqual(await inputs([send(1, 200, [attempt("s", 200)]), send(2, 400, [attempt("s", 400)], { state: "cancelled" }), send(2, 450, [attempt("s", 450)])]), [200, 200, 250]);
 });
 
+test("the order of the records does not matter: a send continues the last turn before its own", async () => {
+  // two handles, their records interleaved; those of h come out of turn
+  const other = (turn: number, counted: number) => send(turn, counted, [attempt("k", counted)], { handle: "k", label: "implement:b:0" });
+  const [one, two, three] = [send(1, 200, [attempt("s", 200)]), send(2, 500, [attempt("s", 500)]), send(3, 900, [attempt("s", 900)])];
+  assert.deepEqual(await inputs([other(1, 50), two, other(2, 80), one, three]), [50, 300, 30, 200, 400]);
+});
+
+test("a turn that was completed twice: the next send continues the later one", async () => {
+  // pi died after pew had settled the record and before it had journaled the turn, so the turn was made again
+  assert.deepEqual(await inputs([send(1, 200, [attempt("s", 200)]), send(2, 500, [attempt("s", 500)]), send(2, 450, [attempt("s", 450)]), send(3, 900, [attempt("s", 900)])]), [200, 300, 250, 450]);
+});
+
 test("every attempt of a later send began with a copy of the session: each counts what it added", async () => {
   assert.deepEqual(await inputs([send(1, 200, [attempt("s", 200)]), send(2, 750, [attempt("s", 250, "AGENT_FAILED"), attempt("s", 500)])]), [200, 350]);
   // an attempt that got no session has added nothing
