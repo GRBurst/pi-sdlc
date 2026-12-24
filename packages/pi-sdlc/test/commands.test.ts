@@ -68,10 +68,12 @@ const randomString = (r: () => number): string => {
 };
 const MAX_CHECK_MS = MAX_TIMER_MS - CHECK_GRACE_MS;
 
-/** §5.5's check text, verbatim: the one trap is set before anything it cleans up exists, and `mktemp` ignores the TERM. */
+/** §5.5's check text, verbatim: a trap is set before anything it cleans up exists, `mktemp` ignores the TERM, and once
+ * the check has ended the trap no longer kills by its pid, which may be another process's by then. */
 const SPEC_CHECK_TEXT =
   `f=; trap '{ kill -TERM -$! || { kill -KILL $! -$!; wait $!; }; } 2>/dev/null; rm -f "$f"; exit 143' TERM; ` +
-  `f=$(trap '' TERM; exec mktemp) || exit 125; timeout -k 10 <s> /bin/sh -c <q(cmd)> >"$f" 2>&1 & wait $!; c=$?; tail -c 65536 "$f"; rm -f "$f"; exit $c`;
+  `f=$(trap '' TERM; exec mktemp) || exit 125; timeout -k 10 <s> /bin/sh -c <q(cmd)> >"$f" 2>&1 & wait $!; c=$?; ` +
+  `trap 'kill -TERM -$! 2>/dev/null; rm -f "$f"; exit 143' TERM; tail -c 65536 "$f"; rm -f "$f"; exit $c`;
 // Function replacers: a quoted word can hold `$'` or `$&`, which a replacement string would expand.
 const checkText = (s: string, word: string): string =>
   SPEC_CHECK_TEXT.replace("<s>", () => s).replace("<q(cmd)>", () => word);

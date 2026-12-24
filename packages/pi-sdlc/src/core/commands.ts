@@ -82,13 +82,16 @@ const MKTEMP = `$(trap '' TERM; exec mktemp)`;
  * the forked process may have missed the TERM (some shells lose one there), so it is killed, with the group it may just have
  * made, and waited for: its redirection would make `$f` anew after the `rm`. */
 const ON_TERM = `{ kill -TERM -$! || { kill -KILL $! -$!; wait $!; }; } 2>/dev/null; rm -f "$f"; exit 143`;
+/** The same once the check has been waited for: its pid may be another process's by then, so only what is left of its group gets
+ * the TERM. */
+const ON_TERM_ENDED = `kill -TERM -$! 2>/dev/null; rm -f "$f"; exit 143`;
 
 /** `mark` (empty or MARK_NEW_FILES) is run between the temp file and `timeout`; the temp file is reused after it. */
 function boundedCheck(cmd: string, ms: number, mark: string): ShellCommand {
   const n = checkMillis(ms);
   return {
     cmd: `f=; trap '${ON_TERM}' TERM; f=${MKTEMP} || exit 125; ` +
-      `${mark}timeout -k ${CHECK_KILL_AFTER_S} ${seconds(n)} /bin/sh -c ${q(cmd)} >"$f" 2>&1 & wait $!; c=$?; ` +
+      `${mark}timeout -k ${CHECK_KILL_AFTER_S} ${seconds(n)} /bin/sh -c ${q(cmd)} >"$f" 2>&1 & wait $!; c=$?; trap '${ON_TERM_ENDED}' TERM; ` +
       `tail -c ${CHECK_OUTPUT_BYTES} "$f"; rm -f "$f"; exit $c`,
     timeoutMs: n + CHECK_GRACE_MS,
   };
@@ -114,7 +117,8 @@ export function userCheckCmd(cmd: string, ms: number): ShellCommand {
  * a second temp file, whose last READ_STDERR_BYTES go to stderr. 125 means oversized only: the
  * command's own 125 becomes 1, and the wrapper's own failures (mktemp, wc, cat) exit 126. Any other
  * failure keeps the command's exit code. Both files are removed on every exit, and on TERM (143) at any
- * step, unless the command outlives the TERM by the second that pew waits before its KILL. */
+ * step, unless the command is still running when pew's KILL comes, 1 s after the TERM: it ignored the TERM, or
+ * it was being forked and missed it (rare; the KILL ends it either way). */
 export function readCmd(cmd: string): ShellCommand {
   return {
     cmd: `f= e=; trap 'rm -f "$f" "$e"; exit 143' TERM; f=${MKTEMP} || exit 126; e=${MKTEMP} || { rm -f "$f"; exit 126; }; ` +
