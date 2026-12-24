@@ -25,11 +25,11 @@ const result = (value: unknown): Answer => ({ tool: "workflow_result", args: val
 const QUESTION = { id: "unit", blocking: true, kind: "gap", question: "Seconds or milliseconds?", evidence: "", proposedDefault: "seconds" };
 const RESUMED = "An earlier session of this turn asked, and was answered:";
 
-function answer(r: Request): Answer {
+function answer(r: Request, plan: TddPlan): Answer {
   switch (r.step) {
     case "design": return result(designOf("standard"));
     case "brief": return result({ overview: "# A context flag\n\nAC-1 and AC-2.\n" });
-    case "plan": return result(PLAN);
+    case "plan": return result(plan);
     case "guardian": return result({ rulings: [s1Ruling("q1")] });
     case "plan_review":
     case "pre_review":
@@ -58,7 +58,7 @@ const worlds: World[] = [];
 const HANGS_MS = 1_200_000;
 
 /** Launches a run in a world of its own and lets every stop end one pi; a new pi goes on each time. `hold` delays an answer. */
-async function play(stops: readonly Stop[], hold: (r: Request, w: World, life: number) => Promise<void>): Promise<Played> {
+async function play(stops: readonly Stop[], hold: (r: Request, w: World, life: number) => Promise<void>, plan: TddPlan = PLAN): Promise<Played> {
   const lives: string[][] = [[]];
   let reached: () => void = () => undefined;
   const never = new Promise<void>(() => undefined);
@@ -74,7 +74,7 @@ async function play(stops: readonly Stop[], hold: (r: Request, w: World, life: n
         if (stop.asked.includes(told(r))) await never;
       }
       await hold(r, w, lives.length);
-      return answer(r);
+      return answer(r, plan);
     },
   });
   worlds.push(w);
@@ -119,6 +119,12 @@ const counted = (xs: readonly string[]): Record<string, number> => {
   for (const x of [...xs].sort()) out[x] = (out[x] ?? 0) + 1;
   return out;
 };
+
+function nothingLeft({ box, repo }: World): void {
+  const git = box.git(repo);
+  assert.equal(git("worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, 1);
+  assert.deepEqual(git("for-each-ref", "--format=%(refname)").trimEnd().split("\n"), ["refs/heads/main", FEATURE]);
+}
 
 const GUARDIAN = "guardian:-:1.0";
 
@@ -204,8 +210,19 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
       assert.equal(git("rev-parse", "HEAD").trim(), head);
       assert.equal(git("symbolic-ref", "HEAD").trim(), "refs/heads/main");
       assert.equal(git("status", "--porcelain"), "");
-      assert.equal(git("worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, 1);
-      assert.deepEqual(git("for-each-ref", "--format=%(refname)").trimEnd().split("\n"), ["refs/heads/main", FEATURE]);
+      nothingLeft(w);
+    });
+  }
+
+  // Two defects of finalize, older than the waves. A `todo` runs and is reported, and does not fail the check: take it out with the fix.
+  for (const [where, args, todo] of [
+    ["when the feature branch has just been made", "branch --no-track *", "the `git branch` that runs again finds the branch and the run ends failed"],
+    ["when a worktree has just been removed", "worktree remove *", "pew cannot open the removed worktree again (WORKTREE_FAILED) and the run ends failed"],
+  ] as const) {
+    test(`a run of one slice, ended ${where}, completes`, { todo }, async () => {
+      const { w } = await play([{ when: "after", args }], () => Promise.resolve(), { slices: [sliceOf("base", [])], suiteCheck: SUITE });
+      assert.equal(w.result().status, "completed", w.result().message);
+      nothingLeft(w);
     });
   }
 });
