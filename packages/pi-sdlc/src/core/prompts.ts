@@ -333,6 +333,9 @@ export function planPrompt(
   );
 }
 
+/** What both plan reviews ask of a check: the worktree it runs in may hold no agent's leftovers (`CHECK_RULE`). */
+const UNPREPARED_CHECK = "a check that relies on something git ignores (`node_modules`) and does not prepare it";
+
 /** The plan-review prompt (§3 phase 4, R2, §5.3): the design, the plan, every check command the
  * machine will run (none has run yet: the reviewer is the only one who sees them) and the size
  * warnings of `validatePlan`. No context files (D20, F14). */
@@ -354,7 +357,9 @@ export function planReviewPrompt(
     sizeGuidance(cfg),
     "Review the plan against the design: does it cover every requirement of the design, is each slice cohesive and " +
       "within the guidance, and does every check command run the slice's own tests and fail until the slice's " +
-      "code exists (the red turn writes the tests first, and the machine checks that).",
+      "code exists (the red turn writes the tests first, and the machine checks that)? Also report a slice that needs " +
+      "another slice's code, tests or files but does not reach it through `dependsOn` (slices without such a path between " +
+      `them are built at the same time, each without the other's changes), and ${UNPREPARED_CHECK}.`,
     `${reviewSchema(false)} A finding of severity "blocker", or a "fail" verdict, rejects the plan: it is re-planned ` +
       "with your findings.",
   );
@@ -437,7 +442,8 @@ export function adjustmentReviewPrompt(input: TaskOnly, design: Design, slice: S
     sizeGuidance(cfg),
     "Review the adjustment slice against its goal and the design: does it do the adjustment and nothing the accepted " +
       "slices already do, is it cohesive and within the guidance, and does its check command run the slice's own tests and " +
-      "fail until the slice's code exists (the red turn writes the tests first, and the machine checks that).",
+      "fail until the slice's code exists (the red turn writes the tests first, and the machine checks that)? " +
+      `Also report ${UNPREPARED_CHECK}.`,
     `${reviewSchema(false)} A finding of severity "blocker", or a "fail" verdict, rejects the adjustment slice: there is no ` +
       "second round, no adjustment slice runs and its questions go to the backlog.",
   );

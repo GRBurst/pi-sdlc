@@ -281,6 +281,19 @@ describe("every prompt carries its inputs", () => {
     assert.ok(ruleOf(adjustmentPlanPrompt(INPUT, DESIGN, cfg, "standard", adj), "`check` is").endsWith(PREPARES));
   });
 
+  test("the plan review asks for a missing dependsOn and an unprepared check, the adjustment review for the check alone (2B-2 amendments C13)", () => {
+    const DEPENDENCY =
+      "a slice that needs another slice's code, tests or files but does not reach it through `dependsOn` (slices without such a path " +
+      "between them are built at the same time, each without the other's changes)";
+    const CHECK = "a check that relies on something git ignores (`node_modules`) and does not prepare it";
+    const plan = planReviewPrompt(INPUT, DESIGN, PLAN, [], cfg);
+    assert.ok(plan.includes(` Also report ${DEPENDENCY}, and ${CHECK}.\n`), plan);
+    const facts: AdjustmentFacts = { goal: "g", rationale: "r", questions: [], plan: PLAN, commits: [], tipWorktree: "/runs/r1/last" };
+    const adjustment = adjustmentReviewPrompt(INPUT, DESIGN, SLICE, [], cfg, facts);
+    assert.ok(adjustment.includes(` Also report ${CHECK}.\n`), adjustment);
+    assert.ok(!adjustment.includes("built at the same time"), "the adjustment slice runs after all the others");
+  });
+
   test("plan: the size numbers come from the config, not from literals (T3)", () => {
     const p = planPrompt(INPUT, DESIGN, oddCfg("warn"), "standard");
     assert.ok(p.includes("3 to 4 files"));
