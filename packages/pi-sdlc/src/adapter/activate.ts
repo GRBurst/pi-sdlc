@@ -2,10 +2,11 @@
 // state once: one `io` and, by config-io's rule, one agent dir, which the one launch store holds (the command and the
 // workflow take their launch dirs from it: M2.5 review L5, M2.7 review L4); one `runs` set (the workflow fills it, G3
 // reads it); one budget-marks store and one contextTokens store (the setup hook writes them, the run's interpreter takes
-// from them; M6.28); one record of the effects, asked by the workflow and registered beside it. Every call makes its own: pi activates again in each runtime instance (a `/resume` or a session switch
-// reloads the extensions in the same process, P6b), so there is no process-global guard and no module-level state. Then it registers
-// with pew (the functions `sdlcHybrid` and `sdlcEffect`, the preparation hook `sdlcStep`, the setup hook `sdlcTurns`) and with pi (one
-// `tool_call` handler for G1–G3, the command `/sdlc-hybrid`, and at load the overview's entry renderer, U15).
+// from them; M6.28); one record of the effects, asked by the workflow and registered beside it. Every call makes its own: pi
+// activates again in each runtime instance (a `/resume` or a session switch reloads the extensions in the same process, P6b), so
+// there is no process-global guard and no module-level state. Then it registers with pew (the functions `sdlcHybrid` and
+// `sdlcEffect`, the preparation hook `sdlcStep`, the setup hook `sdlcTurns`) and with pi (one `tool_call` handler for G1–G3, the
+// command `/sdlc-hybrid`, and at load the overview's entry renderer, U15).
 // The production I/O (fs, child_process, crypto, fetch, timers) is made here from defaults that a test replaces.
 // Adapter: no pew, typebox, pi or pi-tui import; `index.ts` injects pew's `register` and `RunStore`, pi-tui's
 // constructors and pi's markdown theme. `ActivatePi` is the structural part of pi's `ExtensionAPI` it touches.
