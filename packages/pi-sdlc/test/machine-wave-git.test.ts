@@ -16,6 +16,9 @@ import * as sim from "./support/sim.ts";
 import type { Trace } from "./support/sim.ts";
 
 const { ok, err } = sim;
+/** The package's own nix build has no README beside it: what reads it is skipped there. */
+const README = join(import.meta.dirname, "..", "..", "..", "README.md");
+const skip = existsSync(README) ? false : "no README beside the package";
 const boxes: GitSandbox[] = [];
 after(() => boxes.forEach((b) => b.remove()));
 
@@ -52,10 +55,12 @@ interface Options {
   cleanup?: Turn;
   /** The owner at work: called before each effect is run. */
   owner?: (e: Effect, box: GitSandbox) => void;
+  /** What the repository's history holds below the run, beside its first commit. */
+  before?: (git: ReturnType<GitSandbox["git"]>) => void;
 }
 
 /** Runs `plan` in a fresh repository. `turns`: what the workers of each slice do, one entry a turn, whatever its label. */
-function real(plan: TddPlan, turns: Record<string, Turn[]>, { cfg = defaultConfig(), ruling = {}, adjustment, cleanup, owner }: Options = {}): RealRun {
+function real(plan: TddPlan, turns: Record<string, Turn[]>, { cfg = defaultConfig(), ruling = {}, adjustment, cleanup, owner, before }: Options = {}): RealRun {
   const box = gitSandbox("pi-sdlc-wave-git-");
   boxes.push(box);
   const git = box.git();
@@ -64,6 +69,7 @@ function real(plan: TddPlan, turns: Record<string, Turn[]>, { cfg = defaultConfi
   writeFileSync(join(box.dir, "src/base.txt"), "base\n");
   git("add", "-A");
   git("commit", "-qm", "base");
+  before?.(git);
   const paths = new Map<string, string>();
   const exits: RealRun["exits"] = new Map();
   const prompts: RealRun["prompts"] = new Map();
@@ -177,26 +183,48 @@ describe("the accepted slices while a run works and when it ends, on a real repo
     untouched(r);
   });
 
-  test("without that branch the run's own ones tell where the slices are, as the README has it: before a wave, after one, amid the cleanup", () => {
-    /** The commit the README points to. */
-    const found = (box: GitSandbox): string => {
-      const lines = box.git()("log", "--branches=pi-extensible-workflows/r1/*", "--grep=^sdlc(", "--format=%H %s").split("\n");
-      return (lines.find((x) => x.includes(" sdlc(context-flag): ")) ?? lines[0]).split(" ")[0];
+  // the very command the README gives, run as an owner would run it, then its rule for which line to take
+  test("without that branch the run's own ones tell where the slices are, by the README's command: before a wave, after one, amid the cleanup, beside an earlier merged run of the same slug", { skip }, () => {
+    const commands = [...readFileSync(README, "utf8").matchAll(/^ *(git log .*--branches=.*)$/gm)].map((m) => m[1]);
+    assert.equal(commands.length, 1, commands.join("\n"));
+    const command = commands[0].replaceAll("<runId>", "r1");
+    /** An earlier run of the same slug that the owner merged: its commits are below this run's branches, and are none of its. */
+    const merged = (git: ReturnType<GitSandbox["git"]>): void => {
+      git("switch", "-qc", "earlier");
+      git("commit", "-q", "--allow-empty", "-m", "sdlc(context-flag/zeta): a slice of an earlier run");
+      git("commit", "-q", "--allow-empty", "-m", "sdlc(context-flag): overview, design and plan");
+      git("switch", "-q", "main");
+      git("merge", "-q", "--no-ff", "-m", "merge the earlier run", "earlier");
+      git("branch", "-qD", "earlier");
     };
-    const files = (box: GitSandbox): string => box.git()("ls-tree", "-r", "--name-only", found(box), "--", "src").replaceAll(/src\/|\.txt/g, "");
+    /** The slices in the commit the README's rule picks, under the owner's `grep.patternType`. */
+    const found = ({ box }: RealRun, type: string): string[] => {
+      box.git()("config", "grep.patternType", type);
+      const r = box.sh(command);
+      assert.deepEqual([r.status, r.stderr], [0, ""], `${type}: ${command}`);
+      const lines = r.stdout.trim().split("\n");
+      const picked = (lines.find((x) => x.includes(" sdlc(context-flag): ")) ?? lines[0]).split(" ")[0];
+      return box.git()("ls-tree", "-r", "--name-only", picked, "--", "src").replaceAll(/src\/|\.txt/g, "").split("\n");
+    };
     const gone = err("EFFECT_FAILED", "the session is gone");
     const chain: TddPlan = { slices: plan.slices.map((s, i) => ({ ...s, dependsOn: i === 0 ? [] : [plan.slices[i - 1].id] })), suiteCheck: null };
-    const cases: [string, RealRun][] = [
-      ["base zero", real(plan, { base: turns().base, alpha: [{ says: gone }], beta: plainTurns("beta") }, { cfg })],
-      ["alpha base beta zero", real(plan, { ...turns(), gamma: [{ says: gone }] }, { cfg })],
-      ["alpha base zero", real(chain, { base: turns().base, alpha: turns().alpha, beta: [{ files: { "test/beta.txt": "expects done\n" }, says: gone }] }, { cfg })],
-      ["alpha base beta gamma zero", real(plan, turns(), { cleanup: { files: { "src/zero.txt": "tidied\n" }, says: gone } })],
+    const cases: [string, TddPlan, Record<string, Turn[]>, Options][] = [
+      ["base zero", plan, { base: turns().base, alpha: [{ says: gone }], beta: plainTurns("beta") }, { cfg }],
+      ["alpha base beta zero", plan, { ...turns(), gamma: [{ says: gone }] }, { cfg }],
+      ["alpha base zero", chain, { base: turns().base, alpha: turns().alpha, beta: [{ files: { "test/beta.txt": "expects done\n" }, says: gone }] }, { cfg }],
+      ["alpha base beta gamma zero", plan, turns(), { cleanup: { files: { "src/zero.txt": "tidied\n" }, says: gone } }],
     ];
-    for (const [want, r] of cases) {
-      assert.equal(r.t.result.status, "failed", r.t.result.message);
-      const seen = files(r.box).split("\n");
-      for (const s of want.split(" ")) assert.ok(seen.includes(s), `${want}: ${seen.join()}`);
-      assert.deepEqual(violations(r.t), []);
+    for (const [want, p, t, options] of cases) {
+      for (const history of [undefined, merged]) {
+        const r = real(p, t, { ...options, before: history });
+        const what = `${want}${history === undefined ? "" : " beside an earlier run"}`;
+        assert.equal(r.t.result.status, "failed", r.t.result.message);
+        for (const type of ["basic", "extended", "perl", "fixed"]) {
+          const seen = found(r, type);
+          for (const s of want.split(" ")) assert.ok(seen.includes(s), `${what}, ${type}: ${seen.join()}`);
+        }
+        assert.deepEqual(violations(r.t), []);
+      }
     }
   });
 

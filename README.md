@@ -465,7 +465,7 @@ proposal's path, and counts questions by shift and those the owner decided.
   at the run's own branches (they stay until `/workflow` → Delete removes them):
 
   ```sh
-  git log --branches='pi-extensible-workflows/<runId>/*' --grep='^sdlc(' --format='%h %s'
+  git log --basic-regexp --branches='pi-extensible-workflows/<runId>/*' --not HEAD --grep='^sdlc[(]' --format='%h %s'
   ```
 
   The first commit `sdlc(<slug>): …` holds every accepted slice; if there is
