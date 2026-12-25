@@ -11,7 +11,7 @@
 // it: what is finished lands first, unless the integration worktree itself has failed.
 //
 // A slice that waits is a `BranchStart`, all its next branch needs. The machine owns the facts of the run it is given; the
-// phase owns the effects' order around it and the end of the run (the partial branch).
+// phase owns the effects' order around it and the end of the run; the branch an end leaves is the machine's (`partial-branch.ts`).
 // Pure: no node, pi or pew imports; the states are plain data.
 import { batchWidth } from "./config.ts";
 import type { SdlcConfig } from "./config.ts";

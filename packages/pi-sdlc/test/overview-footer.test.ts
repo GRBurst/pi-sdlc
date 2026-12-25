@@ -33,8 +33,8 @@ const item = (n: number, over: Partial<AdjustItem> = {}): AdjustItem => ({
 });
 
 /** The decision lines of the two proposals (proposal.ts keeps them module-local; the test pins them so a reword breaks it). */
-const YES_NO = "Yes = the run continues with this decision; No = the run stops (human_stop), finished slices stay on the partial branch.";
-const YES_NO_ADJUST = "Yes = the run continues with these dispositions; No = the run stops (human_stop), finished slices stay on the partial branch.";
+const YES_NO = "Yes = the run continues with this decision; No = the run stops (human_stop), accepted slices stay on the partial branch.";
+const YES_NO_ADJUST = "Yes = the run continues with these dispositions; No = the run stops (human_stop), accepted slices stay on the partial branch.";
 
 const lines = (s: string): string[] => s.split("\n");
 

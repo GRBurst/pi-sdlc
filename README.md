@@ -41,8 +41,8 @@ runtime facts: [`docs/runtime-facts.md`](docs/runtime-facts.md).
 
 Prechecks report all failures at once: pew loaded, session idle, valid config, a
 git repository at its root (not a dotfile repository) with a commit and a clean
-tree, a free feature branch, the local server answering, a git identity, and git
-2.41 or newer if slices can be built in parallel.
+tree, a free feature branch and partial branch, the local server answering, a
+git identity, and git 2.41 or newer if slices can be built in parallel.
 
 **Keep the checkout unchanged until the run ends** (no commits, no edits, no
 branch switch). The run creates its worktrees from your checkout (under pew's run
@@ -94,8 +94,9 @@ mid-conversation.
    (mid, top, top with more thinking), never back to local. `localRetryCap`
    (default 2) is how many local attempts a slice gets, the first included. A
    regression, a false "tests pass" claim or a repeated failure skips the
-   remaining local attempts. When the ladder ends the run stops for a human; if
-   any slice was accepted it leaves a partial branch (`<prefix><slug>-partial`).
+   remaining local attempts. When the ladder ends the run stops for a human.
+   Slices accepted by then are on the partial branch, as at every end that is not
+   `completed` (see "Recovery").
 
    **Slices in parallel.** A wave holds slices whose dependencies have all been
    accepted; the next wave starts when all of its slices have been. The slices of
@@ -109,9 +110,7 @@ mid-conversation.
    accepted, only if its check and the suite check pass again on the merged tree.
    A failure there is a regression: a failed attempt, fixed on the next cloud
    rung. A check that cannot run there (exit 125 to 127) fails the run. A slice
-   that no longer merges begins again on the new tip, on the same rung. From that
-   wave on, a run that ends `failed` while it builds slices leaves the partial
-   branch too, if any slice was accepted.
+   that no longer merges begins again on the new tip, on the same rung.
 
    The checks and suite checks of slices built at the same time run at the same
    time on one machine, so neither may need what only one process there can have
@@ -441,13 +440,33 @@ proposal's path, and counts questions by shift and those the owner decided.
 
 ## Recovery
 
+- **A run that did not complete keeps its accepted slices** on
+  `<prefix><slug>-partial`: at every end that is not `completed`, in any phase,
+  once a slice was accepted. The result's `partialBranch` names it. The branch
+  is not checked out, and no branch of yours moves. A run that ends after
+  finalize has made the feature branch makes none: the feature branch holds the
+  work and the end's message names it. If git cannot make the partial branch (the
+  name is taken at another commit, or a branch `…-partial/x` is in the way), a
+  warning gives git's reason and the run ends as it would have. The launch of the
+  same task is refused while the partial branch exists: rename it first, or
+  delete it (`git branch -d` refuses work that is not merged; `-D` deletes it
+  even so, and that work is then on no branch of yours).
+- **A run that was stopped, died or crashed has not come to an end of its own**,
+  so it makes no partial branch. Resume it where you can (below). For one that
+  is not resumed, list the run's branches with the last commit of each and branch
+  from the one you want (they stay until `/workflow` → Delete removes them):
+
+  ```sh
+  git branch --list 'pi-extensible-workflows/<runId>/*' --format='%(refname:short) %(contents:subject)'
+  ```
 - **Quitting pi** (an orderly exit; measured with SIGTERM) while a run is
   attached in the foreground *cancels* it, with no recovery: relaunch with
   `/sdlc-hybrid`. A failed run is relaunched too, never retried
   (`workflow_retry` is blocked). Pew's per-run branches and worktrees never
-  collide with a new run's, but the feature branch `<prefix><slug>` must be
-  free. Check an old one before you delete it: it may hold the finished work of a
-  run that was stopped in finalize. `/workflow` can delete a run's kept
+  collide with a new run's, but the feature branch `<prefix><slug>` and the
+  partial branch must be free. Check an old feature branch before you delete it:
+  it may hold the finished work of a run that was stopped in finalize.
+  `/workflow` can delete a run's kept
   worktrees. Do not move a run's worktrees; copy what you need: finalize takes one
   that was moved with `mv` for removed, and deletes its branch and git's record of
   it.
@@ -641,12 +660,10 @@ per pi process).
   ledger and `proposals/`, every kept review record and check output and the
   report to `<archiveDir>/<slug>-<runId>/`.
 - The result is the branch `<featureBranchPrefix><slug>` (`<slug>`: the task
-  text reduced to `[a-z0-9-]`, at most 40 characters). A run that stops for a
-  human after accepting slices leaves `<prefix><slug>-partial`, and so does one
-  that fails while it builds slices from the first wave of two or more on, if any
-  slice was accepted;
-  worktrees of a run that did not complete are kept and listed. The report totals
-  tokens and cost by step, model, and local or cloud.
+  text reduced to `[a-z0-9-]`, at most 40 characters). A run that does not
+  complete leaves its accepted slices on `<prefix><slug>-partial` instead
+  ("Recovery"); its worktrees are kept and listed. The report totals tokens and
+  cost by step, model, and local or cloud.
 
 ## Extension points
 
@@ -748,8 +765,20 @@ process's `PATH`.
   multi-line text is already fenced and readable; follow up on narrowing the
   set to what can start a block, a link or emphasis, or on a code span, without
   losing that guarantee.
-- Follow up: how to tell a resumed run from a fresh one, and how to keep the
-  slices a dead run already committed.
+- Recovering a whole interrupted run is unverified. That a run in the background
+  goes on after an orderly shutdown was measured on pew's host alone, with a
+  scripted core and shell steps ("A stop and the function's result" in
+  `docs/runtime-facts.md`). A run that died with an owner checkpoint open and
+  was resumed after a machine restart re-ran the first slice's implementer
+  instead of continuing where it stopped, then ended `failed` on a
+  slice-checkout read (run
+  `e6b001a6-8776-4693-9e90-a0ceba6bd6d7`, 2026-12-21; five slices were already
+  committed on their own branches and none of them reached a feature branch).
+  Follow up: what a resume replays versus re-executes, how to tell a resumed run
+  from a fresh one. A run that dies or is stopped makes no partial branch: its
+  slices stay on pew's branches until you take them ("Recovery").
+- Make finalize resumable: a run stopped after its first worktree was removed ends
+  `failed` on a resume ("Recovery").
 - Open: phases as data, local-only and cloud-only workflows, a plan checkpoint
   for tier `critical`, pruning of launch directories.
 

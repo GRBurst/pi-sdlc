@@ -74,7 +74,7 @@ describe("proposalMarkdown", () => {
     for (const want of [
       "Which unit?", "Second line", "Evidence:", "docs say ms", "The worker's default:", "seconds", "`ms` → `seconds`", "use seconds",
       "\\[verified\\: code\\] fine", "moderate", "- `R1`", "- `R2`", "a new overview",
-      "Yes = the run continues with this decision; No = the run stops (human_stop), finished slices stay on the partial branch.",
+      "Yes = the run continues with this decision; No = the run stops (human_stop), accepted slices stay on the partial branch.",
     ]) assert.ok(l.includes(want), want);
   });
   test("no evidence: the section says none; no impacted ids: none; empty wouldChange: none", () => {
@@ -204,7 +204,7 @@ describe("adjustProposal", () => {
     assert.ok(l.indexOf("## Owner-routed items") < l.indexOf("### q2: Question 2?") && l.indexOf("### q4: Question 4?") < l.indexOf("## Other items"));
     assert.ok(l.indexOf("## Adjustment") < l.indexOf("## Owner-routed items"));
     assert.ok(l.includes("- Goal: Close the gap") && l.includes("- Rationale: two items belong together") && l.includes("- Items: `q4`"));
-    assert.ok(l.includes("Yes = the run continues with these dispositions; No = the run stops (human_stop), finished slices stay on the partial branch."));
+    assert.ok(l.includes("Yes = the run continues with these dispositions; No = the run stops (human_stop), accepted slices stay on the partial branch."));
   });
   test("ids the guardian did not assess (a batch failed twice): one line naming them, before the adjustment; none: no such line (M6.22 review L4)", () => {
     const base = { run: "r", adjustment: null, cfg: defaultConfig(), items: [item(1)] };

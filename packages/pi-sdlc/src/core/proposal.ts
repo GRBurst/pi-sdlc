@@ -23,8 +23,8 @@ export const NO_REASON = "(no reason given)";
 const EMPTY = "(empty)";
 const UNTITLED = "(untitled)";
 
-const YES_NO = "Yes = the run continues with this decision; No = the run stops (human_stop), finished slices stay on the partial branch.";
-const YES_NO_ADJUST = "Yes = the run continues with these dispositions; No = the run stops (human_stop), finished slices stay on the partial branch.";
+const YES_NO = "Yes = the run continues with this decision; No = the run stops (human_stop), accepted slices stay on the partial branch.";
+const YES_NO_ADJUST = "Yes = the run continues with these dispositions; No = the run stops (human_stop), accepted slices stay on the partial branch.";
 
 
 /** Model text as a block: one line escaped, several lines a fenced code block; `prefix` indents it under a list item. */
