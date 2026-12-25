@@ -54,7 +54,24 @@ and `resume.md` differ, this file holds.
 - **A13** The description of `sdlcEffect` is one short line; its breadcrumb is the effect's label if
   `invoke` takes one.
 
+## The owner's answers (2026-12-25)
+
+- **Q1: yes.** R6 is built, with A10's limits.
+- **Q3: yes.** A run is resumed only by exactly the version that began it (D3, A5).
+- **Q2: yes, the finished slices are on `<prefix><slug>-partial` while the run works.** This takes back A9's cut, not
+  its end rule. **A14** is what holds now:
+  - After each acceptance outside a wave, and after each wave that landed something, one effect brings the branch
+    to the accepted tip. At every end that is not `completed` A9's rule holds as built (`core/partial-branch.ts`).
+  - The reasons for the cut become its rules. The run moves the branch only from the commit where it last put it;
+    it never moves or deletes a branch that is checked out in any worktree; it never takes over a branch it did not
+    make. What it may not move is one warning, not a failure, and the run goes on.
+  - The result, the report and the log name the branch only for the commit it is really at.
+  - A run that completes deletes the branch once the feature branch holds the work, under the same rules; if it may
+    not, a warning says that the branch is left and that the feature branch has all of it.
+  - Every command accepts the state it leaves behind (D2's rule).
+  - P8 refuses a launch while the branch exists, and its text is also true for a run that still works or was stopped.
+
 ## Order
 
-R3 (running) and R1 with R2 as one stream first. Then R5 with A5, R4 as cut by A9, R6 with A10. R7 last.
+R3 (running) and R1 with R2 as one stream first. Then R5 with A5, R4 (A9's end rule), then A14, R6 with A10. R7 last.
 Stream S needs stream G and touches none of R1 and R2's files but `activate.ts`.
