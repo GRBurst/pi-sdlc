@@ -48,12 +48,14 @@ interface Options {
   ruling?: Partial<Ruling>;
   /** The queued questions ask for this slice. */
   adjustment?: Slice;
+  /** What the cleanup agent does. */
+  cleanup?: Turn;
   /** The owner at work: called before each effect is run. */
   owner?: (e: Effect, box: GitSandbox) => void;
 }
 
 /** Runs `plan` in a fresh repository. `turns`: what the workers of each slice do, one entry a turn, whatever its label. */
-function real(plan: TddPlan, turns: Record<string, Turn[]>, { cfg = defaultConfig(), ruling = {}, adjustment, owner }: Options = {}): RealRun {
+function real(plan: TddPlan, turns: Record<string, Turn[]>, { cfg = defaultConfig(), ruling = {}, adjustment, cleanup, owner }: Options = {}): RealRun {
   const box = gitSandbox("pi-sdlc-wave-git-");
   boxes.push(box);
   const git = box.git();
@@ -104,6 +106,10 @@ function real(plan: TddPlan, turns: Record<string, Turn[]>, { cfg = defaultConfi
             writeFileSync(join(cwd, path), content);
           }
           result = turn.says ?? WORKED;
+        }
+        if (cwd !== undefined && e.step === "cleanup" && cleanup !== undefined) {
+          for (const [path, content] of Object.entries(cleanup.files ?? {})) writeFileSync(join(cwd, path), content);
+          result = cleanup.says;
         }
         if (e.schema === "queueRuling" && adjustment !== undefined) result = sim.queueRulingAnswer(e.prompt, () => "adjustment");
         else if (e.step === "guardian" && e.schema !== "queueRuling") result = { ok: true, value: { rulings: sim.askedIds(e.prompt).map((q) => sim.s1Ruling(q, ruling)) }, contextTokens: 1000 };
@@ -169,6 +175,29 @@ describe("the accepted slices while a run works and when it ends, on a real repo
     assert.deepEqual([r.t.result.status, r.t.result.partialBranch, r.t.result.warnings, violations(r.t)], ["failed", PARTIAL, [], []], r.t.result.message);
     assert.deepEqual(onPartial(r.box), ["alpha", "beta", "zero"]);
     untouched(r);
+  });
+
+  test("without that branch the run's own ones tell where the slices are, as the README has it: before a wave, after one, amid the cleanup", () => {
+    /** The commit the README points to. */
+    const found = (box: GitSandbox): string => {
+      const lines = box.git()("log", "--branches=pi-extensible-workflows/r1/*", "--grep=^sdlc(", "--format=%H %s").split("\n");
+      return (lines.find((x) => x.includes(" sdlc(context-flag): ")) ?? lines[0]).split(" ")[0];
+    };
+    const files = (box: GitSandbox): string => box.git()("ls-tree", "-r", "--name-only", found(box), "--", "src").replaceAll(/src\/|\.txt/g, "");
+    const gone = err("EFFECT_FAILED", "the session is gone");
+    const chain: TddPlan = { slices: plan.slices.map((s, i) => ({ ...s, dependsOn: i === 0 ? [] : [plan.slices[i - 1].id] })), suiteCheck: null };
+    const cases: [string, RealRun][] = [
+      ["base zero", real(plan, { base: turns().base, alpha: [{ says: gone }], beta: plainTurns("beta") }, { cfg })],
+      ["alpha base beta zero", real(plan, { ...turns(), gamma: [{ says: gone }] }, { cfg })],
+      ["alpha base zero", real(chain, { base: turns().base, alpha: turns().alpha, beta: [{ files: { "test/beta.txt": "expects done\n" }, says: gone }] }, { cfg })],
+      ["alpha base beta gamma zero", real(plan, turns(), { cleanup: { files: { "src/zero.txt": "tidied\n" }, says: gone } })],
+    ];
+    for (const [want, r] of cases) {
+      assert.equal(r.t.result.status, "failed", r.t.result.message);
+      const seen = files(r.box).split("\n");
+      for (const s of want.split(" ")) assert.ok(seen.includes(s), `${want}: ${seen.join()}`);
+      assert.deepEqual(violations(r.t), []);
+    }
   });
 
   test("the owner has it checked out to the end: it stays as it was, the run completes, one warning; a run that ends early says what it lacks", () => {

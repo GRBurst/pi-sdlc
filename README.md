@@ -95,8 +95,8 @@ mid-conversation.
    (default 2) is how many local attempts a slice gets, the first included. A
    regression, a false "tests pass" claim or a repeated failure skips the
    remaining local attempts. When the ladder ends the run stops for a human.
-   Slices accepted by then are on the partial branch, as at every end that is not
-   `completed` (see "Recovery").
+   Slices accepted by then are on the partial branch, as they are while the run
+   works and at every end that is not `completed` (see "Recovery").
 
    **Slices in parallel.** A wave holds slices whose dependencies have all been
    accepted; the next wave starts when all of its slices have been. The slices of
@@ -437,25 +437,39 @@ proposal's path, and counts questions by shift and those the owner decided.
 
 ## Recovery
 
-- **A run that did not complete keeps its accepted slices** on
-  `<prefix><slug>-partial`: at every end that is not `completed`, in any phase,
-  once a slice was accepted. The result's `partialBranch` names it. The branch
-  is not checked out, and no branch of yours moves. A run that ends after
-  finalize has made the feature branch makes none: the feature branch holds the
-  work and the end's message names it. If git cannot make the partial branch (the
-  name is taken at another commit, or a branch `…-partial/x` is in the way), a
-  warning gives git's reason and the run ends as it would have. The launch of the
-  same task is refused while the partial branch exists: rename it first, or
-  delete it (`git branch -d` refuses work that is not merged; `-D` deletes it
-  even so, and that work is then on no branch of yours).
-- **A run that was stopped, died or crashed has not come to an end of its own**,
-  so it makes no partial branch. Resume it where you can (below). For one that
-  is not resumed, list the run's branches with the last commit of each and branch
-  from the one you want (they stay until `/workflow` → Delete removes them):
+- **The accepted slices are on `<prefix><slug>-partial`** from the first one on,
+  while the run works: the run makes the branch, and moves it on after each
+  accepted slice, or after each wave that landed one. A completed run deletes it:
+  the feature branch holds the work. A run that ends in any other way leaves it,
+  and the result's `partialBranch` names it; if finalize had made the feature
+  branch by then, that one holds the work, the end's message names it and the
+  partial branch is deleted. A run that was stopped, died or crashed leaves it
+  too, at the slices accepted by then.
+- **To look at it while the run works,** use `git log` and `git diff`, or a
+  worktree of its own (`git worktree add --detach ../look <branch>`); do not
+  switch the checkout the run was started from. The run moves and deletes the
+  branch only from the commit where it put it, and never while a worktree has it
+  checked out; it leaves alone one that you moved or that it did not make, goes
+  on without it, and tries again after the next slice. If the branch is not
+  right in the end, one warning says why, where it is, what it lacks and which
+  commit holds every accepted slice.
+- **A launch is refused while the partial branch exists.** Look whose it is: a
+  run's that still works (let it end), one's that was stopped or interrupted
+  (resume it, below; it goes on with the branch), or one's that ended early. The
+  slug is only the start of a task's text, so it can also belong to another
+  task, or be the feature branch of a task whose name ends in "partial". What you
+  do not need there you can rename, or delete: `git branch -d` refuses work that
+  is not merged; `-D` deletes it even so, and that work is then on no branch of
+  yours.
+- **If a run died and its partial branch is missing or was not the run's,** look
+  at the run's own branches (they stay until `/workflow` → Delete removes them):
 
   ```sh
-  git branch --list 'pi-extensible-workflows/<runId>/*' --format='%(refname:short) %(contents:subject)'
+  git log --branches='pi-extensible-workflows/<runId>/*' --grep='^sdlc(' --format='%h %s'
   ```
+
+  The first commit `sdlc(<slug>): …` holds every accepted slice; if there is
+  none, the first `sdlc(<slug>/<slice>): …` does. Make a branch there.
 - **Quitting pi leaves the run resumable**, in the foreground too: Ctrl-C twice,
   Ctrl-D, `/quit`, a closed terminal, a `kill`. So does leaving the session with
   `/new`, `/resume`, `/fork` or `/clone`: the run waits in the session that it was
@@ -485,7 +499,6 @@ proposal's path, and counts questions by shift and those the owner decided.
   with an error that says to relaunch. Do not resume a run that an earlier
   pi-sdlc version started; relaunch it. Such a run may be refused (a 0.2.0 run on
   0.2.1 fails at its first replayed staged diff read) or be taken on and fail
-  later (see "Upgrading from 0.3").
 - **A killed process (SIGKILL)** can leave pew's worker (`pi-wf-*/child.cjs`)
   running and `pi-wf-*` directories in the runtime temporary directory. Kill the
   worker and remove those directories before relaunching.
