@@ -310,6 +310,8 @@ in {
       pew-record-killed = pewRecord (planted "pew-record-killed" "sed -i 's/(job.undecided(outcome) ? { again: true } : {})/{}/' packages/pi-sdlc/src/adapter/effect-record.ts");
       # a slice whose ref has moved before pi died: the command that runs again must know it
       real-pew-landing-once = realPew (planted "real-pew-landing-once" "sed -i 's/ || \\[ .*readRefCmd(input.ref).*\\]`,/`,/' packages/pi-sdlc/src/core/merge-queue.ts");
+      # a run of 0.4 begins again under the owner's old Yes, unless a record without a version is another version's
+      real-pew-old-run = realPew (planted "real-pew-old-run" "sed -i 's/if (verdict.version !== deps.version) {/if (verdict.version !== null \\&\\& verdict.version !== deps.version) {/' packages/pi-sdlc/src/adapter/workflow.ts");
       format-unformatted = format (planted "format-unformatted" "printf '{a=1;}\\n' > checks/unformatted.nix");
       # AC-17: the manifest check's negative cases, over a planted copy of the source
       surfaces-manifest-unmatched = surfacesManifest (planted "surfaces-manifest-unmatched" "sed -i 's|packages/pi-sdlc/src/core/commands.ts|packages/pi-sdlc/src/core/absent.ts|' .pi-sdlc/surfaces.json");
