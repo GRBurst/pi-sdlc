@@ -27,7 +27,7 @@ import { initialFacts, resultOf } from "../core/state.ts";
 import type { Advance, RunFacts } from "../core/state.ts";
 import type { Effect, EffectResult, RunInput, RunWaveEffect, SdlcResult, WaveBranchOutcome } from "../core/types.ts";
 import { loadConfig } from "./config-io.ts";
-import type { IoDeps } from "./config-io.ts";
+import type { IoDeps, RunConfigs } from "./config-io.ts";
 import type { ContextTokenEntries } from "./context-tokens.ts";
 import { OtherStep, RecordError, keyOf } from "./effect-record.ts";
 import type { EffectRecord, Invoker } from "./effect-record.ts";
@@ -70,6 +70,8 @@ export interface SdlcHybridDeps {
   owner: Pick<OwnerQuestion, "end">;
   /** The config, read per run (spec §14). */
   io: IoDeps;
+  /** Where the hooks that prepare the run's agents find that config: the file may change while the run works. */
+  configs: Pick<RunConfigs, "keep">;
   /** G2's store (M2.3); its `agentDir` is the one source of the run's launch dir (M2.5 review L5). */
   launches: Pick<LaunchStore, "consume" | "agentDir">;
   /** G3's runIds of this session's runs (spec §8): every run that passes the name check joins it. */
@@ -209,6 +211,7 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
       }
       return step.result;
     }
+    const forget = deps.configs.keep(runId, cfg);
     try {
       return await drive(execute);
     } catch (err) {
@@ -218,10 +221,12 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
         const question = otherStep({ ...named, version: deps.version, differs: err.differs, accepted: facts.slices.map((s) => s.id), prefix: cfg.featureBranchPrefix });
         await deps.owner.end(ctx, question);
         step = endFailed(step.state, question.ended, cfg);
-        return drive(executeApart);
+        return await drive(executeApart); // `finally` waits for it
       }
       if (err instanceof RecordError) return cannotGoOn(facts, err.message);
       throw err;
+    } finally {
+      forget();
     }
   }
 

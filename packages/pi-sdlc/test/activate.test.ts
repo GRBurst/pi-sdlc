@@ -307,7 +307,7 @@ describe("activate: one shared object each", () => {
     assert.deepEqual(recorded, { ok: true, path: `${AGENT}/pi-sdlc/launch/n-1/call.json` });
     await w.one<ReturnType<typeof makeSdlcHybrid>>("makeSdlcHybrid").result.run(structuredClone(CALL.args), runCtx as never);
     assert.equal(w.interpreters[0].dirs?.launch(), dirname(`${AGENT}/pi-sdlc/launch/n-1/call.json`));
-    assert.deepEqual(await (w.one("makeTurnBudgetHook").args[0] as TurnBudgetDeps).cfg(), { ok: true, value: defaultConfig() });
+    assert.deepEqual(await (w.one("makeTurnBudgetHook").args[0] as TurnBudgetDeps).cfg("other"), { ok: true, value: defaultConfig() });
     assert.deepEqual([...new Set(w.log.reads)], [`${AGENT}/pi-sdlc/config.json`]);
   });
 

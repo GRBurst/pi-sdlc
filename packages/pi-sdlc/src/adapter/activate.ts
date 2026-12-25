@@ -2,7 +2,8 @@
 // state once: one `io` and, by config-io's rule, one agent dir, which the one launch store holds (the command and the
 // workflow take their launch dirs from it: M2.5 review L5, M2.7 review L4); one `runs` set (the workflow fills it, G3
 // reads it); one budget-marks store and one contextTokens store (the setup hook writes them, the run's interpreter takes
-// from them; M6.28); one record of the effects, asked by the workflow and registered beside it. Every call makes its own: pi
+// from them; M6.28); one store of the working runs' configurations (the workflow keeps each run's there, both hooks ask it);
+// one record of the effects, asked by the workflow and registered beside it. Every call makes its own: pi
 // activates again in each runtime instance (a `/resume` or a session switch reloads the extensions in the same process, P6b), so
 // there is no process-global guard and no module-level state. Then it registers with pew (the functions `sdlcHybrid` and
 // `sdlcEffect`, the preparation hook `sdlcStep`, the setup hook `sdlcTurns`) and with pi (one `tool_call` handler for G1–G3, one for the
@@ -20,7 +21,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { LAUNCH_ENTRY } from "../core/launch.ts";
 import { COMMAND_NAME, makeCommand } from "./command.ts";
 import type { CommandContext, CommandPi, ExecResult, FactDeps, LaunchDeps } from "./command.ts";
-import { agentDir, loadConfig, message } from "./config-io.ts";
+import { agentDir, makeRunConfigs, message } from "./config-io.ts";
 import type { IoDeps } from "./config-io.ts";
 import { makeContextTokenEntries } from "./context-tokens.ts";
 import { makeEffectRecord } from "./effect-record.ts";
@@ -202,6 +203,7 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
   const runs = new Set<string>();
   const budgetMarks = make.makeBudgetMarks();
   const contextTokens = make.makeContextTokenEntries();
+  const configs = makeRunConfigs(io);
   const record = makeEffectRecord();
   const owner = makeOwnerQuestion();
 
@@ -214,6 +216,7 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
         version: VERSION,
         owner,
         io,
+        configs,
         launches,
         runs,
         record,
@@ -225,8 +228,8 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
       }),
       sdlcEffect: record.fn,
     },
-    agentPreparationHooks: { sdlcStep: make.makeSdlcStepHook(io) },
-    agentSetupHooks: { sdlcTurns: make.makeTurnBudgetHook({ budgetMarks, contextTokens, cfg: () => loadConfig(io) }) },
+    agentPreparationHooks: { sdlcStep: make.makeSdlcStepHook(io, configs) },
+    agentSetupHooks: { sdlcTurns: make.makeTurnBudgetHook({ budgetMarks, contextTokens, cfg: configs.of }) },
   });
 
   pi.on("tool_call", make.makeToolCallGuard({ store: launches, runs }));

@@ -298,6 +298,7 @@ export function makeWorld(o: WorldOptions): World {
   const deps: SdlcHybridDeps = {
     io: { env: {}, home: o.tmp, readFile: async (p) => (p === configPath && o.configText !== null ? o.configText ?? JSON.stringify(cfg) : Promise.reject(new Error(`ENOENT: ${p}`))) },
     launches: { agentDir: join(o.tmp, ".pi/agent"), consume: async () => ({ status: "ok", version: o.begun === undefined ? version : o.begun, resumed: (o.pew?.disk.record.size ?? 0) > 0 }) },
+    configs: { keep: () => () => undefined },
     version,
     owner,
     runs: new Set(),

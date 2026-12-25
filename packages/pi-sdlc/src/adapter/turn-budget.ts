@@ -64,8 +64,8 @@ export interface TurnBudgetDeps {
   budgetMarks: BudgetMarkStore;
   /** The guardian sends' contexts, shared with the run's interpreter (one store per activate). */
   contextTokens: ContextTokenEntries;
-  /** The config, read per send of an implement, fix or guardian agent (M2.9: `() => loadConfig(io)`). */
-  cfg: () => Promise<LoadResult>;
+  /** The config of the run, asked per send of an implement, fix or guardian agent (`RunConfigs.of`). */
+  cfg: (runId: string) => Promise<LoadResult>;
 }
 
 const BUDGETED: ReadonlySet<unknown> = new Set(["implement", "fix", "guardian"]);
@@ -80,7 +80,7 @@ export function makeTurnBudgetHook(deps: TurnBudgetDeps): TurnBudgetHook {
       if (!BUDGETED.has(agent.options.sdlcStep)) return;
       const token = agent.options.sdlcTurnToken;
       if (typeof token !== "string") throw new Error(`sdlcTurns: the ${String(agent.options.sdlcStep)} agent has no sdlcTurnToken`);
-      const loaded = await deps.cfg();
+      const loaded = await deps.cfg(context.run.runId);
       if (!loaded.ok) throw new Error(`sdlcTurns: ${loaded.error}`);
       const guardian = agent.options.sdlcStep === "guardian";
       const limit = guardian ? loaded.value.budget.guardianTurns : loaded.value.budget.implementTurns;

@@ -6,8 +6,9 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agentDir, loadConfig } from "../src/adapter/config-io.ts";
-import { makeSdlcStepHook } from "../src/adapter/hook.ts";
+import { agentDir, loadConfig, makeRunConfigs } from "../src/adapter/config-io.ts";
+import type { IoDeps } from "../src/adapter/config-io.ts";
+import { makeSdlcStepHook as makeHook } from "../src/adapter/hook.ts";
 import { STEPS } from "../src/core/types.ts";
 import type { Step } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
@@ -30,6 +31,9 @@ const TOOLS: Record<Step, string[]> = {
   guardian: READ, // v0.2.0: read-only, base extensions
 };
 const RESEARCH: Step[] = ["design", "plan", "plan_review", "pre_review", "final_review", "audit"];
+
+/** Without a working run: the configuration is the file's (that of a run: run-configs.test.ts). */
+const makeSdlcStepHook = (d: IoDeps) => makeHook(d, makeRunConfigs(d));
 
 interface Env {
   home: string;

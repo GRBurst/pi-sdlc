@@ -219,6 +219,7 @@ async function scenario(o: Options = {}): Promise<Scenario> {
       version: "1.0.0",
       owner: { end: async () => assert.fail("the owner was asked") },
       io: { env: {}, home: box.home, readFile: (p) => readFile(p, "utf8") },
+      configs: { keep: () => () => undefined },
       launches,
       runs: new Set(),
       record: makeEffectRecord(),

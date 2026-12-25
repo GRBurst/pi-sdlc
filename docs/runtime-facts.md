@@ -86,7 +86,8 @@ The U rows are v0.1.0's probes (M0), the P rows and G v0.2.0's (M6.0: the guardi
   `timeoutMs`); `configuration` is
   mutable: `systemPromptAppend`, `systemPrompt`, `skills`, `extensions`, `tools`, `model`, `contextFiles`. The schema
   is checked against the whole options object, so it stays open. pew canonicalizes hook-set extension selectors after
-  the hooks (`pew:agent-execution.ts:1107`).
+  the hooks (`pew:agent-execution.ts:1107`). The context names no run (`pew:types.ts:357-371`): the hook knows it by the
+  run id at the start of `sdlcTurnToken`.
 - Setup hook `{priority, setup(agent, context)}`, once per `send`: `agent.options`, `agent.sessionInput`,
   `agent.transport`, `context.identity`, `context.attempt`, `context.run.runId`.
 

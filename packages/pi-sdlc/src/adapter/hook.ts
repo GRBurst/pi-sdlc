@@ -1,7 +1,9 @@
 // The pew preparation hook `sdlcStep` (spec §6). Adapter: no pew or typebox import; the
 // shapes below are the structural part of pew's `AgentPreparation` this hook touches.
-import { loadConfig, message } from "./config-io.ts";
-import type { IoDeps } from "./config-io.ts";
+// pew does not tell a preparation hook its run; the agent's `sdlcTurnToken` does.
+import { message } from "./config-io.ts";
+import type { IoDeps, RunConfigs } from "./config-io.ts";
+import { runOfToken } from "./interpreter.ts";
 import type { ContextScope, LanguageGuide } from "../core/config.ts";
 import { dropUnauthorizedExclusions, stepContextFiles, stepExtensions, stepSkills, stepTools } from "../core/steps.ts";
 import { STEPS } from "../core/types.ts";
@@ -43,7 +45,7 @@ const OPTIONS_SCHEMA: JsonSchema = {
 const clip = (t: string): string => (t.length > 200 ? `${t.slice(0, 200)}…` : t);
 
 /** `Language guide: <name>\n<bytes>` per requested name, in order; throws `sdlcGuides: …`. */
-async function guideSections(deps: IoDeps, known: readonly LanguageGuide[], req: unknown): Promise<string[]> {
+async function guideSections(deps: Pick<IoDeps, "readFile">, known: readonly LanguageGuide[], req: unknown): Promise<string[]> {
   if (req === undefined) return [];
   if (!Array.isArray(req) || !req.every((n) => typeof n === "string")) {
     throw new Error(`sdlcGuides: expected an array of language names, got ${clip(JSON.stringify(req))}`);
@@ -61,14 +63,14 @@ async function guideSections(deps: IoDeps, known: readonly LanguageGuide[], req:
   return out;
 }
 
-export function makeSdlcStepHook(deps: IoDeps): SdlcStepHook {
+export function makeSdlcStepHook(deps: Pick<IoDeps, "readFile">, configs: Pick<RunConfigs, "of">): SdlcStepHook {
   return {
     optionsSchema: OPTIONS_SCHEMA,
     async prepare(configuration, context) {
       const s = context.options.sdlcStep;
       if (s === undefined) return;
       if (!isStep(s)) throw new Error(`sdlcStep: unknown step ${JSON.stringify(s)}`);
-      const loaded = await loadConfig(deps);
+      const loaded = await configs.of(runOfToken(context.options.sdlcTurnToken));
       if (!loaded.ok) throw new Error(`sdlcStep: ${loaded.error}`);
       const cfg = loaded.value;
       const path = cfg.steps[s].instructions;

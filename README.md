@@ -570,13 +570,16 @@ proposal's path, and counts questions by shift and those the owner decided.
 
 ### Changing settings of a stopped run
 
-A resumed run reads the configuration again. What it has recorded stands, and the
-new values hold for the steps still to come. If a new value would have led to
-another step than the recorded one, or a recorded answer was given for something
-else than the run would show now (a review of other lines, say), the run asks you
-before anything new runs, and names both steps: put the setting back, or end the
-run (see "Recovery"). So nothing passes unreviewed or unchecked because of a
-change (but for a gap of milliseconds that `docs/runtime-facts.md` names).
+A run reads `config.json` when it is started and again when it is resumed after a
+stop, never in between: a change that you make while it works, or a file that is
+broken or gone for a while, does not touch it (Pause and Resume in `/workflow` are no
+stop). After a resume, what the run has recorded stands, and the new values hold for
+the steps still to come. If a new value would have led to another step than the
+recorded one, or a recorded answer was given for something else than the run would
+show now (a review of other lines, say), the run asks you before anything new runs,
+and names both steps: put the setting back, or end the run (see "Recovery"). So
+nothing passes unreviewed or unchecked because of a change (but for a gap of
+milliseconds that `docs/runtime-facts.md` names).
 
 | Settings | Changed between a stop and the resume |
 |---|---|
@@ -632,10 +635,12 @@ the guardian off, questions that were queued are dropped, with a warning.
 An open run belongs to the version that began it. After an update pi-sdlc asks
 what to do with it when it is resumed (see "Recovery"); it neither goes on with it
 nor ends it by itself. That is for a stopped run: let one that works end before
-you activate another version, or (from 0.5 on) quit pi first. A run that works reads
-`config.json` for every agent and ends as `failed` if it cannot use the file. So finish the run first, or keep it and go back to its
-version for as long as it takes. A run of 0.4 or older has no version in its
-record; the question says so.
+you activate another version, or (from 0.5 on) quit pi first. A run that works does
+not read `config.json` again, but the files that it names (instructions, guides,
+the agents' extensions and skills) are read as each agent starts, and may be other
+ones by then, or gone. So finish the run first, or keep it and go back to its version
+for as long as it takes. A run of 0.4 or older has no version in its record; the
+question says so.
 
 0.4 itself cannot resume every run that it began. If an agent turn had failed before
 the stop, or if the run was stopped while finalize removed worktrees, it may ask

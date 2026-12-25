@@ -122,6 +122,7 @@ function setup(o: SetupOptions = {}) {
         return o.consume ?? { status: "ok", version: "1.0.0", resumed: false };
       },
     },
+    configs: { keep: () => () => undefined },
     runs,
     version: "1.0.0",
     owner: { end: async () => assert.fail("the owner was asked") },

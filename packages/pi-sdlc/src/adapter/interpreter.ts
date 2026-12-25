@@ -106,6 +106,9 @@ const fault = (code: string, message: string): Error => Object.assign(new Error(
  * every other call of such a run is `CANCELLED`, and the run's signal may not have aborted yet. */
 const ENDED_RUN = /^Cannot await input for (stopped|interrupted) run$/;
 
+/** The run of an agent, by its `sdlcTurnToken`: a run's id has no colon (`safeRunId`, workflow.ts). */
+export const runOfToken = (token: unknown): string | undefined => (typeof token === "string" ? token.split(":", 1)[0] : undefined);
+
 /** One interpreter per run: it keeps the run's session handles, so a session name is created once. `own`: the context of the workflow
  * function; a handle made on another one ends with the effect it was made in. */
 export function makeInterpreter(own: PewContext, deps: InterpreterDeps): Interpreter {
@@ -150,7 +153,7 @@ export function makeInterpreter(own: PewContext, deps: InterpreterDeps): Interpr
     }
   }
 
-  const tokenOf = (e: AgentEffect): string => `${own.run.runId}:${e.session ?? e.label}`; // the marks are one store per extension, shared by runs
+  const tokenOf = (e: AgentEffect): string => `${own.run.runId}:${e.session ?? e.label}`; // the marks are one store per extension, shared by runs; `runOfToken` reads it
   const metaOf = (e: AgentEffect): Options => ({ label: e.label, model: e.model, sdlcStep: e.step, sdlcTurnToken: tokenOf(e), sdlcGuides: [...e.guides], retries: e.retries });
   function answerOf(e: AgentEffect): Options {
     const timeoutMs = e.step === "implement" || e.step === "fix" ? deps.timeouts.implementMs : deps.timeouts.agentMs;

@@ -160,6 +160,16 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
     assert.deepEqual([git("symbolic-ref", "HEAD").trim(), git("rev-parse", "HEAD").trim(), git("status", "--porcelain")], ["refs/heads/main", head, ""]);
   });
 
+  test("the configuration file gets a key that this build does not know while a run works: the run completes", async () => {
+    let broken = false;
+    const { w } = await play({ plan: ONE_SLICE, hold: async (_r, world) => {
+      if (!broken) world.configure((c) => void Object.assign(c, { fromTheNextVersion: true }));
+      broken = true;
+    } });
+    assert.equal(w.result().status, "completed", w.result().message);
+    nothingLeft(w);
+  });
+
   // a run of one slice, ended right after a git command whose outcome nobody has heard of
   for (const [where, args] of [["the partial branch has just been made", `branch ${PARTIAL} *`], ["the feature branch has just been made", "branch --no-track *"], ["the partial branch has just been deleted", `branch -q -D ${PARTIAL}`], ["a worktree has just been removed", "worktree remove *"], ["its branch has just been deleted", "branch -D *"]]) {
     test(`a run of one slice, ended when ${where}, completes`, async () => {
