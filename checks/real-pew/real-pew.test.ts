@@ -4,9 +4,11 @@
 // times, each time resumed by a new pi: both must leave the same commits, the same result and the same usage.
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { designOf, s1Ruling, slice } from "../../packages/pi-sdlc/test/support/sim.ts";
 import { RESULT_MAX_BYTES } from "../../packages/pi-sdlc/src/core/state.ts";
+import type { WitnessCommand } from "../../packages/pi-sdlc/src/core/config.ts";
 import type { SdlcResult, TddPlan, UsageReport } from "../../packages/pi-sdlc/src/core/types.ts";
 import { TOKENS, world } from "./world.ts";
 import type { Answer, GitStop, Request, World } from "./world.ts";
@@ -61,12 +63,15 @@ const worlds: World[] = [];
 const HANGS_MS = 1_200_000;
 
 /** Launches a run in a world of its own and lets every stop end one pi; a new pi goes on each time. `hold` delays an answer. */
-async function play(stops: readonly Stop[], hold: (r: Request, w: World, life: number) => Promise<void>, plan: TddPlan = PLAN): Promise<Played> {
+async function play(stops: readonly Stop[], hold: (r: Request, w: World, life: number) => Promise<void>, plan: TddPlan = PLAN, commands?: WitnessCommand[]): Promise<Played> {
   const lives: string[][] = [[]];
   let reached: () => void = () => undefined;
   const never = new Promise<void>(() => undefined);
   const w = await world({
-    cfg: (c) => void Object.assign(c.workflows.hybrid.concurrency, { local: 3, cloud: 3 }),
+    cfg: (c) => {
+      Object.assign(c.workflows.hybrid.concurrency, { local: 3, cloud: 3 });
+      if (commands !== undefined) c.workflows.hybrid.scoring.commands = commands;
+    },
     approve: (prompt) => !prompt.includes("critical"),
     script: async (r) => {
       const requests = lives[lives.length - 1];
@@ -218,6 +223,25 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
       nothingLeft(w);
     });
   }
+
+  test("configured witness commands: each run at the top of the owner's checkout with an empty stdin; a finding on a planned file is put to the owner", async () => {
+    const finding = { kind: "auth_security_trust", level: 2, path: "src/base.txt", rule: "command", detail: "holds a secret" };
+    const print = (...witnesses: object[]): string => `echo '${JSON.stringify({ version: 1, witnesses })}'`;
+    const { w, head } = await play([], () => Promise.resolve(), { slices: [sliceOf("base", [])], suiteCheck: SUITE }, [
+      { name: "here", cmd: `test "$PWD" = "$(git rev-parse --show-toplevel)" && test "\${PWD##*/}" = work && test -z "$(cat)" && ${print()}` },
+      { name: "secrets", cmd: print(finding, { ...finding, path: "README.md" }) },
+    ]);
+    const r = w.result();
+    assert.deepEqual([r.status, r.tier], ["completed", "standard"], r.message); // the owner declined the raise
+    assert.ok(readFileSync(r.ledger ?? "", "utf8").includes("tier question: recommended critical (raise from standard)"));
+    const evidence = join(w.run()?.dir ?? "", "evidence");
+    const score = readdirSync(evidence).map((name) => JSON.parse(readFileSync(join(evidence, name), "utf8"))).find((x) => x.label === "score");
+    const { undecided, witnesses } = JSON.parse(score.content);
+    assert.deepEqual([undecided, witnesses], [null, [{ ...finding, detail: "secrets: holds a secret" }]]);
+    assert.equal(w.box.git(w.repo)("rev-parse", "HEAD").trim(), head);
+    assert.equal(w.box.git(w.repo)("status", "--porcelain"), "");
+    nothingLeft(w);
+  });
 
   // Two defects of finalize, older than the waves: the run ends failed, its work is safe. Of each, one run and two tests: what holds
   // today, and what should, a `todo`, which is reported and does not fail the check. A fix turns the first one red: take that out then,

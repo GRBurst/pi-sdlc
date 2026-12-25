@@ -2236,3 +2236,52 @@ describe("2B-2: checks that need what one process on the machine can have (slice
     });
   });
 });
+
+describe("F3: configured witness commands on a real repository", () => {
+  /** Reports each tracked file that holds the word, itself included: a file outside the plan. */
+  const SCAN = `printf '{"version":1,"witnesses":['
+sep=
+for f in $(git ls-files); do
+  grep -q secret "$f" || continue
+  printf '%s{"kind":"auth_security_trust","level":2,"path":"%s","rule":"command","detail":"holds a secret"}' "$sep" "$f"
+  sep=,
+done
+printf ']}\\n'
+`;
+  /** Finds nothing, and fails unless it runs at the top of the repository with an empty stdin. */
+  const HERE = `test "$PWD" = "$(git rev-parse --show-toplevel)" && test -z "$(cat)" && echo '{"version": 1, "witnesses": []}'`;
+  const seed = { "tools/scan.sh": SCAN, "src/alpha.txt": "a secret\n" };
+  const commanded = (scan: string) => (c: SdlcConfig): void => {
+    c.workflows.hybrid.scoring.commands = [{ name: "here", cmd: HERE }, { name: "secrets", cmd: scan }];
+  };
+  /** The commands the run made in the launch checkout, outside every worktree, by a part of their text. */
+  const ran = (s: Scenario, part: string): (string | null)[] => s.g.log.flatMap((l) => (l.op === "shell" && l.command.includes(part) ? [l.scope] : []));
+  const tierOf = (r: SdlcResult): string[] => {
+    const report = lines(readFileSync(join(r.archive ?? "", "report.md"), "utf8"));
+    return report.slice(report.indexOf("## Tier") + 2, report.findIndex((l, i) => i > report.indexOf("## Tier") && l.startsWith("## ")));
+  };
+
+  test("a script of the repository finds a planned file: the owner is asked, the run goes on at critical, the report names the command", async () => {
+    await e2e({ seed, archive: true, cfg: commanded("sh tools/scan.sh"), checkpoint: (name) => ["sdlc-approve-design", "sdlc-confirm-tier"].includes(name) }, async (s) => {
+      const r = await s.run();
+      assert.deepEqual([r.status, r.tier], ["completed", "critical"], r.message);
+      assert.deepEqual([ran(s, "tools/scan.sh"), ran(s, "--show-toplevel")], [[null], [null]]);
+      const tier = tierOf(r);
+      assert.ok(tier.includes("- undecided: no"), tier.join("\n"));
+      assert.deepEqual(tier.filter((l) => l.includes("auth_security_trust") && l.includes(" at ")), ["- `auth_security_trust` 2 at `src/alpha.txt`: command secrets: holds a secret"]);
+      assertNothingLeft(s, r);
+    });
+  });
+
+  test("a script that fails after a valid document: nothing it printed counts, the owner is told why and declines, the run completes", async () => {
+    await e2e({ seed, archive: true, cfg: commanded("sh tools/scan.sh; exit 3") }, async (s) => {
+      const r = await s.run();
+      assert.deepEqual([r.status, r.tier], ["completed", "standard"], r.message);
+      const asked = s.g.log.flatMap((l) => (l.op === "checkpoint" && l.name === "sdlc-confirm-tier" ? [l.prompt] : []));
+      assert.deepEqual(asked, ["Recommended tier critical (raise from standard) because the scoring could not decide: command secrets: exited 3: accept?"]);
+      const tier = tierOf(r);
+      assert.ok(tier.includes("- undecided: command secrets: exited 3") && !tier.some((l) => l.includes("holds a secret")), tier.join("\n"));
+      assertNothingLeft(s, r);
+    });
+  });
+});
