@@ -448,7 +448,9 @@ proposal's path, and counts questions by shift and those the owner decided.
   collide with a new run's, but the feature branch `<prefix><slug>` must be
   free. Check an old one before you delete it: it may hold the finished work of a
   run that was stopped in finalize. `/workflow` can delete a run's kept
-  worktrees.
+  worktrees. Do not move a run's worktrees; copy what you need: finalize takes one
+  that was moved with `mv` for removed, and deletes its branch and git's record of
+  it.
 - **A crash, or quitting pi while the run is in the background,** leaves the run
   interrupted: pi offers `Resume: sdlc-hybrid` at the next start and `/workflow`
   lists it as interrupted. Resume continues it under the same run id and replays
@@ -497,7 +499,8 @@ proposal's path, and counts questions by shift and those the owner decided.
   and no snapshot commit ends up on a slice branch. The repository's commit
   hooks run; a hook that changes the committed tree (say, a formatter that
   stages its edits) gets its commit undone and is refused the same way, so a
-  slice commit is always exactly the reviewed tree.
+  slice commit is always exactly the reviewed tree. The start of a slice built
+  inline no longer runs a `post-merge` hook; that of a wave's slice never did.
 
 ## Upgrading from 0.3
 

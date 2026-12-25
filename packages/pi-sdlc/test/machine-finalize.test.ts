@@ -216,7 +216,7 @@ const STAGED = readCmd("git add -A && git diff --cached --name-only -z --no-rena
 /** A commit on `tip`, of `branch`: not made again when it is there, before git's own commit and after one that failed. */
 const COMMIT = (message: string, branch: string, tip: string): string =>
   `made() { [ "$(git symbolic-ref -q HEAD)" = 'refs/heads/${branch}' ] && ` +
-    `[ "$(git for-each-ref --format='%(parent) %(tree) %(subject)' 'refs/heads/${branch}')" = '${tip} '"$(git write-tree 2>/dev/null)"' ${message}' ]; }; ` +
+    `[ "$(git for-each-ref --format='%(parent) %(tree)' 'refs/heads/${branch}')" = '${tip} '"$(git write-tree 2>/dev/null)" ]; }; ` +
     `made || git -c commit.gpgsign=false commit -q -m '${message}' || { s=$?; made || exit $s; }`;
 const CLEANUP_COMMIT = checkCmd(COMMIT("sdlc(context-flag): cleanup", branchOf("beta"), shaOf("beta")), CHECK_MS);
 const RESET = (branch: string, base: string) => gitCmd(
@@ -248,7 +248,7 @@ const REMOVE = (path: string, branch: string) => gitCmd([
   `p='${path}'`, `b='refs/heads/${branch}'`, `no() { echo 'the worktree ${path} is not on ${branch}: nothing was removed' >&2; exit 1; }`,
   '[ "$(git -C "$p" symbolic-ref -q HEAD 2>/dev/null)" = "$b" ] || { r="$(cd "${p%/*}" 2>/dev/null && pwd -P)/${p##*/}"', "l=$(git worktree list --porcelain) || exit $?",
   "e=$(printf '%s\\n\\n' \"$l\" | while IFS= read -r x; do [ \"$x\" != \"worktree $r\" ] || while IFS= read -r x && [ -n \"$x\" ]; do printf '%s;' \"$x\"; done; done)",
-  'case $e in *";branch $b;locked"*) ;; *";branch $b;"*) [ ! -e "$p/.git" ] || no', 'rm -rf "$p";;' +
+  'case $e in *";branch $b;locked"*) ;; *";branch $b;"*) { [ -d "$p" ] || [ ! -e "$p" ]', '} && [ ! -L "$p" ] && [ ! -e "$p/.git" ] && ! git rev-parse --resolve-git-dir "$p" >/dev/null 2>&1 || no', 'rm -rf "$p";;' +
     ` '' | 'HEAD 000000000000'*';detached;'*) [ ! -e "$p" ] && [ ! -L "$p" ] && [ -z "$(git for-each-ref --format='%(worktreepath)' "$b")" ] || no`,
   '[ -n "$e" ] || exit 0;; *) no;; esac', "}", `git worktree remove --force '${path}'`,
 ].join("; "));
@@ -3241,12 +3241,12 @@ describe("the two commits, run again after a cut", () => {
       await body({ r, git, cwd, cmd, bare, run: (c, hooks = false) => r.box.exec(c, { cwd, ...(hooks ? { env: { GIT_CONFIG_COUNT: "0" } } : {}) }), head: () => git("rev-parse", "HEAD") });
     });
   }
-  /** A pre-commit hook of the repository's, which first notes that it ran in `<base>/hooks`. */
-  const hook = ({ r }: Ready, body: string): (() => number) => {
+  /** A hook of the repository's, pre-commit unless named, which first notes that it ran in `<base>/hooks`. */
+  const hook = ({ r }: Ready, body: string, name = "pre-commit"): (() => number) => {
     const ran = join(r.box.base, "hooks");
     writeFileSync(ran, "");
     mkdirSync(join(r.repo, ".git/hooks"), { recursive: true });
-    writeFileSync(join(r.repo, ".git/hooks/pre-commit"), `#!/bin/sh\necho ran >>${q(ran)}\n${body}\n`, { mode: 0o755 });
+    writeFileSync(join(r.repo, ".git/hooks", name), `#!/bin/sh\necho ran >>${q(ran)}\n${body}\n`, { mode: 0o755 });
     return () => readFileSync(ran, "utf8").split("\n").length - 1;
   };
   const passed = (out: ShellOutput): void => assert.equal(out.exitCode, 0, JSON.stringify(out));
@@ -3272,6 +3272,19 @@ describe("the two commits, run again after a cut", () => {
         passed(await x.run(x.cmd, true));
         assert.deepEqual([x.head(), runs()], [made, 1]);
       });
+    });
+
+    test(`${kind}: its own commit is taken whatever a hook made of its message`, async () => {
+      for (const name of ["prepare-commit-msg", "commit-msg"]) {
+        await ready(kind, async (x) => {
+          const runs = hook(x, `{ echo "[T-1] $(cat "$1")"; echo; echo 'Change-Id: I1'; } >"$1.new" && mv "$1.new" "$1"`, name);
+          passed(await x.run(x.cmd, true));
+          const made = x.head();
+          assert.equal(x.git("log", "-1", "--format=%P %s"), `${x.r.beta} [T-1] ${MESSAGE[kind]}`, name);
+          passed(await x.run(x.cmd, true));
+          assert.deepEqual([x.head(), runs()], [made, 1], name);
+        });
+      }
     });
 
     test(`${kind}: a hook that refuses, refuses again, with its words; nothing is committed`, async () => {
@@ -3304,7 +3317,6 @@ describe("the two commits, run again after a cut", () => {
       const commit = (x: Ready, message: string): void => void x.git("commit", "-q", "-m", message);
       const states: [string, (x: Ready) => void][] = [
         ...(kind === "cleanup" ? [["nothing staged", (x: Ready) => void x.git("reset", "-q", "--hard")] as [string, (x: Ready) => void]] : []),
-        ["another message on the tip", (x) => commit(x, "somebody's cleanup")],
         ["the run's message, but not on the tip", (x) => { x.git("commit", "-q", "--allow-empty", "-m", "between"); x.git("commit", "-q", "--allow-empty", "-m", MESSAGE[kind]); }],
         ["the run's message, on a root", (x) => { x.git("commit", "-q", "-m", "x"); x.git("reset", "-q", "--soft", x.git("commit-tree", "HEAD^{tree}", "-m", MESSAGE[kind])); }],
         ["the run's message, on a merge", (x) => { commit(x, "x"); x.git("reset", "-q", "--soft", x.git("commit-tree", "HEAD^{tree}", "-p", x.r.beta, "-p", x.r.launch, "-m", MESSAGE[kind])); }],
@@ -3466,6 +3478,7 @@ describe("the removal of a worktree, run again after a cut (AC-13)", () => {
     ["on another branch, the link gone", (r) => { inB(r)("switch", "-q", "-c", "other"); gone(join(r.wt("beta"), ".git")); }],
     ["on another branch, the directory gone", (r) => { inB(r)("switch", "-q", "-c", "other"); gone(r.wt("beta")); }],
     ["detached, the directory gone", (r) => { inB(r)("switch", "-q", "--detach"); gone(r.wt("beta")); }],
+    ["on a branch whose name starts with ours, the directory gone", (r) => { inB(r)("switch", "-q", "-c", `${B}x`); gone(r.wt("beta")); }],
     ["on another branch without a commit, the directory gone", (r) => { inB(r)("switch", "-q", "--orphan", "other"); gone(r.wt("beta")); }],
     ["a directory git does not know", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); mkdirSync(r.wt("beta")); writeFileSync(join(r.wt("beta"), "work.txt"), "mine\n"); }],
     ["a file git does not know", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); writeFileSync(r.wt("beta"), "mine\n"); }],
@@ -3477,6 +3490,15 @@ describe("the removal of a worktree, run again after a cut (AC-13)", () => {
       writeFileSync(join(r.wt("beta"), "work.txt"), "mine\n");
     }],
     ["moved: its branch is checked out in another directory", (r) => { r.git("worktree", "move", r.wt("beta"), join(r.top, "moved")); }],
+    ["moved to a path that starts with its own, a directory in its place", (r) => {
+      r.git("worktree", "move", r.wt("beta"), `${r.wt("beta")}2`);
+      mkdirSync(r.wt("beta"));
+      writeFileSync(join(r.wt("beta"), "work.txt"), "mine\n");
+    }],
+    ["a file in its place, git's record whole", (r) => { gone(r.wt("beta")); writeFileSync(r.wt("beta"), "mine\n"); }],
+    ["a link to a directory in its place, git's record whole", (r) => { gone(r.wt("beta")); mkdirSync(join(r.top, "mine")); symlinkSync(join(r.top, "mine"), r.wt("beta")); }],
+    ["a link that leads nowhere in its place, git's record whole", (r) => { gone(r.wt("beta")); symlinkSync(join(r.top, "nowhere"), r.wt("beta")); }],
+    ["a bare repository in its place, git's record whole", (r) => { gone(r.wt("beta")); r.git("init", "-q", "--bare", r.wt("beta")); }],
     ["moved by hand, git's record at the old path taken by a directory", (r) => {
       r.git("worktree", "move", r.wt("beta"), join(r.top, "moved"));
       mkdirSync(r.wt("beta"));
@@ -3535,18 +3557,19 @@ describe("the deletion of a slice's branch, run again after a cut", () => {
   });
 
   test("a branch that is still there after git refused: git's code and words", async () => {
-    const refused: [string, (r: RealRepo) => void, RegExp][] = [
-      ["checked out somewhere", () => undefined, /^error: cannot delete branch '[^']*slice-beta' used by worktree at '/],
-      ["locked", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); writeFileSync(`${ref(r)}.lock`, ""); }, /slice-beta\.lock': File exists/],
-      ["packed and locked", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); r.git("pack-refs", "--all"); writeFileSync(join(r.repo, ".git/packed-refs.lock"), ""); }, /packed-refs\.lock': File exists/],
-      ["unreadable", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); writeFileSync(ref(r), ""); }, /slice-beta' not found/],
+    const refused: [string, (r: RealRepo) => void][] = [
+      ["checked out somewhere", () => undefined],
+      ["locked", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); writeFileSync(`${ref(r)}.lock`, ""); }],
+      ["packed and locked", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); r.git("pack-refs", "--all"); writeFileSync(join(r.repo, ".git/packed-refs.lock"), ""); }],
+      ["unreadable", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); writeFileSync(ref(r), ""); }],
     ];
-    for (const [name, make, why] of refused) {
+    for (const [name, make] of refused) {
       await inRepo("refused", (r) => {
         make(r);
+        const git = r.box.sh(`git branch -D ${q(B)}`, r.repo);
         const out = r.box.sh(command(r), r.repo);
-        assert.equal(out.status, 1, name);
-        assert.match(out.stderr, why, name);
+        assert.deepEqual([out.status, out.stdout, out.stderr], [1, "", git.stderr], name);
+        assert.notEqual(git.stderr, "", name);
         assert.equal(existsSync(ref(r)) || readFileSync(join(r.repo, ".git/packed-refs"), "utf8").includes(B), true, name);
       });
     }

@@ -4,7 +4,7 @@
 // machine-wave.test.ts.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { q } from "../src/core/commands.ts";
 import type { ShellCommand, ShellOutput } from "../src/core/commands.ts";
@@ -334,6 +334,12 @@ describe("the slice's tree on the new tip, on real git (C5)", () => {
       const unknown = await r.run(forwardCmd(BRANCH, "0".repeat(39) + "1"));
       assert.deepEqual([readMove(unknown).kind, unknown.exitCode, /^fatal: Not a valid commit name/.test(unknown.stderr)], ["failed", 128, true]);
       assert.equal(r.git("rev-parse", "HEAD"), head);
+      // a commit that git cannot read is not known to be behind the tip: the reset, which can do without it, is not reached
+      const object = r.git("rev-parse", "--path-format=absolute", "--git-path", `objects/${head.slice(0, 2)}/${head.slice(2)}`);
+      renameSync(object, `${object}.away`);
+      const unread = await r.run(forwardCmd(BRANCH, r.tip));
+      assert.deepEqual([readMove(unread).kind, unread.exitCode, r.git("rev-parse", "HEAD")], ["failed", 128, head]);
+      renameSync(`${object}.away`, object);
       r.git("reset", "-q", "--hard", r.base);
       r.git("checkout", "-q", "--detach");
       assert.deepEqual(readMove(await r.run(forwardCmd(BRANCH, r.tip))), { kind: "refused", why: `the checkout is not on ${BRANCH}: nothing was changed` });

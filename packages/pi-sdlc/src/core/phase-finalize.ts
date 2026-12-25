@@ -337,14 +337,16 @@ function resetCmd(branch: string, base: string): ShellCommand {
 }
 
 /** Commits what is staged, in a check's shell, unless that is done: pew runs a shell again that was cut, and its first run may still be
- * going on (a shell outlives a killed pi), so a commit that fails looks once more. Done means `message` on `tip` alone, on `branch`,
- * which is checked out, with the very tree of the index, whatever a commit hook put into both. In any other state git commits or
- * refuses as it does for the first run: a foreign commit is not taken for the run's, and nothing that is staged is passed over. */
+ * going on (a shell outlives a killed pi), so a commit that fails looks once more. (A `git add` before it does not: it fails on the
+ * other one's index.lock, before there is a commit to see.) Done means one commit on `tip` alone, on `branch`, which is checked out,
+ * with the very tree of the index, whatever a commit hook made of that tree and of the message. In any other state git commits or
+ * refuses as it does for the first run, and nothing that is staged is passed over. Known limit: after a post-commit hook that commits
+ * by itself the branch is two commits past `tip`, and the second run fails with "nothing to commit". */
 function commitOnce(branch: string, tip: string, message: string): string {
   const ref = q(`refs/heads/${branch}`);
   return (
-    `made() { [ "$(git symbolic-ref -q HEAD)" = ${ref} ] && [ "$(git for-each-ref --format='%(parent) %(tree) %(subject)' ${ref})" = ` +
-    `${q(`${tip} `)}"$(git write-tree 2>/dev/null)"${q(` ${message}`)} ]; }; ` +
+    `made() { [ "$(git symbolic-ref -q HEAD)" = ${ref} ] && [ "$(git for-each-ref --format='%(parent) %(tree)' ${ref})" = ` +
+    `${q(`${tip} `)}"$(git write-tree 2>/dev/null)" ]; }; ` +
     `made || git -c commit.gpgsign=false commit -q -m ${q(message)} || { s=$?; made || exit $s; }`
   );
 }
@@ -567,8 +569,9 @@ function notRemoved(w: SliceWorktree, index: number, all: readonly SliceWorktree
  *
  * It also takes what a removal that was cut leaves. git deletes the files first, the link `.git` among them at any time, and then its
  * own record, so for a path that is no checkout the record decides (`$e`: its lines, each with a `;`):
- * - It names the branch, and there is no `.git`: the rest of this worktree. git refuses to remove one without a link, so its files go
- *   first; a locked one is left to git's refusal.
+ * - It names the branch, and there is nothing at the path, or a directory without a `.git` that is no bare repository either: the rest
+ *   of this worktree. git refuses to remove one without a link, so its files go first; a locked one is left to git's refusal. One that
+ *   was moved with a plain `mv` looks the same, and only git's record of it goes.
  * - It has lost its HEAD, or there is none, and neither is there anything at the path nor is the branch checked out elsewhere: the
  *   worktree is gone, but for that record.
  * Whatever else is there is not this worktree. */
@@ -581,7 +584,8 @@ function removeCmd(w: SliceWorktree): ShellCommand {
       `e=$(printf '%s\\n\\n' "$l" | while IFS= read -r x; do [ "$x" != "worktree $r" ] || while IFS= read -r x && [ -n "$x" ]; do printf '%s;' "$x"; done; done); ` +
       `case $e in ` +
       `*";branch $b;locked"*) ;; ` +
-      `*";branch $b;"*) [ ! -e "$p/.git" ] || no; rm -rf "$p";; ` +
+      `*";branch $b;"*) { [ -d "$p" ] || [ ! -e "$p" ]; } && [ ! -L "$p" ] && [ ! -e "$p/.git" ] && ! git rev-parse --resolve-git-dir "$p" >/dev/null 2>&1 || no; ` +
+      `rm -rf "$p";; ` +
       `'' | 'HEAD 000000000000'*';detached;'*) [ ! -e "$p" ] && [ ! -L "$p" ] && [ -z "$(git for-each-ref --format='%(worktreepath)' "$b")" ] || no; [ -n "$e" ] || exit 0;; ` +
       `*) no;; esac; }; ` +
       `git worktree remove --force ${q(w.path)}`,
