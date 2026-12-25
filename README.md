@@ -34,7 +34,11 @@ runtime facts: [`docs/runtime-facts.md`](docs/runtime-facts.md).
   starts with `~/` is in your home directory (pi passes the words unexpanded, so
   the command expands them itself; `~user` is not expanded); any other relative
   path is relative to the repository's top level.
-- Flags go before the task; `--` ends them.
+- Flags go before the task; `--` ends them. A command pasted in several lines
+  may end each line with `\`: the line end is then a blank. A task that begins
+  with `\` or names `--tier` or `--context` on its first line is refused; write
+  the flags before the task, or put `--` in front of a task that must speak of a
+  flag.
 - On launch one line is shown in the transcript (`sdlc-hybrid ▸ <task> · tier
   floor <x|none> · context: <n files> · run code <first 8 of the nonce>`); it is
   for you only and is not sent to the model.

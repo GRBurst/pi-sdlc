@@ -61,8 +61,11 @@ describe("parseCommandArgs: the task", () => {
   test("a very long task is passed through (P3 caps it)", () => {
     assert.equal(ok("x".repeat(5000)).task.length, 5000);
   });
-  test("a task of other flag-looking text after the first task word", () => {
-    assert.equal(ok("fix --tier low now").task, "fix --tier low now");
+  test("a task that names a known flag on its first line is refused (see the refusals)", () => {
+    assert.match(errors("fix --tier low now")[0], /--tier/);
+  });
+  test("a task that names an unknown flag is task text", () => {
+    assert.equal(ok("fix --bogus now").task, "fix --bogus now");
   });
 });
 
@@ -104,8 +107,8 @@ describe("parseCommandArgs: --tier", () => {
     assert.match(e[0], /unknown flag/);
     assert.match(e[0], /--tier=low/);
   });
-  test("--tier after the first task word is task text", () => {
-    assert.deepEqual(ok("task --tier bogus"), { ok: true, context: [], task: "task --tier bogus" });
+  test("--tier after the first task word is refused, not task text", () => {
+    assert.match(errors("task --tier bogus")[0], /--tier/);
   });
 });
 
@@ -176,8 +179,8 @@ describe("parseCommandArgs: --context", () => {
   test("a missing path does not swallow the next flag: it is parsed on", () => {
     assert.deepEqual(errors("--context --tier bogus task").length, 2);
   });
-  test("--context after the first task word is task text", () => {
-    assert.deepEqual(ok("do --context a.md it"), { ok: true, context: [], task: "do --context a.md it" });
+  test("--context after the first task word is refused, not task text", () => {
+    assert.match(errors("do --context a.md it")[0], /--context/);
   });
   test("--context with an equals sign is an unknown flag", () => {
     assert.match(errors("--context=a.md t")[0], /unknown flag/);
@@ -396,5 +399,92 @@ describe("snapshotName", () => {
   });
   test("the name has no path separator, so it stays inside the context dir", () => {
     assert.equal(snapshotName(1, "../../etc/passwd").includes("/"), false);
+  });
+});
+
+describe("parseCommandArgs: a command pasted in several lines", () => {
+  const BS = "\\";
+  test("form 1 of the pasted command: every --context file and the task after --", () => {
+    const text = `${BS}\n --context ~/a.md ${BS}\n --context b.md ${BS}\n -- Do it`;
+    assert.deepEqual(ok(text), { ok: true, context: ["~/a.md", "b.md"], task: "Do it" });
+  });
+  test("form 2: the first flag on the first line, the rest after a backslash", () => {
+    const text = `--context ~/a.md ${BS}\n --context b.md ${BS}\n -- Do it`;
+    assert.deepEqual(ok(text), { ok: true, context: ["~/a.md", "b.md"], task: "Do it" });
+  });
+  test("a backslash at a line end between flags is a blank, with --tier", () => {
+    assert.deepEqual(ok(`--tier low ${BS}\n--context a.md ${BS}\n fix it`), {
+      ok: true,
+      tier: "low",
+      context: ["a.md"],
+      task: "fix it",
+    });
+  });
+  test("CRLF line ends count the same", () => {
+    const text = `${BS}\r\n --tier critical ${BS}\r\n --context a.md ${BS}\r\n -- Do it`;
+    assert.deepEqual(ok(text), { ok: true, tier: "critical", context: ["a.md"], task: "Do it" });
+  });
+  test("blanks between the backslash and the line end", () => {
+    assert.deepEqual(ok(`--context a.md ${BS}  \n--context b.md t`), {
+      ok: true,
+      context: ["a.md", "b.md"],
+      task: "t",
+    });
+  });
+  test("a backslash glued to a flag or a path ends that word", () => {
+    assert.deepEqual(ok(`--tier low${BS}\n--context a.md${BS}\n-- t`), { ok: true, tier: "low", context: ["a.md"], task: "t" });
+  });
+  test("a backslash line end before a quoted path", () => {
+    assert.deepEqual(ok(`--context ${BS}\n"my notes.md" t`), { ok: true, context: ["my notes.md"], task: "t" });
+  });
+  test("a backslash line end inside a quoted path is path text", () => {
+    assert.deepEqual(ok(`--context "a ${BS}\nb" t`).context, [`a ${BS}\nb`]);
+  });
+  test("a backslash line end inside the task is not changed", () => {
+    assert.equal(ok(`-- fix ${BS}\nthis`).task, `fix ${BS}\nthis`);
+  });
+  test("a backslash line end right after -- is task text, unchanged", () => {
+    assert.equal(ok(`-- ${BS}\nfix`).task, `${BS}\nfix`);
+  });
+});
+
+describe("parseCommandArgs: refusals of a task that holds flags", () => {
+  const BS = "\\";
+  test("a task that begins with a backslash is refused, the backslash named", () => {
+    const e = errors(`${BS} fix the bug`);
+    assert.equal(e.length, 1);
+    assert.match(e[0], /backslash/);
+    assert.match(e[0], /flags before the task/);
+    assert.match(e[0], /--/);
+  });
+  test("a known flag on the task's first line is refused, the flag named, with the way to write it", () => {
+    const e = errors("fix the bug --context notes.md");
+    assert.equal(e.length, 1);
+    assert.match(e[0], /--context/);
+    assert.match(e[0], /before the task/);
+    assert.match(e[0], /-- in front of the task/);
+  });
+  test("each known flag on the first line is named", () => {
+    assert.equal(errors("fix --tier low --context a.md").length, 2);
+  });
+  test("a known flag on a later line of the task is task text", () => {
+    assert.equal(ok("fix the bug\n--context notes.md").task, "fix the bug\n--context notes.md");
+  });
+  test("CRLF: a flag on the first line is still found, a flag after the CRLF is task text", () => {
+    assert.match(errors("fix --tier low\r\nmore")[0], /--tier/);
+    assert.equal(ok("fix\r\n--tier low").task, "fix\r\n--tier low");
+  });
+  test("a backslash inside the task is task text (not a line end before the task)", () => {
+    assert.equal(ok(`fix a${BS}b now`).task, `fix a${BS}b now`);
+  });
+  test("a task after -- is never refused, even with a backslash or flags", () => {
+    assert.equal(ok(`-- ${BS} fix --tier low`).task, `${BS} fix --tier low`);
+    assert.equal(ok("--tier low -- --context a.md --tier").task, "--context a.md --tier");
+  });
+  test("a quoted flag-looking word is not a flag word", () => {
+    assert.equal(ok(`fix "--context" now`).task, `fix "--context" now`);
+  });
+  test("a refusal lists the errors and carries no task", () => {
+    assert.equal(Object.keys(parseCommandArgs("fix --tier low")).sort().join(), "errors,ok");
   });
 });

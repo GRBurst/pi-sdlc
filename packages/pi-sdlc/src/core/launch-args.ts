@@ -2,6 +2,8 @@
 //   /sdlc-hybrid [--tier low|standard|critical] [--context <path>]… [--] <task…>
 // Flags come only before the task; the first word that is not a flag starts it, and `--` ends the flags
 // explicitly. A `--context` path may be quoted with "…" or '…' (no escapes: a backslash right before the closing quote is an error, any other is literal) when it holds blanks.
+// A backslash at a line end, before the task, is a blank (a pasted multi-line command). Without `--`, a task that begins with
+// a backslash or names a known flag on its first line is refused: the flags must come before the task.
 import { TIERS } from "./types.ts";
 import type { Tier } from "./types.ts";
 
@@ -14,6 +16,31 @@ export type ParsedArgs =
 /** A file name's longest length on the host (bytes; the name is ASCII). */
 const NAME_MAX = 255;
 const isBlank = (c: string): boolean => /\s/.test(c);
+/** A backslash, blanks, then a line end: a continuation (sticky, so it is read at one position only). */
+const CONTINUATION = /\\[^\S\r\n]*\r?\n/y;
+/** The length of the continuation starting at `at`, or 0. */
+function continuationAt(text: string, at: number): number {
+  if (text[at] !== "\\") return 0;
+  CONTINUATION.lastIndex = at;
+  const m = CONTINUATION.exec(text);
+  return m === null ? 0 : m[0].length;
+}
+const KNOWN_FLAGS = ["--tier", "--context"] as const;
+
+/** Why a task that was not given after `--` is refused: a leading backslash, or a known flag as a word of its own on its first line. */
+function taskRefusals(task: string): string[] {
+  const out: string[] = [];
+  if (task.startsWith("\\")) {
+    out.push("the task begins with a backslash: write the flags before the task, and put -- in front of a task that really begins with a backslash");
+  }
+  const words = task.split("\n", 1)[0].split(/\s+/);
+  for (const flag of KNOWN_FLAGS) {
+    if (words.includes(flag)) {
+      out.push(`${flag} is in the task: write the flags before the task (${flag} <value> before the task), and put -- in front of the task when the task really speaks of ${flag}`);
+    }
+  }
+  return out;
+}
 
 /** Parse the argument text of `/sdlc-hybrid`. Every argument error is listed (P3 reports them
  * together), parsing on after each one except an unterminated quote, which owns the rest of the text.
@@ -24,11 +51,15 @@ export function parseCommandArgs(text: string): ParsedArgs {
   let tier: Tier | undefined;
   let pos = 0;
   const skipBlanks = (): void => {
-    while (pos < text.length && isBlank(text[pos])) pos++;
+    while (pos < text.length) {
+      if (isBlank(text[pos])) pos++;
+      else if (continuationAt(text, pos) > 0) pos += continuationAt(text, pos);
+      else break;
+    }
   };
   const wordEnd = (from: number): number => {
     let e = from;
-    while (e < text.length && !isBlank(text[e])) e++;
+    while (e < text.length && !isBlank(text[e]) && continuationAt(text, e) === 0) e++;
     return e;
   };
 
@@ -78,6 +109,7 @@ export function parseCommandArgs(text: string): ParsedArgs {
     context.push(word);
   };
 
+  let explicitDash = false;
   for (;;) {
     skipBlanks();
     if (pos >= text.length) break;
@@ -85,6 +117,7 @@ export function parseCommandArgs(text: string): ParsedArgs {
     const word = text.slice(pos, end);
     if (word === "--") {
       pos = end;
+      explicitDash = true;
       break;
     }
     if (!word.startsWith("--")) break;
@@ -93,8 +126,9 @@ export function parseCommandArgs(text: string): ParsedArgs {
     else if (word === "--context") readContext();
     else errors.push(`unknown flag ${word}`);
   }
-  if (errors.length > 0) return { ok: false, errors };
   const task = text.slice(pos).trim();
+  if (!explicitDash) errors.push(...taskRefusals(task));
+  if (errors.length > 0) return { ok: false, errors };
   return tier === undefined ? { ok: true, context, task } : { ok: true, tier, context, task };
 }
 
