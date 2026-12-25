@@ -439,6 +439,7 @@ export type Effect =
     retries: 0 | 1;
     guides: string[]; // language names for the hook (spec §6): `guidesFor(step, languages)`, the slice's languages for the slices' agents
     readonly priority?: number; // the local lane runs the smallest first (absent: last); the cloud lane ignores it
+    readonly subject?: string; // what it is asked to judge, where the label does not tell: its recorded outcome stands for this alone
   }
   | {
     kind: "shell";
@@ -456,7 +457,7 @@ export type Effect =
     view: string | null; // absolute path shown before the dialog (§8)
   }
   | { kind: "evidence"; label: string; content: string }
-  | { kind: "writeFiles"; target: WriteTarget; worktree: string | null; files: Record<string, string> }
+  | { kind: "writeFiles"; target: WriteTarget; worktree: string | null; files: Record<string, string>; readonly subject?: string } // as the agent's: what is decided on these files
   | { kind: "usage" }
   | RunWaveEffect;
 

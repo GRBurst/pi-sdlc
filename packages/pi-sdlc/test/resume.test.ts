@@ -14,7 +14,7 @@ import type { Effect, EffectResult, SdlcResult, TddPlan } from "../src/core/type
 import { defaultConfig } from "./support/config-fixture.ts";
 import { pewDisk } from "./support/fake-pew.ts";
 import type { PewDisk } from "./support/fake-pew.ts";
-import { keyOf, slice } from "./support/sim.ts";
+import { fileDiff, keyOf, shell, slice, staged } from "./support/sim.ts";
 import type { Policy } from "./support/sim.ts";
 import { Killed, asking, makeWorld } from "./support/slice-world.ts";
 import type { World, WorldOptions } from "./support/slice-world.ts";

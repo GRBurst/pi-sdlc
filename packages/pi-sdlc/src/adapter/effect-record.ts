@@ -55,19 +55,21 @@ export class OtherStep extends RecordError {
 }
 
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
+const subjectOf = ({ subject }: { readonly subject?: string }): string[] => (subject === undefined ? [] : [sha256(subject)]);
 
 /** What must be the same for a recorded outcome to answer `e`. Not in it, so that a run may go on after a change of them: timeouts,
- * models, prompts, guides, and contents that follow from recorded outcomes. */
+ * models, prompts, guides, and contents that follow from recorded outcomes. Where a setting decides what an outcome was given for, the
+ * core says so in the effect's `subject`. */
 export function keyOf(e: RecordedEffect): EffectKey {
   switch (e.kind) {
     case "shell":
       return ["shell", e.label, e.worktree, sha256(e.bare)];
     case "agent":
-      return ["agent", e.label, e.step, e.session, e.worktree, e.schema];
+      return ["agent", e.label, e.step, e.session, e.worktree, e.schema, ...subjectOf(e)];
     case "checkpoint":
       return ["checkpoint", e.name, sha256(JSON.stringify([e.prompt, e.context]))];
     case "writeFiles":
-      return ["writeFiles", e.target, e.worktree, Object.keys(e.files)];
+      return ["writeFiles", e.target, e.worktree, Object.keys(e.files), ...subjectOf(e)];
     case "evidence":
       return ["evidence", e.label];
     case "openWorktree":

@@ -1086,14 +1086,16 @@ describe("the review gates (spec §3 R3 (d), §5.4)", () => {
   test("one agent per gate per chunk, in list order: the gate's step, the role's alias at the tier, schema review, one retry, the slice's scope, a fresh session", () => {
     const { effects, trace } = finalized(happy(), { plan: lowPlan("alpha") });
     const chunked = chunkDiff(diffOf("alpha"), defaultConfig().review, ALPHA, "implemented");
+    const [{ header, body }] = chunked.chunks;
+    const subject = JSON.stringify([header, body, { hygiene: [], tamper: [] }]);
     assert.deepEqual(reviewLabels(trace), ["agent pre_review:alpha:0:1 @slice-alpha", "agent final_review:alpha:0:1 @slice-alpha"]);
     assert.deepEqual(agentOf(effects, "pre_review:alpha:0:1"), {
       kind: "agent", label: "pre_review:alpha:0:1", step: "pre_review", model: "sdlc-hybrid-preReview",
-      prompt: reviewPrompt(PRE, chunked, 1, EX_ALPHA), schema: "review", worktree: "slice-alpha", session: null, retries: 1, guides: ["typescript"],
+      prompt: reviewPrompt(PRE, chunked, 1, EX_ALPHA), schema: "review", worktree: "slice-alpha", session: null, retries: 1, guides: ["typescript"], subject,
     });
     assert.deepEqual(agentOf(effects, "final_review:alpha:0:1"), {
       kind: "agent", label: "final_review:alpha:0:1", step: "final_review", model: "sdlc-hybrid-finalReview-standard",
-      prompt: reviewPrompt(FINAL, chunked, 1, EX_ALPHA), schema: "review", worktree: "slice-alpha", session: null, retries: 1, guides: ["typescript"],
+      prompt: reviewPrompt(FINAL, chunked, 1, EX_ALPHA), schema: "review", worktree: "slice-alpha", session: null, retries: 1, guides: ["typescript"], subject,
     });
   });
 

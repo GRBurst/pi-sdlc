@@ -123,6 +123,13 @@ function gateEvidence(cfg: SdlcConfig, c: ReviewCtx, w: ReviewWhere, gate: Revie
   }, null, 2);
 }
 
+/** What the review of chunk `k` stands for: the lines it was shown and the flags it was told of. The label has the chunk's number alone,
+ * and the settings of `review` cut the diff. */
+function judged(chunked: ReturnType<typeof chunksOf>, k: number, flags: Flags): string {
+  const { header, body } = chunked.chunks[k - 1];
+  return JSON.stringify([header, body, flags]);
+}
+
 /** The agent of chunk `k` of `gate`: its step's instructions and schema, the model of its role at the tier. */
 function reviewAgent(cfg: SdlcConfig, c: ReviewCtx, w: ReviewWhere, gate: ReviewGate, chunked: ReturnType<typeof chunksOf>, k: number, flags: Flags): Effect {
   return {
@@ -136,6 +143,7 @@ function reviewAgent(cfg: SdlcConfig, c: ReviewCtx, w: ReviewWhere, gate: Review
     session: null,
     retries: stepRetries(gate.step),
     guides: guidesOf(cfg, c, gate.step),
+    subject: judged(chunked, k, flags),
   };
 }
 

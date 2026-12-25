@@ -27,8 +27,10 @@ describe("keyOf: what names an effect (A1)", () => {
   test("each kind by the fields the design names; a command and a question by their hash", () => {
     assert.deepEqual(keyOf(shell()), ["shell", "check:a:0", "slice-a", sha256("npm test")]);
     assert.deepEqual(keyOf(agent()), ["agent", "implement:a:0", "implement", "a-a0", "slice-a", "impl"]);
+    assert.deepEqual(keyOf(agent({ subject: "the chunk" })), ["agent", "implement:a:0", "implement", "a-a0", "slice-a", "impl", sha256("the chunk")]);
     assert.deepEqual(keyOf(checkpoint()), ["checkpoint", "sdlc-x", sha256(JSON.stringify(["Go on?", ["a", "b"]]))]);
     assert.deepEqual(keyOf(files()), ["writeFiles", "launch", null, ["a.md", "b.md"]]);
+    assert.deepEqual(keyOf(files({ subject: "the proposal" })), ["writeFiles", "launch", null, ["a.md", "b.md"], sha256("the proposal")]);
     assert.deepEqual(keyOf({ kind: "evidence", label: "e", content: "c" }), ["evidence", "e"]);
     assert.deepEqual(keyOf({ kind: "openWorktree", worktree: "slice-a" }), ["openWorktree", "slice-a"]);
     assert.deepEqual(keyOf({ kind: "usage" }), ["usage"]);
@@ -53,12 +55,15 @@ describe("keyOf: what names an effect (A1)", () => {
     "an agent in another session": [agent(), agent({ session: null })],
     "an agent in another worktree": [agent(), agent({ worktree: null })],
     "an agent with another schema": [agent(), agent({ schema: null })],
+    "an agent that judges another text": [agent({ subject: "a" }), agent({ subject: "b" })],
+    "an agent that judges a text, and one that is given none": [agent({ subject: "a" }), agent()],
     "a checkpoint with another name": [checkpoint(), checkpoint({ name: "sdlc-y" })],
     "a checkpoint with another prompt": [checkpoint(), checkpoint({ prompt: "Go on now?" })],
     "a checkpoint with another context": [checkpoint(), checkpoint({ context: ["a", "c"] })],
     "files for another target": [files(), files({ target: "archive" })],
     "files in another worktree": [files({ target: "worktree", worktree: "a" }), files({ target: "worktree", worktree: "b" })],
     "files with another name": [files(), files({ files: { "a.md": "1" } })],
+    "files that stand for something else": [files({ subject: "a" }), files({ subject: "b" })],
     "another worktree": [{ kind: "openWorktree", worktree: "a" }, { kind: "openWorktree", worktree: "b" }],
     "other evidence": [{ kind: "evidence", label: "e", content: "c" }, { kind: "evidence", label: "f", content: "c" }],
     "a wave of other slices": [wave(["a", "b", "c"]), wave(["a", "b"])],

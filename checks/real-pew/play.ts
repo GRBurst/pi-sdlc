@@ -16,8 +16,12 @@ export const FEATURE = "refs/heads/sdlc/add-a-context-flag";
 
 /** The slice a worker's or a reviewer's prompt is about. */
 export const about = (r: Request): string => (["implement", "fix", "pre_review", "final_review"].includes(r.step) ? /(?:src|test)\/([a-z]+)\.(?:txt|sh)/.exec(r.prompt)?.[1] ?? "?" : "-");
-/** A request in short: the step, the slice, which send of its session, how many tools that send has called. */
-export const told = (r: Request): string => `${r.step}:${about(r)}:${r.send}.${r.calls}`;
+/** A request in short: the step, the slice, which send of its session, how many tools that send has called, and which chunk of a diff
+ * that has several. */
+export function told(r: Request): string {
+  const chunk = /^# review gate .*: chunk (\d+)\/(?!1$)\d+$/m.exec(r.prompt)?.[1];
+  return `${r.step}:${about(r)}:${r.send}.${r.calls}${chunk === undefined ? "" : `#${chunk}`}`;
+}
 
 const result = (value: unknown): Answer => ({ tool: "workflow_result", args: value });
 const QUESTION = { id: "unit", blocking: true, kind: "gap", question: "Seconds or milliseconds?", evidence: "", proposedDefault: "seconds" };
