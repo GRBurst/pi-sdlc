@@ -25,6 +25,7 @@ import type { Design, Effect, EffectResult, LedgerEntry, LedgerEvent, LedgerSour
 import { defaultConfig } from "./support/config-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
 import type { GitSandbox } from "./support/git.ts";
+import { overviewOf } from "./support/overview-fixture.ts";
 import { staged } from "./support/sim.ts";
 import { USAGE } from "./support/usage-fixture.ts";
 
@@ -44,7 +45,7 @@ const DESIGN: Design = {
   tierRationale: "The task names no tier.",
 };
 const LAUNCH_DIR = "/agent/pi-sdlc/launch/n-1";
-const OVERVIEW = { path: `${LAUNCH_DIR}/overview.md`, text: "# A --context flag\n\nAC-1 and AC-2: start a run from notes: ünïcode ✓\n" };
+const OVERVIEW = { path: `${LAUNCH_DIR}/overview.md`, text: overviewOf({ title: "# A --context flag", opening: "Start a run from notes: ünïcode ✓." }) };
 const ARCHIVE_DIR = "/archive/context-flag-r1/";
 const DISPLAY_WARNING = "C1: the overview could not be shown: no display";
 const SIZE_WARNING = "slice beta: 9 files > maxFiles 8";

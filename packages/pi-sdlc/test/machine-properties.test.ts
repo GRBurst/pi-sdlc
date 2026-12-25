@@ -25,6 +25,7 @@ import type { RunState } from "../src/core/state.ts";
 import { CONSULT_PROPERTIES, END_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, WAVE_SCRIPTS, describe as tag, fieldsOf, isPartialWarning, traceWaveEffect } from "./support/ac4-properties.ts";
 import type { WaveAnswer } from "./support/ac4-properties.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
+import { overviewOf } from "./support/overview-fixture.ts";
 import { OWNERS, SharedRef, asksPartial } from "./support/partial-ref.ts";
 import * as sim from "./support/sim.ts";
 import type { ListingKind, RunInfo, Script, Trace } from "./support/sim.ts";
@@ -159,12 +160,13 @@ const SCENARIOS: Scenario[] = [
   { name: "critical tier, two final reviews", status: "completed", tier: "critical", cfg: twoFinals, has: ["final2:alpha:0:1", "final2:beta:0:1"] },
   { name: "no context", status: "completed", input: { startContext: [] } },
   { name: "a critical floor over a standard design", status: "completed", input: { tierFloor: "critical" } },
-  { name: "the first brief names no requirement: one more brief passes", status: "completed", script: { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }) }, has: ["brief:-:1", "evidence overview-gate:1"] },
+  { name: "the first brief is not in the form: one correction passes", status: "completed", script: { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }) }, has: ["brief:-:1", "evidence overview-gate:1"] },
   {
-    name: "both briefs name no requirement",
-    status: "failed",
+    name: "both briefs are not in the form: a warning, and the owner is asked",
+    status: "completed",
     script: { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }), "brief:-:1": ok({ overview: "# T\n\nstill words\n" }) },
-    has: ["evidence overview-gate:1"], hasNot: ["write launch", "checkpoint sdlc-approve-design"],
+    has: ["evidence overview-gate:1", "write launch", "checkpoint sdlc-approve-design"],
+    then: (t) => assert.equal(t.result.warnings.filter((w) => w.startsWith("overview: not in the form")).length, 1),
   },
   { name: "the brief fails", status: "failed", script: { "brief:-:0": err("AGENT_FAILED", "no brief") }, hasNot: ["checkpoint sdlc-approve-design"] },
   { name: "C1 rejected", status: "rejected", script: { "checkpoint sdlc-approve-design": ok({ approved: false, viewWarning: null }) }, hasNot: ["phase plan"] },
@@ -481,8 +483,12 @@ function genRun(rng: Rng, n: number, graph: Graph = "chain"): { info: RunInfo; p
       listed.kind = answer.kind;
       return answer.result;
     }
-    // the overview gate (spec §8, X11): about one brief in six leaves both ids out (a retry follows; a second miss fails the run)
-    if (e.kind === "agent" && e.step === "brief" && !rng.chance(0.05)) return ok({ overview: rng.chance(1 / 6) ? nastyText(rng) : `${nastyText(rng)}\nAC-1, AC-2.\n` });
+    // the overview gate: about one brief in six is not in the form (a correction follows; a second miss is a warning)
+    if (e.kind === "agent" && e.step === "brief" && !rng.chance(0.05)) {
+      const free = rng.chance(1 / 6);
+      const text = nastyText(rng);
+      return ok({ overview: free ? text : overviewOf({ Architecture: `x\n${text.replaceAll("`", "'").slice(0, 900)}` }) });
+    }
     if (e.kind === "shell" && /^(fix-)?diff:/.test(e.label)) {
       const id = e.label.split(":")[1];
       // a worker whose scope question was ruled on edits the added path (M6.21b): its slice's scope gate decides
@@ -589,7 +595,7 @@ function tierViolations(t: Trace): string[] {
   const out: string[] = [];
   const want = expectedTier(t);
   const brief = t.effects.find((e) => e.kind === "agent" && e.step === "brief");
-  if (brief?.kind === "agent" && !brief.prompt.split("\n\n").some((x) => x.startsWith(`Effective tier: ${want}.`))) out.push(`the brief prompt does not name the tier ${want}`);
+  if (brief?.kind === "agent" && !brief.prompt.split("\n\n").some((x) => x.startsWith(`Tier: ${want}, because`))) out.push(`the brief prompt does not name the tier ${want}`);
   const c1 = t.steps.findIndex((s) => s.effect.kind === "checkpoint" && s.effect.name === "sdlc-approve-design");
   let raised = false;
   if (c1 !== -1) {
@@ -1324,14 +1330,17 @@ const stopped = (): Trace => sim.runScripted(infoOf({ name: "stopped", status: "
 /** Three slices; beta's ladder is exhausted, so the run ends with beta's `partial` branch, then `usage`. */
 const exhausted = (): Trace =>
   sim.runScripted(infoOf({ name: "exhausted", status: "human_stop", tier: "critical", plan: THREE }), {}, (e) => (e.kind === "shell" && e.label.startsWith("check:beta:") ? shell(1, "FAIL\n") : undefined));
-/** The first brief names no requirement: check 0 misses both ids, brief:-:1 passes. */
+/** The first brief is not in the form: check 0 misses, brief:-:1 passes. */
 const gated = (): Trace => sim.runScripted(infoOf({ name: "gated", status: "completed" }), { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }) });
-/** Both briefs name no requirement: the run fails at the second check. */
+/** Both briefs are not in the form: the run goes on with a warning. */
 const missed = (): Trace =>
-  sim.runScripted(infoOf({ name: "missed", status: "failed" }), { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }), "brief:-:1": ok({ overview: "# T\n\nstill words\n" }) });
+  sim.runScripted(infoOf({ name: "missed", status: "completed" }), { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }), "brief:-:1": ok({ overview: "# T\n\nstill words\n" }) });
 const isPartial = (e: Effect): boolean => e.kind === "shell" && e.label.startsWith("partial:");
 
 type Es = Effect[];
+/** `t` with other files in the launch write of the overview. */
+const editLaunch = (t: Trace, f: (files: Record<string, string>) => Record<string, string>): Trace =>
+  withEffects(t, (es) => at(es, find(es, key("write launch")), (e) => ({ ...(e as Extract<Effect, { kind: "writeFiles" }>), files: f((e as Extract<Effect, { kind: "writeFiles" }>).files) })));
 const find = (es: readonly Effect[], pred: (e: Effect) => boolean, what = "the effect"): number => {
   const i = es.findIndex(pred);
   assert.notEqual(i, -1, `${what} is not in the base trace`);
@@ -1389,7 +1398,7 @@ const C1_AFTER = P("every C1 after the brief agent and the launch write");
 const LISTING = P("the context listing only in recon, design, brief and plan");
 const CP_VALID = P("every checkpoint passes the validateCheckpoint mirror");
 const GATES = P("gate agents: active gates, list order, gate names");
-const OVERVIEW_GATE = P("the overview gate: checks, one retry, whole tokens, the core's sections");
+const OVERVIEW_GATE = P("the overview gate: checks, one correction, a warning, the core's section");
 
 const listing = contextListing([SENTINEL]);
 const MUTATIONS: Mutation[] = [
@@ -1414,13 +1423,19 @@ const MUTATIONS: Mutation[] = [
   { name: "the run ends inside slice beta's scope (usage dropped, last effect in the slice)", property: USAGE_ENDS, base: rich, mutate: (t) => withEffects(t, (es) => es.filter((e) => e.kind !== "usage" && !(e.kind === "writeFiles" && e.target === "archive")).slice(0, find(es, key("remove:alpha:0")))) },
   { name: "C2 asked after the first openWorktree", property: CP_BEFORE_OPEN, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("checkpoint sdlc-raise-critical")), find(es, key("open slice-alpha")), "after")) },
   { name: "the check after the brief is dropped", property: OVERVIEW_GATE, base: rich, mutate: (t) => withEffects(t, (es) => es.filter((e) => !key("evidence overview-gate:0")(e))) },
-  { name: "the check lists other ids than the design's", property: OVERVIEW_GATE, base: rich, mutate: (t) => withEffects(t, (es) => at(es, find(es, key("evidence overview-gate:0")), (e) => ({ ...(e as Extract<Effect, { kind: "evidence" }>), content: JSON.stringify({ attempt: 0, required: ["AC-1"], missing: [] }) }))) },
-  { name: "the written overview names one id less", property: OVERVIEW_GATE, base: rich, mutate: (t) => withEffects(t, (es) => at(es, find(es, key("write launch")), (e) => ({ ...(e as Extract<Effect, { kind: "writeFiles" }>), files: { "overview.md": (e as Extract<Effect, { kind: "writeFiles" }>).files["overview.md"].replaceAll("AC-2", "AC-02") } }))) },
-  { name: "the written overview ends before the risk signals", property: OVERVIEW_GATE, base: rich, mutate: (t) => withEffects(t, (es) => at(es, find(es, key("write launch")), (e) => ({ ...(e as Extract<Effect, { kind: "writeFiles" }>), files: { "overview.md": (e as Extract<Effect, { kind: "writeFiles" }>).files["overview.md"].split("\n\n## Risk signals")[0] + "\n" } }))) },
-  { name: "a second brief that follows no miss", property: OVERVIEW_GATE, base: gated, mutate: (t) => withEffects(t, (es) => at(es, find(es, key("evidence overview-gate:0")), (e) => ({ ...(e as Extract<Effect, { kind: "evidence" }>), content: JSON.stringify({ attempt: 0, required: ["AC-1", "AC-2"], missing: [] }) }))) },
+  { name: "the check has another attempt's number", property: OVERVIEW_GATE, base: rich, mutate: (t) => withEffects(t, (es) => at(es, find(es, key("evidence overview-gate:0")), (e) => ({ ...(e as Extract<Effect, { kind: "evidence" }>), content: JSON.stringify({ attempt: 1, problems: [] }) }))) },
+  { name: "the written overview names an id that no check found", property: OVERVIEW_GATE, base: rich, mutate: (t) => editLaunch(t, (f) => ({ ...f, "overview.md": f["overview.md"].replace("copies", "AC-2") })) },
+  { name: "the written overview lacks a part that no check missed", property: OVERVIEW_GATE, base: rich, mutate: (t) => editLaunch(t, (f) => ({ ...f, "overview.md": f["overview.md"].replace("## Why this way", "Why") })) },
+  { name: "the written overview ends before the core's section", property: OVERVIEW_GATE, base: rich, mutate: (t) => editLaunch(t, (f) => ({ ...f, "overview.md": f["overview.md"].split("\n\n## The full design")[0] + "\n" })) },
+  { name: "the core's section miscounts", property: OVERVIEW_GATE, base: rich, mutate: (t) => editLaunch(t, (f) => ({ ...f, "overview.md": f["overview.md"].replace(/\d+ requirement/, "9 requirement") })) },
+  { name: "design.md is not written", property: OVERVIEW_GATE, base: rich, mutate: (t) => editLaunch(t, (f) => ({ "overview.md": f["overview.md"] })) },
+  { name: "design.md lacks a requirement", property: OVERVIEW_GATE, base: rich, mutate: (t) => editLaunch(t, (f) => ({ ...f, "design.md": f["design.md"].replace("- AC-2 (", "- (") })) },
+  { name: "a second brief that follows no miss", property: OVERVIEW_GATE, base: gated, mutate: (t) => withEffects(t, (es) => at(es, find(es, key("evidence overview-gate:0")), (e) => ({ ...(e as Extract<Effect, { kind: "evidence" }>), content: JSON.stringify({ attempt: 0, problems: [] }) }))) },
+  { name: "a second brief that is not told a problem", property: OVERVIEW_GATE, base: gated, mutate: (t) => withEffects(t, (es) => at(es, find(es, key("brief:-:1")), (e) => ({ ...(e as Extract<Effect, { kind: "agent" }>), prompt: (e as Extract<Effect, { kind: "agent" }>).prompt.replace('\n- the part "## What must hold" is missing', "") }))) },
   { name: "no second brief after a miss", property: OVERVIEW_GATE, base: gated, mutate: (t) => withEffects(t, (es) => es.filter((e) => !key("brief:-:1")(e))) },
-  { name: "a second miss that does not fail the run", property: OVERVIEW_GATE, base: missed, mutate: (t) => ({ ...t, result: { ...t.result, status: "completed" as const } }) },
-  { name: "a second miss and the overview is written anyway", property: OVERVIEW_GATE, base: missed, mutate: (t) => withEffects(t, (es) => { es.splice(find(es, key("evidence overview-gate:1")) + 1, 0, { kind: "writeFiles", target: "launch", worktree: null, files: { "overview.md": "AC-1 AC-2" } }); return es; }) },
+  { name: "a second miss without a warning", property: OVERVIEW_GATE, base: missed, mutate: (t) => ({ ...t, result: { ...t.result, warnings: [] } }) },
+  { name: "a warning after a correction that passed", property: OVERVIEW_GATE, base: gated, mutate: (t) => ({ ...t, result: { ...t.result, warnings: missed().result.warnings } }) },
+  { name: "a second miss, and the overview is not written", property: OVERVIEW_GATE, base: missed, mutate: (t) => withEffects(t, (es) => es.filter((e) => !key("write launch")(e))) },
   { name: "the language listing comes after recon", property: LANGUAGES_FIRST, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("languages:-:0")), find(es, key("recon:-:0")), "after")) },
   { name: "C1 emitted before the brief agent", property: C1_AFTER, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("checkpoint sdlc-approve-design")), find(es, key("brief:-:0")), "before")) },
   { name: "C1 emitted before the launch write", property: C1_AFTER, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("checkpoint sdlc-approve-design")), find(es, key("write launch")), "before")) },

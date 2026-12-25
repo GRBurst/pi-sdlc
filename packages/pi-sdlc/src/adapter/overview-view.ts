@@ -51,7 +51,7 @@ interface ThemeLike {
 }
 
 /** The entry renderer: Box ⊃ Text(the file's name: overview.md, q3.md, adjust.md; spec §8) + Markdown(the whole text, 0, 0, markdown
- * theme; an overview.md has one for the brief and one for the core's sections, `overviewParts`, so that nothing the brief leaves
+ * theme; an overview.md has one for the brief and one for the core's section, `overviewParts`, so that nothing the brief leaves
  * open reaches them) + the decision footer (slice footer-render): Markdown(footer.summary) and Text(footer.pointer, "Full text:
  * <path>"), each left out when empty, only when `data.path` is a string. The footer is the pure `overviewFooter(text, path)`, computed at render
  * time from the stored entry: no I/O, nothing persisted changes, and old entries get the footer when they are rendered again. */

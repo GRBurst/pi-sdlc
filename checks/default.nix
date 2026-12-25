@@ -179,6 +179,8 @@ in {
       ];
       module-eval-option-instructions-path = optionMutant "instructions-path" [(edit "default = \"\${cfg.package}/steps/\${s}.md\";" "default = \"\${cfg.package}/\${s}.md\";")];
       module-eval-option-default-cell = optionMutant "default-cell" [(edit "cleanup = role \"localFast:low\"" "cleanup = role \"localFast:high\"")];
+      module-eval-option-brief-thinks = optionMutant "brief-thinks" [(edit "\"cloudFast:off\"" "\"cloudFast:medium\"")];
+      module-eval-option-cloud-fast-ignored = optionMutant "cloud-fast-ignored" [(edit "cfg.slots.cloudFast == null" "true")];
       module-eval-option-sample-float = optionMutant "sample-float" [(edit "type = types.numbers.between 0 1;" "type = types.float;")];
       module-eval-option-audit-rate = optionMutant "audit-rate" [(edit "    maxSlices = mkOption {" "    auditRate = mkOption {\n      type = types.numbers.between 0 1;\n      default = 0.125;\n      description = \"revision 4\";\n    };\n    maxSlices = mkOption {")];
       module-eval-option-retry-cap-unbounded = optionMutant "retry-cap-unbounded" [(edit "type = types.ints.between 1 8;" "type = types.ints.positive;")];

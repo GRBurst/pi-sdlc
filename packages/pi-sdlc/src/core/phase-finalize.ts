@@ -38,7 +38,7 @@ import { STATUS_CMD, headCmd, parseHead, parseStatus } from "./phase-slices.ts";
 import { cleanupPrompt, indentRest, requirementLine } from "./prompts.ts";
 import { isUsageReport, renderReport, reportFacts } from "./report.ts";
 import { checkTail } from "./signature.ts";
-import { assumptionBullets, signalBullet, tidyBrief } from "./brief.ts";
+import { designMarkdown } from "./brief.ts";
 import { inline, oneLine, span } from "./text.ts";
 import {
   INTEGRATION_WORKTREE_ID, INTEGRATION_WORKTREE_NAME, adjustmentSlice, finish, freshAgent, hasLedger, openedPlan, proceed, resultOf,
@@ -405,22 +405,6 @@ const noChange = (run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvanc
 
 /** `artifacts.dir` as path segments: a trailing or doubled slash adds no empty segment. */
 const artifactsDir = (cfg: SdlcConfig): string => cfg.artifacts.dir.split("/").filter((s) => s !== "").join("/");
-
-/** design.md: the approved design, its requirements (`<id> (<kind>): <text>`, §14.3), its assumptions, the alternatives it
- * rejected and its risk signals (the model's text one escaped line each, as the overview's appended sections have it; an
- * empty section says so), and the effective tier with the proposed one. The summary and the design are markdown, tidied as the brief is. */
-function designMarkdown(d: Design, tier: Tier): string {
-  const assumptions = assumptionBullets(d);
-  const options = d.alternatives.filter((a) => oneLine(a.option) !== "");
-  const alternatives = options.length === 0 ? ["None."] : options.map((a) => `- ${inline(a.option)} (rejected: ${inline(a.whyRejected)})`);
-  const signals = d.riskSignals.length === 0 ? ["None."] : d.riskSignals.map(signalBullet);
-  return [
-    `# ${inline(d.title)}`, "", tidyBrief(d.summary), "", "## Design", "", tidyBrief(d.design), "", "## Requirements", "",
-    ...d.requirements.map((r) => `- ${indentRest(requirementLine(r))}`), "",
-    "## Assumptions", "", ...assumptions, "", "## Alternatives", "", ...alternatives, "", "## Risk signals", "", ...signals, "",
-    "## Tier", "", `${tier} (proposed ${d.tier}): ${inline(d.tierRationale)}`, "",
-  ].join("\n");
-}
 
 /** plan.md: the suite check and every slice with its goal, the slices it depends on, paths, check, the requirement ids it covers,
  * and a line that marks the adjustment slice (`adjustment`: its id, null when none was opened), which stands on all the others whatever

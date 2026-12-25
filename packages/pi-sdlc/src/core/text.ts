@@ -55,7 +55,7 @@ const MARKUP = new RegExp([
 /** Free text as one line of prose that no renderer reads as markup, wherever it stands in a line: `oneLine`, then a backslash before
  * each character that could begin or end some (`MARKUP`), and before no other, so that the text stays readable. A text that starts with
  * `[` or `\[` must not start a paragraph (proposal.ts, `block`). The core's one escape for model text it prints into markdown (the
- * guardian's proposals, the overview's appended sections, the report, the artifacts). checks/inline-render renders its results with
+ * guardian's proposals, the report, design.md and the other artifacts). checks/inline-render renders its results with
  * pi and with GitHub's parser. */
 export const inline = (s: string): string => oneLine(s).replace(MARKUP, "\\$&");
 

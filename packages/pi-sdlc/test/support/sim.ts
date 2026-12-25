@@ -11,6 +11,7 @@ import { DISPOSITION_KINDS, QUESTION_KINDS, RISK_SIGNAL_KINDS } from "../../src/
 import type { Design, Effect, EffectResult, Finding, Question, Review, RiskSignal, Ruling, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../../src/core/types.ts";
 import { USAGE } from "./usage-fixture.ts";
 import { IntegrationRepo, runBranches } from "./wave-sim.ts";
+import { overviewOf } from "./overview-fixture.ts";
 import type { InnerStep } from "./wave-sim.ts";
 
 export const HEAD = "0123456789abcdef0123456789abcdef01234567";
@@ -18,7 +19,7 @@ export const LAUNCH_DIR = "/agent/pi-sdlc/launch/n-1/";
 export const ARCHIVE_DIR = "/archive/context-flag-r1/";
 /** The sentinel of AC4's listing property: a path no prompt may repeat except the four that list the context. */
 export const SENTINEL = { path: "/agent/pi-sdlc/launch/n-1/context/1-SENTINEL-9f3a.md", bytes: 4096 };
-export const OVERVIEW_TEXT = "# A --context flag\n\nAC-1 and AC-2: start a run from notes: ünïcode ✓ \"quoted\" \\ back\n";
+export const OVERVIEW_TEXT = overviewOf({ title: "# A --context flag", opening: "Start a run from notes: ünïcode ✓ \"quoted\" \\ back." });
 
 export const ok = (value: unknown): EffectResult => ({ ok: true, value });
 export const err = (code: string, message: string): EffectResult => ({ ok: false, code, message });

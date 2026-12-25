@@ -22,6 +22,7 @@ import { utf8Bytes } from "../src/core/text.ts";
 import { parseTierRecord } from "../src/core/tier-audit.ts";
 import type { Design, Effect, EffectResult, Finding, Review, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
+import { overviewOf } from "./support/overview-fixture.ts";
 import { USAGE } from "./support/usage-fixture.ts";
 
 const INPUT: RunInput = { task: "Add a --context flag to /sdlc-hybrid", slug: "context-flag", seed: "ab12cd34", nonce: "n-1", startContext: [] };
@@ -42,7 +43,7 @@ const DESIGN: Design = {
   tierRationale: "The task names no tier.",
 };
 const LAUNCH_DIR = "/agent/pi-sdlc/launch/n-1";
-const OVERVIEW = { path: `${LAUNCH_DIR}/overview.md`, text: "# A --context flag\n\nAC-1 and AC-2.\n" };
+const OVERVIEW = { path: `${LAUNCH_DIR}/overview.md`, text: overviewOf({ title: "# A --context flag", opening: "Start a run from notes: ünïcode ✓." }) };
 
 const slice = (id: string, over: Partial<Slice> = {}): Slice => ({
   id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, covers: ["AC-1", "AC-2"], ...over,

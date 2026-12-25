@@ -141,16 +141,6 @@ describe("steps/*.md", () => {
     });
   }
 
-  test("brief.md: plain language, title, tier with rationale, acceptance criteria, what changes for the owner", () => {
-    const t = text("brief");
-    assert.match(t, /plain language/i);
-    assert.match(t, /title/i);
-    assert.match(t, /tier/i);
-    assert.match(t, /why|rationale|reason/i);
-    assert.match(t, /acceptance criteria/i);
-    assert.match(t, /what changes for the owner/i);
-  });
-
   const duty: Readonly<Partial<Record<Step, RegExp>>> = {
     recon: /skim/i,
     design: /in full/i,
@@ -245,16 +235,17 @@ describe("steps/*.md", () => {
     duty1("guardian", /`addPaths`/, /toplevel-relative/, /no control, line-separator or bidirectional character/i);
   });
 
-  describe("brief.md (M6.32)", () => {
-    duty1("brief", /leave none out and invent none/i);
-    duty1("brief", /every requirement/i, /written out in full/i, /as a word of its own/i, /no range/i);
-    duty1("brief", /no section/i, /assumptions/i, /risk signals/i, /appends both/i);
-    test("brief.md: asks for neither the assumptions nor the risk-signal sections (M6.8 review L3: the core appends them)", () => {
+  describe("brief.md: an explanation of the change, not a list of its parts", () => {
+    duty1("brief", /form of the prompt/i, /same headings/i);
+    duty1("brief", /short sentences/i, /everyday words/i, /explain a technical term/i);
+    duty1("brief", /no requirement ids/i, /no code/i, /no lists of files/i);
+    duty1("brief", /only what the design says/i, /a guess stays a guess/i);
+    duty1("brief", /neutral/i);
+    test("brief.md: its example has the form of a part, and is said to be another project's", () => {
       const t = text("brief");
-      assert.doesNotMatch(t, /what i assumed/i);
-      for (const l of lines("brief")) {
-        if (/assumption|risk signal/i.test(l)) assert.match(l, /\bno section\b|appends both/i, `a line that mentions them must forbid them: ${l}`);
-      }
+      assert.match(t, /^> ## Architecture$/m);
+      assert.match(t, /from another project/i);
+      assert.match(t, /never its content/i);
     });
   });
 

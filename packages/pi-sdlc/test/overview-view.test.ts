@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { makeOverviewRenderer, makeShowOverview, OVERVIEW_ENTRY } from "../src/adapter/overview-view.ts";
-import { appendOverviewSections, overviewSections } from "../src/core/brief.ts";
+import { appendOverviewSection, overviewSection } from "../src/core/brief.ts";
 import { overviewFooter } from "../src/core/overview-footer.ts";
 import { adjustProposal, proposalMarkdown } from "../src/core/proposal.ts";
 import type { AdjustItem, ProposalInput } from "../src/core/proposal.ts";
@@ -225,14 +225,14 @@ test("AC-1: the footer children are overviewFooter's summary and pointer under t
   assert.deepEqual(box.children[3].args, [f.pointer, 0, 0]);
 });
 
-test("the brief and the core's sections of an overview.md are two Markdown components: what a brief leaves open cannot reach the sections", () => {
+test("the brief and the core's section of an overview.md are two Markdown components: what a brief leaves open cannot reach the section", () => {
   const { render, mdTheme } = tuiRec();
   const design = designOf("low");
-  const T = appendOverviewSections("# T\n\n<details>\n\n[a", design);
+  const T = appendOverviewSection("# T\n\n<details>\n\n[a", design);
   const box = render({ data: { path: "/a/overview.md", text: T } }, { expanded: false }, {});
   assert.deepEqual(box.children.map((c) => c.cls), ["Text", "Markdown", "Markdown", "Markdown", "Text"]);
   assert.deepEqual(box.children[1].args, ["# T\n\n<details>\n\n[a\n\n", 0, 0, mdTheme]);
-  assert.deepEqual(box.children[2].args, [`${overviewSections(design)}\n`, 0, 0, mdTheme]);
+  assert.deepEqual(box.children[2].args, [`${overviewSection(design)}\n`, 0, 0, mdTheme]);
   assert.deepEqual(box.children[3].args, [overviewFooter(T, "/a/overview.md").summary, 0, 0, mdTheme]);
   // any other file is one text, whatever it holds
   const other = render({ data: { path: "/a/proposals/q3.md", text: T } }, { expanded: false }, {});

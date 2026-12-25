@@ -357,6 +357,7 @@ in {
     slots = {
       localFast = slot "fast local";
       localDeep = slot "deep local";
+      cloudFast = slot "small cloud";
       cloudMid = slot "mid-tier cloud";
       cloudTop = slot "top-tier cloud";
     };
@@ -404,7 +405,13 @@ in {
           options = {
             recon = role "localFast:high" "step recon. ${notAtLow}";
             design = role "cloudTop:high" "step design. ${notAtLow}";
-            brief = role "cloudMid:medium" "step brief";
+            brief =
+              role (
+                if cfg.slots.cloudFast == null
+                then "cloudMid:medium"
+                else "cloudFast:off"
+              ) "step brief, which puts the finished design into plain words"
+              // {defaultText = literalExpression ''if slots.cloudFast == null then "cloudMid:medium" else "cloudFast:off"'';};
             plan = role (tierMap "cloudMid:medium" "cloudMid:medium" "cloudMid:high") "step plan";
             planReview = role (tierMap "cloudMid:medium" "cloudMid:medium" "cloudMid:high") "step plan_review";
             implement = role "localFast:high" "step implement (ladder rung 0)";

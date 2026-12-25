@@ -29,8 +29,11 @@ missing, and the core appends every assumption and every risk signal. A real des
   has. It replaces the two appended lists. The guardian keeps getting the design itself, so no check depends on the overview's detail.
 - **O3, the gate checks the form.** `overviewProblems` returns readable problems instead of missing ids: a missing or empty part, too long
   (the target is what fits a checkpoint's context, `C1_CONTEXT_MAX`, together with the core's section, so that a dialog shows all of it),
-  a requirement id, a code block. One more brief with these problems, as today. A second miss no longer fails the run: a matter of style
-  must not cost a finished design. The owner gets the text, and the run a warning that names the problems. An empty text fails as today.
+  a requirement id, a code block, a part that is not in the form (it could pass for the core's section). A problem of one passage quotes it,
+  one of the whole text says so. The second brief is a correction, not a new text: its prompt is the first one plus the previous overview,
+  as fenced data, and the problems, and asks to correct those passages, keep every other sentence and answer with the whole overview.
+  A second miss no longer fails the run: a matter of style must not cost a finished design. The owner gets the text, and the run a
+  warning that names the problems. An empty text fails as today.
   The gate is one function from text to a list of problems, the place where the owner's tool is added. Its interface is not known yet:
   nothing is built for it, no option is reserved.
 - **O4, model.** A fifth slot `cloudFast` in the Nix module, null by default. `models.brief` defaults to `cloudFast:off` when the slot is

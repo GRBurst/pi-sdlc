@@ -2,6 +2,7 @@
 // a foundation slice, then three that do not depend on each other. `right` asks a question and `middle` breaks `left`'s test once
 // they are merged, so both go on in a second wave.
 import assert from "node:assert/strict";
+import { overviewOf } from "../../packages/pi-sdlc/test/support/overview-fixture.ts";
 import { designOf, s1Ruling, slice } from "../../packages/pi-sdlc/test/support/sim.ts";
 import type { SdlcConfig } from "../../packages/pi-sdlc/src/core/config.ts";
 import type { SdlcResult, TddPlan } from "../../packages/pi-sdlc/src/core/types.ts";
@@ -32,7 +33,7 @@ const RESUMED = "An earlier session of this attempt asked these questions";
 export function answer(r: Request, plan: TddPlan): Answer {
   switch (r.step) {
     case "design": return result(designOf("standard"));
-    case "brief": return result({ overview: "# A context flag\n\nAC-1 and AC-2.\n" });
+    case "brief": return result({ overview: overviewOf() });
     case "plan": return result(plan);
     case "guardian": return result({ rulings: [s1Ruling("q1")] });
     case "plan_review":

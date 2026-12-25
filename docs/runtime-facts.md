@@ -227,7 +227,7 @@ pi 1.10.0, pew 6.4.0; `checks/real-pew/quit.test.ts` holds what is measured. `sr
 
 - **Mechanism** (candidate (a), chosen). At extension load:
   `pi.registerEntryRenderer("sdlc-overview", (entry, {expanded}, theme) => new Box(1, 1, bg) ⊃ Text(title) + Markdown(text) + Markdown(summary) + Text("Full text: <path>"))`,
-  the whole text unchanged (`entry.data.text`; an `overview.md` in two Markdown components, the brief and the core's sections, split by
+  the whole text unchanged (`entry.data.text`; an `overview.md` in two Markdown components, the brief and the core's section, split by
   `overviewParts` at the sections' heading, since pi parses each component alone) and the footer (`summary`, the pointer) from the pure `overviewFooter(text, path)`
   (`src/core/overview-footer.ts`), computed at render time from the stored entry — the document's title, what is being decided
   and the pointer to the full file; each footer child is left out when empty, and both only when `data.path` is a string

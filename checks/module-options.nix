@@ -188,6 +188,20 @@ in {
     expected = defaultAliases;
     actual = valueOf ["aliases"] {inherit slots;};
   };
+  "options: slots.cloudFast is the model of the brief alone, without a thinking level; models.brief wins over it" = {
+    expected = {
+      set = defaultAliases // {"sdlc-hybrid-brief" = "cloud/small:off";};
+      own = defaultAliases;
+      malformed = ["slots.cloudFast: small must be provider/model (provider without '/', ':' or space, non-empty model without space) (cells: models.brief)"];
+    };
+    actual = let
+      with' = cloudFast: over: {slots = slots // {inherit cloudFast;};} // over;
+    in {
+      set = valueOf ["aliases"] (with' "cloud/small" {});
+      own = valueOf ["aliases"] (with' "cloud/small" {workflows.hybrid.models.brief = "cloudMid:medium";});
+      malformed = (tableOf (with' "small" {})).errors or "<missing>";
+    };
+  };
   "options: the internal alias table over the fixture slots" = {
     expected = {
       aliases = defaultAliases;
@@ -235,6 +249,7 @@ in {
       slots = {
         localFast = null;
         localDeep = null;
+        cloudFast = null;
         cloudMid = null;
         cloudTop = null;
       };

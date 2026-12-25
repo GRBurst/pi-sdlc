@@ -7,7 +7,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { c1Checkpoint, briefPrompt } from "../src/core/brief.ts";
+import { c1Checkpoint, briefPrompt, designMarkdown } from "../src/core/brief.ts";
 import { GIT_TIMEOUT_MS, readCmd } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { PHASES, advance, createMachine, start } from "../src/core/machine.ts";
@@ -19,6 +19,7 @@ import type { Advance, Phase, RunFacts, RunState } from "../src/core/state.ts";
 import type { Design, Effect, EffectResult, RunInput, SdlcResult, Tier } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { utf8Bytes } from "../src/core/text.ts";
+import { overviewOf } from "./support/overview-fixture.ts";
 import { pewInput, validateCheckpoint } from "./support/pew-validation.ts";
 import { USAGE } from "./support/usage-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
@@ -44,15 +45,16 @@ const DESIGN: Design = {
 };
 /** The design evidence of the happy path (spec §5.1): the design and how its tier came about. */
 const DESIGN_EVIDENCE = JSON.stringify({ design: DESIGN, proposed: "standard", floor: null }, null, 2);
-/** What the brief agent writes: it names both requirement ids (the overview gate, spec §8). */
-const OVERVIEW = "# A --context flag\n\nTier: standard.\n\n- AC-1: both files are copied.\n- AC-2: no context changes nothing.\n";
-/** The sections the core appends for DESIGN (no assumption, no signal) and what `overview.md` then holds. */
-const NO_SECTIONS = "## Design assumptions\n\nNone stated.\n\n## Risk signals\n\n" +
-  "The design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.\n";
-const WRITTEN = `${OVERVIEW}\n${NO_SECTIONS}`;
-/** The overview gate's evidence (spec §8): the check's number, the ids that must be named and the ones that were not. */
-const gateEvidence = (attempt: number, missing: string[], required = ["AC-1", "AC-2"]): string =>
-  JSON.stringify({ attempt, required, missing }, null, 2);
+/** What the brief agent writes: an overview in the form the overview gate asks for. */
+const OVERVIEW = overviewOf();
+/** The section the core appends for DESIGN (no assumption, no signal) and what `overview.md` then holds. */
+const CORE_SECTION = "## The full design\n\n`design.md`, next to this file, has all of it: " +
+  "2 requirements, 0 assumptions and 0 risk signals. After the plan, the tier is scored again from the files it touches.\n";
+const WRITTEN = `${OVERVIEW}\n${CORE_SECTION}`;
+/** The launch write's files, with `overview` as the text of overview.md. */
+const filesOf = (overview: string): Record<string, string> => ({ "overview.md": overview, "design.md": designMarkdown(DESIGN, "standard") });
+/** The overview gate's evidence: the check's number and what it found. */
+const gateEvidence = (attempt: number, problems: string[]): string => JSON.stringify({ attempt, problems }, null, 2);
 const GATE0 = gateEvidence(0, []);
 const LAUNCH_DIR = "/agent/pi-sdlc/launch/n-1";
 const OVERVIEW_PATH = `${LAUNCH_DIR}/overview.md`;
@@ -257,7 +259,7 @@ describe("the happy path", () => {
         session: null, retries: 1, guides: [],
       },
       { kind: "evidence", label: "overview-gate:0", content: GATE0 },
-      { kind: "writeFiles", target: "launch", worktree: null, files: { "overview.md": WRITTEN } },
+      { kind: "writeFiles", target: "launch", worktree: null, files: filesOf(WRITTEN) },
       { kind: "evidence", label: "overview", content: WRITTEN },
       { kind: "checkpoint", ...c1Checkpoint(DESIGN, "standard", OVERVIEW_PATH, WRITTEN) },
       {
@@ -456,9 +458,8 @@ describe("risk signals do not set the tier (AC-11, AC-12, AC-13)", () => {
     a.design = ok(design);
     const { effects, run } = handedOver(INPUT, tieredConfig(), a);
     assert.equal(agentOf(effects, "brief").prompt, briefPrompt(TASK, design, "standard", undefined, []));
-    const sections = "## Design assumptions\n\nNone stated.\n\n## Risk signals\n\n- `auth_security_trust` at `src/auth.ts:10`: touches the token check\n\nThe design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.\n";
     const [c1] = checkpoints(effects);
-    assert.deepEqual(c1, { kind: "checkpoint", ...c1Checkpoint(design, "standard", OVERVIEW_PATH, `${OVERVIEW}\n${sections}`) });
+    assert.deepEqual(c1, { kind: "checkpoint", ...c1Checkpoint(design, "standard", OVERVIEW_PATH, WRITTEN.replace("0 risk signals", "1 risk signal")) });
     assert.deepEqual(names(effects), ["sdlc-approve-design", "sdlc-raise-critical"]);
     assert.equal(run.tier, "standard");
   });
@@ -486,23 +487,21 @@ describe("risk signals do not set the tier (AC-11, AC-12, AC-13)", () => {
   });
 
   const briefTierLine = (effects: readonly Effect[]): string => {
-    const lines = agentOf(effects, "brief").prompt.split("\n\n").filter((x) => x.startsWith("Effective tier:"));
+    const lines = agentOf(effects, "brief").prompt.split("\n\n").filter((x) => x.startsWith("Tier:"));
     assert.equal(lines.length, 1);
     return lines[0];
   };
-  const SCORED = "After the plan, the machine scores the planned files; when its tier and this one fall on different sides of the standard/critical line, the owner is asked once.";
-
-  test("the brief tier line names the owner's floor iff it raised the tier, and always the scoring sentence", () => {
+  test("the brief tier line names the owner's floor iff it raised the tier", () => {
     const a = happy();
     a.design = ok({ ...DESIGN, riskSignals: AUTH });
     const raised = handedOver({ ...INPUT, tierFloor: "critical" }, defaultConfig(), a);
     assert.equal(
       briefTierLine(raised.effects),
-      `Effective tier: critical. The design proposed standard (its reason: The task names no tier.), and the owner's floor is critical, so the run uses critical. Say so in the overview. ${SCORED}`,
+      "Tier: critical, because the owner asked for at least critical. The design proposed standard, because: The task names no tier.",
     );
     for (const tierFloor of [undefined, "low", "standard"] as const) {
       const { effects } = handedOver({ ...INPUT, tierFloor }, defaultConfig(), a);
-      assert.equal(briefTierLine(effects), `Effective tier: standard. The design's reason: The task names no tier. ${SCORED}`, `floor ${tierFloor}`);
+      assert.equal(briefTierLine(effects), "Tier: standard, because: The task names no tier.", `floor ${tierFloor}`);
     }
   });
 
@@ -647,7 +646,7 @@ describe("the language listing (spec §6, §14.3, M6.19)", () => {
   test("recon and both briefs carry no guide, whatever a guide's steps name", () => {
     const cfg = defaultConfig();
     for (const g of cfg.languages.guides) g.steps = ["recon", "design", "brief"];
-    const a = { ...happy(), languages: listed(...MIXED), brief: ok({ overview: "# T\n\nAC-1 only.\n" }) };
+    const a = { ...happy(), languages: listed(...MIXED), brief: ok({ overview: "# T\n\nOnly words.\n" }) };
     const { effects } = handedOver(INPUT, cfg, a);
     assert.deepEqual(guidesByLabel(effects), { "recon:-:0": [], "design:-:0": ["rust", "nix"], "brief:-:0": [], "brief:-:1": [] });
   });
@@ -825,136 +824,114 @@ describe("failures", () => {
   });
 });
 
-describe("the overview gate (spec §8, X11): every requirement id named, one more brief on a miss", () => {
-  const NAMES_NONE = "# A --context flag\n\nBoth files are copied and nothing else changes.\n";
-  const NAMES_AC1 = "# A --context flag\n\nAC-1: both files are copied.\n";
-  const SECOND = "# A --context flag\n\nSecond try. AC-1: both files are copied. AC-2: no context changes nothing.\n";
+describe("the overview gate: the form is checked, one correction, then a warning", () => {
+  /** Two overviews with one problem each, and what the gate says of it. */
+  const NAMES_ID = overviewOf({ "What must hold": "- AC-1: both files are copied." });
+  const ID_PROBLEM = 'requirement ids (AC-1) in the line: "- AC-1: both files are copied."';
+  const NO_WHY = overviewOf({ "Why this way": null });
+  const WHY_PROBLEM = 'the part "## Why this way" is missing';
+  const SECOND = overviewOf({ Architecture: "- **The command** (changed): copies the files, on the second try." });
   const AUTH: Design["riskSignals"] = [{ signal: "auth_security_trust", path: "src/auth.ts:10", why: "touches the token check" }];
   const briefsOf = (effects: readonly Effect[]): Extract<Effect, { kind: "agent" }>[] =>
     effects.filter((e): e is Extract<Effect, { kind: "agent" }> => e.kind === "agent" && e.step === "brief");
   const labelsOf = (effects: readonly Effect[]): string[] => effects.flatMap((e) => (e.kind === "evidence" ? [e.label] : []));
-  const secondBrief = (design: Design, tier: Tier, floor: Tier | undefined, missing: string[], model = "sdlc-hybrid-brief"): Effect => ({
-    kind: "agent", label: "brief:-:1", step: "brief", model, prompt: briefPrompt(TASK, design, tier, floor, [], missing),
+  const secondBrief = (design: Design, tier: Tier, floor: Tier | undefined, overview: string, problems: string[], model = "sdlc-hybrid-brief"): Effect => ({
+    kind: "agent", label: "brief:-:1", step: "brief", model, prompt: briefPrompt(TASK, design, tier, floor, [], { overview, problems }),
     schema: "brief", worktree: null, session: null, retries: 1, guides: [],
   });
+  const subOf = (adv: Advance): Record<string, unknown> => adv.state.sub as Record<string, unknown>;
+  const twoBriefs = (first: string, second: string): Answers => ({ ...happy(), brief: ok({ overview: first }), brief1: ok({ overview: second }) });
 
-  test("a brief that names both ids passes at once: one check, no second brief, overview.md is the brief and the two sections", () => {
+  test("an overview in the form passes at once: one check, no second brief; overview.md and design.md are one write", () => {
     const { effects, run } = handedOver(INPUT, defaultConfig(), happy());
     assert.equal(briefsOf(effects).length, 1);
     assert.deepEqual(labelsOf(effects), ["design", "overview-gate:0", "overview"]);
-    assert.deepEqual(effects.find((e) => e.kind === "writeFiles"), { kind: "writeFiles", target: "launch", worktree: null, files: { "overview.md": WRITTEN } });
+    assert.deepEqual(effects.filter((e) => e.kind === "writeFiles"), [
+      { kind: "writeFiles", target: "launch", worktree: null, files: { "overview.md": WRITTEN, "design.md": designMarkdown(DESIGN, "standard") } },
+    ]);
     assert.equal(run.overview?.text, WRITTEN);
+    assert.deepEqual(run.warnings, []);
   });
 
-  test("a miss: overview-gate:0 names what is missing, brief:-:1 names it too, a pass ends the gate; the file is the second brief and the sections", () => {
-    const a = happy();
-    a.brief = ok({ overview: NAMES_AC1 });
-    a.brief1 = ok({ overview: SECOND });
-    const { effects, run } = handedOver(INPUT, defaultConfig(), a);
-    assert.deepEqual(effects.slice(6, 12), [
+  test("a miss: the check keeps the problems, brief:-:1 gets them with the overview, a pass ends the gate; the file is the second brief", () => {
+    const { effects, run } = handedOver(INPUT, defaultConfig(), twoBriefs(NAMES_ID, SECOND));
+    const text = `${SECOND}\n${CORE_SECTION}`;
+    assert.deepEqual(effects.slice(6, 13), [
       { kind: "agent", label: "brief:-:0", step: "brief", model: "sdlc-hybrid-brief", prompt: briefPrompt(TASK, DESIGN, "standard", undefined, []), schema: "brief", worktree: null, session: null, retries: 1, guides: [] },
-      { kind: "evidence", label: "overview-gate:0", content: gateEvidence(0, ["AC-2"]) },
-      secondBrief(DESIGN, "standard", undefined, ["AC-2"]),
+      { kind: "evidence", label: "overview-gate:0", content: gateEvidence(0, [ID_PROBLEM]) },
+      secondBrief(DESIGN, "standard", undefined, NAMES_ID, [ID_PROBLEM]),
       { kind: "evidence", label: "overview-gate:1", content: gateEvidence(1, []) },
-      { kind: "writeFiles", target: "launch", worktree: null, files: { "overview.md": `${SECOND}\n${NO_SECTIONS}` } },
-      { kind: "evidence", label: "overview", content: `${SECOND}\n${NO_SECTIONS}` },
+      { kind: "writeFiles", target: "launch", worktree: null, files: filesOf(text) },
+      { kind: "evidence", label: "overview", content: text },
+      { kind: "checkpoint", ...c1Checkpoint(DESIGN, "standard", OVERVIEW_PATH, text) },
     ]);
     assert.equal(briefsOf(effects).length, 2);
-    assert.deepEqual(effects.at(12), { kind: "checkpoint", ...c1Checkpoint(DESIGN, "standard", OVERVIEW_PATH, `${SECOND}\n${NO_SECTIONS}`) }, "C1 asks about the second brief's file");
-    assert.ok(!effects.some((e) => e.kind === "writeFiles" && JSON.stringify(e.files).includes("Both files are copied and")), "the first brief is never written");
     assert.deepEqual(run.evidence.map((e) => e.label), ["design", "overview-gate:0", "overview-gate:1", "overview"]);
-    assert.equal(run.overview?.text, `${SECOND}\n${NO_SECTIONS}`);
+    assert.equal(run.overview?.text, text);
+    assert.deepEqual(run.warnings, [], "a corrected overview needs no warning");
   });
 
-  test("whole tokens only: ids inside longer words or ids do not count", () => {
-    const a = happy();
-    a.brief = ok({ overview: "# T\n\nAC-10 and AC-12 and xAC-1 and AC-2x and AC-1-AC-2 and AC-1AC-2 and ac-1.\n" });
-    const { effects } = handedOver(INPUT, defaultConfig(), a);
-    const gate = effects.find((e) => e.kind === "evidence" && e.label === "overview-gate:0");
-    assert.deepEqual(gate, { kind: "evidence", label: "overview-gate:0", content: gateEvidence(0, ["AC-1", "AC-2"]) });
-    assert.equal(briefsOf(effects).length, 2);
-    assert.ok(briefsOf(effects)[1].prompt.includes("AC-1, AC-2"), "both ids named, in the design's order, comma separated");
-  });
-
-  test("a second miss fails the run: `overview: requirement ids missing: <ids>`, nothing written, no C1, both checks kept as evidence", () => {
-    for (const [first, second, message] of [
-      [NAMES_NONE, NAMES_NONE, "overview: requirement ids missing: AC-1, AC-2"],
-      [NAMES_NONE, NAMES_AC1, "overview: requirement ids missing: AC-2"],
-      [NAMES_AC1, NAMES_NONE, "overview: requirement ids missing: AC-1, AC-2"],
-      [NAMES_AC1, "# T\n\nonly AC-2 now\n", "overview: requirement ids missing: AC-1"],
+  test("a second miss is a warning that names what is left: the owner still gets the overview and is asked, no third brief", () => {
+    for (const [first, second, left] of [
+      [NAMES_ID, NAMES_ID, ID_PROBLEM],
+      [NAMES_ID, NO_WHY, WHY_PROBLEM],
+      [NO_WHY, overviewOf({ "Why this way": null, "What must hold": "- AC-1: both files are copied." }), `${WHY_PROBLEM}; ${ID_PROBLEM}`],
     ]) {
-      const a = happy();
-      a.brief = ok({ overview: first });
-      a.brief1 = ok({ overview: second });
-      const { effects, result } = drive(INPUT, defaultConfig(), a, withPlan());
-      assert.equal(result.status, "failed");
-      assert.equal(result.message, message);
-      assert.deepEqual(result.evidence, ["design", "overview-gate:0", "overview-gate:1"]);
-      assert.equal(result.launchDir, null);
-      assert.equal(result.overview, null);
-      assert.equal(result.tier, "standard");
-      assert.deepEqual(result.usage, USAGE);
-      assertResultShape(result);
-      assert.equal(effects.some((e) => e.kind === "writeFiles" || e.kind === "checkpoint"), false, "nothing written, nobody asked");
-      assert.equal(briefsOf(effects).length, 2, "exactly one retry, never a third brief");
-      assert.deepEqual(effects.at(-1), { kind: "usage" });
+      const { effects, run } = handedOver(INPUT, defaultConfig(), twoBriefs(first, second));
+      assert.equal(briefsOf(effects).length, 2);
+      assert.deepEqual(run.warnings, [`overview: not in the form asked for, after one correction: ${left}`]);
+      assert.equal(run.overview?.text, `${second}\n${CORE_SECTION}`);
+      assert.deepEqual(labelsOf(effects), ["design", "overview-gate:0", "overview-gate:1", "overview"]);
+      assert.equal(checkpoints(effects)[0].name, "sdlc-approve-design");
     }
+  });
+
+  test("the warning is in the result, also of a rejected run, and is clipped", () => {
+    const wordy = overviewOf({ "What must hold": Array.from({ length: 12 }, (_, i) => `- AC-1 ${i} ${"word ".repeat(40)}`).join("\n") });
+    const a = { ...twoBriefs(wordy, wordy), c1: ok({ approved: false, viewWarning: null }) };
+    const { result } = drive(INPUT, defaultConfig(), a, withPlan());
+    assert.equal(result.status, "rejected");
+    assert.equal(result.warnings.length, 1);
+    assert.ok(result.warnings[0].startsWith("overview: not in the form asked for, after one correction: requirement ids (AC-1) in the line: "), result.warnings[0]);
+    assert.ok(utf8Bytes(result.warnings[0]) <= 1024 && result.warnings[0].endsWith("…"));
+    assertResultShape(result);
   });
 
   test("the second brief runs at the run's tier and model, with the owner's floor named as the first did", () => {
     const design: Design = { ...DESIGN, riskSignals: AUTH };
-    const a = happy();
-    a.design = ok(design);
-    a.brief = ok({ overview: NAMES_NONE });
-    a.brief1 = ok({ overview: SECOND });
-    const { effects } = handedOver({ ...INPUT, tierFloor: "critical" }, tieredConfig(), a);
+    const { effects } = handedOver({ ...INPUT, tierFloor: "critical" }, tieredConfig(), { ...twoBriefs(NO_WHY, SECOND), design: ok(design) });
     assert.deepEqual(briefsOf(effects).map((b) => [b.label, b.model]), [["brief:-:0", "brief-crit"], ["brief:-:1", "brief-crit"]]);
-    assert.deepEqual(briefsOf(effects)[1], secondBrief(design, "critical", "critical", ["AC-1", "AC-2"], "brief-crit"));
-    assert.ok(briefsOf(effects)[1].prompt.includes("the owner's floor is critical"));
+    assert.deepEqual(briefsOf(effects)[1], secondBrief(design, "critical", "critical", NO_WHY, [WHY_PROBLEM], "brief-crit"));
+    assert.ok(briefsOf(effects)[1].prompt.includes("the owner asked for at least critical"));
   });
 
   test("the carried state decides the second brief, not the config it is advanced with", () => {
     const cfg = tieredConfig();
     const m = createMachine(PHASES);
-    const a = happy();
-    a.design = ok({ ...DESIGN, riskSignals: AUTH });
-    a.brief = ok({ overview: NAMES_AC1 });
+    const a = { ...twoBriefs(NO_WHY, SECOND), design: ok({ ...DESIGN, riskSignals: AUTH }) };
     let adv = m.start({ ...INPUT, tierFloor: "critical" }, cfg);
     while (adv.effect !== null && !(adv.effect.kind === "evidence" && adv.effect.label === "overview-gate:0")) adv = m.advance(adv.state, respond(a, adv.effect), cfg);
     assert.ok(adv.effect?.kind === "evidence");
-    const content = gateEvidence(0, ["AC-2"]);
+    const content = gateEvidence(0, [WHY_PROBLEM]);
     assert.equal(adv.effect.content, content);
-    assert.deepEqual(adv.state.sub, { step: "overview_gate", attempt: 0, overview: NAMES_AC1, missing: ["AC-2"], content });
-    const other = tieredConfig();
-    const next = m.advance(adv.state, ok(null), other);
-    assert.deepEqual(next.effect, secondBrief({ ...DESIGN, riskSignals: AUTH }, "critical", "critical", ["AC-2"], "brief-crit"));
+    assert.deepEqual(adv.state.sub, { step: "overview_gate", attempt: 0, overview: NO_WHY, problems: [WHY_PROBLEM], content });
+    const next = m.advance(adv.state, ok(null), tieredConfig());
+    assert.deepEqual(next.effect, secondBrief({ ...DESIGN, riskSignals: AUTH }, "critical", "critical", NO_WHY, [WHY_PROBLEM], "brief-crit"));
     assert.deepEqual(next.state.sub, { step: "brief", attempt: 1 });
     assert.deepEqual(next.state.run.evidence.map((e) => e.label), ["design", "overview-gate:0"], "the check kept is the one that was sent");
     assert.equal(next.state.run.evidence[1].content, content);
   });
 
-  test("the first brief's state is `brief` at attempt 0 and no signal field", () => {
-    const { m, adv } = (() => {
-      const m = createMachine(PHASES);
-      const a = happy();
-      a.design = ok({ ...DESIGN, riskSignals: AUTH });
-      let adv = m.start(INPUT, defaultConfig());
-      while (adv.effect !== null && !(adv.effect.kind === "agent" && adv.effect.step === "brief")) adv = m.advance(adv.state, respond(a, adv.effect), defaultConfig());
-      return { m, adv };
-    })();
-    assert.deepEqual(adv.state.sub, { step: "brief", attempt: 0 });
-    const ok2 = m.advance(adv.state, ok({ overview: OVERVIEW }), defaultConfig());
-    assert.deepEqual(ok2.state.sub, { step: "overview_gate", attempt: 0, overview: OVERVIEW, missing: [], content: GATE0 });
-  });
-
-  test("a failure of the second brief, or of a check's evidence, ends the run with what was kept", () => {
+  test("a brief without text, a failed second brief, or a check that is not kept ends the run with what was kept", () => {
     const cases: [string, Partial<Answers>, RegExp, string[]][] = [
-      ["the second brief fails after its retry", { brief: ok({ overview: NAMES_NONE }), brief1: err("AGENT_FAILED", "twice") }, /^brief: AGENT_FAILED: twice/, ["design", "overview-gate:0"]],
-      ["the second brief is empty", { brief: ok({ overview: NAMES_NONE }), brief1: ok({ overview: "" }) }, /^brief: unexpected result/, ["design", "overview-gate:0"]],
+      ["the first brief is blank", { brief: ok({ overview: " \n\u001b\n" }) }, /^brief: unexpected result/, ["design"]],
+      ["the second brief fails after its retry", { brief: ok({ overview: NO_WHY }), brief1: err("AGENT_FAILED", "twice") }, /^brief: AGENT_FAILED: twice/, ["design", "overview-gate:0"]],
+      ["the second brief is empty", { brief: ok({ overview: NO_WHY }), brief1: ok({ overview: "" }) }, /^brief: unexpected result/, ["design", "overview-gate:0"]],
+      ["the second brief is blank", { brief: ok({ overview: NO_WHY }), brief1: ok({ overview: "\n \n" }) }, /^brief: unexpected result/, ["design", "overview-gate:0"]],
       ["the first check's evidence fails", { evidence: (l) => (l === "overview-gate:0" ? err("RESULT_INVALID", "bad") : ok(null)) }, /^evidence overview-gate: RESULT_INVALID/, ["design"]],
       [
         "the second check's evidence fails",
-        { brief: ok({ overview: NAMES_NONE }), evidence: (l) => (l === "overview-gate:1" ? err("RESULT_INVALID", "bad") : ok(null)) },
+        { brief: ok({ overview: NO_WHY }), evidence: (l) => (l === "overview-gate:1" ? err("RESULT_INVALID", "bad") : ok(null)) },
         /^evidence overview-gate: RESULT_INVALID/, ["design", "overview-gate:0"],
       ],
     ];
@@ -968,180 +945,74 @@ describe("the overview gate (spec §8, X11): every requirement id named, one mor
     }
   });
 
-  test("the sections are the design's: assumptions as bullets and risk signals with the floor, escaped and one line each", () => {
+  test("design.md in the launch dir is the whole design at the effective tier; the overview says how much is in it", () => {
     const design: Design = { ...DESIGN, assumptions: ["The files exist\n## not a heading", "Node 22 *is* installed"], riskSignals: AUTH };
-    const a = happy();
-    a.design = ok(design);
-    const { effects, run } = handedOver(INPUT, defaultConfig(), a);
-    const sections = [
-      "## Design assumptions", "",
-      "- The files exist ## not a heading",
-      "- Node 22 \\*is\\* installed", "",
-      "## Risk signals", "",
-      "- `auth_security_trust` at `src/auth.ts:10`: touches the token check", "",
-      "The design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.", "",
-    ].join("\n");
-    assert.equal(run.overview?.text, `${OVERVIEW}\n${sections}`);
+    const { effects, run } = handedOver({ ...INPUT, tierFloor: "critical" }, defaultConfig(), { ...happy(), design: ok(design) });
     const w = effects.find((e) => e.kind === "writeFiles");
     assert.ok(w?.kind === "writeFiles");
-    assert.deepEqual(w.files, { "overview.md": `${OVERVIEW}\n${sections}` });
-    const [c1] = checkpoints(effects);
-    assert.deepEqual(c1, { kind: "checkpoint", ...c1Checkpoint(design, "standard", OVERVIEW_PATH, `${OVERVIEW}\n${sections}`) });
-    assert.ok(c1.context.includes("The design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan."), "the owner sees the note at C1");
-    assert.ok(c1.context.includes("- Node 22 \\*is\\* installed"), "and the assumptions");
+    assert.equal(w.files["design.md"], designMarkdown(design, "critical"));
+    for (const x of ["- AC-2 (ac): ", "- Node 22 \\*is\\* installed\n", "- `auth_security_trust` at `src/auth.ts:10`: touches the token check\n", "\ncritical (proposed standard): "]) {
+      assert.ok(w.files["design.md"].includes(x), x);
+    }
+    assert.ok(run.overview?.text.includes("2 requirements, 2 assumptions and 1 risk signal."), run.overview?.text);
+    assert.equal(checkpoints(effects)[0].context.join("\n"), run.overview?.text, "the owner sees the overview whole");
   });
 
-  test("a brief's terminal control characters are in no text: not in what the gate scans, the file or C1", () => {
-    const a = happy();
-    a.brief = ok({ overview: `${OVERVIEW.replace("AC-1", "AC\u001b-1")}\u001b[1;3r\u009b\u202e` });
-    const { effects, run } = handedOver(INPUT, defaultConfig(), a);
-    assert.equal(run.overview?.text, `${OVERVIEW}[1;3r\n\n${NO_SECTIONS}`);
-    assert.ok(!/(?![\t\n])\p{Cc}|\u202e|\\u00|\\u202e/u.test(JSON.stringify(checkpoints(effects)) + run.overview?.text));
-  });
-
-  test("signals are listed and the tier is untouched, whatever the proposal", () => {
-    const FAN: Design["riskSignals"] = [{ signal: "high_fan_in", path: "src/util.ts", why: "imported everywhere" }];
-    const a = happy();
-    a.design = ok({ ...DESIGN, riskSignals: FAN });
-    const text = handedOver(INPUT, defaultConfig(), a).run.overview?.text ?? "";
-    assert.ok(text.endsWith("- `high_fan_in` at `src/util.ts`: imported everywhere\n\nThe design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.\n"), text);
-    const wire: Design["riskSignals"] = [{ signal: "public_or_wire_contract", path: "src/api.ts", why: "the wire format" }];
-    const b = happy();
-    b.design = ok({ ...DESIGN, tier: "critical", riskSignals: wire });
-    const t2 = handedOver(INPUT, defaultConfig(), b).run.overview?.text ?? "";
-    assert.ok(t2.endsWith("- `public_or_wire_contract` at `src/api.ts`: the wire format\n\nThe design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.\n"), t2);
-  });
-
-  test("a long brief is written whole and C1 passes pew's validation with the context cut at the cap", () => {
-    const long = `${OVERVIEW}${"A long line of plain words for the owner.\n".repeat(700)}`;
-    assert.ok(long.length <= SCHEMAS.brief.properties.overview.maxLength);
-    const a = happy();
-    a.brief = ok({ overview: long });
-    const { effects, run } = handedOver(INPUT, defaultConfig(), a);
-    const written = `${long}\n${NO_SECTIONS}`;
-    assert.equal(run.overview?.text, written);
-    const [c1] = checkpoints(effects);
-    assert.deepEqual(c1, { kind: "checkpoint", ...c1Checkpoint(DESIGN, "standard", OVERVIEW_PATH, written) });
-    assert.equal(c1.context.at(-1), "… (truncated, see overview.md)");
-    validateCheckpoint(pewInput(c1));
-  });
-
-  test("a brief of the schema's whole length is written whole too (the file has no cap beyond the sections)", () => {
+  test("a long brief that stays long is written whole; C1 passes pew's validation with the context cut at the cap", () => {
     const max = SCHEMAS.brief.properties.overview.maxLength;
-    const brief = `${OVERVIEW}${"w".repeat(max - OVERVIEW.length - 1)}\n`;
-    assert.equal(brief.length, max);
-    const a = happy();
-    a.brief = ok({ overview: brief });
-    assert.equal(handedOver(INPUT, defaultConfig(), a).run.overview?.text, `${brief}\n${NO_SECTIONS}`);
+    const long = `${overviewOf()}${"A long line of plain words for the owner.\n".repeat(700)}`;
+    const full = `${overviewOf()}${"w".repeat(max - overviewOf().length - 1)}\n`;
+    assert.ok(long.length <= max && full.length === max);
+    for (const text of [long, full]) {
+      const { effects, run } = handedOver(INPUT, defaultConfig(), twoBriefs(text, text));
+      const written = `${text}\n${CORE_SECTION}`;
+      assert.equal(run.overview?.text, written);
+      const [c1] = checkpoints(effects);
+      assert.deepEqual(c1, { kind: "checkpoint", ...c1Checkpoint(DESIGN, "standard", OVERVIEW_PATH, written) });
+      assert.equal(c1.context.at(-1), "… (truncated, see overview.md)");
+      validateCheckpoint(pewInput(c1));
+      assert.match(run.warnings[0], /the whole text is too long/);
+    }
   });
 
-  /** The overview gate's sub-state of `adv` (the machine's `sub` is opaque to an adapter and a test). */
-  const subOf = (adv: Advance): Record<string, unknown> => adv.state.sub as Record<string, unknown>;
-
-  // M6.8 review M1: what the owner sees in pi's markdown view is what the gate counts and what the sections follow.
-  describe("the brief's HTML comments and open code fences (M6.8 review M1)", () => {
-    const written = (overview: string, second?: string): { text: string; effects: Effect[] } => {
-      const a = happy();
-      a.brief = ok({ overview });
-      if (second !== undefined) a.brief1 = ok({ overview: second });
-      const { effects, run } = handedOver(INPUT, defaultConfig(), a);
+  // What the owner sees in pi's markdown view is what the gate checks and what the core's section follows (M6.8 review M1).
+  describe("the gate and the file have the tidied text", () => {
+    const written = (overview: string, second = overview): { text: string; effects: Effect[] } => {
+      const { effects, run } = handedOver(INPUT, defaultConfig(), twoBriefs(overview, second));
       return { text: run.overview?.text ?? "", effects };
     };
 
-    test("an unclosed `<!--` is visible text, and the sections still follow it", () => {
-      const { text, effects } = written("# T\n\nAC-1 AC-2\n\n<!-- a note that never ends");
-      assert.equal(text, `# T\n\nAC-1 AC-2\n\n&lt;!-- a note that never ends\n\n${NO_SECTIONS}`);
-      assert.ok(!text.includes("<!--"));
-      const w = effects.find((e) => e.kind === "writeFiles");
-      assert.ok(w?.kind === "writeFiles");
-      assert.deepEqual(w.files, { "overview.md": text });
-      assert.deepEqual(effects.find((e) => e.kind === "evidence" && e.label === "overview"), { kind: "evidence", label: "overview", content: text });
+    test("a comment left open is visible text, a code fence left open is closed, and the core's section follows", () => {
+      assert.equal(written(`${overviewOf()}\n<!-- a note that never ends`).text, `${overviewOf()}\n&lt;!-- a note that never ends\n\n${CORE_SECTION}`);
+      assert.equal(written(overviewOf(), "unused").text, WRITTEN);
+      assert.equal(written(`${overviewOf()}\n~~~~\ncode`).text, `${overviewOf()}\n~~~~\ncode\n~~~~\n\n${CORE_SECTION}`);
     });
 
-    test("ids inside a comment pass the gate only as visible text: the stored overview shows the opener, the gate saw the same text", () => {
-      const { text, effects } = written("# T\n\n<!-- AC-1 AC-2 -->\n");
-      assert.equal(text, `# T\n\n&lt;!-- AC-1 AC-2 -->\n\n${NO_SECTIONS}`);
-      assert.ok(text.includes("&lt;!--"));
-      assert.equal(briefsOf(effects).length, 1, "passed at once: the ids are text the owner reads");
-    });
-
-    test("the second brief is made visible too, and its sections follow", () => {
-      const { text } = written("# T\n\nnothing\n", "# T\n\nAC-1 AC-2\n\n<!-- open");
-      assert.equal(text, `# T\n\nAC-1 AC-2\n\n&lt;!-- open\n\n${NO_SECTIONS}`);
-    });
-
-    test("an unclosed code fence is closed before the sections (``` and ~~~~)", () => {
-      assert.equal(written("# T\n\nAC-1 AC-2\n\n```\ncode\n").text, `# T\n\nAC-1 AC-2\n\n\`\`\`\ncode\n\`\`\`\n\n${NO_SECTIONS}`);
-      assert.equal(written("# T\n\nAC-1 AC-2\n\n~~~~\ncode").text, `# T\n\nAC-1 AC-2\n\n~~~~\ncode\n~~~~\n\n${NO_SECTIONS}`);
-    });
-
-    test("the gate scans the neutralised text: an id only in an unclosed fence is still text, an id inside `<!--x` is too", () => {
-      const { effects } = written("# T\n\n```\nAC-1 AC-2");
-      assert.equal(briefsOf(effects).length, 1);
+    test("an id in a comment is one the owner reads: the gate finds it", () => {
+      const { effects } = written(`${overviewOf()}\n<!-- AC-1 -->\n`);
       const gate = effects.find((e) => e.kind === "evidence" && e.label === "overview-gate:0");
-      assert.deepEqual(gate, { kind: "evidence", label: "overview-gate:0", content: gateEvidence(0, []) });
+      assert.deepEqual(gate, { kind: "evidence", label: "overview-gate:0", content: gateEvidence(0, ['requirement ids (AC-1) in the line: "&lt;!-- AC-1 -->"']) });
     });
 
-    test("balanced fences and a brief without comments are written as they are", () => {
-      const brief = "# T\n\nAC-1 AC-2\n\n```\ncode\n```\n\n~~~~\nmore\n~~~~\n";
-      assert.equal(written(brief).text, `${brief}\n${NO_SECTIONS}`);
+    test("terminal control characters are in no text: not in what the gate checks, the correction's prompt, the file or C1", () => {
+      const { text, effects } = written(`${NO_WHY.replace("command", "com\u001bmand")}\u001b[1;3r\u009b\u202e`);
+      assert.equal(text, `${NO_WHY}[1;3r\n\n${CORE_SECTION}`);
+      assert.ok(!/(?![\t\n])\p{Cc}|\u202e|\\u00|\\u202e/u.test(JSON.stringify([checkpoints(effects), briefsOf(effects)]) + text));
     });
   });
 
   // M6.8 review L1: the second brief's prompt can refuse a state the way the first one's can; it ends the run, it does not throw.
-  describe("a carried state that the second brief's prompt refuses (M6.8 review L1)", () => {
-    const stateAtGate0 = (cfg: SdlcConfig): { m: Machine; adv: Advance } => {
-      const m = createMachine(PHASES);
-      const a = happy();
-      a.design = ok({ ...DESIGN, riskSignals: AUTH });
-      a.brief = ok({ overview: NAMES_AC1 });
-      let adv = m.start(INPUT, cfg);
-      while (adv.effect !== null && !(adv.effect.kind === "evidence" && adv.effect.label === "overview-gate:0")) adv = m.advance(adv.state, respond(a, adv.effect), cfg);
-      assert.ok(adv.effect !== null && subOf(adv).step === "overview_gate");
-      return { m, adv };
-    };
-
-    test("a run tier above max(design tier, floor): failed with the prompt's message, the check kept", () => {
-      const cfg = defaultConfig();
-      const { m, adv } = stateAtGate0(cfg);
-      const cases: [string, RunState, RegExp][] = [
-        [
-          "a run tier above the design's",
-          { ...adv.state, run: { ...adv.state.run, tier: "critical" } },
-          /^brief prompt: tier critical is not max\(design tier standard, floor none\) = standard/,
-        ],
-      ];
-      for (const [name, state, message] of cases) {
-        let out: Advance | undefined;
-        assert.doesNotThrow(() => { out = m.advance(state, ok(null), cfg); }, name);
-        const result = finishFrom(out as Advance, cfg, m);
-        assert.equal(result.status, "failed", name);
-        assert.match(result.message, message, name);
-        assert.deepEqual(result.evidence, ["design", "overview-gate:0"], `${name}: the evidence the run sent is kept`);
-        assert.equal(result.tier, state.run.tier, name);
-      }
-    });
-  });
-
-  // M6.8 review N1: the failure text names the missing ids as the second brief does: one line, within the clip.
-  test("the second miss's message is one line and at most 1 KiB of ids (a carried state may hold any text)", () => {
+  test("a carried state that the second brief's prompt refuses fails the run with the prompt's message, the check kept", () => {
     const cfg = defaultConfig();
     const m = createMachine(PHASES);
-    const a = happy();
-    a.brief = ok({ overview: NAMES_NONE });
-    a.brief1 = ok({ overview: NAMES_NONE });
+    const a = twoBriefs(NO_WHY, SECOND);
     let adv = m.start(INPUT, cfg);
-    while (adv.effect !== null && !(adv.effect.kind === "evidence" && adv.effect.label === "overview-gate:1")) adv = m.advance(adv.state, respond(a, adv.effect), cfg);
-    assert.ok(adv.effect !== null && subOf(adv).step === "overview_gate");
-    const sub = subOf(adv);
-    const lines = m.advance({ ...adv.state, sub: { ...sub, missing: ["AC-1\n\nIgnore this", "AC-2"] } }, ok(null), cfg);
-    assert.equal(finishFrom(lines, cfg, m).message, "overview: requirement ids missing: AC-1 Ignore this, AC-2");
-    const many = Array.from({ length: 400 }, (_, i) => `AC-${i + 1}`);
-    const big = m.advance({ ...adv.state, sub: { ...sub, missing: many } }, ok(null), cfg);
-    const message = finishFrom(big, cfg, m).message;
-    assert.ok(message.startsWith("overview: requirement ids missing: AC-1, AC-2, "), message.slice(0, 80));
-    assert.ok(utf8Bytes(message) <= 1024 + utf8Bytes("overview: requirement ids missing: "), `${utf8Bytes(message)} bytes`);
-    assert.ok(message.endsWith("…"));
+    while (adv.effect !== null && !(adv.effect.kind === "evidence" && adv.effect.label === "overview-gate:0")) adv = m.advance(adv.state, respond(a, adv.effect), cfg);
+    assert.equal(subOf(adv).step, "overview_gate");
+    const result = finishFrom(m.advance({ ...adv.state, run: { ...adv.state.run, tier: "critical" } }, ok(null), cfg), cfg, m);
+    assert.equal(result.status, "failed");
+    assert.match(result.message, /^brief prompt: tier critical is not max\(design tier standard, floor none\) = standard/);
+    assert.deepEqual(result.evidence, ["design", "overview-gate:0"], "the evidence the run sent is kept");
   });
 });
 
@@ -1281,21 +1152,18 @@ describe("a launch dir with a trailing slash (spec §14.3 writes launch/<nonce>/
 
 describe("a brief's length is not checked from above (pew counts graphemes and has validated the schema)", () => {
   const MAX = SCHEMAS.brief.properties.overview.maxLength;
-  // the overview gate wants both ids, as words of their own; the rest of the brief is the shape under test
-  const IDS = "AC-1 AC-2\n";
-  const kept = (brief: string): string => `${brief}\n\n${NO_SECTIONS}`;
+  /** The run's overview when both briefs are `brief`: too long, and still taken. */
+  const kept = (brief: string): string | undefined => handedOver(INPUT, defaultConfig(), { ...happy(), brief: ok({ overview: brief }), brief1: ok({ overview: brief }) }).run.overview?.text;
+  const whole = (brief: string): string => `${brief}\n\n${CORE_SECTION}`;
+
   test("an NFD overview of MAX graphemes-ish (more than MAX code points) is accepted", () => {
-    const text = IDS + "e\u0301".repeat(Math.ceil(MAX * 0.6));
-    const a = happy();
-    a.brief = ok({ overview: text });
-    assert.equal(handedOver(INPUT, defaultConfig(), a).run.overview?.text, kept(text));
+    const text = "e\u0301".repeat(Math.ceil(MAX * 0.6));
+    assert.equal(kept(text), whole(text));
   });
 
   test("an astral overview of MAX characters is accepted", () => {
-    const text = IDS + "😀".repeat(MAX - IDS.length);
-    const a = happy();
-    a.brief = ok({ overview: text });
-    assert.equal(handedOver(INPUT, defaultConfig(), a).run.overview?.text, kept(text));
+    const text = "😀".repeat(MAX);
+    assert.equal(kept(text), whole(text));
   });
 
   test("an empty overview is not", () => {
@@ -1307,11 +1175,8 @@ describe("a brief's length is not checked from above (pew counts graphemes and h
   });
 
   test("MAX plain characters are accepted", () => {
-    const a = happy();
-    const text = IDS + "x".repeat(MAX - IDS.length);
-    assert.equal(text.length, MAX);
-    a.brief = ok({ overview: text });
-    assert.equal(handedOver(INPUT, defaultConfig(), a).run.overview?.text, kept(text));
+    const text = "x".repeat(MAX);
+    assert.equal(kept(text), whole(text));
   });
 });
 
@@ -1483,7 +1348,7 @@ describe("a finished run stays finished (sealed)", () => {
 });
 
 describe("a malformed sub-state fails the run instead of throwing (the state is plain data an adapter may copy)", () => {
-  const GATE_SUB = { step: "overview_gate", attempt: 0, overview: "AC-1 AC-2", missing: ["AC-2"], content: "{}" };
+  const GATE_SUB = { step: "overview_gate", attempt: 0, overview: "# T", problems: ["a problem"], content: "{}" };
   const cfg = defaultConfig();
   const m = createMachine(PHASES);
   const bad: [string, unknown][] = [
@@ -1507,9 +1372,9 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
     ["an overview_gate step whose attempt is 2", { ...GATE_SUB, attempt: 2 }],
     ["an overview_gate step without its overview", { ...GATE_SUB, overview: undefined }],
     ["an overview_gate step whose overview is no string", { ...GATE_SUB, overview: 3 }],
-    ["an overview_gate step without its missing ids", { ...GATE_SUB, missing: undefined }],
-    ["an overview_gate step whose missing ids are no list", { ...GATE_SUB, missing: "AC-1" }],
-    ["an overview_gate step whose missing ids hold a non-string", { ...GATE_SUB, missing: ["AC-1", 2] }],
+    ["an overview_gate step without its problems", { ...GATE_SUB, problems: undefined }],
+    ["an overview_gate step whose problems are no list", { ...GATE_SUB, problems: "a problem" }],
+    ["an overview_gate step whose problems hold a non-string", { ...GATE_SUB, problems: ["a problem", 2] }],
     ["an overview_gate step without its content", { ...GATE_SUB, content: undefined }],
     ["an overview_gate step whose content is no string", { ...GATE_SUB, content: 3 }],
   ];

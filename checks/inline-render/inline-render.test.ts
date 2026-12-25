@@ -4,7 +4,7 @@
 //    exactly as it does with a plain word there, the word replaced by `oneLine` of the text: no style, block, link or math appears, and
 //    no character goes missing.
 //  - Such a line cut to a length (`cutLine`): it must render as the start of the whole line and "…".
-//  - An overview.md as the view shows it (`makeOverviewRenderer`, with pi's components): whatever its brief leaves open, the core's sections
+//  - An overview.md as the view shows it (`makeOverviewRenderer`, with pi's components): whatever its brief leaves open, the core's section
 //    and the footer must be the lines they are alone, and nothing may steer the terminal. In the file, which GitHub shows as one text, only
 //    what `tidyBrief` closes is kept from them.
 //  - The documents of this repository: `tidyBrief` must leave them as they are.
@@ -15,7 +15,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import { makeOverviewRenderer } from "../../packages/pi-sdlc/src/adapter/overview-view.ts";
-import { appendOverviewSections, c1Checkpoint, overviewParts, overviewSections, tidyBrief } from "../../packages/pi-sdlc/src/core/brief.ts";
+import { appendOverviewSection, c1Checkpoint, designMarkdown, overviewParts, overviewSection, tidyBrief } from "../../packages/pi-sdlc/src/core/brief.ts";
 import { overviewFooter } from "../../packages/pi-sdlc/src/core/overview-footer.ts";
 import { adjustProposal, proposalMarkdown } from "../../packages/pi-sdlc/src/core/proposal.ts";
 import { cutLine, inline, oneLine, span } from "../../packages/pi-sdlc/src/core/text.ts";
@@ -56,7 +56,7 @@ const spelled = (tried: readonly Pair[]): Pair[] => tried.filter((p) => p.some((
 
 /** A design with these two texts. */
 const designWith = (a: string, b: string): Design =>
-  ({ ...designOf("low"), assumptions: [a, b], riskSignals: [{ signal: "auth_security_trust", path: b, why: a }, { signal: "auth_security_trust", path: a, why: b }] });
+  ({ ...designOf("low"), title: a, tierRationale: b, assumptions: [a, b], alternatives: [{ option: b, whyRejected: a }], riskSignals: [{ signal: "auth_security_trust", path: b, why: a }, { signal: "auth_security_trust", path: a, why: b }] });
 
 /** Every document the owner decides on, with the two texts in each field a model writes: on one line, as code and in a fence. */
 function documents([a, b]: Pair): string[] {
@@ -76,10 +76,10 @@ function documents([a, b]: Pair): string[] {
   const withFooter = (text: string, path: string): string[] => [text, overviewFooter(text, path).summary];
   return [
     ...withFooter(shift, "/p/q3.md"), ...withFooter(adjust([]), "/p/adjust.md"), ...withFooter(adjust([a, b]), "/p/adjust.md"),
-    overviewSections(designWith(a, b)),
+    designMarkdown(designWith(a, b), "low"),
   ];
 }
-const DOCUMENTS = "the whole documents and their footers: proposals, adjustments, the overview's sections";
+const DOCUMENTS = "the whole documents and their footers: proposals, adjustments, design.md";
 
 /** `make` of the plain words for each pair, made once per shape. */
 function plainFor<T>(make: (words: Pair) => T): (p: Pair) => { words: Pair; plain: T } {
@@ -231,14 +231,14 @@ describe("pi's Markdown component", () => {
     noneOf(wrong, some.length);
   });
 
-  test("an overview's sections and footer in the view, after a brief that may leave anything open", () => {
+  test("the core's section of an overview and its footer in the view, after a brief that may leave anything open", () => {
     const path = "/launch/overview.md";
     const wrong: string[] = [];
     const some = briefs();
     for (const { brief, design } of some) {
-      const text = appendOverviewSections(brief, design);
+      const text = appendOverviewSection(brief, design);
       const { summary, pointer } = overviewFooter(text, path);
-      const alone = [...linesByPi(overviewSections(design)), ...linesByPi(summary), pointer];
+      const alone = [...linesByPi(overviewSection(design)), ...linesByPi(summary), pointer];
       const got = linesOfEntry(path, text);
       if (alone.some((l, i) => l !== got[got.length - alone.length + i])) wrong.push(`${JSON.stringify([brief, design.assumptions])} shows ${JSON.stringify(got)}`);
       if (STEERS.test(text) || STEERS.test(got.join("\n").replace(OWN_SEQUENCES, ""))) wrong.push(`${JSON.stringify(brief)} steers the terminal`);
@@ -339,10 +339,10 @@ describe("cmark-gfm, GitHub's parser", () => {
     noneOf(wrong, lines.length);
   });
 
-  test("the overview's sections in the file, after a brief that leaves a fence open", () => {
+  test("the core's section in the file, after a brief that leaves a fence open", () => {
     const design = designWith("[a]: b", "~~~");
-    const [alone] = shownByGitHub([overviewSections(design)]);
-    for (const brief of OPEN_FENCES) assert.ok(shownByGitHub([appendOverviewSections(brief, design)])[0].endsWith(alone), brief);
+    const [alone] = shownByGitHub([overviewSection(design)]);
+    for (const brief of OPEN_FENCES) assert.ok(shownByGitHub([appendOverviewSection(brief, design)])[0].endsWith(alone), brief);
   });
 
   test(ID_LINE, () => {

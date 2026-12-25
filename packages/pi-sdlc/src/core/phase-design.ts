@@ -1,10 +1,10 @@
-// The design phase (spec §3 phases 1 and 2, §6, §8): the launch HEAD, the language listing, recon, design, brief (and, when it leaves a
-// requirement id out, one more brief: the overview gate), `overview.md` into the launch dir, C1 and C2. It ends with the owner's approval at the effective tier and hands
+// The design phase (spec §3 phases 1 and 2, §6, §8): the launch HEAD, the language listing, recon, design, brief (and, when it is not
+// in the form asked for, one correction: the overview gate), `overview.md` and `design.md` into the launch dir, C1 and C2. It ends with the owner's approval at the effective tier and hands
 // over to the plan phase; a rejected C1 ends the run (`rejected`), any failed effect or malformed
 // result fails it (§15), also an evidence or `phase` effect that fails. Every step is one effect and
 // one `advance`; the sub-state names the effect that is being awaited. The phase never reads usage
 // and never seals its end: the machine does both for every phase. Pure: no node, pi or pew imports.
-import { OVERVIEW_FILE, appendOverviewSections, briefPrompt, c1Checkpoint, overviewProblems, tidyBrief } from "./brief.ts";
+import { DESIGN_FILE, OVERVIEW_FILE, appendOverviewSection, briefPrompt, c1Checkpoint, designMarkdown, overviewProblems, tidyBrief } from "./brief.ts";
 import { READ_CAP, classifyRead, gitCmd, readCmd } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
 import { guidesFor, lsFiles, repoLanguages } from "./languages.ts";
@@ -25,14 +25,14 @@ const LS_FILES = "git ls-files -z";
 
 const C2 = "sdlc-raise-critical";
 
-/** The brief agents the overview gate allows: the first (0) and one more (1) after a miss (spec §8, X11). */
+/** The brief agents the overview gate allows: the first (0) and one correction (1) after a miss (spec §8, X11). */
 type Attempt = 0 | 1;
 
-/** Which effect the phase awaits. `write` keeps the overview (the brief's text and the core's sections) until its
+/** Which effect the phase awaits. `write` keeps the overview (the brief's text and the core's section) until its
  * path is known; `design_evidence` keeps the `content` it asked the host to keep (as the plan phase's evidence steps
  * do: kept = sent) and the risk-signal floor the design step computed, so the brief names what the run's tier was
  * decided on, whatever config this step is advanced with; `brief` carries that floor on and its `attempt`;
- * `overview_gate` keeps the brief's text, the requirement ids it left out and the check's `content` that it asked the
+ * `overview_gate` keeps the brief's text, what the check found in it and the check's `content` that it asked the
  * host to keep; `approved` is the hand-over, after which the phase is never advanced. */
 type Sub =
   | { step: "head" }
@@ -42,7 +42,7 @@ type Sub =
   | { step: "design" }
   | { step: "design_evidence"; content: string }
   | { step: "brief"; attempt: Attempt }
-  | { step: "overview_gate"; attempt: Attempt; overview: string; missing: string[]; content: string }
+  | { step: "overview_gate"; attempt: Attempt; overview: string; problems: string[]; content: string }
   | { step: "write"; overview: string }
   | { step: "overview_evidence" }
   | { step: "c1" }
@@ -79,9 +79,8 @@ const unexpected = (state: RunState<Sub>, expected: string): Finished =>
 const agent = (cfg: SdlcConfig, step: "recon" | "design" | "brief", tier: Tier, prompt: string, languages: readonly string[], attempt: Attempt = 0): Effect =>
   freshAgent(cfg, step, step, tier, attempt, prompt, guidesFor(step, languages, cfg));
 
-/** The overview gate's check as the evidence keeps it (spec §8): the attempt, the ids the design requires, the ones the brief left out. */
-const gateEvidence = (attempt: Attempt, design: Design, missing: readonly string[]): string =>
-  JSON.stringify({ attempt, required: design.requirements.map((r) => r.id), missing }, null, 2);
+/** The overview gate's check as the evidence keeps it (spec §8). */
+const gateEvidence = (attempt: Attempt, problems: readonly string[]): string => JSON.stringify({ attempt, problems }, null, 2);
 
 const isAttempt = (v: unknown): v is Attempt => v === 0 || v === 1;
 
@@ -108,7 +107,7 @@ function isSub(x: unknown): x is Sub {
   if (x.step === "overview_gate") {
     return "attempt" in x && isAttempt(x.attempt) &&
       "overview" in x && typeof x.overview === "string" && "content" in x && typeof x.content === "string" &&
-      "missing" in x && isStrs(x.missing);
+      "problems" in x && isStrs(x.problems);
   }
   return x.step !== "write" || ("overview" in x && typeof x.overview === "string");
 }
@@ -206,13 +205,13 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const known = decided(run);
       if (known === null) return lost(state, "design");
       const brief = briefValue(r.value);
-      if (brief === null) return unexpected(state, "a Brief of 1 to 32768 characters");
       // The overview gate (spec §8, X11): every check is kept as evidence, before anything else is done with the overview.
-      // It scans, and keeps, the tidied text: what the owner will see (M6.8 review M1).
-      const overview = tidyBrief(brief.overview);
-      const missing = overviewProblems(overview, known.design);
-      const content = gateEvidence(sub.attempt, known.design, missing);
-      const gate = { step: "overview_gate" as const, attempt: sub.attempt, overview, missing, content };
+      // It checks, and keeps, the tidied text: what the owner will see (M6.8 review M1).
+      const overview = brief === null ? "" : tidyBrief(brief.overview);
+      if (oneLine(overview) === "") return unexpected(state, "a Brief of 1 to 32768 characters");
+      const problems = overviewProblems(overview, known.design);
+      const content = gateEvidence(sub.attempt, problems);
+      const gate = { step: "overview_gate" as const, attempt: sub.attempt, overview, problems, content };
       return proceed(at(run, gate), { kind: "evidence", label: gateLabel(sub.attempt), content });
     }
     case "overview_gate": {
@@ -220,21 +219,22 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       if (known === null) return lost(state, "design");
       const { design, tier } = known;
       const next = withEvidence(run, gateLabel(sub.attempt), sub.content);
-      if (sub.missing.length === 0) {
-        // The owner sees the design's assumptions and risk signals at C1 whatever the brief wrote: the core adds them.
-        const overview = appendOverviewSections(sub.overview, design);
-        return proceed(at(next, { step: "write", overview }), {
-          kind: "writeFiles", target: "launch", worktree: null, files: { [OVERVIEW_FILE]: overview },
-        });
+      const { overview, problems } = sub;
+      if (problems.length > 0 && sub.attempt === 0) {
+        try {
+          const prompt = briefPrompt(next.input.task, design, tier, next.input.tierFloor, next.input.startContext, { overview, problems });
+          return proceed(at(next, { step: "brief", attempt: 1 }), agent(cfg, "brief", tier, prompt, next.languages, 1));
+        } catch (e) {
+          if (!(e instanceof RangeError)) throw e;
+          return finish(at(next, sub), "failed", clip(e.message));
+        }
       }
-      if (sub.attempt === 1) return finish(at(next, sub), "failed", `overview: requirement ids missing: ${clip(sub.missing.map(oneLine).join(", "))}`);
-      try {
-        const prompt = briefPrompt(next.input.task, design, tier, next.input.tierFloor, next.input.startContext, sub.missing);
-        return proceed(at(next, { step: "brief", attempt: 1 }), agent(cfg, "brief", tier, prompt, next.languages, 1));
-      } catch (e) {
-        if (!(e instanceof RangeError)) throw e;
-        return finish(at(next, sub), "failed", clip(e.message));
-      }
+      // An overview that is still not in the form is the owner's to judge: C1 shows it, and the run says so.
+      const left = problems.length === 0 ? null : `overview: not in the form asked for, after one correction: ${problems.map(oneLine).join("; ")}`;
+      const text = appendOverviewSection(overview, design);
+      return proceed(at(withWarning(next, left), { step: "write", overview: text }), {
+        kind: "writeFiles", target: "launch", worktree: null, files: { [OVERVIEW_FILE]: text, [DESIGN_FILE]: designMarkdown(design, tier) },
+      });
     }
     case "write": {
       const written = writeValue(r.value);

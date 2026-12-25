@@ -16,6 +16,7 @@ import { makeSdlcHybrid } from "../src/adapter/workflow.ts";
 import type { SdlcHybridDeps } from "../src/adapter/workflow.ts";
 import { CHECK_GRACE_MS, CHECK_OUTPUT_BYTES, READ_CAP, READ_STDERR_BYTES, READ_TIMEOUT_MS, boundedReadCmd, checkCmd, classifyCheck, q, readCmd, userCheckCmd } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
+import { designMarkdown, overviewSection } from "../src/core/brief.ts";
 import { buildLaunchCall } from "../src/core/launch.ts";
 import { STATUS_CMD, commitCmd, parseStatus } from "../src/core/phase-slices.ts";
 import { contextListing } from "../src/core/prompts.ts";
@@ -28,6 +29,7 @@ import { makeGitCtx } from "./support/git-ctx.ts";
 import type { AgentCall, GitCtx, GitCtxOptions, ShellCall } from "./support/git-ctx.ts";
 import { gitSandbox } from "./support/git.ts";
 import type { GitSandbox } from "./support/git.ts";
+import { overviewOf } from "./support/overview-fixture.ts";
 import { jsonValue, validateCheckpoint } from "./support/pew-validation.ts";
 import { schemaErrors } from "./support/schema-validate.ts";
 import { Rng, askedIds, designOf, s1Ruling, slice } from "./support/sim.ts";
@@ -38,11 +40,10 @@ import { unescaped } from "./support/markdown.ts";
 const TASK = "Add a context flag";
 /** Every `test/*.sh` of the stack, so the suite sees the slices below it. Green at the launch HEAD (no test there yet). */
 const SUITE = 'for t in test/*.sh; do [ -e "$t" ] || continue; sh "$t" || exit 1; done';
-const OVERVIEW = '# A context flag\n\nAC-1 and AC-2: start a run from notes: "quoted" and \'single\'.\n';
-/** What the core appends to the brief for the sim's design (no assumption, no risk signal): overview.md is the brief and this (spec §8). */
-const SECTIONS = "## Design assumptions\n\nNone stated.\n\n## Risk signals\n\n" +
-  "The design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.\n";
-const written = (brief: string): string => `${brief.trimEnd()}\n\n${SECTIONS}`;
+const OVERVIEW = overviewOf({ title: "# A context flag", opening: "Start a run from notes: \"quoted\" and 'single'." });
+/** What the core writes under the brief for the sim's design (no assumption, no risk signal): overview.md is the brief and this. */
+const SECTION = overviewSection(designOf("standard")) + "\n";
+const written = (brief: string): string => `${brief.trimEnd()}\n\n${SECTION}`;
 const DESIGN: Design = {
   ...designOf("standard"),
   summary: "Copy each file into the launch dir and name it in the call.",
@@ -353,6 +354,7 @@ describe("AC7: a whole run on a real repository", () => {
       const overview = join(s.agentDir, "pi-sdlc", "launch", "n-1", "overview.md");
       assert.equal(r.overview, overview);
       assert.equal(readFileSync(overview, "utf8"), written(OVERVIEW));
+      assert.equal(readFileSync(join(dirname(overview), "design.md"), "utf8"), designMarkdown(DESIGN, "standard"));
       const [c1, c2] = s.g.log.flatMap((l) => (l.op === "checkpoint" ? [l] : []));
       assert.equal(c1.name, "sdlc-approve-design");
       assert.ok(c1.prompt.includes(overview), c1.prompt);
@@ -645,7 +647,9 @@ describe("AC7 [r5, 5.1]: the launch dir, the context listing, a large overview",
       const bound = JSON.parse(readFileSync(join(s.agentDir, "pi-sdlc", "launch", "n-1", "call.json"), "utf8")) as { runId: string };
       assert.equal(bound.runId, "r1");
 
-      // the overview: byte for byte, and C1 as pew's validateCheckpoint takes it
+      // the overview: byte for byte, also after a correction that left it too long, and C1 as pew's validateCheckpoint takes it
+      assert.equal(s.calls.filter((c) => c.step === "brief").length, 2);
+      assert.ok(r.warnings.some((w) => /^overview: not in the form .*the whole text is too long/.test(w)), r.warnings.join("\n"));
       assert.equal(readFileSync(join(s.agentDir, "pi-sdlc", "launch", "n-1", "overview.md"), "utf8"), written(BIG));
       const c1 = s.g.log.find((l) => l.op === "checkpoint" && l.name === "sdlc-approve-design");
       assert.ok(c1?.op === "checkpoint");

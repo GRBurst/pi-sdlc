@@ -7,11 +7,11 @@
 // `CONSULT_PROPERTIES`) replay a question-free run with the guardian flipped (`sim.replay`).
 import { activeGates } from "../../src/core/gates.ts";
 import { QUEUE_BATCH_MAX } from "../../src/core/guardian.ts";
-import { RISK_NOTE } from "../../src/core/brief.ts";
 import { roleAlias } from "../../src/core/routing.ts";
 import { contextListing } from "../../src/core/prompts.ts";
 import { GATE_STEPS } from "../../src/core/types.ts";
 import type { Effect, EffectResult, ReviewGate, RunWaveEffect, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../../src/core/types.ts";
+import { PARTS } from "./overview-fixture.ts";
 import { PewValidationError, jsonValue, pewInput, validateCheckpoint } from "./pew-validation.ts";
 import type { Trace } from "./sim.ts";
 import { SENTINEL, allEffects, branchSteps, deepFreeze, designOf, err, happyWorld, ok, replay } from "./sim.ts";
@@ -276,61 +276,59 @@ export const c1AfterBriefAndLaunch: Check = ({ effects }) => {
 const TOKEN_CHAR = "[A-Za-z0-9-]";
 /** The spec's whole token, by look-arounds (the sim's ids are `AC-n`: nothing in them needs escaping). */
 const naming = (text: string, id: string): boolean => new RegExp(`(?<!${TOKEN_CHAR})${id}(?!${TOKEN_CHAR})`).test(text);
-const gateOf = (e: Effect | undefined, attempt: number): { missing: string[]; required: string[] } | null => {
+const gateOf = (e: Effect | undefined, attempt: number): string[] | null => {
   if (e === undefined || e.kind !== "evidence" || e.label !== `overview-gate:${attempt}`) return null;
   const v: unknown = JSON.parse(e.content);
   const o = typeof v === "object" && v !== null ? (v as Record<string, unknown>) : {};
-  return Array.isArray(o.missing) && Array.isArray(o.required) && o.attempt === attempt ? { missing: o.missing.map(String), required: o.required.map(String) } : null;
+  return Array.isArray(o.problems) && o.attempt === attempt ? o.problems.map(String) : null;
 };
+const GATE_WARNING = "overview: not in the form asked for, after one correction: ";
 
-/** Spec §8 (X11), over the effects: a brief agent that was answered is followed by the check, evidence `overview-gate:<n>` (n its attempt) that
- * lists the requirement ids of the design; a miss at n = 0 is followed by `brief:-:1` that names the missing ids, and `brief:-:1` comes after nothing
- * else; a miss at n = 1 ends the run `failed` with `overview: requirement ids missing: <ids>` and no launch write; a check without a miss is followed
- * by the launch write, whose overview.md names every id as a whole token and ends with the core's two sections. */
+/** Over the effects: a brief that was answered is followed by its check, evidence `overview-gate:<n>` (n its attempt) that lists what is wrong with
+ * the overview's form; a miss at n = 0 is followed by `brief:-:1` that names each problem, and `brief:-:1` comes after nothing else. Then comes
+ * the launch write with overview.md and design.md; the run warns iff the last check was a miss. An overview that passed has every part and no
+ * requirement id, and overview.md ends with the core's section, design.md has every requirement. */
 export const overviewGate: Check = ({ info, effects, result }) => {
   const out: string[] = [];
-  const ids = info.design.requirements.map((r) => r.id);
+  const { requirements, assumptions, riskSignals } = info.design;
+  let last: string[] = [];
+  let written = false;
   effects.forEach((e, i) => {
     if (e.kind !== "agent" || e.step !== "brief") return;
     const attempt = e.label === "brief:-:1" ? 1 : 0;
-    const before = gateOf(effects[i - 1], 0);
     if (attempt === 1) {
-      if (before === null || before.missing.length === 0) out.push(`${at(i, e)}: a second brief that does not follow a miss of check 0`);
-      else if (!before.missing.every((id) => naming(e.prompt, id))) out.push(`${at(i, e)}: its prompt does not name the missing ${before.missing.join(", ")}`);
+      const before = gateOf(effects[i - 1], 0) ?? [];
+      if (before.length === 0) out.push(`${at(i, e)}: a second brief that does not follow a miss of check 0`);
+      for (const p of before) if (!e.prompt.includes(`\n- ${p}\n`)) out.push(`${at(i, e)}: its prompt does not name the problem ${p}`);
     }
     const next = effects[i + 1];
     if (next === undefined || next.kind === "usage") return; // the brief agent failed: the run ends
-    const gate = gateOf(next, attempt);
-    if (gate === null) return void out.push(`${at(i, e)}: not followed by evidence overview-gate:${attempt} (${at(i + 1, next)})`);
-    if (gate.required.join() !== ids.join()) out.push(`${at(i + 1, next)}: requires ${gate.required.join()}, the design has ${ids.join()}`);
-    if (gate.missing.some((id) => !ids.includes(id))) out.push(`${at(i + 1, next)}: misses an id the design does not have`);
+    const problems = gateOf(next, attempt);
+    if (problems === null) return void out.push(`${at(i, e)}: not followed by evidence overview-gate:${attempt} (${at(i + 1, next)})`);
     const after = effects[i + 2];
-    const evidenceFailed = result.message.startsWith("evidence overview-gate");
-    if (gate.missing.length > 0 && attempt === 1) {
-      if (evidenceFailed) return;
-      if (effects.some((x) => x.kind === "writeFiles" && x.target === "launch")) out.push(`${at(i + 1, next)}: a second miss, and the overview was written`);
-      const want = `overview: requirement ids missing: ${gate.missing.join(", ")}`;
-      if (result.status !== "failed" || result.message !== want) out.push(`a second miss ends as ${result.status}: ${result.message}, not failed: ${want}`);
-      return;
-    }
     if (after === undefined || after.kind === "usage") return; // the evidence failed
-    if (gate.missing.length > 0) {
+    if (problems.length > 0 && attempt === 0) {
       if (after.kind !== "agent" || after.label !== "brief:-:1") out.push(`${at(i + 2, after)}: after a miss of check 0, no brief:-:1`);
       return;
     }
-    if (after.kind !== "writeFiles" || after.target !== "launch") return void out.push(`${at(i + 2, after)}: a check without a miss is not followed by the launch write`);
-    const text = after.files["overview.md"];
-    if (typeof text !== "string") return void out.push(`${at(i + 2, after)}: no overview.md`);
-    for (const id of ids) if (!naming(text, id)) out.push(`${at(i + 2, after)}: overview.md does not name ${id}`);
-    const head = text.indexOf("\n\n## Design assumptions\n\nNone stated.\n\n## Risk signals\n\n");
-    if (head === -1) return void out.push(`${at(i + 2, after)}: overview.md lacks the core's sections`);
-    const tail = text.slice(head).split("\n");
-    if (tail.at(-1) !== "") out.push(`${at(i + 2, after)}: overview.md does not end with a newline`);
-    const last = tail.at(-2);
-    const wantLast = RISK_NOTE;
-    if (last !== wantLast) out.push(`${at(i + 2, after)}: the sections end with ${JSON.stringify(last)}, not ${JSON.stringify(wantLast)}`);
-    if (tail.filter((l) => l.startsWith("- ")).length !== info.design.riskSignals.length) out.push(`${at(i + 2, after)}: not one bullet per risk signal`);
+    if (after.kind !== "writeFiles" || after.target !== "launch") return void out.push(`${at(i + 2, after)}: the last check is not followed by the launch write`);
+    [last, written] = [problems, true];
+    const [text, design] = [after.files["overview.md"], after.files["design.md"]];
+    if (typeof text !== "string" || typeof design !== "string") return void out.push(`${at(i + 2, after)}: not overview.md and design.md`);
+    for (const { id, kind } of requirements) if (!design.includes(`\n- ${id} (${kind}): `)) out.push(`${at(i + 2, after)}: design.md does not have ${id}`);
+    const head = text.lastIndexOf("\n\n## The full design\n\n");
+    if (head === -1) return void out.push(`${at(i + 2, after)}: overview.md lacks the core's section`);
+    const counts = [requirements.length, assumptions.length, riskSignals.length];
+    if (!/^[^\n]+\n$/.test(text.slice(head + 24)) || (text.slice(head).match(/\d+/g) ?? []).join() !== counts.join()) {
+      out.push(`${at(i + 2, after)}: overview.md does not end with one line that counts ${counts.join(", ")}`);
+    }
+    if (problems.length > 0) return;
+    for (const { id } of requirements) if (naming(text, id)) out.push(`${at(i + 2, after)}: overview.md names ${id}, and the check has no problem`);
+    for (const p of PARTS) if (!text.includes(`\n## ${p}\n`)) out.push(`${at(i + 2, after)}: overview.md has no part ${p}, and the check has no problem`);
   });
+  const warned = result.warnings.filter((w) => w.startsWith(GATE_WARNING));
+  if (warned.length !== (written && last.length > 0 ? 1 : 0)) out.push(`${warned.length} warnings of the overview gate, whose last check has ${last.length} problems`);
+  if (warned.length === 1 && last.length > 0 && !warned[0].startsWith(GATE_WARNING + last[0].slice(0, 100))) out.push(`the warning does not name ${last[0]}`);
   return out;
 };
 
@@ -677,7 +675,7 @@ export const SYNC_PROPERTIES: Record<string, Check> = {
   "every checkpoint before the first openWorktree": checkpointsBeforeOpen,
   "the language listing directly after the launch HEAD read, before recon": languagesAfterLaunchHead,
   "every C1 after the brief agent and the launch write": c1AfterBriefAndLaunch,
-  "the overview gate: checks, one retry, whole tokens, the core's sections": overviewGate,
+  "the overview gate: checks, one correction, a warning, the core's section": overviewGate,
   "the context listing only in recon, design, brief and plan": listingOnlyInFourPrompts,
   "every checkpoint passes the validateCheckpoint mirror": checkpointsValid,
   "gate agents: active gates, list order, gate names": gateAgents,

@@ -134,6 +134,7 @@
         providerRequirements.cloud = "auth-ext";
       };
     "a home without local slots (cloud slots only, localProviders set)" = cloudOnly;
+    "slots.cloudFast set" = on // {slots = slots // {cloudFast = "cloud/small";};};
     "the guardian off" = on // {workflows.hybrid.guardian.enable = false;};
     "tamper = fail" = on // {review.tamper = "fail";};
     "startAtCloud = true" = on // {workflows.hybrid.startAtCloud = true;};

@@ -63,16 +63,21 @@ mid-conversation.
 1. **Recon, design.** A read-only agent surveys the repository; a design agent
    proposes the approach and a tier. `--tier` is a hard floor: the run is never
    below it.
-2. **Brief and checkpoint C1.** A plain-language overview (`overview.md`: tier
-   and why, acceptance criteria, what changes for you) is written to the launch
-   directory and shown for approval. On reject the run ends: give feedback in
+2. **Brief and checkpoint C1.** An overview in plain language (`overview.md`) is
+   written to the launch directory and shown for approval. It explains the change:
+   the parts and how they work together, why it is built this way, what must hold,
+   what changes for you, and the risks and the tier. It does not list the
+   requirements: `design.md` next to it has the whole design (requirements,
+   assumptions, rejected alternatives, risk signals), and the overview's last
+   section says how many there are. On reject the run ends: give feedback in
    chat or a handover file and relaunch. C2 optionally asks to raise the run to
-   `critical` (`askRaiseToCritical`, default on). The design carries numbered
-   requirements and risk signals (below); the overview must name every
-   requirement id, else one more brief agent is asked and a second miss fails
-   the run. Assumptions and risk signals (notes only) are appended to it. C1,
-   C2 and C3 are the fixed human checkpoints; there is no plan approval. Only a
-   guardian proposal (below) can add a checkpoint.
+   `critical` (`askRaiseToCritical`, default on). The form of the overview is
+   checked (every part there, short enough to be shown whole, no requirement ids,
+   no code block): what is wrong goes back once for correction, and what is still
+   wrong then is a warning of the run. No code checks whether the overview is true
+   to the design: when a decision hangs on a detail, read `design.md`. C1, C2 and
+   C3 are the fixed human checkpoints; there is no plan approval. Only a guardian
+   proposal (below) can add a checkpoint.
 3. **Plan and plan review.** Slices, each with files, a test, a check command and
    a size estimate, reviewed by a fresh agent (two rounds at most by default).
    The check commands run unseen by you; the review records and the report list
@@ -143,13 +148,14 @@ mid-conversation.
 ## Routing
 
 Roles by tier in slot notation `<slot>:<thinking>`. Defaults (`F` = `localFast`,
-`D` = `localDeep`, `M` = `cloudMid`, `T` = `cloudTop`):
+`D` = `localDeep`, `M` = `cloudMid`, `T` = `cloudTop`; `cloudFast` is optional):
 
 | Role | low | standard | critical |
 |---|---|---|---|
 | recon | F:high | F:high | F:high |
 | design | T:high | T:high | T:high |
-| brief | M:medium | M:medium | M:medium |
+| brief, without the slot `cloudFast` | M:medium | M:medium | M:medium |
+| brief, with it | cloudFast:off | cloudFast:off | cloudFast:off |
 | plan, plan review | M:medium | M:medium | M:high |
 | implement (rung 0) | F:high | F:high | F:high |
 | pre-review | F:high | F:high | F:high |
@@ -625,11 +631,13 @@ programs.piSdlc = {
   enable = true;
   # Placeholders: use your providers' and extensions' real names; drop
   # providerRequirements if no provider needs a child extension.
-  # Four slots, "provider/model" without a thinking level (all four are
-  # needed by the default cells):
+  # The slots, "provider/model" without a thinking level. The default cells
+  # need all but cloudFast: when it is set, it writes the overview (without
+  # thinking) instead of cloudMid.
   slots = {
     localFast = "local/fast";
     localDeep = "local/deep";
+    # cloudFast = "cloud/small";
     cloudMid = "cloud/mid";
     cloudTop = "cloud/top";
   };
@@ -705,8 +713,8 @@ per pi process).
 ## Artifacts
 
 - Each run's **launch directory** `<agentDir>/pi-sdlc/launch/<nonce>/` (the
-  recorded call, the `--context` snapshot, `overview.md`, `tier.json` (see
-  "Tier audit"), and with questions `ledger.json`, `ledger.md` and `proposals/`)
+  recorded call, the `--context` snapshot, `overview.md`, `design.md`,
+  `tier.json` (see "Tier audit"), and with questions `ledger.json`, `ledger.md` and `proposals/`)
   is kept.
 - `artifacts.commit = true` also commits `overview.md`, `design.md` (with the
   design's assumptions, rejected alternatives and risk signals), `plan.md` (each
