@@ -5,6 +5,8 @@
 // and its siblings run on: pew's `parallel` throws every result away when one task throws or answers no JSON. The exceptions end
 // every branch: a stopped run, known by its signal or, just before that aborts, by a `CANCELLED`, and a run that cannot go on from
 // its record (`RecordError`). Then the branches throw, and so does the wave.
+// After a resume nothing new runs in any branch before every branch has taken over what its record holds: a step that differs from its
+// recorded one then stops the wave before it has added an entry, and the run's own configuration can still go on with it.
 // Adapter: no pew import; `WaveContext` is the structural part of pew's function context it touches (6.4.0).
 import { WAVE_ALLOWED_EFFECT_KINDS } from "../core/types.ts";
 import type {
@@ -100,11 +102,25 @@ interface Shared {
   /** The first `CANCELLED` or `RecordError` a branch met. It is kept beside the call because pew's `parallel` makes an
    * `INTERNAL_ERROR` of every error that is not its own, and the siblings see it here at once. */
   readonly cancellation: { first?: unknown };
+  /** The branch `id` has come to the end of its record. Resolves when every branch has. */
+  replayed(id: string): Promise<void>;
+}
+
+/** `Shared.replayed` of a wave of `ids`. */
+function makeGate(ids: readonly string[]): Shared["replayed"] {
+  const replaying = new Set(ids);
+  let open: () => void = () => undefined;
+  const opened = new Promise<void>((done) => (open = done));
+  return (id) => {
+    replaying.delete(id);
+    if (replaying.size === 0) open();
+    return opened;
+  };
 }
 
 /** Runs one branch to its end. Rejects only when the run was stopped or cannot go on: with an effect's `CANCELLED` or
  * `RecordError`, or with an error with that code thrown by the machine itself. */
-async function runBranch(branch: WaveBranchSpec, { ctx, perform, opened }: WaveDeps, { ids, usesLabel, cancellation }: Shared): Promise<WaveBranchOutcome> {
+async function runBranch(branch: WaveBranchSpec, { ctx, perform, opened }: WaveDeps, { ids, usesLabel, cancellation, replayed }: Shared): Promise<WaveBranchOutcome> {
   const { signal } = ctx.run;
   const { id } = branch;
   const name = branch.worktree.trim();
@@ -132,6 +148,12 @@ async function runBranch(branch: WaveBranchSpec, { ctx, perform, opened }: WaveD
     return { ...e, worktree: name };
   }
 
+  /** Before the first new step, and every later one. */
+  async function ready(): Promise<void> {
+    await replayed(id);
+    throwIfStopped();
+  }
+
   /** Runs the machine to its end. The signal alone does not tell of a stop: pew marks the run stopped before it aborts the signal
    * (`host.ts:878-879`), and an effect in between rejects with `CANCELLED` already. A sibling that waits for a lane by then may
    * still reach pew, but asks for nothing after it. */
@@ -145,7 +167,7 @@ async function runBranch(branch: WaveBranchSpec, { ctx, perform, opened }: WaveD
       if (why !== null) return failed("INVALID_WAVE_EFFECT", why);
       if (e.kind !== "evidence" && e.kind !== "openWorktree" && !opened.has(name)) return failed("WORKTREE_NOT_OPENED", `the worktree ${name} was not opened by this run: no openWorktree answered it`);
       if (e.kind === "agent") usesLabel(e.session ?? e.label);
-      const result = await perform(own(e));
+      const result = await perform(own(e), ready);
       throwIfStopped();
       if (e.kind === "openWorktree" && !result.ok) return failed(result.code, result.message);
       const ref = opened.get(name);
@@ -161,6 +183,8 @@ async function runBranch(branch: WaveBranchSpec, { ctx, perform, opened }: WaveD
     if (isCancelled(failure(err)) || err instanceof RecordError) throw (cancellation.first ??= err); // the first one is what every branch throws
     if (signal?.aborted) throw err;
     return failed("BRANCH_THROWN", err instanceof Error ? err.message : String(err));
+  } finally {
+    void replayed(id);
   }
 }
 
@@ -177,7 +201,8 @@ export async function executeWave(e: RunWaveEffect, deps: WaveDeps): Promise<Eff
   const usersOf = new Map<string, Set<string>>(); // agent session, else label → the ids of the branches that used it
   const uses = (id: string) => (label: string): void => void usersOf.set(label, (usersOf.get(label) ?? new Set()).add(id));
   const cancellation: Shared["cancellation"] = {};
-  const tasks = Object.fromEntries(branches.map((b) => [b.id, () => runBranch(b, deps, { ids, usesLabel: uses(b.id), cancellation })]));
+  const replayed = makeGate(ids);
+  const tasks = Object.fromEntries(branches.map((b) => [b.id, () => runBranch(b, deps, { ids, usesLabel: uses(b.id), cancellation, replayed })]));
   let results: Record<string, WaveBranchOutcome>;
   try {
     results = await ctx.parallel(`wave-${String(e.waveIndex)}`, tasks);

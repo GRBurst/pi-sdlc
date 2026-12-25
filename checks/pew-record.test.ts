@@ -12,8 +12,12 @@ import { makeContextTokenEntries } from "../packages/pi-sdlc/src/adapter/context
 import { EFFECT_FUNCTION, makeEffectRecord } from "../packages/pi-sdlc/src/adapter/effect-record.ts";
 import { makeSdlcHybrid } from "../packages/pi-sdlc/src/adapter/workflow.ts";
 import type { SdlcHybridDeps } from "../packages/pi-sdlc/src/adapter/workflow.ts";
+import type { Question } from "../packages/pi-sdlc/src/core/cannot-continue.ts";
+import type { SdlcConfig } from "../packages/pi-sdlc/src/core/config.ts";
+import { advance } from "../packages/pi-sdlc/src/core/machine.ts";
 import type { Machine } from "../packages/pi-sdlc/src/core/machine.ts";
 import { initialFacts, resultOf } from "../packages/pi-sdlc/src/core/state.ts";
+import type { RunState } from "../packages/pi-sdlc/src/core/state.ts";
 import type { Effect, EffectResult, SdlcResult, WaveBranchSpec } from "../packages/pi-sdlc/src/core/types.ts";
 import { defaultConfig } from "../packages/pi-sdlc/test/support/config-fixture.ts";
 import { gitSandbox } from "../packages/pi-sdlc/test/support/git.ts";
@@ -152,12 +156,15 @@ async function life({ repo, home }: Installation, effects: readonly Effect[], ou
 
   const end: SdlcResult = { ...resultOf(initialFacts(INPUT, true), "completed", "the end of the list"), usageError: "none here" };
   const at = (i: number) => ({ state: { phase: "design" as const, run: initialFacts(INPUT, true), sub: i }, ...(i < effects.length ? { effect: effects[i], result: null } : { effect: null, result: end }) });
-  const machine = { start: () => at(0), advance: (state: { sub: unknown }, r: EffectResult) => (told.push(said(r)), at((state.sub as number) + 1)) } as unknown as Machine;
+  const machine = {
+    start: () => at(0),
+    advance: (state: RunState, r: EffectResult, cfg: SdlcConfig) => (state.end !== undefined ? advance(state, r, cfg) : (told.push(said(r)), at((state.sub as number) + 1))),
+  } as unknown as Machine;
   const record = makeEffectRecord();
   const deps = {
     io: { env: {}, home, readFile: async () => JSON.stringify(defaultConfig()) },
-    launches: { agentDir: join(home, ".pi", "agent"), consume: async () => ({ status: "ok" }) },
-    runs: new Set<string>(), budgetMarks: { take: () => undefined }, contextTokens: makeContextTokenEntries(),
+    launches: { agentDir: join(home, ".pi", "agent"), consume: async () => ({ status: "ok", version: "1.0.0" }) },
+    runs: new Set<string>(), version: "1.0.0", owner: { end: async (_run: unknown, q: Question) => void live.push(`owner ${q.dialog}`) }, budgetMarks: { take: () => undefined }, contextTokens: makeContextTokenEntries(),
     RunStore, sleep: async () => undefined, machine, record,
   } as unknown as SdlcHybridDeps;
   const registry = new WorkflowRegistry();
@@ -233,18 +240,20 @@ describe("a run resumed on pew's own record", { concurrency: true }, () => {
     assert.equal(second.live.filter((x) => x.startsWith("model")).length, 0, second.live.join(", "));
   });
 
-  test("a wave of other slices, a shell with another command: no outcome reaches the core, the run ends and names the step", async () => {
+  test("a wave of other slices, a shell with another command: no outcome reaches the core, nothing runs or is recorded before the owner is asked", async () => {
     const work = (id: string, cmd = `echo ${id}`) => branch(id, [open(`slice-${id}`), shell(`s:${id}`, cmd, `slice-${id}`), shell(`t:${id}`, cmd, `slice-${id}`)]);
     const all = (...waves: Effect[]): Effect[] => [shell("x", "echo x"), ...waves, shell("end", "echo end")];
     for (const [now, message] of [
-      [all(wave(work("a"))), /^failed: .*the record has runWave 0 \(a, b\) where the run now asks for runWave 0 \(a\); the configuration or the build changed/],
-      [all(wave(work("a"), work("b", "echo c"))), /^failed: .*the record has shell s:b where the run now asks for the same step with another command/],
+      [all(wave(work("a"))), /The record has runWave 0 \(a, b\) where the run now asks for runWave 0 \(a\)\. The configuration or the build changed/],
+      [all(wave(work("a"), work("b", "echo c"))), /The record has shell s:b where the run now asks for the same step with another command/],
     ] as const) {
       const run = await installation();
       assert.equal((await life(run, all(wave(work("a"), work("b"))), killAt("end"))).end, "killed");
-      const other = await life(run, now);
+      const other = await life(run, now); // its owner ends it
+      assert.match(other.end, /^failed: pi-sdlc cannot continue the run /);
       assert.match(other.end, message);
-      assert.deepEqual([other.told, other.live], [["x"], []]);
+      assert.deepEqual([other.told, other.live.length], [["x"], 1]);
+      assert.match(other.live[0].replaceAll("\n", " "), message);
     }
   });
 

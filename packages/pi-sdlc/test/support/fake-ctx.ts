@@ -85,6 +85,9 @@ export interface FakeCtx {
    * in order: what pew's journal replays it by (`host-runtime.ts:360-364,404-409`; agents are counted per path, shells per path
    * and worktree). */
   readonly identities: string[];
+  /** pew keeps the line with the run's state, not in its journal (`host.ts:334-349`), and returns nothing. */
+  log(message: string): void;
+  readonly logged: string[];
   /** Runs a function of `functions` as an entry of the journal; `label` is only shown. */
   invoke(name: string, input: Record<string, unknown>, label?: string): Promise<unknown>;
   /** The registered functions `invoke` knows. */
@@ -172,6 +175,7 @@ export function makeFakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
   const journal = opts.journal ?? new Map<string, unknown>();
   const functions: Record<string, FakeFunction> = {};
   const invoked: FakeCtx["invoked"] = [];
+  const logged: string[] = [];
   const handleTrace: string[] = [];
   let closed = false;
   const refs = new Map<string, WorktreeRef>();
@@ -254,7 +258,7 @@ export function makeFakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
         if (replayed) return structuredClone(journal.get(path));
         const target = functions[name] ?? fail("INVALID_METADATA", `Unknown workflow function: ${name}`);
         let ended = false;
-        const inner = { ...callsOf(path, () => ended), run, phase: ctx.phase, evidence: ctx.evidence, checkpoint: ctx.checkpoint, withWorktree: ctx.withWorktree, parallel: ctx.parallel };
+        const inner = { ...callsOf(path, () => ended), run, phase: ctx.phase, log: ctx.log, evidence: ctx.evidence, checkpoint: ctx.checkpoint, withWorktree: ctx.withWorktree, parallel: ctx.parallel };
         try {
           const value = await target.run(structuredClone(input), inner);
           if (!jsonValue(value)) fail("RESULT_INVALID", `Invalid output from ${name}`);
@@ -271,6 +275,8 @@ export function makeFakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
     ...callsOf("", () => closed),
     functions,
     invoked,
+    logged,
+    log: (message) => void logged.push(message),
     phase(name) {
       const call: FakeCall = { op: "phase", name };
       record(call);

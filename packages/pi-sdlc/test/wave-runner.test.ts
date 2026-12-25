@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as tick } from "node:timers/promises";
-import { EFFECT_FUNCTION, RecordError, makeEffectRecord } from "../src/adapter/effect-record.ts";
+import { EFFECT_FUNCTION, OtherStep, RecordError, makeEffectRecord } from "../src/adapter/effect-record.ts";
 import { makeInterpreter } from "../src/adapter/interpreter.ts";
 import { createLaneScheduler } from "../src/adapter/lanes.ts";
 import { makePerform } from "../src/adapter/run-effects.ts";
@@ -934,6 +934,20 @@ describe("a wave of a resumed run", () => {
     await rig({ journal }).wave(branches);
     return journal;
   };
+  const forget = (journal: Map<string, unknown>, id: string): void => {
+    for (const path of [...journal.keys()].filter((p) => p.includes(`/${id}/`))) journal.delete(path);
+  };
+  /** The step `label` is asked for only after the returned function was called. */
+  function holdBack(s: ReturnType<typeof rig>, label: string): () => void {
+    let goOn = (): void => undefined;
+    const held = new Promise<void>((go) => void (goOn = go));
+    const { invoke } = s.ctx;
+    s.ctx.invoke = async (...args) => {
+      if (args[2] === label) await held;
+      return invoke(...args);
+    };
+    return goOn;
+  }
   const work = (id: string, last = "end"): WaveBranchSpec => branch(id, [open(`slice-${id}`), agent(`slice-${id}`, `impl:${id}`), evidence(id), shell(`slice-${id}`, `${last} ${id}`)]);
 
   test("every answer comes from the record: nothing runs and no worktree is entered; the worktrees are named all the same", async () => {
@@ -947,26 +961,32 @@ describe("a wave of a resumed run", () => {
 
   test("a step that differs in one branch ends all of them, as no branch's failure: the machine never hears of it, a sibling asks for nothing more", async () => {
     const journal = await journalOf([work("a"), work("b")]);
-    for (const path of [...journal.keys()].filter((p) => p.includes("/b/"))) journal.delete(path); // b was slower: it runs live
-    const h = held();
+    forget(journal, "b"); // b was slower: its steps are new
+    const kept = [...journal];
     const heard: string[] = [];
-    const s = rig({ journal, respond: h.respond });
+    const s = rig({ journal });
     const a = work("a", "another end");
-    let goOn = (): void => undefined;
-    const bIsAtWork = new Promise<void>((go) => void (goOn = go));
-    const { invoke } = s.ctx;
-    s.ctx.invoke = async (...args) => {
-      if (args[2] === "another end a") await bIsAtWork;
-      return invoke(...args);
-    };
-    const wave = assert.rejects(s.wave([{ ...a, advance: (state, r) => (heard.push(r.ok ? "ok" : r.code), a.advance(state, r)) }, work("b")]), (e) => e instanceof RecordError && /another end a/.test(e.message));
+    const goOn = holdBack(s, "another end a");
+    const wave = assert.rejects(s.wave([{ ...a, advance: (state, r) => (heard.push(r.ok ? "ok" : r.code), a.advance(state, r)) }, work("b")]), (e) => e instanceof OtherStep && /another end a/.test(e.message));
     await settle();
     goOn();
-    await settle();
-    h.release("impl:b");
     await wave;
     assert.deepEqual(heard, ["ok", "ok", "ok"]);
-    assert.deepEqual(s.interpreted.map((e) => e.kind), ["agent"], "b's agent was at work; nothing came after it");
+    assert.deepEqual([s.interpreted, entries(s.ctx), [...journal]], [[], [], kept], "b was not let on: nothing ran and nothing was recorded");
+  });
+
+  test("a branch that was slower begins only when every other one has taken over its record, also one that ends there; then all go on", async () => {
+    const all = [work("a"), work("b"), branch("c", [open("slice-c"), shell("slice-other", "never")])]; // c ends as INVALID_WAVE_EFFECT
+    const journal = await journalOf(all);
+    forget(journal, "b");
+    const s = rig({ journal });
+    const goOn = holdBack(s, "end a");
+    const wave = s.wave(all);
+    await settle();
+    assert.deepEqual([s.interpreted, entries(s.ctx)], [[], []], "a is not through its record");
+    goOn();
+    assert.deepEqual(verdicts(await wave), ["a: completed", "b: completed", "c: failed INVALID_WAVE_EFFECT"]);
+    assert.deepEqual(s.interpreted.map((e) => e.kind), ["agent", "evidence", "shell"], "b's steps after its worktree");
   });
 });
 

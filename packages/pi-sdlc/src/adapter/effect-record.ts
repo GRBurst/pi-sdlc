@@ -44,6 +44,16 @@ export type Live = (ctx: EffectContext) => Promise<EffectResult>;
 /** The run cannot go on with its record. No outcome for the core: it ends every branch of a wave, then the run. */
 export class RecordError extends Error {}
 
+/** The record's next entry is another step's than the one asked for: the configuration or the build changed, and the owner decides. */
+export class OtherStep extends RecordError {
+  /** Names both steps. */
+  readonly differs: string;
+  constructor(differs: string) {
+    super(`the run cannot go on from its record: ${differs}; the configuration or the build changed since the run began`);
+    this.differs = differs;
+  }
+}
+
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
 
 /** What must be the same for a recorded outcome to answer `e`. Not in it, so that a run may go on after a change of them: timeouts,
@@ -79,10 +89,10 @@ function nameOf([kind, first, ...rest]: EffectKey): string {
   return [kind, ...(first === undefined ? [] : [String(first)]), ...(names.length === 0 ? [] : [`(${names.join(", ")})`])].join(" ");
 }
 
-function mismatch(recorded: EffectKey, asked: EffectKey): RecordError {
+function mismatch(recorded: EffectKey, asked: EffectKey): OtherStep {
   const [was, is] = [nameOf(recorded), nameOf(asked)];
   const now = was === is ? "asks for the same step with another command, text or place" : `asks for ${is}`;
-  return new RecordError(`the run cannot go on from its record: the record has ${was} where the run now ${now}; the configuration or the build changed since the run began`);
+  return new OtherStep(`the record has ${was} where the run now ${now}`);
 }
 
 interface Entry {
@@ -99,7 +109,7 @@ function wasKilled(e: RecordedEffect, r: EffectResult): boolean {
   return exitCode === null || exitCode === 143;
 }
 
-const cancelled = (message = "Workflow cancelled"): Error => Object.assign(new Error(message), { code: "CANCELLED" });
+export const cancelled = (message = "Workflow cancelled"): Error => Object.assign(new Error(message), { code: "CANCELLED" });
 
 const INPUT = { type: "object", additionalProperties: false, required: ["ticket"], properties: { ticket: { type: "string" } } };
 const OUTPUT = {

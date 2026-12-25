@@ -319,6 +319,8 @@ function piProcess(agent: string, disk: PewDisk, name: string, cfg: SdlcConfig, 
   death.catch(() => undefined);
   let agents = 0;
   const fn = makeSdlcHybrid({
+    version: "1.0.0",
+    owner: { end: async () => assert.fail("the owner was asked") },
     io: { env: { PI_CODING_AGENT_DIR: agent }, home: "/nonexistent", readFile: async (p) => (p === config ? JSON.stringify(cfg) : Promise.reject(new Error(`ENOENT: ${p}`))) },
     launches,
     runs: new Set(),

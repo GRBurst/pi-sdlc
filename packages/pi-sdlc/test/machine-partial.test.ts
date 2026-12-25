@@ -5,7 +5,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { SdlcConfig } from "../src/core/config.ts";
-import { PHASES, createMachine } from "../src/core/machine.ts";
+import { PHASES, createMachine, endFailed } from "../src/core/machine.ts";
 import type { Machine, PhaseTable } from "../src/core/machine.ts";
 import { WARNINGS_MAX_BYTES, finish } from "../src/core/state.ts";
 import type { RunFacts } from "../src/core/state.ts";
@@ -282,6 +282,38 @@ describe("the machine's own failed ends, and a partial branch that cannot be mad
     assert.ok(utf8Bytes(JSON.stringify(t.result.warnings)) <= WARNINGS_MAX_BYTES);
     assert.match(t.result.warnings.at(-1) ?? "", /more warnings not shown$/);
   });
+});
+
+describe("a run that the adapter cannot carry on (R5)", () => {
+  const ways: [string, End][] = [
+    ["a run that completes, with a question in its ledger", { name: "", status: "completed", holds: [], ...adjusting({}) }],
+    ["a run that fails, with a question in its ledger", { name: "", status: "human_stop", holds: [], script: QUEUED, policy: failing("check:beta:") }],
+  ];
+  for (const [name, way] of ways) {
+    test(`${name}, ended at each step in turn: failed with the reason, its accepted slices kept, its ledger written, its usage read last`, () => {
+      const whole = run(way);
+      let [kept, flushed] = [0, 0];
+      whole.effects.forEach((at, n) => {
+        const real = createMachine(PHASES);
+        let i = 0;
+        const ends: Machine = { start: real.start, advance: (s, r, c) => (i++ === n ? endFailed(s, "why", c) : real.advance(s, r, c)) };
+        const t = sim.runScripted(infoOf(way), way.script, way.policy, 1, undefined, ends);
+        const what = `ended at ${sim.keyOf(at)}\n${report(t)}`;
+        // the step it ended at did not run; a partial branch made before it is found there by the command, which is asked again
+        const own = (i: number): boolean => i > n || (i < n && !isPartial(t.effects[i]));
+        const others = { ...t, steps: t.steps.filter((_, j) => own(j)), effects: t.effects.filter((_, j) => own(j)) };
+        const after = t.effects.slice(n + 1);
+        assert.deepEqual([t.result.status, t.result.message], ["failed", "why"], what);
+        assert.equal(t.result.partialBranch, t.run.slices.length === 0 ? null : NAME, what);
+        assert.deepEqual(acceptedSlicesInSight(others), [], what);
+        assert.ok(after.length <= 3 && after.at(-1)?.kind === "usage" && t.result.usage !== undefined, what);
+        assert.deepEqual(t.result.warnings.filter((w) => /partial|ledger|usage/.test(w)), [], what);
+        if (t.run.slices.length > 0) kept++;
+        if (after.some((e) => e.kind === "writeFiles")) flushed++;
+      });
+      assert.ok(kept > 5 && flushed > 0);
+    });
+  }
 });
 
 describe("a stopped run is not an end: no partial branch, it can be resumed (A9)", () => {

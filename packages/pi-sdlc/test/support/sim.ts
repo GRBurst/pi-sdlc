@@ -287,7 +287,7 @@ export function runMachine(
 }
 
 /** A scripted run: the script's entries first, then the policy, then the happy world. The branches of a wave interleave by `seed`. */
-export function runScripted(info: RunInfo, script: Script = {}, policy?: Policy, seed = 1, repo?: IntegrationRepo): Trace {
+export function runScripted(info: RunInfo, script: Script = {}, policy?: Policy, seed = 1, repo?: IntegrationRepo, m?: Machine): Trace {
   const happy = happyWorld(info, new Map(), repo);
   const rng = new Rng(seed);
   return runMachine(info, (e, key, nth) => {
@@ -296,7 +296,7 @@ export function runScripted(info: RunInfo, script: Script = {}, policy?: Policy,
       return typeof a === "function" ? a(nth) : a;
     }
     return policy?.(e, key, nth) ?? (e.kind === "runWave" ? undefined : happy(e));
-  }, false, undefined, (n) => rng.int(0, n - 1));
+  }, false, m, (n) => rng.int(0, n - 1));
 }
 
 /** The recorded results of a trace, fed to a fresh machine in order (a replay). */

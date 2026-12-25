@@ -32,6 +32,8 @@ import { contextFacts, createLaunchDir } from "./launch-dir.ts";
 import { writeCallFile } from "./launch-record.ts";
 import { createLaunchStore } from "./launch-store.ts";
 import { makeLaunchRenderer } from "./launch-view.ts";
+import { makeOwnerQuestion } from "./owner-question.ts";
+import type { SessionContext } from "./owner-question.ts";
 import { OVERVIEW_ENTRY, makeOverviewRenderer } from "./overview-view.ts";
 import type { TuiConstructors } from "./overview-view.ts";
 import { readTierNotice } from "./tier-records.ts";
@@ -49,6 +51,7 @@ export const EXEC_MAX_BUFFER = 16 * 1024 * 1024;
 /** The part of pi's `ExtensionAPI` activate touches (pi 1.10.0, docs/extensions.md). */
 export interface ActivatePi extends CommandPi {
   on(event: "tool_call", handler: (event: ToolCallEvent) => ToolCallVerdict): void;
+  on(event: "session_start", handler: (event: unknown, ctx: SessionContext) => void): void;
   registerCommand(name: string, options: { description: string; handler(args: string, ctx: CommandContext): Promise<void> }): void;
   registerEntryRenderer(customType: string, renderer: ReturnType<typeof makeOverviewRenderer>): void;
   appendEntry(customType: string, data: unknown): void;
@@ -194,6 +197,7 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
   const budgetMarks = make.makeBudgetMarks();
   const contextTokens = make.makeContextTokenEntries();
   const record = makeEffectRecord();
+  const owner = makeOwnerQuestion();
 
   deps.register({
     version: VERSION,
@@ -201,6 +205,8 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
     source: deps.source,
     functions: {
       sdlcHybrid: make.makeSdlcHybrid({
+        version: VERSION,
+        owner,
         io,
         launches,
         runs,
@@ -218,6 +224,7 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
   });
 
   pi.on("tool_call", make.makeToolCallGuard({ store: launches, runs }));
+  pi.on("session_start", (_event, ctx) => owner.started(ctx));
   pi.registerCommand(
     COMMAND_NAME,
     make.makeCommand({

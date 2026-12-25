@@ -14,8 +14,9 @@ import { failure } from "./interpreter.ts";
 import type { Interpreter } from "./interpreter.ts";
 import type { WorktreeRef } from "./workflow.ts";
 
-/** The outcome of an effect. Rejects with `CANCELLED` when the run was stopped, with a `RecordError` when it cannot go on. */
-export type Perform = (e: RecordedEffect) => Promise<EffectResult>;
+/** The outcome of an effect. Rejects with `CANCELLED` when the run was stopped, with a `RecordError` when it cannot go on. `ready` is
+ * awaited before an effect that the record does not hold; when it rejects, the effect does not run. */
+export type Perform = (e: RecordedEffect, ready?: () => Promise<void>) => Promise<EffectResult>;
 
 const worktreeFailed = (message: string): EffectResult => ({ ok: false, code: "WORKTREE_FAILED", message });
 
@@ -37,10 +38,18 @@ export interface RunEffects {
 }
 
 /** One per run. */
-export function makePerform(ctx: Invoker & Pick<EffectContext, "run">, { record, interpreter, opened }: RunEffects): Perform {
+export function makePerform(ctx: Invoker & { log(message: string): void }, { record, interpreter, opened }: RunEffects): Perform {
   const left = new Set<string>(); // the worktrees of an earlier life of the run that this one has not used yet
   const failedSend = new Map<string, string>(); // session → the send on it that failed
   const checkpoints = new Set<string>(); // the names asked so far
+  let taken = 0; // the outcomes the record gave before the first new step
+  let isLive = false;
+
+  /** A run that goes on from its record says so, once, when it comes to its first new step. */
+  function begin(e: RecordedEffect): void {
+    if (!isLive && taken > 0) ctx.log(`resumed: ${taken} recorded steps are taken over, the first new one is ${stepOf(e)}`);
+    isLive = true;
+  }
 
   /** pew's answer, if its branch is this run's (U6: `pi-extensible-workflows/<runId>/<16 hex>`): finalize removes a worktree with its
    * recorded branch, so a branch outside the run's namespace is refused here, where the runId is known. A refused worktree exists on
@@ -52,6 +61,7 @@ export function makePerform(ctx: Invoker & Pick<EffectContext, "run">, { record,
       : worktreeFailed(`worktree ${name} at ${path} is on ${branch}, not a branch under ${prefix}`);
 
   async function live(e: RecordedEffect, inner: EffectContext): Promise<EffectResult> {
+    if (e.kind === "runWave") return { ok: true, value: null }; // its entry names its slices; their work is their branches'
     const name = "worktree" in e ? e.worktree : null;
     if (name === null) return interpreter.run(e, inner);
     const known = opened.get(name);
@@ -87,11 +97,18 @@ export function makePerform(ctx: Invoker & Pick<EffectContext, "run">, { record,
     if (failed !== undefined) throw new RecordError(`programming error: ${stepOf(e)} would go on in the session of ${failed}, which failed`);
   }
 
-  return async (e) => {
+  return async (e, ready) => {
     refuse(e);
     if (e.kind === "checkpoint") checkpoints.add(e.name);
-    const { outcome, replayed } = await record.ask(ctx, e, (inner) => live(e, inner));
-    if (replayed) interpreter.replayed(e);
+    const { outcome, replayed } = await record.ask(ctx, e, async (inner) => {
+      await ready?.();
+      begin(e);
+      return live(e, inner);
+    });
+    if (replayed) {
+      taken++;
+      interpreter.replayed(e);
+    }
     if (e.kind === "agent" && e.session !== null && !outcome.ok) failedSend.set(e.session, stepOf(e));
     if (e.kind === "openWorktree" && outcome.ok) {
       opened.set(e.worktree, outcome.value as WorktreeRef);

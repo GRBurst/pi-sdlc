@@ -121,6 +121,8 @@ function setup(o: SetupOptions = {}) {
       },
     },
     runs,
+    version: "1.0.0",
+    owner: { end: async () => assert.fail("the owner was asked") },
     record: makeEffectRecord(),
     budgetMarks: { take: () => undefined },
     contextTokens: makeContextTokenEntries(),

@@ -9,6 +9,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { END } from "../src/core/cannot-continue.ts";
 import { EXEC_MAX_BUFFER, HEADLINE, VERSION, activate } from "../src/adapter/activate.ts";
 import type { ActivateDeps, ActivateFactories, ExecFileFn } from "../src/adapter/activate.ts";
 import { COMMAND_NAME, makeCommand } from "../src/adapter/command.ts";
@@ -166,7 +167,7 @@ describe("activate: registration with pew and pi", () => {
 
   test("pi: exactly one tool_call handler (the guards), the command sdlc-hybrid, the overview and launch renderers at load", () => {
     const w = world();
-    assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call"]);
+    assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start"]);
     assert.equal(w.log.on[0].handler, w.one("makeToolCallGuard").result);
     assert.deepEqual(w.log.commands, [[COMMAND_NAME, w.one("makeCommand").result]]);
     const renderer = w.one("makeOverviewRenderer");
@@ -223,12 +224,24 @@ describe("activate: one shared object each", () => {
     assert.equal(w.interpreters[0].contextTokens, entries);
   });
 
+  test("the workflow asks its owner in the dialog of the session that pi has started; the record's version is this build's", async () => {
+    const w = world();
+    const { owner, version } = w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps;
+    assert.equal(version, VERSION);
+    const asked: string[] = [];
+    const ctx = { hasUI: true, sessionManager: { getSessionId: () => "sess" }, ui: { select: async (title: string) => (asked.push(title), END) } };
+    const answer = owner.end({ run: { sessionId: "sess" }, log: () => undefined }, { dialog: "the facts", waiting: "", ended: "" });
+    (w.log.on[1].handler as (event: unknown, ctx: unknown) => void)({ type: "session_start", reason: "resume" }, ctx);
+    await answer;
+    assert.deepEqual(asked, ["the facts"]);
+  });
+
   test("activate per runtime instance (P6b, rev 6.4 (c)): a second activate on a fresh pi registers again, its state starts empty", async () => {
     const a = world();
     const b = world();
     for (const w of [a, b]) {
       assert.equal(w.log.registered.length, 1, "no process-global 'registered' guard");
-      assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call"]);
+      assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start"]);
       assert.equal(w.log.commands.length, 1);
       assert.equal(w.log.renderers.length, 2); // the overview's and the launch line's
     }
@@ -441,7 +454,7 @@ describe("activate: the production default path (no factories override)", () => 
     assert.equal(typeof turns.setup, "function");
     assert.equal("prepare" in turns, false);
     assert.equal("optionsSchema" in turns, false);
-    assert.deepEqual(log.on.map((h) => h.event), ["tool_call"]);
+    assert.deepEqual(log.on.map((h) => h.event), ["tool_call", "session_start"]);
     assert.equal(log.on[0].handler({ toolName: "read", input: {} }), undefined);
     assert.equal(log.commands[0][0], COMMAND_NAME);
     assert.equal(typeof (log.commands[0][1] as { handler: unknown }).handler, "function");
@@ -452,7 +465,7 @@ describe("activate: the production default path (no factories override)", () => 
     const again = { registered: [] as Record<string, Record<string, any>>[], on: [] as unknown[], commands: [] as unknown[], renderers: [] as unknown[] };
     const pi2 = { on: (...a: unknown[]) => void again.on.push(a), registerCommand: (...a: unknown[]) => void again.commands.push(a), registerEntryRenderer: (...a: unknown[]) => void again.renderers.push(a), appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };
     activate(pi2 as never, { register: (x) => void again.registered.push(x as never), RunStore: class { async loadStatus() { return {}; } }, source: SOURCE, tui: fakeTui(), system: { env: {}, home: HOME } });
-    assert.deepEqual([again.registered.length, again.on.length, again.commands.length, again.renderers.length], [1, 1, 1, 2]);
+    assert.deepEqual([again.registered.length, again.on.length, again.commands.length, again.renderers.length], [1, 2, 1, 2]);
     assert.notEqual(again.registered[0].agentSetupHooks.sdlcTurns, turns);
     assert.notEqual(again.registered[0].functions.sdlcHybrid, r.functions.sdlcHybrid);
     const box = (log.renderers[0][1] as (e: unknown, o: unknown, t: unknown) => { children: { constructor: { name: string } }[] })({ data: { path: "/o/overview.md", text: "# O" } }, { expanded: false }, {});

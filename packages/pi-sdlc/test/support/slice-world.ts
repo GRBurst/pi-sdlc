@@ -14,9 +14,11 @@ import { makeContextTokenEntries } from "../../src/adapter/context-tokens.ts";
 import type { ContextTokenEntries } from "../../src/adapter/context-tokens.ts";
 import { EFFECT_FUNCTION, makeEffectRecord } from "../../src/adapter/effect-record.ts";
 import { makeInterpreter } from "../../src/adapter/interpreter.ts";
+import { makeOwnerQuestion } from "../../src/adapter/owner-question.ts";
 import { makeBudgetMarks, makeTurnBudgetHook } from "../../src/adapter/turn-budget.ts";
 import { makeSdlcHybrid } from "../../src/adapter/workflow.ts";
 import type { SdlcHybridDeps, WorkflowContext, WorktreeRef } from "../../src/adapter/workflow.ts";
+import { END, KEEP } from "../../src/core/cannot-continue.ts";
 import type { SdlcConfig } from "../../src/core/config.ts";
 import type { Machine } from "../../src/core/machine.ts";
 import type { Effect, EffectResult, RunInput, SdlcResult, TddPlan } from "../../src/core/types.ts";
@@ -78,6 +80,12 @@ export interface WorldOptions {
   readonly interruptAt?: (at: string, nth: number) => boolean;
   /** A scripted machine instead of the real one (the loop alone, over this world's answers). */
   readonly machine?: Machine;
+  /** The version of this build (default "1.0.0") and of the one that began the run (default: this one). */
+  readonly version?: string;
+  readonly begun?: string | null;
+  /** The owner's answer about a run that cannot go on. After "keep" pi shuts down once the run waits: `run` rejects with `CANCELLED`.
+   * For a pew process. Absent: the owner is not to be asked. */
+  readonly owner?: "keep" | "end";
   /** A pew process on a disk that outlives it (the journal): the context is `pewProcess`'s. Absent: the plain fake ctx. */
   readonly pew?: { readonly disk: PewDisk; readonly name: string };
 }
@@ -93,6 +101,8 @@ export interface World {
   readonly asked: { readonly effect: Effect; readonly result: EffectResult; readonly replayed: boolean }[];
   /** The setup hook's guardian contexts: one store per process, as `activate` makes it. */
   readonly entries: ContextTokenEntries;
+  /** The dialogs the owner saw. */
+  readonly questions: string[];
   readonly deps: SdlcHybridDeps;
   readonly fn: ReturnType<typeof makeSdlcHybrid>;
   /** Present for a pew process. */
@@ -109,6 +119,7 @@ const ATTACHED = { agents: [], delivery: { mode: "foreground", state: "attached"
 
 export function makeWorld(o: WorldOptions): World {
   const runId = o.runId ?? "r1";
+  const version = o.version ?? "1.0.0";
   const input = baseInput();
   const cfg = o.cfg ?? defaultConfig();
   const plan = o.plan ?? { slices: [slice("alpha"), slice("beta", { dependsOn: ["alpha"] })], suiteCheck: "npm test" };
@@ -242,6 +253,19 @@ export function makeWorld(o: WorldOptions): World {
     kill?.(new Killed(`pi was killed after the effect ${keyOf(e)}`));
     return forever();
   };
+  const questions: string[] = [];
+  const owner = makeOwnerQuestion();
+  owner.started({
+    hasUI: true,
+    sessionManager: { getSessionId: () => ctx.run.sessionId },
+    ui: { select: async (title) => {
+      questions.push(title);
+      if (o.owner === "end") return END;
+      if (o.owner === undefined) kill?.(new Error(`programming error: the owner was asked: ${title}`) as Killed);
+      setImmediate(() => stopper.abort());
+      return KEEP;
+    } },
+  });
   const record = makeEffectRecord();
   const asked: World["asked"] = [];
   const watched: typeof record = {
@@ -258,7 +282,9 @@ export function makeWorld(o: WorldOptions): World {
   const configPath = join(o.tmp, ".pi/agent/pi-sdlc/config.json");
   const deps: SdlcHybridDeps = {
     io: { env: {}, home: o.tmp, readFile: async (p) => (p === configPath ? JSON.stringify(cfg) : Promise.reject(new Error(`ENOENT: ${p}`))) },
-    launches: { agentDir: join(o.tmp, ".pi/agent"), consume: async () => ({ status: "ok", version: "1.0.0" }) },
+    launches: { agentDir: join(o.tmp, ".pi/agent"), consume: async () => ({ status: "ok", version: o.begun === undefined ? version : o.begun }) },
+    version,
+    owner,
     runs: new Set(),
     record: watched,
     budgetMarks,
@@ -300,7 +326,7 @@ export function makeWorld(o: WorldOptions): World {
     }
   };
   return {
-    input, refs, launchDir: join(o.tmp, ".pi/agent/pi-sdlc/launch", input.nonce), ctx, interpreted, asked, entries, deps, fn, log,
+    input, refs, launchDir: join(o.tmp, ".pi/agent/pi-sdlc/launch", input.nonce), ctx, interpreted, asked, entries, questions, deps, fn, log,
     newCtx: makePlain,
     async run(c) {
       counts.clear(); // an invocation starts the world's counters again (the policy's `nth`, `ref`'s entries), as a resumed function does

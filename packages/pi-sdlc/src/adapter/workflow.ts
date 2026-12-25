@@ -8,12 +8,17 @@
 // (`host-runtime.ts:428-430`), so the `failed` the core makes of a `CANCELLED` would be the end of an interrupted run. Between pew's
 // mark and the signal's abort a stop does not show to `writeFiles` and `usage`, which are no pew calls: they still run, and a run that
 // ends there stores its result, a true one. Nor to `ctx.phase`: it returns, and pew rejects when the function ends (`:420,429`).
+// A run that another version began, or whose record has another step than it asks for, is its owner's to end (`owner-question.ts`): it
+// asks before anything new runs, so that the version or the configuration that began the run can still go on with it.
 // Adapter: no pew or typebox import; `WorkflowContext` is the structural part of pew's function context it touches
 // (pi-extensible-workflows 6.4.0, `src/types.ts:243-246`).
+import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { otherStep, otherVersion } from "../core/cannot-continue.ts";
 import { LAUNCH_NAME, sameCall } from "../core/launch.ts";
-import { PHASES, createMachine } from "../core/machine.ts";
+import { PHASES, createMachine, endFailed } from "../core/machine.ts";
 import type { Machine } from "../core/machine.ts";
+import { partialBranchName } from "../core/plan.ts";
 import { aliasIsLocal } from "../core/routing.ts";
 import { SCHEMAS } from "../core/schemas.ts";
 import { initialFacts, resultOf } from "../core/state.ts";
@@ -22,13 +27,14 @@ import type { Effect, EffectResult, RunInput, RunWaveEffect, SdlcResult, WaveBra
 import { loadConfig } from "./config-io.ts";
 import type { IoDeps } from "./config-io.ts";
 import type { ContextTokenEntries } from "./context-tokens.ts";
-import { RecordError } from "./effect-record.ts";
+import { OtherStep, RecordError, keyOf } from "./effect-record.ts";
 import type { EffectRecord, Invoker } from "./effect-record.ts";
 import { failure, makeInterpreter } from "./interpreter.ts";
 import type { BudgetMarks, PewContext } from "./interpreter.ts";
 import { createLaneScheduler } from "./lanes.ts";
 import { launchDirPath } from "./launch-dir.ts";
 import type { ConsumeResult, LaunchStore } from "./launch-store.ts";
+import type { AskingRun, OwnerQuestion } from "./owner-question.ts";
 import { makeShowOverview } from "./overview-view.ts";
 import type { OverviewDelivery, ShowOverviewDeps } from "./overview-view.ts";
 import { makePerform } from "./run-effects.ts";
@@ -42,7 +48,7 @@ export interface WorktreeRef {
   readonly branch: string;
 }
 
-export interface WorkflowContext extends PewContext, Invoker {
+export interface WorkflowContext extends PewContext, Invoker, Pick<AskingRun, "log"> {
   readonly run: {
     readonly cwd: string;
     readonly sessionId: string;
@@ -51,11 +57,15 @@ export interface WorkflowContext extends PewContext, Invoker {
     readonly args: unknown;
     readonly signal?: AbortSignal;
   };
-  parallel(name: string, tasks: Record<string, () => Promise<WaveBranchOutcome>>): Promise<Record<string, WaveBranchOutcome>>;
+  parallel<T extends WaveBranchOutcome | null>(name: string, tasks: Record<string, () => Promise<T>>): Promise<Record<string, T>>;
   withWorktree(name: string, callback: (ref: WorktreeRef) => Promise<null>): Promise<unknown>;
 }
 
 export interface SdlcHybridDeps {
+  /** This build's version: a run that another one began is not gone on with. */
+  version: string;
+  /** Asks about a run that cannot go on. */
+  owner: Pick<OwnerQuestion, "end">;
   /** The config, read per run (spec §14). */
   io: IoDeps;
   /** G2's store (M2.3); its `agentDir` is the one source of the run's launch dir (M2.5 review L5). */
@@ -81,6 +91,7 @@ export interface SdlcHybridDeps {
 const DESCRIPTION =
   "The pi-sdlc hybrid workflow: design, owner approval, a reviewed TDD plan, test-first slices in worktrees, a feature branch. Start it with /sdlc-hybrid.";
 const NO_USAGE = "no usage: the run ended before any agent";
+const USAGE_UNREAD = "no usage: the run ended before it was read";
 const G2_WHY: Record<Exclude<ConsumeResult["status"], "ok">, string> = {
   altered: "they differ from the recorded launch",
   reused: "the launch is bound to another run (a retry or a second launch)",
@@ -93,8 +104,8 @@ const SAFE_RUN_ID = /^[A-Za-z0-9._-]+$/;
 const safeRunId = (runId: string): boolean => SAFE_RUN_ID.test(runId) && runId !== "." && runId !== "..";
 const g2 = (why: string): string => `launch arguments altered or reused: ${why}; recovery = relaunch with /sdlc-hybrid`;
 
-/** The end of a run that cannot go on from its record. The one place that decides it. */
-const cannotGoOn = (run: RunFacts, err: RecordError): SdlcResult => ({ ...resultOf(run, "failed", err.message), usageError: "no usage: the run ended before it was read" });
+/** The end of a run whose record cannot be written, or which asks what a resume could not answer. */
+const cannotGoOn = (run: RunFacts, why: string): SdlcResult => ({ ...resultOf(run, "failed", why), usageError: USAGE_UNREAD });
 
 export function makeSdlcHybrid(deps: SdlcHybridDeps) {
   const machine = deps.machine ?? createMachine(PHASES);
@@ -121,11 +132,17 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
     if (verdict.status !== "ok") {
       return refuse(g2(verdict.reason === undefined ? G2_WHY[verdict.status] : `${G2_WHY[verdict.status]}: ${verdict.reason}`));
     }
+    const args = input as RunInput;
+    const named = { slug: args.slug, runId };
+    if (verdict.version !== deps.version) { // a resumed run: a new one has just been bound with this build's version
+      const question = otherVersion({ ...named, begun: verdict.version, installed: deps.version });
+      await deps.owner.end(ctx, question);
+      return cannotGoOn(initialFacts(args, false), question.ended);
+    }
     const loaded = await loadConfig(deps.io);
     throwIfStopped();
     if (!loaded.ok) return refuse(`config: ${loaded.error}`);
     const cfg = loaded.value;
-    const args = input as RunInput;
 
     const opened: RunEffects["opened"] = new Map();
     const delivery = async () => ((await new deps.RunStore(cwd, sessionId, runId).loadStatus()) as { delivery?: OverviewDelivery } | null)?.delivery;
@@ -149,8 +166,7 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
     const perform = makePerform(ctx, { record: deps.record, interpreter, opened });
 
     async function wave(e: RunWaveEffect): Promise<EffectResult> {
-      // before a branch starts: other slices than the recorded ones would leave some of their entries unread, and pay for them again
-      await deps.record.ask(ctx, e, () => Promise.resolve({ ok: true, value: null }));
+      await perform(e); // before a branch starts: other slices than the recorded ones would leave some of their entries unread, and pay for them again
       return executeWave(e, { ctx, perform, opened });
     }
 
@@ -159,19 +175,43 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
       return e.kind === "runWave" ? wave(e) : perform(e);
     }
 
+    /** An effect of a run that its owner has ended because its record has another step here: the entries that follow are other steps'
+     * too. pew finds an entry by its place, so a shell gets a place that only the same shell can have had. */
+    async function executeApart(e: Effect): Promise<EffectResult> {
+      if (e.kind !== "shell") return interpreter.run(e, ctx);
+      const place = `end-${createHash("sha256").update(JSON.stringify(keyOf(e))).digest("hex").slice(0, 16)}`;
+      const outcomes: EffectResult[] = [];
+      try {
+        await ctx.parallel(place, { shell: async () => (outcomes.push((await deps.record.ask(ctx, e, (inner) => interpreter.run(e, inner))).outcome), null) });
+        return outcomes[0];
+      } catch (err) {
+        return failure(err);
+      }
+    }
+
     let step: Advance = machine.start(args, cfg);
-    try {
+    async function drive(how: (e: Effect) => Promise<EffectResult>): Promise<SdlcResult> {
       while (step.effect !== null) {
-        const r = await execute(step.effect);
+        const r = await how(step.effect);
         throwIfStopped(r);
         step = machine.advance(step.state, r, cfg);
       }
+      return step.result;
+    }
+    try {
+      return await drive(execute);
     } catch (err) {
       throwIfStopped(failure(err));
-      if (err instanceof RecordError) return cannotGoOn(step.state.run, err);
+      const { run: facts } = step.state;
+      if (err instanceof OtherStep) {
+        const question = otherStep({ ...named, version: deps.version, differs: err.differs, accepted: facts.slices.map((s) => s.id), branch: partialBranchName(cfg.featureBranchPrefix, args.slug) });
+        await deps.owner.end(ctx, question);
+        step = endFailed(step.state, question.ended, cfg);
+        return drive(executeApart);
+      }
+      if (err instanceof RecordError) return cannotGoOn(facts, err.message);
       throw err;
     }
-    return step.result;
   }
 
   return { description: DESCRIPTION, input: SCHEMAS.runInput, output: SCHEMAS.sdlcResult, run };

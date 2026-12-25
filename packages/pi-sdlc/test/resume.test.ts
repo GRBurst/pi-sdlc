@@ -7,6 +7,8 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stepOf } from "../src/adapter/effect-record.ts";
+import type { RecordedEffect } from "../src/adapter/effect-record.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import type { Effect, EffectResult, SdlcResult, TddPlan } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
@@ -38,24 +40,30 @@ const eventful = (): Policy => {
 
 interface Ended {
   readonly result: string;
+  /** Everything pew keeps of the run for its replay, after each life but the last. */
+  readonly kept: string[];
   readonly ledger: string;
   readonly worlds: World[];
 }
 /** The run in as many lives as `stops` say, on one disk: each but the last must be ended by its stop. */
-async function lives(o: Partial<WorldOptions>, stops: readonly Partial<WorldOptions>[], change: Partial<WorldOptions> = {}): Promise<Ended> {
+async function lives(o: Partial<WorldOptions>, stops: readonly Partial<WorldOptions>[], change: Partial<WorldOptions> = {}, between: (disk: PewDisk, life: number) => void = () => undefined): Promise<Ended> {
   let ended!: Ended;
   await scratch(async (tmp) => {
     const disk: PewDisk = pewDisk();
     const worlds: World[] = [];
+    const kept: string[] = [];
     for (const stop of stops) {
       const w = makeWorld({ tmp, pew: { disk, name: `p${String(worlds.length)}` }, ...o, ...stop });
       worlds.push(w);
       await assert.rejects(w.run(), (e) => e instanceof Killed || (e as { code?: unknown }).code === "CANCELLED");
+      for (let i = 0; i < 5; i++) await new Promise((go) => setImmediate(go)); // what another branch had in flight is on the disk
+      between(disk, worlds.length);
+      kept.push(JSON.stringify([[...disk.record], [...disk.journal], [...disk.prepared], [...disk.shells], disk.completed, [...disk.repository.removed]]));
     }
     const last = makeWorld({ tmp, pew: { disk, name: "last" }, ...o, ...change });
     worlds.push(last);
     const result = JSON.stringify(await last.run()).replaceAll(tmp, "<tmp>"); // it names the launch dir
-    ended = { result, ledger: await readFile(join(last.launchDir, "ledger.json"), "utf8").catch(() => ""), worlds };
+    ended = { result, ledger: await readFile(join(last.launchDir, "ledger.json"), "utf8").catch(() => ""), worlds, kept };
   });
   return ended;
 }
@@ -173,14 +181,16 @@ test("a worktree of an earlier life loses the locks of a git that was killed, be
   }
 });
 
-describe("a configuration that was changed while the run was ended", () => {
-  const changed = (change: (cfg: SdlcConfig) => void): SdlcConfig => {
-    const cfg = defaultConfig();
-    change(cfg);
-    return cfg;
-  };
-  const stopAt = (key: string): Partial<WorldOptions> => ({ killRecorded: (e) => keyOf(e) === key });
+/** What an effect but a phase ran. */
+const work = (w: World): string[] => w.interpreted.filter((x) => x.effect.kind !== "phase").map((x) => keyOf(x.effect));
+const changed = (change: (cfg: SdlcConfig) => void): SdlcConfig => {
+  const cfg = defaultConfig();
+  change(cfg);
+  return cfg;
+};
+const stopAt = (key: string): Partial<WorldOptions> => ({ killRecorded: (e) => keyOf(e) === key });
 
+describe("a configuration that was changed while the run was ended", () => {
   test("another time limit, model or prompt is no other step: the run goes on", async () => {
     const o = { plan: SERIAL, policy: eventful() };
     const cfg = changed((c) => {
@@ -193,22 +203,135 @@ describe("a configuration that was changed while the run was ended", () => {
     assert.deepEqual(resultOf(cut).slices.map((s) => [s.id, s.attempts]), resultOf(whole).slices.map((s) => [s.id, s.attempts]));
     assert.deepEqual(turns(cut), turns(whole));
   });
+});
 
-  // [what was changed, the plan, the last step before the stop, the change, the two steps]
-  for (const [what, plan, at, change, steps] of [
-    ["no cleanup any more, after the cleanup was committed", SERIAL, "cleanup-commit:-:0", (c: SdlcConfig) => void (c.workflows.hybrid.finalizeCleanup = false), [/agent cleanup:-:0/, /shell caller:-:0/]],
-    ["fewer slices at once, after a wave", WAVE, "commit:alpha:0", (c: SdlcConfig) => void (c.slices.maxParallel = 2), [/runWave 0 \(alpha, beta, gamma\)/, /runWave 0 \(alpha, beta\)/]],
-  ] as const) {
-    test(`${what}: the run ends failed, names the recorded step and its own, and nothing ran`, async () => {
-      const cut = await lives({ plan }, [stopAt(at)], { cfg: changed(change) });
+const withoutPreReview = changed((c) => {
+  for (const gates of Object.values(c.workflows.hybrid.reviews)) gates.splice(gates.findIndex((g) => g.name === "pre_review"), 1);
+});
+const PARTIAL = "sdlc/context-flag-partial";
+const ORIGIN = "It was begun by pi-sdlc 1.0.0. pi-sdlc 1.0.0 is installed.";
+
+describe("a run that this build cannot continue asks its owner before it does anything", () => {
+  interface Case {
+    readonly what: string;
+    readonly plan: TddPlan;
+    readonly at: string;
+    readonly now: Partial<WorldOptions>;
+    /** Parts of the question, of the log and of the result's message. */
+    readonly says: readonly string[];
+    /** What the core has accepted by then, in the order of the plan. */
+    readonly accepted: readonly string[];
+  }
+  const cases: Case[] = [
+    ...(["1.0.0", null] as const).map((begun): Case => ({
+      what: `begun by ${begun ?? "0.4 or older"}`, plan: SERIAL, at: "commit:beta:1", now: { version: "1.0.1", begun },
+      says: [`It was begun by pi-sdlc ${begun ?? "0.4 or older"}.`, "pi-sdlc 1.0.1 is installed."], accepted: [],
+    })),
+    {
+      what: "no cleanup any more, after the cleanup was committed", plan: SERIAL, at: "cleanup-commit:-:0", now: { cfg: changed((c) => void (c.workflows.hybrid.finalizeCleanup = false)) },
+      says: ["agent cleanup:-:0", "shell caller:-:0"], accepted: ["alpha", "beta"],
+    },
+    {
+      what: "one review less, in a line of slices", plan: SERIAL, at: "commit:beta:1", now: { cfg: withoutPreReview },
+      says: ["agent pre_review:alpha:0", "agent final_review:alpha:0"], accepted: [],
+    },
+    {
+      what: "fewer slices at once, after a wave", plan: WAVE, at: "commit:alpha:0", now: { cfg: changed((c) => void (c.slices.maxParallel = 2)) },
+      says: ["runWave 0 (alpha, beta, gamma)", "runWave 0 (alpha, beta)"], accepted: [],
+    },
+    { what: "one review less, in a wave", plan: WAVE, at: "commit:alpha:0", now: { cfg: withoutPreReview }, says: ["agent pre_review:", "agent final_review:"], accepted: [] },
+  ];
+  const isOtherVersion = (c: Case): boolean => c.now.version !== undefined;
+
+  for (const c of cases) {
+    const o = { plan: c.plan, policy: eventful() };
+
+    test(`${c.what}; kept: nothing ran, nothing was written, the log says why; as it was before the change it ends as if nobody had asked`, async () => {
+      const whole = await lives(o, []);
+      const cut = await lives(o, [stopAt(c.at), { ...c.now, owner: "keep" }, { ...c.now, owner: "keep" }]);
+      assert.equal(cut.result, whole.result);
+      assert.equal(cut.ledger, whole.ledger);
+      assert.deepEqual(turns(cut), turns(whole));
+      assert.equal(cut.kept[1], cut.kept[0]);
+      assert.equal(cut.kept[2], cut.kept[0]);
+      for (const asked of cut.worlds.slice(1, 3)) {
+        assert.deepEqual(work(asked), []);
+        assert.equal(asked.questions.length, 1, "at every start");
+        assert.equal(asked.ctx.logged.length, 1);
+        for (const text of [asked.questions[0], asked.ctx.logged[0]]) for (const part of c.says) assert.ok(text.includes(part), text);
+        if (isOtherVersion(c)) assert.deepEqual([asked.interpreted, asked.asked], [[], []], "no phase, and its record is not read");
+      }
+      assert.match(cut.worlds[1].ctx.logged[0], /it waits: nothing runs in it/);
+    });
+
+    test(`${c.what}; ended: failed with the same facts, and the slices known by then are on the partial branch`, async () => {
+      const cut = await lives(o, [stopAt(c.at)], { ...c.now, owner: "end" });
       const r = resultOf(cut);
-      assert.equal(r.status, "failed");
-      for (const step of steps) assert.match(r.message, step);
-      assert.match(r.message, /the configuration or the build changed since the run began/);
-      assert.ok(r.worktrees.length > 0, "the worktrees are named: the work is in them");
       const last = cut.worlds[1];
-      assert.deepEqual(last.interpreted.filter((x) => x.effect.kind !== "phase"), []);
-      assert.deepEqual(last.log?.setups, []);
+      assert.equal(r.status, "failed");
+      for (const part of [...c.says, "git branch --list 'pi-extensible-workflows/r1/*'"]) assert.ok(r.message.includes(part), r.message);
+      if (!isOtherVersion(c)) assert.ok(r.message.includes(ORIGIN) && r.message.includes("The configuration or the build changed since the run began."));
+      assert.deepEqual([last.questions.length, last.ctx.logged], [1, []]);
+      assert.deepEqual(r.slices.map((s) => s.id), c.accepted);
+      assert.equal(r.partialBranch, c.accepted.length === 0 ? null : PARTIAL);
+      assert.deepEqual(work(last).filter((k) => !k.startsWith("write ") && k !== "usage"), c.accepted.length === 0 ? [] : ["partial:beta:1"]);
+      assert.deepEqual(last.log?.setups, [], "no agent");
+      assert.equal(isOtherVersion(c) || r.worktrees.length > 0, true, "the worktrees are named: the work is in them");
+      assert.equal(r.usageError, isOtherVersion(c) ? "no usage: the run ended before it was read" : null);
     });
   }
+
+  test("a slice of the wave that was behind the others: the question comes before its next step, which the run's own configuration takes later", async () => {
+    const o = { plan: WAVE }; // without a consult: it is stopped in its one wave
+    /** pi was killed when gamma had only its worktree. */
+    const behind = (disk: PewDisk, life: number): void => {
+      if (life !== 1) return;
+      const gamma = [...disk.record.keys()].filter((k) => k.includes("/gamma/"));
+      assert.ok(gamma.length > 3);
+      for (const k of gamma.slice(1)) disk.record.delete(k);
+      for (const k of [...disk.journal.keys()].filter((x) => x.includes("gamma"))) disk.journal.delete(k);
+      for (const k of [...disk.shells.keys()].filter((x) => x.includes("gamma"))) disk.shells.delete(k);
+    };
+    const cut = await lives(o, [stopAt("commit:alpha:0"), { cfg: withoutPreReview, owner: "keep" }], {}, behind);
+    assert.deepEqual([work(cut.worlds[1]), cut.kept[1] === cut.kept[0]], [[], true]);
+    assert.equal(cut.result, (await lives(o, [])).result);
+  });
+
+  test("a stop right after \"End it\": the owner is asked again, and the partial branch is never the answer to another one's command", async () => {
+    const o = { plan: SERIAL, policy: eventful() };
+    const cut = await lives(o, [stopAt("cleanup-commit:-:0"), {
+      cfg: changed((c) => void (c.workflows.hybrid.finalizeCleanup = false)), owner: "end", killRecorded: (e) => keyOf(e).startsWith("partial:"),
+    }], { // another change, seen earlier: only alpha is accepted by then
+      cfg: changed((c) => { for (const gates of Object.values(c.workflows.hybrid.reviews)) for (const g of gates) g.when = "every_attempt"; }), owner: "end",
+    });
+    const commands = cut.worlds.slice(1).map((w) => w.interpreted.flatMap(({ effect: e }) => (e.kind === "shell" ? [e.bare] : [])));
+    assert.deepEqual(commands.map((xs) => xs.length), [1, 1]);
+    assert.notEqual(commands[0][0], commands[1][0]);
+    const r = resultOf(cut);
+    assert.deepEqual([r.status, r.partialBranch, r.slices.map((s) => s.id)], ["failed", PARTIAL, ["alpha"]]);
+  });
+});
+
+describe("a resumed run that goes on says so once in its log", () => {
+  for (const [plan, at] of [
+    [SERIAL, "commit:beta:1"],
+    [WAVE, "commit:alpha:0"],
+  ] as const) {
+    test(`after ${at}: how many recorded steps it has taken over and its first new one`, async () => {
+      const cut = await lives({ plan, policy: eventful() }, [stopAt(at)]);
+      const [one, last] = cut.worlds;
+      assert.deepEqual(one.ctx.logged, []);
+      const n = last.asked.filter((x) => x.replayed).length;
+      assert.ok(n > 10);
+      assert.equal(last.ctx.logged.length, 1);
+      const news = last.asked.filter((x) => !x.replayed).map((x) => stepOf(x.effect as RecordedEffect));
+      const named = last.ctx.logged[0].split(`resumed: ${String(n)} recorded steps are taken over, the first new one is `)[1];
+      assert.ok(plan === WAVE ? news.includes(named) : news[0] === named, last.ctx.logged[0]);
+    });
+  }
+
+  test("stopped before its first step was recorded, it is as a new one", async () => {
+    const cut = await lives({ plan: SERIAL }, [{ killAfter: (e) => e.kind !== "phase" }]);
+    assert.deepEqual(cut.worlds.map((w) => w.ctx.logged), [[], []]);
+  });
 });

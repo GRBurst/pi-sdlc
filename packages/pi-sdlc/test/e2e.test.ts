@@ -216,6 +216,8 @@ async function scenario(o: Options = {}): Promise<Scenario> {
       checkpoint: (i) => o.checkpoint?.(i.name) ?? i.name === "sdlc-approve-design", // C1 approved, C2 (raise to critical) and every shift declined
     });
     const deps: SdlcHybridDeps = {
+      version: "1.0.0",
+      owner: { end: async () => assert.fail("the owner was asked") },
       io: { env: {}, home: box.home, readFile: (p) => readFile(p, "utf8") },
       launches,
       runs: new Set(),
