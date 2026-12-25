@@ -197,6 +197,7 @@ worktree and launch writes; `session_shutdown` during a shell, then a new proces
   settings of a stopped run"); `test/config-resume.test.ts` changes every one of them at several stops.
 - **A gap of milliseconds.** pew enters an agent's, a shell's or a checkpoint's answer by its position before the step has its own
   entry. A stop between the two **and** a change that puts another step there: the resumed run takes the answer for the new step's.
+  The same holds for the shell of "End it": killed right after its entry, the next "End it" at that step names what it found then.
 
 ## Quitting pi
 

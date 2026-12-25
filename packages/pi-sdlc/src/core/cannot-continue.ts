@@ -76,7 +76,7 @@ function question(run: Run, { begun, installed, why, before, end = NO_CHANGE, ri
     `If it is not there, look at the partial branch, which ends in /${partialBranchName("", slug)}, then at the run's own, ${PEW_BRANCH_ROOT}/${short(runId)}….`;
   const { name, commands } = ownBranch(runId);
   const own =
-    `If the feature branch is not there, these two lines make a branch of your own, ${name}, that holds the slices accepted so far. ` +
+    `If the feature branch is not there, these two lines make a branch of your own, ${name}, that holds the slices accepted so far, and amid parallel slices maybe one that is committed but not accepted yet. ` +
     "Run them where the run was started, on the branch it was started on:";
   const lines = [`This lists ${lists}:`, command, first, ...(risk === undefined ? [] : [own, ...commands])];
   const line = [`\`${command}\` lists ${lists}. ${first}`, ...(risk === undefined ? [] : [`${own} \`${commands.join("; ")}\`.`])];
@@ -127,8 +127,8 @@ export function otherStep({ version, differs, accepted, prefix, ...run }: OtherS
     end: accepted.length === 0
       ? { does: "No slice was accepted before this step, so ending it changes no branch.", did: "No slice was accepted before this step, so its end changed no branch." }
       : {
-        does: `Ending it brings ${slices} to the partial branch ${partialBranchName(prefix, run.slug)}, unless it or the feature branch ${featureBranch(prefix, run.slug)} holds them; the result names the one that does, or has a warning.`,
-        did: `The feature or partial branch that this result names, if any, holds ${slices}, and may hold later ones.`,
+        does: `Ending it brings ${slices} to the partial branch ${partialBranchName(prefix, run.slug)}, unless it or the feature branch ${featureBranch(prefix, run.slug)} holds them; the result names the one that does, or has a warning. Another branch of that list may hold more.`,
+        did: `The feature or partial branch that this result names, if any, holds ${slices}, and may hold later ones. Another branch of that list may hold more.`,
       },
   });
 }

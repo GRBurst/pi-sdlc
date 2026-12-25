@@ -583,7 +583,8 @@ change (but for a gap of milliseconds that `docs/runtime-facts.md` names).
 | `scoring` | Asks you if another command would run, or the plan's score gives another tier. |
 | `reviews`, `review.chunkLines`, `review.testPathMarkers`, `review.testKeep`, `review.hygieneMarkers`, `review.skipMarkers`, `review.tamper` | Asks you if a diff that was reviewed would have met another gate, or been cut or flagged in another way. The role of a gate is free. |
 | `guardian.enable`, `guardian.humanAt`, `guardian.rotateAfterSends`, `guardian.rotateAtTokens`, `guardian.maxRoundsPerTurn`, `guardian.maxConsults`, `guardian.maxAddedPaths`, `guardian.queueMax`, `guardian.adjustment` | Asks you if a recorded consult would have gone another way. |
-| `finalizeCleanup`, `featureBranchPrefix`, `artifacts.commit`, `artifacts.dir` | Asks you once finalize has taken the step. |
+| `finalizeCleanup`, `artifacts.commit`, `artifacts.dir` | Asks you once finalize has taken the step. |
+| `featureBranchPrefix` | Asks you once a slice was accepted. If you end the run then, look at the partial branch under the old prefix too: it can hold more slices than the one the result names. |
 
 What a prompt is made of besides (the steps' instructions, skills, guides,
 `AGENTS.md`) is free too. The evidence, the archive and the report name the models
@@ -626,7 +627,8 @@ the guardian off, questions that were queued are dropped, with a warning.
 An open run belongs to the version that began it. After an update pi-sdlc asks
 what to do with it when it is resumed (see "Recovery"); it neither goes on with it
 nor ends it by itself. That is for a stopped run: let one that works end before
-you activate another version. So finish the run first, or keep it and go back to its
+you activate another version, or (from 0.5 on) quit pi first. A run that works reads
+`config.json` for every agent and ends as `failed` if it cannot use the file. So finish the run first, or keep it and go back to its
 version for as long as it takes. A run of 0.4 or older has no version in its
 record; the question says so.
 
@@ -643,9 +645,8 @@ version began (`call.json is not exactly {call, runId}`), and that run is then o
 ## Upgrading from 0.4
 
 - **Do not activate the new version while a run works**, and restart pi afterwards.
-  A running 0.4 reads `config.json` again for every agent.
-  With a new setting in the file (`scoring.commands`, say) it refuses the file, and
-  the run ends as `failed`.
+  With a new setting in `config.json` (`scoring.commands`, say) a run of 0.4 that
+  works ends as `failed` at its next agent.
 - **Finish open runs with 0.4 first**, or relaunch them (see "Upgrading while a
   run is open"). `config.json` keeps its version; every new setting is optional.
 - **A branch `<prefix><slug>-partial` that a run of 0.4 left** now refuses a

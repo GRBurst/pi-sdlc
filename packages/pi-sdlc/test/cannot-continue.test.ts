@@ -56,7 +56,7 @@ describe("a run of 0.4 or older, whose own version may fail to resume it", () =>
     `git branch my-3f2b8c1e "$(own '^sdlc[(][^/]*[)]' | grep . || own '^sdlc[(]')"`,
   ];
   const MINE =
-    "If the feature branch is not there, these two lines make a branch of your own, my-3f2b8c1e, that holds the slices accepted so far. " +
+    "If the feature branch is not there, these two lines make a branch of your own, my-3f2b8c1e, that holds the slices accepted so far, and amid parallel slices maybe one that is committed but not accepted yet. " +
     "Run them where the run was started, on the branch it was started on:";
 
   test("the dialog says when, and to make a branch of one's own first, with the lines that make it; no version number is invented", () => {
@@ -127,14 +127,14 @@ describe("another step", () => {
       "The configuration or the build changed since the run began.",
       "To finish it: keep it, quit pi, restore the configuration and the build that it began with, start pi in this session again and resume the run.",
       ...LOOK,
-      "Ending it brings the slices accepted before this step (a, b) to the partial branch sdlc/context-flag-partial, unless it or the feature branch sdlc/context-flag holds them; the result names the one that does, or has a warning.",
+      "Ending it brings the slices accepted before this step (a, b) to the partial branch sdlc/context-flag-partial, unless it or the feature branch sdlc/context-flag holds them; the result names the one that does, or has a warning. Another branch of that list may hold more.",
     ]);
   });
 
   test("the result claims no branch: only that one it names holds the slices accepted before the step", () => {
     const { ended } = of(["a", "b"]);
     assert.match(ended, /The record has shell check:a:0 .* The configuration or the build changed since the run began\./);
-    assert.ok(ended.endsWith(`${LOOK_LINE} The feature or partial branch that this result names, if any, holds the slices accepted before this step (a, b), and may hold later ones.`), ended);
+    assert.ok(ended.endsWith(`${LOOK_LINE} The feature or partial branch that this result names, if any, holds the slices accepted before this step (a, b), and may hold later ones. Another branch of that list may hold more.`), ended);
     assert.doesNotMatch(ended, /To finish|sdlc\/context-flag/);
   });
 
