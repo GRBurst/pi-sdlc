@@ -209,6 +209,11 @@ worktree and launch writes; `session_shutdown` during a shell, then a new proces
   `appendEntry` is still valid (assistant tool call and tool result still paired); the session file order is
   assistant(toolCall) → custom `sdlc-overview` → toolResult. Neither a head nor a tail sentinel of the text appeared
   in any mock request; with a real model the sentinels appear once each, only in the custom entry.
+- **What pi's Markdown view reads beyond GFM** (pi-tui 1.10.0 and 1.11.0, `dist/components/markdown.js` over marked 18): math,
+  `$…$`, `$$…$$`, and also `\(…\)` and `\[…\]`, so a backslash before a bracket is no escape there: `f\(x\)` shows `fx`. Display
+  math is looked for from a paragraph's second character on, so a paragraph that starts with `\\[` is cut in two and has no escaped
+  spelling. GitHub's parser takes `[^1\]:` for a footnote's text and links a mail address after its escapes are gone. `inline`
+  (`src/core/text.ts`) is written to this, and `checks/inline-render` measures it.
 - **Taller than a screen**: an in-process render of the 6087-byte overview gives 139 lines at width 100; the top stays
   in scrollback and the select sits under the tail. The decision footer (title, question/decision, `Full text: <path>`) sits
   under the tail, directly above the select, so what is being decided stays visible however long the text is. A real TUI

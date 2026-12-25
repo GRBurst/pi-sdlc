@@ -51,6 +51,10 @@
     inherit pkgs;
     modules = npm.withPew;
   };
+  inlineRender = import ./inline-render.nix {
+    inherit pkgs;
+    modules = npm.withPew;
+  };
   layout = p:
     import ./pew-layout.nix {
       inherit pkgs;
@@ -134,6 +138,7 @@ in {
     pew-validation = pewValidation root;
     pew-record = pewRecord root;
     real-pew = realPew root;
+    inline-render = inlineRender root;
     format = format root;
     module-eval = moduleEval {};
     config-parse = configParse homeModule;
@@ -312,6 +317,10 @@ in {
       real-pew-landing-once = realPew (planted "real-pew-landing-once" "sed -i 's/ || \\[ .*readRefCmd(input.ref).*\\]`,/`,/' packages/pi-sdlc/src/core/merge-queue.ts");
       # a run of 0.4 begins again under the owner's old Yes, unless a record without a version is another version's
       real-pew-old-run = realPew (planted "real-pew-old-run" "sed -i 's/if (verdict.version !== deps.version) {/if (verdict.version !== null \\&\\& verdict.version !== deps.version) {/' packages/pi-sdlc/src/adapter/workflow.ts");
+      # the escape: one that pi reads as math (\(…\)), one that GitHub reads as a footnote's text, one that lets bold through
+      inline-render-round-bracket = inlineRender (planted "inline-render-round-bracket" "sed -i 's|^const MARKUP = new RegExp(\\[|&/[(]/,|' packages/pi-sdlc/src/core/text.ts");
+      inline-render-footnote = inlineRender (planted "inline-render-footnote" "sed -i '/ a footnote.s text/d' packages/pi-sdlc/src/core/text.ts");
+      inline-render-asterisk = inlineRender (planted "inline-render-asterisk" "sed -i '/ but not one between blanks$/d' packages/pi-sdlc/src/core/text.ts");
       format-unformatted = format (planted "format-unformatted" "printf '{a=1;}\\n' > checks/unformatted.nix");
       # AC-17: the manifest check's negative cases, over a planted copy of the source
       surfaces-manifest-unmatched = surfacesManifest (planted "surfaces-manifest-unmatched" "sed -i 's|packages/pi-sdlc/src/core/commands.ts|packages/pi-sdlc/src/core/absent.ts|' .pi-sdlc/surfaces.json");
