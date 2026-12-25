@@ -177,7 +177,7 @@
     thinTestsCap = 2;
     fanIn = w 5 10;
     docExtensions = [".md" ".markdown" ".txt" ".rst" ".adoc"];
-    commands = [];
+    # no `commands` while there are none: a run of 0.4 that works reads the file at its next agent and knows no such key
   };
   commandsSet = [
     {

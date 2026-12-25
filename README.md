@@ -73,7 +73,7 @@ mid-conversation.
    chat or a handover file and relaunch. C2 optionally asks to raise the run to
    `critical` (`askRaiseToCritical`, default on). The form of the overview is
    checked (every part there, short enough to be shown whole, no requirement ids,
-   no code block, no headings of its own): what is wrong goes back once for
+   no code block, no parts of its own): what is wrong goes back once for
    correction, and what is still wrong then is named in the overview's last
    section, and is a warning of the run. A correction that fails, or comes back
    worse, leaves you the first text, named and warned of in the same way. A model
@@ -241,12 +241,13 @@ The built-in extractors find only high fan-in and thin or missing tests. The
 other five kinds come from the surfaces manifest or a witness command. Without
 `.pi-sdlc/surfaces.json` at the launch HEAD and without `scoring.commands`
 nothing measured them: C3's question names them at its end (and the first line
-of its context too), and the report's `## Tier` section lists them, so that a
+of its context too), and `tier.json` and the report's `## Tier` section list them (the
+report is written only with `artifacts.archiveDir`), so that a
 `low` or `standard` score is not read as "no security risk". The score, the tier
 and whether you are asked stay the same. Sometimes nobody knows what was
 measured: `git ls-tree` fails, or a manifest or command is there and the score is
-undecided (it may be what failed). Then C3 says nothing about it and the report
-says `unknown`.
+undecided (it may be what failed). Then C3 says nothing about it, the report says
+`unknown`, and `unmeasured` in `tier.json` is `null`.
 
 The scored tier is never below `--tier`. When it and the design's tier fall on
 different sides of the standard/critical line, the owner gets one question,
@@ -318,9 +319,9 @@ What to do:
 
 - **Neither a surfaces manifest nor a witness command** (five kinds of risk were
   not measured): write a manifest or add a command (see "Extension points").
-- **You often kept the old tier**: the rules or their weights do not fit. The
-  report's `## Tier` section and the `score` evidence of those runs show what
-  counted; change `workflows.hybrid.scoring.*`.
+- **You often kept the old tier**: the rules or their weights do not fit.
+  `tier.json` shows the levels and points of those runs, their `score` evidence (and
+  the report's `## Tier` section, with `artifacts.archiveDir`) what counted; change `workflows.hybrid.scoring.*`.
 
 Limits:
 
@@ -624,7 +625,8 @@ the guardian off, questions that were queued are dropped, with a warning.
 
 An open run belongs to the version that began it. After an update pi-sdlc asks
 what to do with it when it is resumed (see "Recovery"); it neither goes on with it
-nor ends it by itself. So finish the run first, or keep it and go back to its
+nor ends it by itself. That is for a stopped run: let one that works end before
+you activate another version. So finish the run first, or keep it and go back to its
 version for as long as it takes. A run of 0.4 or older has no version in its
 record; the question says so.
 
@@ -640,8 +642,12 @@ version began (`call.json is not exactly {call, runId}`), and that run is then o
 
 ## Upgrading from 0.4
 
+- **Do not activate the new version while a run works**, and restart pi afterwards.
+  A running 0.4 reads `config.json` again for every agent.
+  With a new setting in the file (`scoring.commands`, say) it refuses the file, and
+  the run ends as `failed`.
 - **Finish open runs with 0.4 first**, or relaunch them (see "Upgrading while a
-  run is open"). `config.json` keeps its format; every new setting is optional.
+  run is open"). `config.json` keeps its version; every new setting is optional.
 - **A branch `<prefix><slug>-partial` that a run of 0.4 left** now refuses a
   launch of a task with the same name. Rename or delete it (see "Recovery").
 - **Quitting pi no longer ends a run in the foreground.** The next start of the
@@ -649,7 +655,9 @@ version began (`call.json is not exactly {call, runId}`), and that run is then o
 - **The overview at the design approval is a summary now.** It explains the
   change and its architecture; the requirements, assumptions and risk signals are in
   `design.md` beside it. If you approved by the list, read that file. The slot
-  `cloudFast` lets a small model write the overview below tier `critical`.
+  `cloudFast` lets a small model write the overview below tier `critical`. If you
+  replaced `steps.brief.instructions`, take out a rule that asks for requirement ids:
+  the overview's form allows none, so each run would pay for a correction and warn.
 - **A launch that builds slices in parallel is refused if git is older than
   2.41.** 0.4 did not look, and the run failed later. `slices.maxParallel = 1` works
   with an older git.
@@ -856,11 +864,13 @@ on stdout:
 - What counts adds points and vetoes like the built-in witnesses. A command can
   raise a level, never lower one. If the tier question follows from it, its dialog
   shows the kinds of risk or, for an undecided score, the command and its error,
-  but neither files nor details. Those are in the run's `score` evidence and, as
-  `command <name>: <detail>`, in the report's `## Tier` section.
+  but neither files nor details. Those are in the run's `score` evidence and, with
+  `artifacts.archiveDir`, in the report's `## Tier` section as
+  `command <name>: <detail>`.
 - A command may print 1 MiB and has 120 s, then it is ended. If it fails, takes
-  longer or prints anything but the document, none of its witnesses counts and the
-  score is undecided, so `critical`; the run goes on.
+  longer or prints anything but the document, none of its witnesses counts, the
+  commands after it are not run, and the score is undecided, so `critical`; the run
+  goes on. The reason names the exit code and the last line of its stderr.
 - Commands run as you, without a sandbox and with an empty stdin. They must leave
   the checkout clean: pew opens no worktree beside uncommitted or new files, and
   the run would fail.

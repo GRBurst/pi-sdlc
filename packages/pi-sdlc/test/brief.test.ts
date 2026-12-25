@@ -759,6 +759,22 @@ describe("overviewProblems: what is wrong with the form of an overview", () => {
     assert.ok(cut > 50 && cut < 250, `${cut} of 300 were too long`);
   });
 
+  test("too long counts the note on what else is wrong: C1 never cuts a text that is not called too long", () => {
+    let near = 0;
+    for (let n = 400; n < 800; n++) {
+      const overview = overviewOf({ Architecture: "word ".repeat(n), "Why this way": null, "What must hold": "AC-1 holds.\n\n## Mine\n\nx" });
+      const found = overviewProblems(overview, design);
+      const long = found.some((p) => p.startsWith("the whole text is too long"));
+      for (const why of ["after one correction", "and the correction failed", "and the correction was worse"]) {
+        const text = appendOverviewSection(overview, design, formNote(overview, design, why));
+        const cut = c1Checkpoint(design, "standard", OVERVIEW_PATH, text).context;
+        assert.ok(long || !cut.includes(TRUNCATION_LINE), `${n} words, ${why}: cut, and not called too long`);
+      }
+      if (long) near++;
+    }
+    assert.ok(near > 50 && near < 350, `${near} of 400 were too long`);
+  });
+
   test("the number of words that fit is true, give or take a twentieth", () => {
     const words = (n: number): string => overviewOf({ Architecture: Array.from({ length: n }, () => "word").join(" ") });
     const [found] = overviewProblems(words(4000), design);

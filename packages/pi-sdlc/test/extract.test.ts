@@ -27,6 +27,7 @@ import {
   surfacesShell,
   treeShell,
 } from "../src/core/extract.ts";
+import { clip } from "../src/core/decode.ts";
 import type { ScoreState, SubjectFacts } from "../src/core/extract.ts";
 import { RISK_SIGNAL_KINDS } from "../src/core/types.ts";
 import type { TddPlan, Witness } from "../src/core/types.ts";
@@ -484,6 +485,12 @@ test("AC-13, NEG-3: a command that fails, or whose document has any error, undec
     [docOut(good, { ...good, level: 3 }, 1), "command scan: witnesses.1.level: must be 1 or 2"],
     [out(JSON.stringify({ version: 1, witnesses: [good], "a\nb": 1 })), "command scan: a"],
   ];
+  const said = (stderr: string): ShellOutput => ({ exitCode: 127, stdout: "", stderr });
+  cases.push(
+    [said("reading\nsh: line 1: no-such-scanner: command not found\n \n"), "command scan: exited 127: sh: line 1: no-such-scanner: command not found"],
+    [said(" \n"), "command scan: exited 127"],
+    [said(`\u001b[31m${"x".repeat(900)}`), `command scan: exited 127: ${clip(`[31m${"x".repeat(900)}`, 200)}`],
+  );
   assert.equal(READ_CAP, 1048576);
   for (const [output, undecided] of cases) assert.deepEqual(applyCommand(before, output, "scan"), { ...before, remaining: [], undecided }, undecided);
 });

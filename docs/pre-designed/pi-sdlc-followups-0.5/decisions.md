@@ -52,9 +52,8 @@ design in `design.md`) is separated, not sanitized. Two rounds of escaping
 whatever a brief may leave open still leaked and put backslashes into its code.
 
 - **T1. The view separates.** pi shows an `overview.md` as two components, the
-  brief and the core's sections, split at the last `## Design assumptions`
-  line. What a brief leaves open ends there. The file is unchanged, and entries of
-  older versions are split too.
+  brief and the core's sections, split at the last `## The full design`
+  line (`## Design assumptions` in entries of older versions). What a brief leaves open ends there. The file is unchanged.
 - **T2. Control characters go** where the text enters, before the overview's gate:
   a terminal obeys them across components. Bidi controls go too; the zero-width
   characters stay, as emoji need them.

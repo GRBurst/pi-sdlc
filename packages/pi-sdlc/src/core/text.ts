@@ -106,11 +106,12 @@ export const LINE_END = /\r\n|[\r\n\u0085\u2028\u2029]/;
 export const firstLine = (s: string): string => s.split(LINE_END).map(oneLine).find((l) => l !== "") ?? "";
 
 /** The lines of model text, each `oneLine`d, without the blank lines at its ends. */
-export const textLines = (s: string): string[] => {
-  const l = s.split(LINE_END).map(oneLine);
-  while (l.length > 0 && l[0] === "") l.shift();
-  while (l.length > 0 && l[l.length - 1] === "") l.pop();
-  return l;
+export const textLines = (s: string): string[] => withoutBlankEnds(s.split(LINE_END).map(oneLine));
+
+const withoutBlankEnds = (l: readonly string[]): string[] => {
+  const full = (x: string): boolean => x.trim() !== "";
+  const first = l.findIndex(full);
+  return first === -1 ? [] : l.slice(first, l.findLastIndex(full) + 1);
 };
 
 /** Lines as a fenced code block: a backtick fence one longer than the longest backtick run in them (at least three, no
@@ -124,9 +125,5 @@ export const fenceLines = (l: readonly string[], prefix = ""): string[] => {
 /** The lines of model text for a code block, whitespace kept (indentation, runs of blanks, tabs): only what cannot be shown
  * safely is removed per line (C0/C1 controls other than a tab, zero-width characters, the bidi marks, embeddings, overrides and
  * isolates; the line ends split the lines first, so no CR is left). Blank lines at both ends are dropped. */
-export const rawLines = (s: string): string[] => {
-  const l = s.split(LINE_END).map((x) => x.replace(/[\p{Cc}\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069]/gu, (c) => (c === "\t" ? c : "")));
-  while (l.length > 0 && l[0].trim() === "") l.shift();
-  while (l.length > 0 && l[l.length - 1].trim() === "") l.pop();
-  return l;
-};
+export const rawLines = (s: string): string[] =>
+  withoutBlankEnds(s.split(LINE_END).map((x) => x.replace(/[\p{Cc}\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069]/gu, (c) => (c === "\t" ? c : ""))));

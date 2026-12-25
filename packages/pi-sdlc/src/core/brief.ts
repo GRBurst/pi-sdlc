@@ -206,9 +206,14 @@ function scanForm(lines: readonly string[]): { lacking: { part: string; problem:
   return { lacking, others: headings.filter((h) => !PARTS.some(({ heading }) => heading.toLowerCase() === h.name)).map((h) => h.line) };
 }
 
-/** Too long is what C1 would cut (`cappedContext`), with the core's section below it. */
+/** Why an overview may still be out of form, for `formNote`. */
+export const STAYED = { corrected: "after one correction", failed: "and the correction failed", worse: "and the correction was worse" } as const;
+
+/** Too long is what C1 would cut (`cappedContext`), with the core's section below it, and in that the note on what else is wrong. */
 function lengthProblem(overview: string, design: Design): string[] {
-  const size = (text: string): number => utf8Bytes(json(appendOverviewSection(text, design).split("\n")));
+  const others = formFaults(overview, design, false);
+  const note = others.length === 0 ? "" : noteOf(formFaults(overview, design, true), STAYED.worse); // the longest of them
+  const size = (text: string): number => utf8Bytes(json(appendOverviewSection(text, design, note).split("\n")));
   const [all, core] = [size(overview), size("")];
   if (all <= C1_CONTEXT_MAX) return [];
   const words = overview.split(/\s+/).filter((w) => w !== "").length;
@@ -289,17 +294,23 @@ export function overviewSection(design: Design, note = ""): string {
 /** One sentence on what is still wrong with the form of `overview`, `why` it stayed so included; "" for nothing. The problems quote the
  * overview; this names only the parts of the form and the kinds of problem, so that no text of a model speaks for the core. */
 export function formNote(overview: string, design: Design, why: string): string {
+  const found = formFaults(overview, design, lengthProblem(overview, design).length > 0);
+  return found.length === 0 ? "" : noteOf(found, why);
+}
+
+const noteOf = (faults: readonly string[], why: string): string => `It is not in the form asked for, ${why}: ${faults.join("; ")}.`;
+
+function formFaults(overview: string, design: Design, tooLong: boolean): string[] {
   const lines = overview.split("\n");
   const { lacking, others } = scanForm(lines);
   const names = lacking.map(({ part }) => (part === "title" ? "a title" : part === "opening" ? "the opening sentences" : `"${part}"`));
-  const found = [
+  return [
     names.length === 0 ? "" : `it lacks ${names.join(", ").replace(/, (?=[^,]*$)/, " and ")}`,
     others.length === 0 ? "" : "it has headings of its own",
-    lengthProblem(overview, design).length === 0 ? "" : "it is too long",
+    tooLong ? "it is too long" : "",
     codeProblem(lines).length === 0 ? "" : "it has a code block",
     idProblems(overview, design).length === 0 ? "" : "it names requirement ids",
   ].filter((f) => f !== "");
-  return found.length === 0 ? "" : `It is not in the form asked for, ${why}: ${found.join("; ")}.`;
 }
 
 /** What steers a terminal (every control character but a tab and a line end) or turns a line round. What joins characters stays: emoji need it. */

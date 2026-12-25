@@ -4,7 +4,7 @@
 // result fails it (§15), also an evidence or `phase` effect that fails. Every step is one effect and
 // one `advance`; the sub-state names the effect that is being awaited. The phase never reads usage
 // and never seals its end: the machine does both for every phase. Pure: no node, pi or pew imports.
-import { DESIGN_FILE, OVERVIEW_FILE, appendOverviewSection, askedDesign, briefPrompt, c1Checkpoint, formNote, isWorse, overviewProblems, tidyBrief } from "./brief.ts";
+import { DESIGN_FILE, OVERVIEW_FILE, STAYED, appendOverviewSection, askedDesign, briefPrompt, c1Checkpoint, formNote, isWorse, overviewProblems, tidyBrief } from "./brief.ts";
 import type { CheckedOverview } from "./brief.ts";
 import { READ_CAP, classifyRead, gitCmd, readCmd } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
@@ -130,8 +130,6 @@ function withoutGuides(run: RunFacts, why: string): PhaseAdvance {
   return proceed(at(next, { step: "phase" }), { kind: "phase", name: "design" });
 }
 
-const CORRECTION_FAILED = "and the correction failed";
-
 /** The overview and the whole design into the launch dir. What is still wrong with the overview is the owner's to judge: C1 shows it, and
  * the run warns; `why` says how it came to stay so, and `failure` how the correction failed (the warning's alone: it is not the core's text). */
 function writeOverview(run: RunFacts, design: Design, tier: Tier, { overview, problems }: CheckedOverview, why: string, failure = ""): PhaseAdvance {
@@ -158,7 +156,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
     if (sub.step === "languages" && r.code !== "CANCELLED") return withoutGuides(run, `${r.code}: ${r.message}`);
     const known = decided(run);
     if (sub.step === "brief" && sub.first !== null && known !== null && r.code !== "CANCELLED") {
-      return writeOverview(run, known.design, known.tier, sub.first, CORRECTION_FAILED, `${r.code}: ${r.message}`);
+      return writeOverview(run, known.design, known.tier, sub.first, STAYED.failed, `${r.code}: ${r.message}`);
     }
     return failedEffect(state, WHAT[sub.step], r);
   }
@@ -231,7 +229,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       if (oneLine(overview) === "") {
         return sub.first === null
           ? unexpected(state, "a Brief of 1 to 32768 characters")
-          : writeOverview(run, known.design, known.tier, sub.first, CORRECTION_FAILED, "it has no text");
+          : writeOverview(run, known.design, known.tier, sub.first, STAYED.failed, "it has no text");
       }
       const problems = overviewProblems(overview, known.design);
       const content = gateEvidence(attemptOf(sub), problems);
@@ -254,8 +252,8 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
         }
       }
       return sub.first !== null && isWorse(checked, sub.first)
-        ? writeOverview(next, design, tier, sub.first, "and the correction was worse")
-        : writeOverview(next, design, tier, checked, "after one correction");
+        ? writeOverview(next, design, tier, sub.first, STAYED.worse)
+        : writeOverview(next, design, tier, checked, STAYED.corrected);
     }
     case "write": {
       const written = writeValue(r.value);

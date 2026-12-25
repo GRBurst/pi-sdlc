@@ -1657,7 +1657,7 @@ describe("configured witness commands in the plan phase (F3: AC-11, AC-13..AC-15
 
   const FAILURES: [string, EffectResult, string][] = [
     ["too much output", shell(125), "command tokens: stdout over 1048576 bytes"],
-    ["an exit code", shell(2, "", "no such option\n"), "command tokens: exited 2"],
+    ["an exit code", shell(2, "", "no such option\n"), "command tokens: exited 2: no such option"],
     ["a signal", shell(null), "command tokens: exited by signal"],
     ["no output", shell(0), "command tokens: (root): not JSON"],
     ["a bad document beside a good witness", doc(auth, { ...auth, path: "/etc/passwd" }), "command tokens: witnesses.1.path: must be a toplevel-relative path"],

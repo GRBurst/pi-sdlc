@@ -199,6 +199,10 @@
   # an install name as the realpath-prefixed selector of its link (spec §12)
   selector = name: "${homeDir}/${agentDir}/${cfg.extensionLinkDir}/${name}/**";
   table = cfg.aliasTable;
+  # `scoring.commands` only when there are some: 0.4 does not know the key, and a run of it that works reads this file at every agent
+  rendered =
+    hybrid
+    // lib.optionalAttrs (hybrid.scoring.commands == []) {scoring = removeAttrs hybrid.scoring ["commands"];};
   # <agentDir>/pi-sdlc/config.json: the config names aliases, its `aliases` give the physical refs
   configDocument = {
     version = 4;
@@ -207,7 +211,7 @@
     workflows.hybrid = {
       models = table.roleAliases;
       ladder = table.ladderAliases;
-      inherit (hybrid) reviews localRetryCap planReviewRounds askRaiseToCritical concurrency finalizeCleanup startAtCloud scoring guardian;
+      inherit (rendered) reviews localRetryCap planReviewRounds askRaiseToCritical concurrency finalizeCleanup startAtCloud scoring guardian;
     };
     # a path value is copied into the store by toJSON, as by interpolation
     inherit (cfg) steps;
