@@ -95,16 +95,15 @@ const gitText = (s: string): string => clip(oneLine(s), GIT_ERROR_MAX_BYTES);
 const shortName = (ref: string): string => ref.replace(/^refs\/heads\//, "");
 
 /** P8 for a partial branch that is there: what it can be and what the owner can do with it. Nothing here tells whose it is: a slug is a
- * task's first characters, and a task whose name ends in "partial" has its feature branch here. A command that loses work is named as one. */
+ * task's first characters, and a task whose name ends in "partial" has its feature branch here. Only what /workflow offers to resume goes on:
+ * a stopped run is final. The forced delete is named as one that loses work, never as the command to copy. Short: it is read at a launch. */
 function partialThere(ref: string): string {
   const name = shortName(ref);
   return (
-    `the partial branch ${ref} already exists. A run of this task, or of one whose name shortens to the same, keeps its accepted slices there ` +
-    `while it works, once it was stopped and when it ended early; it can also be the finished feature branch of a task with this name. ` +
-    `Look at it first (git log ${name}). If its run still works, let it end; if it was stopped or interrupted, resume it (/workflow): it goes on with ` +
-    `this branch and deletes it when it completes. To run this task beside it, begin its text with other words. ` +
-    `Else rename it (git branch -m ${name} <new-name>) or delete it (git branch -d ${name}, which refuses while its work is not merged; ` +
-    `-D deletes it even so, and that work is then on no branch of yours)`
+    `the partial branch ${ref} already exists. A run of this task, or of one that begins the same, keeps its accepted slices there ` +
+    `(a task ending in "partial" has its feature branch there). See git log ${name}. Let a working run end; resume an interrupted one, ` +
+    `or any /workflow offers to resume. A stopped or ended run cannot be resumed: rename its branch (git branch -m ${name} <new-name>) ` +
+    `or delete it (git branch -d ${name} refuses unmerged work; -D drops it too)`
   );
 }
 

@@ -359,19 +359,21 @@ describe("P8: the partial branch is there (follow-ups 0.5, A9, A14)", () => {
   const ref = "refs/heads/feature/add-a-feature-partial";
   const there = errs({ ...good(), partial: partialWith({ exists: true }) });
 
-  test("it refuses the launch while it is there, and says what the branch can be: a run's that works, was stopped or ended early, of this task or another, or a finished feature branch", () => {
+  // exact: the owner acts on every sentence of it, and each one must hold for every run the branch can be from (review A14, finding 1)
+  test("it refuses the launch while it is there: whose the branch can be, which runs go on, and what to do with the branch of one that cannot", () => {
     assert.deepEqual(there.map((x) => x.check), ["P8"]);
-    const m = there[0].message;
-    assert.ok(m.startsWith("the partial branch refs/heads/feature/add-a-feature-partial already exists. "), m);
-    assert.match(m, /A run of this task, or of one whose name shortens to the same, keeps its accepted slices there while it works, once it was stopped and when it ended early/);
-    assert.match(m, /it can also be the finished feature branch of a task with this name/);
+    const name = "feature/add-a-feature-partial";
+    assert.equal(there[0].message,
+      `the partial branch refs/heads/${name} already exists. A run of this task, or of one that begins the same, keeps its accepted slices there ` +
+      `(a task ending in "partial" has its feature branch there). See git log ${name}. Let a working run end; resume an interrupted one, ` +
+      `or any /workflow offers to resume. A stopped or ended run cannot be resumed: rename its branch (git branch -m ${name} <new-name>) ` +
+      `or delete it (git branch -d ${name} refuses unmerged work; -D drops it too)`);
   });
 
-  test("a run that works is left alone and a stopped one resumed; only then is the branch renamed or deleted", () => {
-    const m = there[0].message;
-    const order = ["git log feature/add-a-feature-partial", "If its run still works, let it end", "if it was stopped or interrupted, resume it (/workflow)", "Else rename it (git branch -m ", "or delete it (git branch -d "].map((x) => m.indexOf(x));
-    assert.ok(order.every((at, i) => at > (order[i - 1] ?? 0)), `${order.join()}: ${m}`);
-    assert.match(m, /begin its text with other words/);
+  test("it stays short, and no forced delete is a command of its own to copy", () => {
+    const prose = there[0].message.replace(/\(git branch -m [^)]*\)|git log \S+|git branch -d \S+|refs\/\S+/g, "");
+    assert.ok(prose.split(/\s+/).filter((w) => w !== "").length <= 70, prose);
+    assert.doesNotMatch(there[0].message, /git branch -D|--force|reset/);
   });
 
   test("a feature branch whose name ends as a partial branch's may be the one of another task's run", () => {
@@ -380,17 +382,6 @@ describe("P8: the partial branch is there (follow-ups 0.5, A9, A14)", () => {
       "the feature branch refs/heads/sdlc/add-a-flag-partial already exists: a run of a task named add-a-flag keeps its accepted slices on a branch of this name. Look at it (git log sdlc/add-a-flag-partial) before you rename or delete it",
     ]);
     assert.deepEqual(errs({ ...good(), branch: branchWith({ exists: true, ref: "refs/heads/sdlc/add-a-flag" }) }).map((x) => x.message), ["the feature branch refs/heads/sdlc/add-a-flag already exists"]);
-  });
-
-  test("it says what the owner can do, by the branch's short name, and which command loses work", () => {
-    const m = there[0].message;
-    for (const command of ["git log feature/add-a-feature-partial", "git branch -m feature/add-a-feature-partial <new-name>", "git branch -d feature/add-a-feature-partial"]) {
-      assert.ok(m.includes(command), m);
-    }
-    assert.match(m, /-d [^;]*refuses while its work is not merged/);
-    assert.match(m, /-D deletes it even so, and that work is then on no branch of yours/);
-    // never a forced delete or a reset as a command to copy
-    assert.doesNotMatch(m, /git branch -D|--force|reset/);
   });
 
   test("an unknown answer fails closed and names git's text", () => {
