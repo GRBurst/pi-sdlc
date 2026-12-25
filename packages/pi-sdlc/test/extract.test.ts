@@ -490,7 +490,10 @@ test("AC-13, NEG-3: a command that fails, or whose document has any error, undec
     [said("reading\nsh: line 1: no-such-scanner: command not found\n \n"), "command scan: exited 127: sh: line 1: no-such-scanner: command not found"],
     [said(" \n"), "command scan: exited 127"],
     [said("10 %\r20 %\rERROR: no database\r\n\u0085"), "command scan: exited 127: ERROR: no database"],
-    [said(`\u001b[31m${"x".repeat(900)}`), `command scan: exited 127: ${clip(`[31m${"x".repeat(900)}`, 200)}`],
+    [said(`\u001b[31m${"x".repeat(900)}`), `command scan: exited 127: ${clip("x".repeat(900), 200)}`],
+    [said("Error: boom\n    at f (a.js:1:2)\n\nNode.js v24.1.0\n"), "command scan: exited 127: Error: boom"],
+    [said("\u001b[1;31mfail\u001b[0m: 2 \u001b[2K\nNode.js v24.1.0\n"), "command scan: exited 127: fail: 2"],
+    [said("Node.js v24.1.0\n\n"), "command scan: exited 127"],
   );
   assert.equal(READ_CAP, 1048576);
   for (const [output, undecided] of cases) assert.deepEqual(applyCommand(before, output, "scan"), { ...before, remaining: [], undecided }, undecided);

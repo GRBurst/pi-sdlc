@@ -174,6 +174,11 @@ function withCommandWitness(all: readonly Witness[], w: Witness): Witness[] {
   return w.level > all[same].level ? all.with(same, w) : [...all];
 }
 
+/** A colour or cursor code (CSI), and the lines a failed Node program ends with (its stack frames, its version): neither says why it failed. */
+const CSI = /\u001b\[[0-?]*[ -/]*[@-~]/g;
+const NODE_NOISE = /^\s+at |^Node\.js v\d/;
+const noise = (stderr: string): string => stderr.replace(CSI, "").split("\n").filter((l) => !NODE_NOISE.test(l)).join("\n");
+
 /** The output of the configured witness command `name`: its witnesses on planned paths join the score, those on other paths are
  * dropped. A command that failed, or a document with any error, undecides the score and adds none. */
 export function applyCommand(state: ScoreState, out: ShellOutput, name: string): ScoreState {
@@ -182,7 +187,7 @@ export function applyCommand(state: ScoreState, out: ShellOutput, name: string):
   if (classifyRead(out) === "oversized") return undecide(state, `${read}: stdout over ${READ_CAP} bytes`);
   if (out.exitCode === 124) return undecide(state, `${read}: timed out after ${READ_TIMEOUT_MS / 1000} s`);
   if (out.exitCode !== 0) {
-    const said = clip(textLines(out.stderr).at(-1) ?? "", 200);
+    const said = clip(textLines(noise(out.stderr)).at(-1) ?? "", 200);
     return undecide(state, said === "" ? failed(read, out) : `${failed(read, out)}: ${said}`);
   }
   const parsed = parseWitnessDoc(out.stdout);
