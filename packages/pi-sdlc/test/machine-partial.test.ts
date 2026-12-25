@@ -457,7 +457,7 @@ describe("a run that the adapter cannot carry on (R5)", () => {
   }
 });
 
-describe("a stopped run is not an end: its branch stays where the last acceptance put it, and it can be resumed (A9, A14)", () => {
+describe("a run that is stopped under the machine is no end: its branch stays where the last acceptance put it (A9, A14)", () => {
   test("stopped during beta's turn, alpha accepted: `run` rejects with CANCELLED, alpha was kept, no end is made", async () => {
     const tmp = await mkdtemp(join(tmpdir(), "pi-sdlc-partial-stop-"));
     try {
