@@ -551,24 +551,29 @@ export const acceptedIsHeld: Check = (t) => {
   return out;
 };
 
-// --- where the accepted slices of a run are (follow-ups 0.5, A9) ---
+// --- where the accepted slices of a run are (follow-ups 0.5, A9, A14) ---
+
+/** The exit code an answered shell tells; null: nobody knows how it ended (no answer, one of no shape, a signal). */
+const told = (r: EffectResult): number | null => {
+  const code = r.ok && typeof r.value === "object" && r.value !== null && "exitCode" in r.value ? r.value.exitCode : null;
+  return typeof code === "number" ? code : null;
+};
+const stdoutOf = (r: EffectResult): string => String((r as { value: { stdout: unknown } }).value.stdout).trim();
 
 /** The commits that `start` holds, read from the trace alone: a merge made by the landing queue, else the stack of inline slices up to it
  * (each starts at the commit of the one before it). */
-function heldBy(steps: Parameters<Check>[0]["steps"], start: string): string[] {
+function heldBy(steps: Trace["steps"], start: string): string[] {
   const merges = new Map<string, readonly [string, string]>();
   const stack: string[] = [];
   let waved = false;
   for (const { effect, result } of steps) {
     waved ||= effect.kind === "runWave";
-    if (effect.kind !== "shell" || !result.ok) continue;
-    const { exitCode, stdout } = result.value as { exitCode: number | null; stdout: string };
-    if (exitCode !== 0) continue;
+    if (effect.kind !== "shell" || told(result) !== 0) continue;
     const kind = effect.label.split(":")[0];
-    if (kind === "commit-id" && !waved) stack.push(stdout.trim());
+    if (kind === "commit-id" && !waved) stack.push(stdoutOf(result));
     if (kind !== "merge-commit") continue;
     const [, tip, slice] = [...effect.cmd.matchAll(/'([0-9a-f]{40})'/g)].map((m) => m[1]);
-    merges.set(stdout.trim(), [tip, slice]);
+    merges.set(stdoutOf(result), [tip, slice]);
   }
   const reach = (c: string): string[] => {
     const parents = merges.get(c);
@@ -579,31 +584,71 @@ function heldBy(steps: Parameters<Check>[0]["steps"], start: string): string[] {
   return reach(start);
 }
 
-/** A run that does not complete keeps its accepted slices in sight: on the partial branch, made at a commit that holds them all; on the
- * feature branch, which the message names; or in a warning that says why there is no branch. Any other run makes no partial branch. */
+/** What a warning about the partial branch looks like, whatever became of it. */
+export const isPartialWarning = (w: string): boolean => /^(it is not known whether )?partial branch /.test(w);
+
+/** The accepted slices of a run are in sight from the first one on. The branch is followed through the trace, by the answers alone: where it
+ * may be after each of the effects that ask for it (null: there is none).
+ * - The first effect after an acceptance, and one at an end that is neither `completed` nor has the feature branch, brings it to a commit that
+ *   holds every slice accepted by then; else the run's facts say why not. No other effect asks for it.
+ * - It is moved only from where the run may have put it, and deleted only once the feature branch is there.
+ * - The result names it only where it is, and has one warning, the first, when it is not right in the end. */
 export const acceptedSlicesInSight: Check = ({ info, steps, result, run }) => {
   const name = `${info.cfg.featureBranchPrefix}${info.input.slug}-partial`;
-  const made = steps.filter((s) => s.effect.kind === "shell" && s.effect.label.startsWith("partial:"));
-  const open = result.status !== "completed" && run.slices.length > 0;
+  /** A name with a NUL is in no command: then the warning is all there is. */
+  const quotable = !name.includes("\u0000");
   const out: string[] = [];
-  if (!open || result.featureBranch !== null) {
-    if (made.length > 0) out.push(`a partial branch that nothing needs: ${result.status}, ${run.slices.length} slices, feature branch ${String(result.featureBranch)}`);
-    if (result.partialBranch !== null) out.push(`partialBranch is ${result.partialBranch}, which nothing needs`);
-    if (open && !result.message.includes(`feature branch ${String(result.featureBranch)}`)) out.push("the message does not name the feature branch");
-    return out;
-  }
-  if (made.length !== 1) return [`${made.length} partial branch effects in a ${result.status} run with ${run.slices.length} accepted slices and no feature branch`];
-  const [{ effect, result: answer }] = made;
-  if (effect.kind !== "shell") return out;
-  if (effect.worktree !== null) out.push(`the partial branch is made in ${effect.worktree}`);
-  const start = effect.cmd.startsWith(`git branch '${name}' '`) ? effect.cmd.slice(`git branch '${name}' '`.length).split("'")[0] : undefined;
-  if (start === undefined) return [...out, `not the partial branch's command: ${effect.cmd}`];
-  const held = heldBy(steps, start);
-  for (const s of run.slices) if (!held.includes(s.commit)) out.push(`the partial branch at ${start} does not hold slice ${s.id} (${s.commit})`);
-  const there = answer.ok && (answer.value as { exitCode?: unknown } | null)?.exitCode === 0;
-  const warned = result.warnings.filter((w) => w.startsWith(`partial branch ${name} was not created: `)).length;
-  if (result.partialBranch !== (there ? name : null)) out.push(`partialBranch is ${String(result.partialBranch)}, the command ${there ? "made it" : "did not make it"}`);
-  if (warned !== (there ? 0 : 1)) out.push(`${warned} warnings that the partial branch was not created`);
+  const labels = new Set<string>();
+  let places: (string | null)[] = [null];
+  let feature = false;
+  let deleted = 0;
+  const problem = (i: number): string | null => (steps[i + 1]?.run ?? run).kept?.problem ?? null;
+  steps.forEach(({ effect, result: answer, run: facts }, i) => {
+    const say = (what: string): void => void out.push(`#${i} ${labelOf(effect) || effect.kind}: ${what}`);
+    const kind = effect.kind === "shell" ? effect.label.split(":")[0] : "";
+    const brings = kind === "keep" || kind === "partial";
+    const added = facts.slices.length - (steps[i - 1]?.run.slices.length ?? 0);
+    if (added > 0 && !brings && quotable) say(`${added} slices were accepted, and the partial branch is not brought to them first`);
+    if (added === 0 && kind === "keep") say("no slice was accepted");
+    const code = told(answer);
+    if (kind === "branch" && code === 0) feature = true;
+    if (effect.kind !== "shell" || !(brings || kind === "delete-partial")) {
+      if (!isDeepStrictEqual(facts.kept, (steps[i + 1]?.run ?? run).kept) && steps[i + 1]?.run.slices.length === facts.slices.length) say("changes what is known of the partial branch");
+      return;
+    }
+    if (labels.has(effect.label)) say("the label is not unique");
+    labels.add(effect.label);
+    if (effect.worktree !== null) say(`in ${effect.worktree}`);
+    for (const [, old] of effect.cmd.matchAll(/'([0-9a-f]{40})'(?=(?: \| '[0-9a-f]{40}')*\) git branch (?:-f|-q -D) )/g)) {
+      if (!places.includes(old)) say(`touches the branch at ${old}, where the run did not put it`);
+    }
+    if (/ git branch -/.test(effect.cmd) && places.every((p) => p === null)) say("moves or deletes a branch the run did not make");
+    if (kind === "delete-partial") {
+      deleted++;
+      if (!feature) say("deletes the partial branch before the feature branch is there");
+      places = code === 0 ? [null] : code === null ? [...places, null] : places;
+      if ((code === 0) !== (problem(i) === null)) say(`it answered ${code}, and the warning is: ${problem(i)}`);
+      return;
+    }
+    const target = new RegExp(`git branch '${name}' '([0-9a-f]{40})'`).exec(effect.cmd)?.[1];
+    if (target === undefined) return say(`not the partial branch's command: ${effect.cmd}`);
+    const held = heldBy(steps.slice(0, i), target);
+    for (const x of facts.slices) if (!held.includes(x.commit)) say(`the commit ${target} does not hold slice ${x.id} (${x.commit})`);
+    places = code === 0 ? [target] : code === null ? [...places, target] : places;
+    if ((code === 0) !== (problem(i) === null)) say(`it answered ${code}, and the warning is: ${problem(i)}`);
+  });
+
+  const asked = steps.filter((s) => labelOf(s.effect).startsWith("partial:"));
+  const needed = result.status !== "completed" && run.slices.length > 0 && result.featureBranch === null;
+  if (asked.length !== (needed && quotable ? 1 : 0)) out.push(`${asked.length} partial branch effects at the end of a ${result.status} run, ${run.slices.length} slices, feature branch ${String(result.featureBranch)}`);
+  if (result.partialBranch !== (needed && places.length === 1 && places[0] !== null && told(asked[0]?.result ?? err("NONE", "")) === 0 ? name : null)) out.push(`partialBranch is ${String(result.partialBranch)}, the branch at ${places.map(String).join(" or ")}`);
+  if (feature !== (result.featureBranch !== null)) out.push(`featureBranch is ${String(result.featureBranch)}`);
+  if (result.status !== "completed" && feature && !result.message.includes(`feature branch ${String(result.featureBranch)}`)) out.push("the message does not name the feature branch");
+  if (deleted > 1 || (feature && deleted === 0 && places.some((p) => p !== null))) out.push(`the partial branch was deleted ${deleted} times, it may be at ${places.map(String).join(" or ")}`);
+  const warned = result.warnings.filter(isPartialWarning);
+  const why = run.kept?.problem ?? null;
+  if (!isDeepStrictEqual(warned, why === null ? [] : [why]) || (why !== null && result.warnings[0] !== why)) out.push(`the warnings about the partial branch are ${JSON.stringify(warned)}, the run knows ${why}`);
+  if (why === null && !feature && run.slices.length > 0 && places.some((p) => p === null)) out.push("the accepted slices are nowhere, and nothing says so");
   return out;
 };
 

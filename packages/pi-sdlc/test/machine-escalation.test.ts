@@ -17,7 +17,7 @@ import { finish, handOver, initialFacts } from "../src/core/state.ts";
 import type { Advance, Phase, RunFacts, RunState } from "../src/core/state.ts";
 import type { CheckRecord, Design, Effect, EffectResult, Finding, Flag, Review, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
-import { partialCmd, staged } from "./support/sim.ts";
+import { partialCmd, partialGone, partialUnknown, staged } from "./support/sim.ts";
 import { USAGE } from "./support/usage-fixture.ts";
 
 const INPUT: RunInput = { task: "Add a --context flag to /sdlc-hybrid", slug: "context-flag", seed: "ab12cd34", nonce: "n-1", startContext: [] };
@@ -99,6 +99,7 @@ function fallback(e: Effect): EffectResult {
         case "check":
         case "suite":
         case "commit":
+        case "keep":
         case "partial": return shell(0);
         default: throw new Error(`the slices phase emitted a shell effect labelled ${e.label}`);
       }
@@ -229,7 +230,7 @@ const accepted = (id: string, a: number): string[] => [
   sh(`head:${id}:${a}`, id), sh(`status:${id}:${a}`, id), sh(`check:${id}:${a}`, id), sh(`suite:${id}:${a}`, id), sh(`diff:${id}:${a}`, id),
   ...(a === 0 ? [ag(`pre_review:${id}:${a}:1`, id), ev(`review:pre_review:${id}:${a}`)] : []),
   ag(`final_review:${id}:${a}:1`, id), ev(`review:final_review:${id}:${a}`),
-  sh(`commit:${id}:${a}`, id), sh(`commit-id:${id}:${a}`, id),
+  sh(`commit:${id}:${a}`, id), sh(`commit-id:${id}:${a}`, id), `shell keep:${id}:${a} @-`,
 ];
 /** A fix attempt up to the gate `last` (the effects from the staged diff read to the failing one). */
 const fixTo = (id: string, a: number, last: "check" | "status" | "head"): string[] => {
@@ -872,7 +873,7 @@ describe("human_stop and the partial branch (spec §9)", () => {
     const { result } = drive({ ...second(4), "partial:beta:4": shell(128, "", "fatal: a branch named 'sdlc/context-flag-partial' already exists\n") }, { plan: TWO });
     assert.equal(result.status, "human_stop");
     assert.equal(result.partialBranch, null);
-    assert.deepEqual(result.warnings, ["partial branch sdlc/context-flag-partial was not created: git branch exited 128: fatal: a branch named 'sdlc/context-flag-partial' already exists"]);
+    assert.deepEqual(result.warnings, [partialGone("git branch exited 128: fatal: a branch named 'sdlc/context-flag-partial' already exists", shaOf("alpha"))]);
   });
 
   test("a partial effect that fails, or answers nothing a shell would, is a warning: status and message of the end stay (A9)", () => {
@@ -881,7 +882,7 @@ describe("human_stop and the partial branch (spec §9)", () => {
       assert.equal(result.status, "human_stop");
       assert.equal(result.message, "slice beta: attempt 4 failed with check_failed; the ladder ends here\nfailure four");
       assert.equal(result.partialBranch, null);
-      assert.deepEqual(result.warnings, [`partial branch sdlc/context-flag-partial was not created: ${why}`]);
+      assert.deepEqual(result.warnings, [partialUnknown(why, shaOf("alpha"))]);
     }
   });
 
@@ -915,7 +916,7 @@ describe("later attempts: gates, evidence, audited, the commit (R3, §5.4)", () 
 
   test("the commit of attempt 1 carries its number and the id of the slice's commit is read after it", () => {
     const { trace } = finalized({ "check:alpha:0": shell(1, "boom\n") });
-    assert.deepEqual(trace.slice(-2), [sh("commit:alpha:1"), sh("commit-id:alpha:1")]);
+    assert.deepEqual(trace.slice(-3), [sh("commit:alpha:1"), sh("commit-id:alpha:1"), "shell keep:alpha:1 @-"]);
   });
 
   test("the next slice merges the commit of the attempt that was accepted", () => {

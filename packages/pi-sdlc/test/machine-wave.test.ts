@@ -165,7 +165,7 @@ function settled({ t }: Driven): unknown {
 describe("the schedule: what is built inline, what in a wave", () => {
   test("two independent slices: the integration worktree opened first, one wave, landed one after the other", () => {
     const d = drive(TWO);
-    assert.deepEqual(d.trace, [...OPEN, "wave 0: alpha beta", ...merging("alpha"), ...merging("beta"), "phase adjust"].slice(0, d.trace.length));
+    assert.deepEqual(d.trace, [...OPEN, "wave 0: alpha beta", ...merging("alpha"), ...merging("beta"), "keep:beta:0", "phase adjust"].slice(0, d.trace.length));
     assert.equal(d.finalized, true);
     for (const id of ["alpha", "beta"]) assert.deepEqual(labels(d, 0, id), freshBranch(id));
     assert.deepEqual(idsOf(d.run.slices), ["alpha", "beta"]);
@@ -190,9 +190,9 @@ describe("the schedule: what is built inline, what in a wave", () => {
     const plan = planOf([slice("alpha"), after("beta", "alpha"), after("gamma", "alpha"), after("delta", "beta", "gamma")]);
     const d = drive(plan);
     const at = d.trace.indexOf("sync:alpha:0 @integration");
-    assert.equal(d.trace[at - 1], "commit-id:alpha:0 @slice-alpha");
+    assert.deepEqual(d.trace.slice(at - 2, at), ["commit-id:alpha:0 @slice-alpha", "keep:alpha:0"]);
     assert.deepEqual(d.trace.slice(at, d.trace.indexOf("phase adjust") === -1 ? undefined : d.trace.indexOf("phase adjust")), [
-      "sync:alpha:0 @integration", "wave 0: beta gamma", ...merging("beta"), ...merging("gamma"), "wave 1: delta", ...merging("delta"),
+      "sync:alpha:0 @integration", "wave 0: beta gamma", ...merging("beta"), ...merging("gamma"), "keep:gamma:0", "wave 1: delta", ...merging("delta"), "keep:delta:0",
     ]);
     const sync = d.t.effects.find((e) => e.kind === "shell" && e.label === "sync:alpha:0");
     assert.deepEqual(sync, { kind: "shell", label: "sync:alpha:0", worktree: "integration", ...resetCmd(INTEGRATION_BRANCH, commitOf("alpha")) });
@@ -306,7 +306,7 @@ const ending = (id: string, end: End): Script => {
 };
 const partialOf = (d: Driven): string | null => {
   const e = d.t.effects.find((x) => x.kind === "shell" && x.label.startsWith("partial:"));
-  return e?.kind === "shell" ? `${e.label} ${/^git branch '[^']*' '[^']*'/.exec(e.cmd)?.[0] ?? e.cmd}` : null;
+  return e?.kind === "shell" ? `${e.label} ${/git branch '[^']*' '[^']*'/.exec(e.cmd)?.[0] ?? e.cmd}` : null;
 };
 
 describe("every end of a branch beside every other (C9, C10)", () => {
@@ -400,7 +400,7 @@ describe("every end of a branch beside every other (C9, C10)", () => {
     assert.match(d.result.message, /no status of beta/);
     assert.doesNotMatch(d.result.message, /partial branch/);
     assert.equal(d.result.partialBranch, null);
-    assert.deepEqual(d.result.warnings, ["partial branch sdlc/context-flag-partial was not created: SHELL_FAILED: spawn"]);
+    assert.deepEqual(d.result.warnings, [sim.partialUnknown("SHELL_FAILED: spawn", d.repo.tip, true)]);
   });
 
   const wholes: [string, EffectResult, RegExp][] = [
@@ -498,7 +498,7 @@ describe("a run that ends in a wave names every slice that has begun and has not
     const d = drive(THREE, { "implement:alpha:0": askingFirst(Q("a")), "check:beta:0": FAIL, "partial:beta:0": err("SHELL_FAILED", "spawn") }, { cfg: oneRung() });
     assert.equal(d.result.status, "human_stop");
     assert.deepEqual(last(d), ["unfinished: alpha (see its worktree)"]);
-    assert.ok(d.result.warnings.includes("partial branch sdlc/context-flag-partial was not created: SHELL_FAILED: spawn"), d.result.warnings.join("\n"));
+    assert.ok(d.result.warnings.includes(sim.partialUnknown("SHELL_FAILED: spawn", d.repo.tip, true)), d.result.warnings.join("\n"));
   });
 });
 
@@ -1163,7 +1163,8 @@ describe("a state the phase did not build ends the run (guards)", () => {
     const m = machineOf(opened(plan), []);
     const note = <T extends ReturnType<Machine["start"]>>(adv: T): T => {
       const sub = adv.state.sub as { step?: string; wave?: { step: string } } | null;
-      const key = adv.state.phase === "slices" ? (sub?.wave?.step ?? sub?.step) : undefined;
+      // while a slice is brought to the partial branch the phase does not wait
+      const key = adv.state.phase === "slices" && adv.state.accepted === undefined ? (sub?.wave?.step ?? sub?.step) : undefined;
       if (key !== undefined && !out.has(key)) out.set(key, { state: adv.state.sub, run: adv.state.run });
       return adv;
     };
@@ -1564,7 +1565,7 @@ describe("a wave through the registered function: the real run loop, wave runner
       for (const x of effects) {
         const [, kind, id, scope] = /^(?:shell|agent) ([a-z_-]+):([a-z@-]+):\S+ @(\S+)$/.exec(x) ?? [];
         if (kind === undefined || !(id in scopes)) continue;
-        const want = kind.startsWith("merge-") ? INTEGRATION : ["ancestry", "remove", "delete-branch"].includes(kind) ? "-" : /^cleanup/.test(kind) ? INTEGRATION : scopes[id];
+        const want = kind.startsWith("merge-") ? INTEGRATION : ["ancestry", "keep", "remove", "delete-branch"].includes(kind) ? "-" : /^cleanup/.test(kind) ? INTEGRATION : scopes[id];
         assert.equal(scope, want, x);
       }
       assert.ok(effects.includes("agent guardian:-:1 @-") && effects.includes(`shell merge-ref:gamma:1 @${INTEGRATION}`));
@@ -1580,6 +1581,7 @@ describe("a wave through the registered function: the real run loop, wave runner
     ["killed after the consult's guardian send", { killAfter: (e) => sim.keyOf(e) === "guardian:-:1" }],
     ["killed after a merge commit was made", { killAfter: (e) => sim.keyOf(e) === "merge-commit:alpha:0" }],
     ["killed after the integration branch has moved", { killAfter: (e) => sim.keyOf(e) === "merge-ref:alpha:0" }],
+    ["killed after the partial branch has moved", { killAfter: (e) => sim.keyOf(e) === "keep:alpha:0" }],
     ["killed in the second wave, after the carry", { killAfter: (e) => sim.keyOf(e) === "carry:beta:0" }],
     ["shut down during a check of a branch", { interruptAt: (x) => x === "shell check:beta:0" }],
     ["shut down during a branch's red turn", { interruptAt: (x) => x === "agent implement:gamma:0" }],

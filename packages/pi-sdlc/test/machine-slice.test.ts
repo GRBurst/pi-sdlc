@@ -166,6 +166,7 @@ function respond(a: Answers, e: Effect, turns: Map<string, number>): EffectResul
         case "diff": return a.diff(id);
         case "commit": return a.commit(id);
         case "commit-id": return a.commitId(id);
+        case "keep":
         case "partial":
         case "score-tree": return shell(0);
         default: throw new Error(`the slices phase emitted a shell effect labelled ${e.label}`);
@@ -341,6 +342,7 @@ describe("the phase", () => {
     assert.deepEqual(trace, [
       "phase slices",
       ...ALPHA_TRACE,
+      "shell keep:alpha:0 @-",
       "shell merge:beta:0 @slice-beta",
       "agent implement:beta:0 @slice-beta",
       "shell red-check:beta:0 @slice-beta",
@@ -356,6 +358,7 @@ describe("the phase", () => {
       "evidence review:final_review:beta:0",
       "shell commit:beta:0 @slice-beta",
       "shell commit-id:beta:0 @slice-beta",
+      "shell keep:beta:0 @-",
     ]);
   });
 
@@ -1160,7 +1163,7 @@ describe("the review gates (spec §3 R3 (d), §5.4)", () => {
     const cfg = defaultConfig();
     cfg.workflows.hybrid.reviews.standard = [];
     const { trace } = finalized(happy(), { cfg, plan: lowPlan("alpha") });
-    assert.deepEqual(trace.slice(-3), ["shell diff:alpha:0 @slice-alpha", "shell commit:alpha:0 @slice-alpha", "shell commit-id:alpha:0 @slice-alpha"]);
+    assert.deepEqual(trace.slice(-4), ["shell diff:alpha:0 @slice-alpha", "shell commit:alpha:0 @slice-alpha", "shell commit-id:alpha:0 @slice-alpha", "shell keep:alpha:0 @-"]);
   });
 
   describe("two final reviews at critical (AC13): a second gate on an extra role", () => {
@@ -1466,9 +1469,9 @@ describe("an attempt that fails with no rung left ends its slice (the ladder its
 });
 
 describe("hand-over to finalize and the machine's usage", () => {
-  test("finalize is started once, with the slices phase's facts, and nothing is emitted after the last commit id", () => {
+  test("finalize is started once, with the slices phase's facts, and nothing is emitted after the last slice is accepted and kept", () => {
     const { trace, seen } = drive();
-    assert.equal(trace.at(-1), "shell commit-id:beta:0 @slice-beta");
+    assert.deepEqual(trace.slice(-2), ["shell commit-id:beta:0 @slice-beta", "shell keep:beta:0 @-"]);
     assert.equal(seen.length, 1);
   });
 

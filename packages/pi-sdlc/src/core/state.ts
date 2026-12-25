@@ -95,6 +95,15 @@ export interface AttemptFlags {
   readonly failed: boolean;
 }
 
+/** The partial branch, as far as the run knows (`partial-branch.ts`). */
+export interface KeptBranch {
+  /** The commits the run may have put it at last: one, or more after answers that did not tell whether git had done it; none: the run has
+   * not made it. */
+  readonly at: readonly string[];
+  /** Why it is not known to hold every accepted slice, or was left beside the feature branch: a warning of the run's. Null: all is well. */
+  readonly problem: string | null;
+}
+
 /** Where the adjust phase stands for the phases that hand over to each other (spec §5.6 Queue resolution): `null` before
  * an adjustment slice was opened, `"slice"` while the slices phase runs it (from index |planned|), `"assess"` once it
  * ended and its non-blocking questions wait for the assess-only consult. */
@@ -133,6 +142,8 @@ export interface RunFacts {
   readonly slices: readonly SliceOutcome[];
   /** Every time a slice began again, in order, for the report; absent: none did. */
   readonly restarts?: readonly Restart[];
+  /** Absent: no slice was accepted yet, or the branch was deleted. */
+  readonly kept?: KeptBranch;
   /** v0.2.0 (spec §5.6, §14.3): every question of the run, one entry each, never removed (L1: a merged duplicate adds a source). */
   readonly ledger: readonly LedgerEntry[];
   /** The rotations and guardian failures, in arrival order, each with its consult number (L1). */
@@ -266,6 +277,9 @@ export interface RunState<Sub = unknown> {
   readonly flush?: true;
   /** Set by the machine, never by a phase: the run's end, held while its partial branch's effect is awaited (`partial-branch.ts`). */
   readonly partial?: SdlcResult;
+  /** Set by the machine, never by a phase: a slice was just accepted and the partial branch's effect is awaited; the phase then takes
+   * `answer` in `before` again and goes on. */
+  readonly accepted?: { readonly before: RunState; readonly answer: EffectResult };
 }
 
 /** The next effect to run; the adapter answers it with an `EffectResult` for `advance`. */
@@ -382,6 +396,9 @@ export function capWarnings(warnings: readonly string[]): string[] {
   return [...kept, `… ${more} more ${more === 1 ? "warning" : "warnings"} not shown`];
 }
 
+/** The run's warnings, the partial branch's first: the cap drops from the end. */
+export const warningsOf = (run: RunFacts): readonly string[] => (typeof run.kept?.problem === "string" ? [run.kept.problem, ...run.warnings] : run.warnings);
+
 /** The result of a run with these facts: every field they know, the rest at its empty value (strict
  * JSON: no `undefined`). A later phase overrides what it knows more of. The slices accepted so far are
  * listed whatever the status (accepted work is never thrown away). A run that does not complete
@@ -396,7 +413,7 @@ export function resultOf(run: RunFacts, status: Status, message: string): SdlcRe
     checks: [],
     slices: inPlanOrder(run).map(({ id, attempts, finalModel, audited, implLines, checks }) => ({ id, attempts, finalModel, audited, implLines, checks: [...checks] })),
     worktrees: status === "completed" ? [] : runWorktrees(run).map(({ name, path, branch }) => ({ name, path, branch })),
-    warnings: capWarnings(run.warnings),
+    warnings: capWarnings(warningsOf(run)),
     cleanup: null,
     usage: null,
     usageError: null,

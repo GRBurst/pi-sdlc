@@ -203,8 +203,8 @@ function tag(e: Effect): string {
   }
 }
 
-const LAST_COMMIT = "shell commit-id:beta:0 @slice-beta";
-/** What the run did after the last planned slice's commit (`from`: another last effect of the slices). */
+const LAST_COMMIT = "shell keep:beta:0 @-";
+/** What the run did after the last planned slice was accepted (and kept on the partial branch) (`from`: another last effect of the slices). */
 function afterSlices(d: Driven, from = LAST_COMMIT): string[] {
   const i = d.trace.lastIndexOf(from);
   assert.ok(i !== -1, `the run never reached ${from}:\n${d.trace.join("\n")}`);
@@ -485,7 +485,7 @@ describe("(3) owner-routed rulings: one proposal proposals/adjust.md and one che
     assert.equal(d.result.status, "human_stop");
     assert.equal(d.result.message, "adjustment proposal rejected (owner-routed: q2, q3)");
     assert.equal(d.result.partialBranch, null);
-    assert.ok(d.result.warnings.includes(`partial branch ${PARTIAL} was not created: git branch exited 128: fatal: a branch named it already exists`), JSON.stringify(d.result.warnings));
+    assert.ok(d.result.warnings.includes(sim.partialGone("git branch exited 128: fatal: a branch named it already exists", commitOf(d, "beta"))), JSON.stringify(d.result.warnings));
   });
 
   test("a display warning of the checkpoint is kept; Yes goes on", () => {
@@ -914,7 +914,7 @@ describe("inside and after the adjustment slice (spec §5.6 (7), (8), Consult co
   const asks = (q: Question): Script => ({
     "implement:gamma:0": (n) => ok(n === 0 ? { claimedPassed: false, summary: "wrote the tests", questions: [q] } : { claimedPassed: false, summary: n === 1 ? "wrote the tests" : "implemented" }),
   });
-  const AFTER_GAMMA = (d: Driven): string[] => afterSlices(d, GAMMA_COMMIT);
+  const AFTER_GAMMA = (d: Driven): string[] => afterSlices(d, "shell keep:gamma:0 @-");
 
   test("exhaustion: the normal human_stop with the partial branch at the last planned slice; no assess-only consult, no finalize", () => {
     const d = drive(adjusting({ "check:gamma:0": shell(1, "FAIL\n") }), oneRung(), withQueue(3));
@@ -1201,7 +1201,7 @@ describe("the adjust phase's own effects failing (spec §15)", () => {
   test("the partial branch answered ok: false: human_stop all the same, a warning (A9)", () => {
     const d = drive({ ...owner, "checkpoint sdlc-adjust": ok({ approved: false, viewWarning: null }), "partial:beta:0": err("SHELL_FAILED", "spawn") }, defaultConfig(), withQueue(1));
     assert.deepEqual([d.result.status, d.result.message, d.result.partialBranch], ["human_stop", "adjustment proposal rejected (owner-routed: q1)", null]);
-    assert.ok(d.result.warnings.includes(`partial branch ${PARTIAL} was not created: SHELL_FAILED: spawn`), JSON.stringify(d.result.warnings));
+    assert.ok(d.result.warnings.includes(sim.partialUnknown("SHELL_FAILED: spawn", commitOf(d, "beta"))), JSON.stringify(d.result.warnings));
   });
 });
 
@@ -1412,7 +1412,7 @@ describe("M6.22 review: survivors", () => {
   test("the stop with no worktree for the last accepted slice: the branch is made from its commit all the same", () => {
     const worktrees = (opened().worktrees ?? []).filter((w) => w.id !== "beta");
     const adv = createMachine(PHASES).advance(stopping({ worktrees }), LEDGER_OK, defaultConfig());
-    assert.ok(adv.effect?.kind === "shell" && adv.effect.cmd.startsWith(`git branch '${PARTIAL}' '${"c".repeat(40)}'`), JSON.stringify(adv.effect));
+    assert.ok(adv.effect?.kind === "shell" && adv.effect.cmd === sim.partialCmd("c".repeat(40)), JSON.stringify(adv.effect));
   });
 
   // R7: an answer of no shape is one warning; the stop stays the stop (A9)
@@ -1421,7 +1421,7 @@ describe("M6.22 review: survivors", () => {
     assert.equal(d.result.status, "human_stop");
     assert.equal(d.result.message, "adjustment proposal rejected (owner-routed: q1)");
     assert.equal(d.result.partialBranch, null);
-    assert.ok(d.result.warnings.includes(`partial branch ${PARTIAL} was not created: unexpected result (a shell result)`), JSON.stringify(d.result.warnings));
+    assert.ok(d.result.warnings.includes(sim.partialUnknown("unexpected result (a shell result)", commitOf(d, "beta"))), JSON.stringify(d.result.warnings));
   });
 
   // R9–R12: the sub-state guard covers every step's fields

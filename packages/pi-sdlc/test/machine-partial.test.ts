@@ -1,7 +1,7 @@
-// The partial branch (follow-ups 0.5, A9): every end of a run that does not complete, once a slice was accepted, leaves the accepted slices on
-// `<prefix><slug>-partial`, unless the feature branch holds them. One table over the ends of the real phases, on the simulated world; the
-// oracle (`acceptedSlicesInSight`) also holds on every run of `machine-properties.test.ts`. The command on a real repository is in
-// `machine-wave-git.test.ts`.
+// The partial branch (follow-ups 0.5, A9, A14): from the first acceptance on the accepted slices are on `<prefix><slug>-partial`, until the
+// feature branch holds them; every end of a run that does not complete leaves them there. When it is asked for and what is said when git
+// refuses it, on the simulated world; the oracle (`acceptedSlicesInSight`) also holds on every run of `machine-properties.test.ts`. The
+// commands on a real repository are in `partial-branch-git.test.ts`.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { SdlcConfig } from "../src/core/config.ts";
@@ -49,6 +49,12 @@ const infoOf = (e: Pick<End, "plan" | "cfg">): RunInfo => {
 };
 
 const isPartial = (e: Effect): boolean => e.kind === "shell" && e.label.startsWith("partial:");
+const isKeep = (e: Effect): boolean => e.kind === "shell" && e.label.startsWith("keep:");
+const isDelete = (e: Effect): boolean => e.kind === "shell" && e.label.startsWith("delete-partial:");
+/** Git takes neither the branch while the run works nor at its end. */
+const LOCKED = shell(128, "", "fatal: cannot lock ref\n");
+const NOT_CREATED = `partial branch ${NAME} was not created: git branch exited 128: fatal: cannot lock ref; commit `;
+const refusing = (r: EffectResult = LOCKED): sim.Policy => (e) => (isKeep(e) || isPartial(e) ? r : undefined);
 const failed = shell(1, "", "fatal: it broke\n");
 const failing = (label: string): sim.Policy => (e) => (e.kind === "shell" && e.label.startsWith(label) ? shell(1, "FAIL: assertion\n") : undefined);
 const crashing = (slice_: string): sim.Policy => (e) =>
@@ -160,10 +166,12 @@ describe("every end that leaves accepted slices and no feature branch makes the 
 
     test(`${e.name}: git refuses the branch: the same status and message, one warning with git's reason`, () => {
       const made = run(e);
-      const t = run(e, both((x) => (isPartial(x) ? shell(128, "", "fatal: cannot lock ref\n") : undefined), e.policy ?? (() => undefined)));
+      const t = run(e, both(refusing(), e.policy ?? (() => undefined)));
       assert.deepEqual([t.result.status, t.result.message], [made.result.status, made.result.message], report(t));
       assert.equal(t.result.partialBranch, null);
-      assert.deepEqual(t.result.warnings, [`partial branch ${NAME} was not created: git branch exited 128: fatal: cannot lock ref`, ...made.result.warnings]);
+      const [first, ...rest] = t.result.warnings;
+      assert.ok(first.startsWith(NOT_CREATED) && first.endsWith(" holds every accepted slice"), first);
+      assert.deepEqual(rest, made.result.warnings);
       assert.deepEqual(acceptedSlicesInSight(t), [], report(t));
       assert.equal(t.effects.filter(isPartial).length, 1, "asked once");
     });
@@ -198,9 +206,8 @@ describe("after finalize's branch step the feature branch holds the work: no par
   }
 });
 
-describe("no partial branch without an accepted slice, and none for a completed run", () => {
+describe("no partial branch without an accepted slice", () => {
   const none: [string, Status, Script, sim.Policy?][] = [
-    ["a completed run", "completed", {}],
     ["the first slice exhausts the ladder", "human_stop", {}, failing("check:alpha:")],
     ["C1 rejected", "rejected", { "checkpoint sdlc-approve-design": NO }],
     ["the first slice's agent fails", "failed", {}, crashing("alpha")],
@@ -208,10 +215,116 @@ describe("no partial branch without an accepted slice, and none for a completed 
   for (const [name, status, script, policy] of none) {
     test(name, () => {
       const t = run({ script, policy });
-      assert.deepEqual([t.result.status, t.result.partialBranch, t.effects.filter(isPartial)], [status, null, []], report(t));
+      assert.deepEqual([t.result.status, t.result.partialBranch, t.effects.filter((x) => isPartial(x) || isKeep(x))], [status, null, []], report(t));
       assert.deepEqual(acceptedSlicesInSight(t), [], report(t));
     });
   }
+});
+
+describe("while the run works the branch follows the accepted slices (A14)", () => {
+  const command = (t: Trace, label: string): string => t.effects.flatMap((e) => (e.kind === "shell" && e.label === label ? [e.cmd] : []))[0] ?? `no ${label}`;
+  const nextOf = (t: Trace, label: string): string => sim.keyOf(t.effects[t.effects.findIndex((e) => sim.keyOf(e) === label) + 1] ?? { kind: "usage" });
+  const commit = (t: Trace, id: string): string => t.run.slices.find((s) => s.id === id)?.commit ?? "?";
+
+  test("one slice after the other: made with the first, moved with the second, deleted once the feature branch is there", () => {
+    const t = run({});
+    assert.equal(t.result.status, "completed", report(t));
+    assert.deepEqual([nextOf(t, "commit-id:alpha:0"), nextOf(t, "keep:alpha:0")], ["keep:alpha:0", "merge:beta:0"], report(t));
+    assert.equal(command(t, "keep:alpha:0"), sim.partialCmd(commit(t, "alpha")));
+    assert.equal(command(t, "keep:beta:0"), sim.partialCmd(commit(t, "beta"), [commit(t, "alpha")]));
+    assert.deepEqual([nextOf(t, "branch:-:0"), nextOf(t, "delete-partial:-:0")], ["delete-partial:-:0", "remove:alpha:0"], report(t));
+    assert.deepEqual([t.result.partialBranch, t.result.warnings, acceptedSlicesInSight(t)], [null, [], []], report(t));
+    assert.deepEqual(sim.replay(t, true).result, t.result, "a replay, the state copied through JSON");
+  });
+
+  test("the label has the attempt that was accepted", () => {
+    const t = run({ script: { "check:alpha:0": shell(1, "FAIL: assertion\n") } });
+    assert.deepEqual(t.effects.filter(isKeep).map(sim.keyOf), ["keep:alpha:1", "keep:beta:0"], report(t));
+  });
+
+  test("a wave: once for all it landed, at the merge; the inline slice before it before the integration worktree is brought to it", () => {
+    const t = run({ plan: WIDE });
+    assert.equal(t.result.status, "completed", report(t));
+    assert.deepEqual(t.effects.filter(isKeep).map(sim.keyOf), ["keep:alpha:0", "keep:gamma:0"], report(t));
+    assert.deepEqual([nextOf(t, "keep:alpha:0"), nextOf(t, "merge-attach:gamma:0")], ["sync:alpha:0", "keep:gamma:0"], report(t));
+    assert.equal(command(t, "keep:gamma:0"), sim.partialCmd(t.run.integration?.commit ?? "?", [commit(t, "alpha")]));
+    assert.deepEqual([t.result.warnings, acceptedSlicesInSight(t)], [[], []]);
+  });
+
+  test("a wave that lands nothing asks for nothing; the slices that begin again are kept with the wave that lands them", () => {
+    const t = run({ plan: WIDE, policy: (_e, key, nth) => (key === "merge-tree:gamma:0" && nth === 0 ? shell(1, `${"3e9e".repeat(10)}\u0000src/shared.ts\u0000\u0000`) : undefined) });
+    assert.deepEqual([t.result.status, acceptedSlicesInSight(t)], ["completed", []], report(t));
+    assert.deepEqual(t.effects.filter(isKeep).map(sim.keyOf), ["keep:alpha:0", "keep:beta:0", "keep:gamma:1"], report(t));
+  });
+
+  test("the adjustment slice counts", () => {
+    for (const plan of [PLAN, WIDE]) {
+      const t = run({ plan, ...adjusting({}, plansAdj()) });
+      assert.deepEqual([t.result.status, acceptedSlicesInSight(t)], ["completed", []], report(t));
+      assert.equal(t.effects.filter(isKeep).map(sim.keyOf).at(-1), "keep:adj:0", report(t));
+    }
+  });
+
+  test("git refuses it while the run works: nothing stops; a later success leaves no warning", () => {
+    const happy = run({});
+    for (const r of [LOCKED, err("SHELL_FAILED", "spawn"), ok("x"), shell(null)]) {
+      const t = run({ script: { "keep:alpha:0": r } });
+      assert.deepEqual([t.result, acceptedSlicesInSight(t)], [happy.result, []], report(t));
+      assert.deepEqual(t.effects.map(sim.keyOf), happy.effects.map(sim.keyOf));
+    }
+  });
+
+  test("git refuses it to the end: one warning, the last one's, and the run completes", () => {
+    const t = run({ policy: refusing() });
+    assert.equal(t.result.status, "completed", report(t));
+    assert.deepEqual(t.result.warnings, [`${NOT_CREATED}${commit(t, "beta")} holds every accepted slice`]);
+    assert.deepEqual([t.effects.filter(isDelete), acceptedSlicesInSight(t)], [[], []], "it made none, so it deletes none");
+  });
+
+  test("the last slice is not on it, the branch is deleted all the same: no warning about a branch that is gone", () => {
+    const t = run({ script: { "keep:beta:0": LOCKED } });
+    assert.deepEqual([t.result.status, t.result.warnings, acceptedSlicesInSight(t)], ["completed", [], []], report(t));
+    assert.equal(command(t, "delete-partial:-:0").includes(commit(t, "alpha")), true);
+  });
+
+  test("the branch cannot be deleted: one warning, and the run completes as it would have, its worktrees removed", () => {
+    const happy = run({});
+    const at = commit(happy, "beta");
+    const left = "; feature branch sdlc/context-flag holds every accepted slice";
+    for (const [r, said] of [
+      [shell(1, `${at}\n`, "error: cannot delete branch\n"), `partial branch ${NAME} was left at commit ${at}: git branch exited 1: error: cannot delete branch${left}`],
+      [shell(1, `${MOVED}\n`), `partial branch ${NAME} was left at commit ${MOVED}, where this run did not put it${left}`],
+      [err("SHELL_FAILED", "spawn"), `it is not known whether partial branch ${NAME} was deleted: SHELL_FAILED: spawn${left}`],
+    ] as const) {
+      const t = run({ script: { "delete-partial:-:0": r } });
+      assert.deepEqual(t.result, { ...happy.result, warnings: [said] }, report(t));
+      assert.deepEqual(t.effects.map(sim.keyOf), happy.effects.map(sim.keyOf));
+      assert.deepEqual(acceptedSlicesInSight(t), [], report(t));
+    }
+  });
+
+  test("an end that is no failure of the branch: it is asked again, and moved on from where the last answer left it", () => {
+    const t = run({ plan: WIDE, script: { "keep:gamma:0": LOCKED, "cleanup:-:0": err("EFFECT_FAILED", "the session is gone") } });
+    assert.deepEqual([t.result.status, t.result.partialBranch, t.result.warnings, acceptedSlicesInSight(t)], ["failed", NAME, [], []], report(t));
+    assert.equal(t.effects.filter(isPartial).map((e) => (e.kind === "shell" ? e.cmd : ""))[0], sim.partialCmd(t.run.integration?.commit ?? "?", [commit(t, "alpha")]));
+  });
+
+  test("the owner deleted or moved the branch, and git refuses it at the end: the warning says so", () => {
+    const at = (r: EffectResult): string => run({ script: { "partial:beta:4": r }, policy: failing("check:beta:") }).result.warnings[0];
+    assert.match(at(LOCKED), /^partial branch sdlc\/context-flag-partial is gone and was not created again: git branch exited 128: fatal: cannot lock ref; commit /);
+    assert.match(at(shell(128, `${MOVED}\n`, "fatal: exists\n")), new RegExp(`^partial branch ${NAME} is at commit ${MOVED}, where this run did not put it, and stays there: git branch exited 128: fatal: exists; it lacks no accepted slice; commit `));
+    assert.match(at(shell(128, `${MOVED}\n?\n`, "fatal: exists\n")), /; what it lacks is not known; /);
+  });
+
+  test("a warning names five slices at most, and its end is not cut by what git says", () => {
+    const ids = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "theta"];
+    const plan: TddPlan = { slices: ids.map((id, i) => slice(id, i === 0 ? {} : { dependsOn: [ids[i - 1]] })), suiteCheck: null };
+    const [first, ...others] = run({ plan }).run.slices.map((s) => s.commit);
+    const held = shell(128, `${[first, ...others].join("\n")}\n`, `fatal: ${"x".repeat(5000)}\n`);
+    const t = run({ plan, policy: (e) => ((isKeep(e) && sim.keyOf(e) !== "keep:alpha:0") || isPartial(e) ? held : undefined), script: { "branch:-:0": failed } });
+    assert.match(t.result.warnings[0], new RegExp(`^partial branch ${NAME} is still at commit ${first}: git branch exited 128: fatal: x+…; it lacks slices beta, gamma, delta, epsilon, zeta and 1 more; commit ${others.at(-1)} holds every accepted slice$`));
+    assert.deepEqual(acceptedSlicesInSight(t), [], report(t));
+  });
 });
 
 describe("the machine's own failed ends, and a partial branch that cannot be made", () => {
@@ -247,11 +360,12 @@ describe("the machine's own failed ends, and a partial branch that cannot be mad
     ["the answer has no shape", ok("x"), "unexpected result (a shell result)"],
     ["a signal ends git", shell(null), "git branch was ended by a signal"],
   ] as const) {
-    test(`${what}: the end stays, one warning says why`, () => {
-      const t = run({ policy: both((e) => (isPartial(e) ? answer : undefined), failing("check:beta:")) });
+    test(`${what}: the end stays, one warning says that nobody knows, and why`, () => {
+      const t = run({ policy: both(refusing(answer), failing("check:beta:")) });
       const made = stopped();
       assert.deepEqual([t.result.status, t.result.message, t.result.partialBranch], [made.result.status, made.result.message, null]);
-      assert.deepEqual(t.result.warnings, [`partial branch ${NAME} was not created: ${why}`]);
+      const tip = t.run.slices[0].commit;
+      assert.deepEqual(t.result.warnings, [`it is not known whether partial branch ${NAME} was moved to commit ${tip}: ${why}; commit ${tip} holds every accepted slice`]);
       assert.equal(t.effects.filter(isPartial).length, 1);
       assert.equal(t.effects.at(-1)?.kind, "usage");
     });
@@ -260,7 +374,8 @@ describe("the machine's own failed ends, and a partial branch that cannot be mad
   test("a name that cannot be quoted: no effect, the end stays, one warning", () => {
     const t = run({ cfg: (c) => void (c.featureBranchPrefix = "a\u0000/"), policy: failing("check:beta:") });
     assert.deepEqual([t.result.status, t.result.message, t.result.partialBranch], [stopped().result.status, stopped().result.message, null]);
-    assert.equal(t.effects.filter(isPartial).length, 0);
+    assert.equal(t.effects.filter((e) => isPartial(e) || isKeep(e)).length, 0);
+    assert.deepEqual(acceptedSlicesInSight(t), [], report(t));
     assert.match(t.result.warnings.join(), /^partial branch a\u0000\/context-flag-partial was not created: q: a shell word cannot contain NUL$/);
     assert.equal(t.effects.at(-1)?.kind, "usage");
   });
@@ -278,7 +393,7 @@ describe("the machine's own failed ends, and a partial branch that cannot be mad
     });
     const t = sim.runMachine(info, (e) => (isPartial(e) ? shell(128, "", "fatal: no\n") : ok({ usage: null, usageError: "off" })), false, m);
     assert.deepEqual([t.result.status, t.result.message], ["failed", "why"]);
-    assert.equal(t.result.warnings[0], `partial branch ${NAME} was not created: git branch exited 128: fatal: no`);
+    assert.equal(t.result.warnings[0], `partial branch ${NAME} was not created: git branch exited 128: fatal: no; commit ${"ab".repeat(20)} holds every accepted slice`);
     assert.ok(utf8Bytes(JSON.stringify(t.result.warnings)) <= WARNINGS_MAX_BYTES);
     assert.match(t.result.warnings.at(-1) ?? "", /more warnings not shown$/);
   });
@@ -316,8 +431,8 @@ describe("a run that the adapter cannot carry on (R5)", () => {
   }
 });
 
-describe("a stopped run is not an end: no partial branch, it can be resumed (A9)", () => {
-  test("stopped during beta's turn, alpha accepted: `run` rejects with CANCELLED and asks no partial branch", async () => {
+describe("a stopped run is not an end: its branch stays where the last acceptance put it, and it can be resumed (A9, A14)", () => {
+  test("stopped during beta's turn, alpha accepted: `run` rejects with CANCELLED, alpha was kept, no end is made", async () => {
     const tmp = await mkdtemp(join(tmpdir(), "pi-sdlc-partial-stop-"));
     try {
       const w = makeWorld({ tmp, policy: asking({}), interruptAt: (at) => at.startsWith("agent implement:beta:0") });
@@ -325,7 +440,7 @@ describe("a stopped run is not an end: no partial branch, it can be resumed (A9)
       const effects = w.effects();
       assert.ok(effects.some((x) => x.startsWith("shell commit:alpha:0")), effects.join("\n"));
       assert.ok(effects.some((x) => x.startsWith("agent implement:beta:0")), effects.join("\n"));
-      assert.deepEqual(effects.filter((x) => x.includes("partial:")), []);
+      assert.deepEqual(effects.filter((x) => /(keep|partial):/.test(x)).map((x) => x.split(" ")[1]), ["keep:alpha:0"]);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

@@ -2,21 +2,21 @@
 // next effect or the run's result. It composes one module per phase and only dispatches: the state
 // names the current phase, that phase's module decides, and when a phase has no more effects the
 // machine starts the phase it names as its successor. Three things are the machine's alone, for every
-// phase: a run that does not complete keeps its accepted slices on the partial branch (`partial-branch.ts`),
-// a run that ends without having read its usage reads it first (spec §11, §15), and an ended
+// phase: the accepted slices are kept on the partial branch, after each acceptance and at the end of a run that
+// does not complete (`partial-branch.ts`), a run that ends without having read its usage reads it first (spec §11, §15), and an ended
 // run stays ended. No phase logic lives here. Effects are a function of `(input, cfg, results)`
 // alone: the machine holds no clock, randomness or run id.
 // Pure: no node, pi or pew imports.
 import type { SdlcConfig } from "./config.ts";
 import { LEDGER_WRITE_EXPECTED, clip, ledgerWritten, usageRead } from "./decode.ts";
 import { ledgerWrite } from "./ledger.ts";
-import { askPartial, partialAnswered } from "./partial-branch.ts";
+import { askPartial, keeping, keptBefore, partialAnswered } from "./partial-branch.ts";
 import { phaseAdjust } from "./phase-adjust.ts";
 import { phaseDesign } from "./phase-design.ts";
 import { phaseFinalize } from "./phase-finalize.ts";
 import { phasePlan } from "./phase-plan.ts";
 import { phaseSlices } from "./phase-slices.ts";
-import { PHASE_NAMES, capWarnings, finish, initialFacts, ledgerUnwritten, proceed } from "./state.ts";
+import { PHASE_NAMES, capWarnings, finish, initialFacts, ledgerUnwritten, proceed, warningsOf } from "./state.ts";
 import type { Advance, Continue, Ended, Finished, Handover, PhaseAdvance, PhaseName, Phase, RunFacts, RunState } from "./state.ts";
 import type { EffectResult, RunInput } from "./types.ts";
 
@@ -51,7 +51,7 @@ function flushed(state: RunState, r: EffectResult): Continue {
   const path = r.ok ? ledgerWritten(r.value) : null;
   const warning = path !== null ? [] : [r.ok ? `final ledger write: unexpected result (${LEDGER_WRITE_EXPECTED})` : clip(`final ledger write: ${r.code}: ${r.message}`)];
   const run: RunFacts = { ...state.run, ledgerFile: path, warnings: [...state.run.warnings, ...warning] };
-  const end = rest.end === undefined ? {} : { end: { ...rest.end, result: { ...rest.end.result, ledger: path, warnings: capWarnings(run.warnings) } } };
+  const end = rest.end === undefined ? {} : { end: { ...rest.end, result: { ...rest.end.result, ledger: path, warnings: capWarnings(warningsOf(run)) } } };
   return proceed({ ...rest, run, ...end }, { kind: "usage" });
 }
 
@@ -120,7 +120,8 @@ export function createMachine(phases: PhaseTable): Machine {
       if (state.end !== undefined) return advanceEnded(state, state.end, result);
       const phase = phases[state.phase];
       if (phase === undefined) return ending(finish(state, "failed", `phase ${state.phase} is not part of this machine`), cfg);
-      return settle(phase.advance(state, result, cfg), cfg);
+      if (state.accepted !== undefined) return settle(phase.advance(keptBefore(cfg, state, state.accepted.before, result), state.accepted.answer, cfg), cfg);
+      return settle(keeping(cfg, state, result, phase.advance(state, result, cfg)), cfg);
     },
   };
 }

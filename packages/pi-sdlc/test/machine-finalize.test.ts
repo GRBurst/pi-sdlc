@@ -1405,7 +1405,7 @@ describe("finalize (3): the feature branch (spec §9)", () => {
 
   test("a branch effect that fails fails the run, listing the rest", () => {
     const { result } = drive({ "branch:-:0": err("SHELL_FAILED", "spawn") });
-    assert.equal(result.message, "feature branch sdlc/context-flag: SHELL_FAILED: spawn\nskipped: removing the worktrees");
+    assert.equal(result.message, "it is not known whether the feature branch sdlc/context-flag was created: SHELL_FAILED: spawn\nskipped: removing the worktrees");
   });
 
   test("a stderr longer than 1024 bytes is clipped", () => {
@@ -3595,7 +3595,7 @@ describe("the deletion of a slice's branch, run again after a cut", () => {
 
 
 describe("the real slices phase into finalize", () => {
-  test("the slices' last commit hands over: phase finalize follows the commit id, and the run completes", () => {
+  test("the slices' last commit hands over: phase finalize follows its acceptance, and the run completes", () => {
     const facts: Partial<RunFacts> = { ...accepted(), slices: [], warnings: [], evidence: [] };
     const m = createMachine({ design: { ...stubSlices(facts), next: "slices" }, slices: phaseSlices, adjust: phaseAdjust, finalize: phaseFinalize });
     const cfg = defaultConfig();
@@ -3610,7 +3610,7 @@ describe("the real slices phase into finalize", () => {
     }
     const trace = effects.map(tag);
     const from = trace.indexOf("shell commit-id:beta:0 @slice-beta");
-    assert.deepEqual(trace.slice(from + 1, from + 3), ["phase finalize", "agent cleanup:-:0 @slice-beta"]);
+    assert.deepEqual(trace.slice(from + 1, from + 4), ["shell keep:beta:0 @-", "phase finalize", "agent cleanup:-:0 @slice-beta"]);
     assert.equal(adv.result.status, "completed", adv.result.message);
     assert.equal(adv.result.featureBranch, "sdlc/context-flag");
     assert.equal(shellOf(effects, "cleanup-head:-:0").cmd, HEAD_READ(shaOf("beta")).cmd);

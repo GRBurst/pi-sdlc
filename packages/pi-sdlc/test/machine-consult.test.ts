@@ -193,6 +193,7 @@ const sliceTrace = (id: string, a = 0): string[] => [
   `evidence review:final_review:${id}:${a}`,
   `shell commit:${id}:${a} @slice-${id}`,
   `shell commit-id:${id}:${a} @slice-${id}`,
+  `shell keep:${id}:${a} @-`,
 ];
 const ALPHA = sliceTrace("alpha");
 const BETA = ["shell merge:beta:0 @slice-beta", ...sliceTrace("beta")];
@@ -639,8 +640,8 @@ describe("the consult's stop is the slices phase's ordinary human_stop (spec §5
       "guardian:-:1": ruled([R("q1", "A.")]),
       "implement:beta:0": [asks("asks", Q("b"))],
     }, withGuardian({ maxConsults: 1 }));
-    assert.deepEqual(d.trace.slice(-6), [
-      "shell commit-id:alpha:0 @slice-alpha", "shell merge:beta:0 @slice-beta", "agent implement:beta:0 @slice-beta",
+    assert.deepEqual(d.trace.slice(-7), [
+      "shell commit-id:alpha:0 @slice-alpha", "shell keep:alpha:0 @-", "shell merge:beta:0 @slice-beta", "agent implement:beta:0 @slice-beta",
       "write launch ledger.json,ledger.md", "shell partial:beta:0 @-", "usage",
     ]);
     assert.equal(d.result.status, "human_stop");
@@ -688,7 +689,7 @@ describe("the consult's stop is the slices phase's ordinary human_stop (spec §5
     assert.equal(d.result.status, "human_stop");
     assert.equal(d.result.message, "guardian: RESULT_INVALID: no json; question q1 still blocking");
     assert.equal(d.result.partialBranch, null);
-    assert.ok(d.result.warnings.includes(`partial branch ${PARTIAL} was not created: git branch exited 128: fatal: exists`));
+    assert.ok(d.result.warnings.includes(sim.partialGone("git branch exited 128: fatal: exists", d.run.slices[0].commit)));
   });
 
   test("an owner's No at beta: the consult's facts reach the stop (the evidence guardian:1, the proposal), human_stop with the partial branch", () => {

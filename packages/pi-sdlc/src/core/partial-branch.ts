@@ -1,14 +1,19 @@
-// The partial branch (follow-ups 0.5, A9): the accepted slices of a run that ends without completing are on `<prefix><slug>-partial`, unless
-// the feature branch holds them. The machine makes it, the one place that sees every end; no phase does. A stopped run does not end (the
-// adapter rejects it before the machine sees an answer), so it makes none and can be resumed. Pure: no node, pi or pew imports.
+// The partial branch (follow-ups 0.5, A9 and A14): the accepted slices of a run are on `<prefix><slug>-partial` from the first one on, where
+// the owner can look at them while the run works, until the feature branch holds them. The machine brings it to them, the one place that
+// sees every acceptance and every end; no phase does. finalize deletes it once the feature branch is there. A stopped run does not end (the
+// adapter rejects it before the machine sees an answer): its branch stays where the last acceptance put it, and it can be resumed.
+//
+// The run moves and deletes the branch only from a commit where it may have put it itself, and never while a worktree has it checked out.
+// What it may not do, or could not, is no failure: the run knows why (`KeptBranch.problem`), the next effect tries again, and the result has
+// what the last one said, one warning. Pure: no node, pi or pew imports.
 import { gitCmd, q } from "./commands.ts";
 import type { ShellCommand } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
-import { clip, shellValue } from "./decode.ts";
+import { COMMIT_ID, clip, shellValue } from "./decode.ts";
 import { partialBranchName } from "./plan.ts";
 import { exited } from "./slice-attempt.ts";
-import { capWarnings, proceed } from "./state.ts";
-import type { Continue, Finished, RunFacts, RunState } from "./state.ts";
+import { capWarnings, handOver, proceed, warningsOf } from "./state.ts";
+import type { Continue, Finished, KeptBranch, PhaseAdvance, RunFacts, RunState, SliceOutcome } from "./state.ts";
 import type { EffectResult, SdlcResult } from "./types.ts";
 
 /** After a `git branch <name> <start>`: its failure stands (git's words and code), unless the branch is at that commit already. pew
@@ -18,53 +23,174 @@ export const orThere = (name: string, start: string): string =>
   `[ "$a" = "$(git rev-parse -q --verify ${q(`${start}^{commit}`)})" ] || exit $s; }`;
 
 const nameOf = (cfg: SdlcConfig, run: RunFacts): string => partialBranchName(cfg.featureBranchPrefix, run.input.slug);
+const placesOf = (run: RunFacts): readonly string[] => run.kept?.at ?? [];
 
-/** `git branch <prefix><slug>-partial <commit>`, which makes the branch or finds it there and never moves one; null without an accepted
- * slice. The commit holds every accepted slice: before the first wave each slice starts on the one before it, so the last one's does (also
- * when the integration worktree has not been brought to it yet); from then on the slices land on the integration branch. A text that cannot
- * be quoted is a RangeError. */
+/** The commit that holds every accepted slice: before the first wave each slice starts on the one before it, so the last one's does (also
+ * when the integration worktree has not been brought to it yet); from then on the slices land on the integration branch. */
+const tipOf = (run: RunFacts, last: SliceOutcome): string => (run.waves > 0 && run.integration !== null ? run.integration.commit : last.commit);
+
+/** `at`: the commit the branch is at, nothing when there is none, `?` when git could not look. */
+const LOOK = `at() { git rev-parse -q --verify "$b^{commit}" || [ $? -eq 1 ] || echo '?'; }; `;
+const look = (name: string): string => `b=${q(`refs/heads/${name}`)}; ${LOOK}`;
+const oneOf = (commits: readonly string[]): string => commits.map(q).join(" | ");
+
+/** Brings the branch to the commit that holds every accepted slice: makes it, moves it from where the run may have put it (`run.kept`), or
+ * finds it there; null without an accepted slice. Run again it accepts what it did. Where the branch is anywhere else, `git branch` without
+ * `-f` refuses it in git's words, as `-f` does for a branch that a worktree has checked out or rebases. A refusal prints where the branch is,
+ * then the run's commits it lacks. A text that cannot be quoted is a RangeError.
+ *
+ * What remains of the race: git looks for a checkout in the very process that writes, but the commit is compared just before it. A ref that
+ * somebody moves in between without having it checked out (`git branch -f`, a fetch into it) is moved on; the branch's reflog has that commit. */
 export function partialCommand(cfg: SdlcConfig, run: RunFacts): ShellCommand | null {
   const last = run.slices.at(-1);
   if (last === undefined) return null;
-  const start = run.waves > 0 && run.integration !== null ? run.integration.commit : last.commit;
+  const start = tipOf(run, last);
   const name = nameOf(cfg, run);
-  return gitCmd(`git branch ${q(name)} ${q(start)}${orThere(name, start)}`);
+  const to = `${q(name)} ${q(start)}`;
+  const from = placesOf(run).filter((c) => c !== start);
+  const own = [q(start), ...(run.launchHead === null ? [] : [q(`^${run.launchHead}`)]), '"^$a"'].join(" ");
+  return gitCmd(
+    `${look(name)}case $(at) in ${q(start)}) ;; ${from.length === 0 ? "" : `${oneOf(from)}) git branch -f ${to};; `}*) git branch ${to};; esac || ` +
+      `{ s=$?; a=$(at); [ "$a" = ${q(start)} ] || { [ -z "$a" ] || { printf '%s\\n' "$a"; git rev-list ${own} 2>/dev/null || echo '?'; }; exit $s; }; }`,
+  );
 }
 
-/** The end without the branch: one warning, the first of all, since the cap on the warnings drops from the end. */
-function unmade({ state, result }: Finished, name: string, why: string): Finished {
-  const run: RunFacts = { ...state.run, warnings: [`partial branch ${name} was not created: ${why}`, ...state.run.warnings] };
-  return { state: { ...state, run }, effect: null, result: { ...result, warnings: capWarnings(run.warnings) } };
+/** Deletes the branch from where the run may have put it, as `git branch -D` does it: not while a worktree has it. One that is gone is a
+ * success. A refusal prints where the branch is. The race is that of `partialCommand`; here the branch's reflog goes with it. Null when the run never made the branch: there is nothing of its own to delete. */
+export function deletePartial(cfg: SdlcConfig, run: RunFacts): ShellCommand | null {
+  const from = placesOf(run);
+  if (from.length === 0) return null;
+  const name = nameOf(cfg, run);
+  return gitCmd(
+    `${look(name)}case $(at) in '') ;; ${oneOf(from)}) git branch -q -D ${q(name)};; *) false;; esac || ` +
+      `{ s=$?; a=$(at); [ -z "$a" ] || { printf '%s\\n' "$a"; exit $s; }; }`,
+  );
 }
+
+/** What the answer of one of the two commands tells: git did it; or it did not, `git` being its words, `place` where the branch is (null:
+ * there is none) and `rest` what else was printed; or nobody knows. */
+type Told = { kind: "done" } | { kind: "refused"; git: string; place: string | null; rest: readonly string[] } | { kind: "unknown"; why: string };
+
+/** The bytes of git's words in a warning: enough for a branch's name and a worktree's path, and they leave room for what follows them. */
+const GIT_WORDS_BYTES = 512;
+
+function toldBy(r: EffectResult): Told {
+  if (!r.ok) return { kind: "unknown", why: clip(`${r.code}: ${r.message}`, GIT_WORDS_BYTES) };
+  const out = shellValue(r.value);
+  if (out === null) return { kind: "unknown", why: "unexpected result (a shell result)" };
+  if (out.exitCode === 0) return { kind: "done" };
+  const words = out.stderr.trim();
+  const git = `git branch ${exited(out.exitCode)}${words === "" ? "" : `: ${clip(words, GIT_WORDS_BYTES)}`}`;
+  const [place, ...rest] = out.stdout.trim().split("\n");
+  if (out.exitCode === null || !(place === "" || COMMIT_ID.test(place))) return { kind: "unknown", why: git };
+  return { kind: "refused", git, place: place === "" ? null : place, rest };
+}
+
+/** The slices a warning names, at most. */
+const NAMED_SLICES = 5;
+
+/** Which accepted slices are not on the branch, `missing` being the run's commits it lacks as the command printed them. */
+function lacking(run: RunFacts, missing: readonly string[]): string {
+  if (!missing.every((c) => c === "" || COMMIT_ID.test(c))) return "what it lacks is not known";
+  const ids = run.slices.filter((s) => missing.includes(s.commit)).map((s) => s.id);
+  if (ids.length === 0) return "it lacks no accepted slice";
+  const more = ids.length > NAMED_SLICES ? ` and ${ids.length - NAMED_SLICES} more` : "";
+  return `it lacks slice${ids.length === 1 ? "" : "s"} ${ids.slice(0, NAMED_SLICES).join(", ")}${more}`;
+}
+
+const withKept = (run: RunFacts, kept: KeptBranch): RunFacts => ({ ...run, kept });
+
+/** The facts once `partialCommand` was answered: where the branch may be now, and why it does not hold every accepted slice. */
+export function broughtTo(cfg: SdlcConfig, run: RunFacts, r: EffectResult): RunFacts {
+  const last = run.slices.at(-1);
+  if (last === undefined) return run;
+  const at = placesOf(run);
+  const start = tipOf(run, last);
+  const branch = `partial branch ${nameOf(cfg, run)}`;
+  const problem = (text: string): string => `${text}; commit ${start} holds every accepted slice`;
+  const told = toldBy(r);
+  switch (told.kind) {
+    case "done":
+      return withKept(run, { at: [start], problem: null });
+    case "unknown": {
+      const what = at.length === 0 ? "created" : `moved to commit ${start}`;
+      return withKept(run, { at: [...at.filter((c) => c !== start), start], problem: problem(`it is not known whether ${branch} was ${what}: ${told.why}`) });
+    }
+    case "refused": {
+      if (told.place === null) return withKept(run, { at, problem: problem(`${branch} ${at.length === 0 ? "was not created" : "is gone and was not created again"}: ${told.git}`) });
+      const where = at.includes(told.place) ? `is still at commit ${told.place}` : `is at commit ${told.place}, where this run did not put it, and stays there`;
+      return withKept(run, { at, problem: problem(`${branch} ${where}: ${told.git}; ${lacking(run, told.rest)}`) });
+    }
+  }
+}
+
+/** The facts once `deletePartial` was answered: the branch is gone, or why it was left beside the feature branch `feature`. */
+export function partialDeleted(cfg: SdlcConfig, run: RunFacts, feature: string, r: EffectResult): RunFacts {
+  const { kept: _kept, ...rest } = run;
+  const at = placesOf(run);
+  const branch = `partial branch ${nameOf(cfg, run)}`;
+  const left = (text: string): RunFacts => withKept(run, { at, problem: `${text}; feature branch ${feature} holds every accepted slice` });
+  const told = toldBy(r);
+  switch (told.kind) {
+    case "done": return rest;
+    case "unknown": return left(`it is not known whether ${branch} was deleted: ${told.why}`);
+    case "refused":
+      if (told.place === null) return rest;
+      return left(at.includes(told.place) ? `${branch} was left at commit ${told.place}: ${told.git}` : `${branch} was left at commit ${told.place}, where this run did not put it`);
+  }
+}
+
+/** The command that brings the branch up, or the facts of a run whose config names one that no command can. */
+function bring(cfg: SdlcConfig, run: RunFacts): ShellCommand | RunFacts {
+  try {
+    return partialCommand(cfg, run) ?? run;
+  } catch (e) {
+    if (!(e instanceof RangeError)) throw e;
+    return withKept(run, { at: placesOf(run), problem: `partial branch ${nameOf(cfg, run)} was not created: ${clip(e.message)}` });
+  }
+}
+
+/** The advance `next`, by which the phase took `answer` in `state`, once the partial branch is brought to a slice it accepted: that effect
+ * first, outside every scope, and the machine goes on from the same answer when it is told. `next` itself when it accepted none, or ends
+ * the run (the end has its own effect). The label is the slice's, so it is one of its own in the run. */
+export function keeping(cfg: SdlcConfig, state: RunState, answer: EffectResult, next: PhaseAdvance): PhaseAdvance {
+  const last = next.state.run.slices.at(-1);
+  if (next.result !== null || last === undefined || next.state.run.slices.length === state.run.slices.length) return next;
+  const command = bring(cfg, next.state.run);
+  if (!("cmd" in command)) {
+    const known: RunState = { ...next.state, run: command };
+    return next.effect === null ? handOver(known) : proceed(known, next.effect);
+  }
+  return proceed({ ...next.state, accepted: { before: state, answer } }, { kind: "shell", label: `keep:${last.id}:${last.attempts - 1}`, worktree: null, ...command });
+}
+
+/** The state before the acceptance, with what the answer `r` of `keeping`'s effect told of the branch. */
+export const keptBefore = (cfg: SdlcConfig, state: RunState, before: RunState, r: EffectResult): RunState =>
+  ({ ...before, run: { ...before.run, kept: broughtTo(cfg, state.run, r).kept } });
+
+/** The end with these facts: its warnings are the run's. */
+const endWith = ({ state, result }: Finished, run: RunFacts): Finished =>
+  ({ state: { ...state, run }, effect: null, result: { ...result, warnings: capWarnings(warningsOf(run)) } });
 
 /** Before the run is over with `done.result`: the partial branch's effect, outside every scope, with the end held in the state; `done`
- * itself when nothing is to be kept (the run completed, the feature branch holds the slices, or there is none). The label names the slice
- * the run stopped in and its attempt, else the last accepted slice and its last attempt. */
+ * itself when nothing is to be kept (the run completed, the feature branch holds the slices, or there is none). It is asked also when the
+ * branch was brought there before: the owner may have changed that since. The label names the slice the run stopped in and its attempt, else
+ * the last accepted slice and its last attempt. */
 export function askPartial(cfg: SdlcConfig, done: Finished): Continue | Finished {
   const { state, result, stoppedAt } = done;
   const last = state.run.slices.at(-1);
   if (result.status === "completed" || result.featureBranch !== null || last === undefined) return done;
-  let command: ShellCommand | null;
-  try {
-    command = partialCommand(cfg, state.run);
-  } catch (e) {
-    if (!(e instanceof RangeError)) throw e;
-    return unmade(done, nameOf(cfg, state.run), clip(e.message));
-  }
-  if (command === null) return done;
+  const command = bring(cfg, state.run);
+  if (!("cmd" in command)) return endWith(done, command);
   const { id, attempt } = stoppedAt ?? { id: last.id, attempt: last.attempts - 1 };
   return proceed({ ...state, partial: result }, { kind: "shell", label: `partial:${id}:${attempt}`, worktree: null, ...command });
 }
 
 /** The held end `result`, once the partial branch's effect answered `r`: its status and message stand whatever `r` says. The result names
- * the branch only if the command made it or found it at its commit. */
+ * the branch only if the command brought it to its commit or found it there. */
 export function partialAnswered(cfg: SdlcConfig, state: RunState, result: SdlcResult, r: EffectResult): Finished {
   const { partial: _partial, ...rest } = state;
-  const done: Finished = { state: rest, effect: null, result };
-  const name = nameOf(cfg, state.run);
-  const out = r.ok ? shellValue(r.value) : null;
-  if (out === null) return unmade(done, name, r.ok ? "unexpected result (a shell result)" : clip(`${r.code}: ${r.message}`));
-  if (out.exitCode === 0) return { ...done, result: { ...result, partialBranch: name } };
-  const why = out.stderr.trim();
-  return unmade(done, name, `git branch ${exited(out.exitCode)}${why === "" ? "" : `: ${clip(why)}`}`);
+  const run = broughtTo(cfg, state.run, r);
+  const done = endWith({ state: rest, effect: null, result }, run);
+  return run.kept?.problem === null ? { ...done, result: { ...done.result, partialBranch: nameOf(cfg, run) } } : done;
 }

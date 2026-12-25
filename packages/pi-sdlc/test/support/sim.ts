@@ -89,10 +89,18 @@ const headOut = (ref: string, head: string): string => `${ref}\n${head}\n1\n`;
 /** The tree the staged diff read prints on its first line (v0.2.1, spec §3 R3 (e): `git write-tree` of the index the gates
  * review, which the commit must find again), 40 hex digits. */
 export const REVIEWED_TREE = "7e57".repeat(10);
-/** The command that makes the partial branch from `start`: a branch that is there already, at the same commit, is the one it wants. */
-export const partialCmd = (start: string): string =>
-  `git branch 'sdlc/context-flag-partial' '${start}' || { s=$?; a=$(git rev-parse -q --verify 'refs/heads/sdlc/context-flag-partial^{commit}') && ` +
-  `[ "$a" = "$(git rev-parse -q --verify '${start}^{commit}')" ] || exit $s; }`;
+/** The command that brings the partial branch to `start` (launch HEAD `HEAD`), from the commits `put` where the run put it, if any. */
+export const partialCmd = (start: string, put: readonly string[] = []): string =>
+  `b='refs/heads/sdlc/context-flag-partial'; at() { git rev-parse -q --verify "$b^{commit}" || [ $? -eq 1 ] || echo '?'; }; ` +
+  `case $(at) in '${start}') ;; ${put.length === 0 ? "" : `${put.map((c) => `'${c}'`).join(" | ")}) git branch -f 'sdlc/context-flag-partial' '${start}';; `}` +
+  `*) git branch 'sdlc/context-flag-partial' '${start}';; esac || { s=$?; a=$(at); [ "$a" = '${start}' ] || { ` +
+  `[ -z "$a" ] || { printf '%s\\n' "$a"; git rev-list '${start}' '^${HEAD}' "^$a" 2>/dev/null || echo '?'; }; exit $s; }; }`;
+/** The warning of a run that has the partial branch and does not know whether git brought it to `tip`; `first`: whether git made it. */
+export const partialUnknown = (why: string, tip: string, first = false): string =>
+  `it is not known whether partial branch sdlc/context-flag-partial was ${first ? "created" : `moved to commit ${tip}`}: ${why}; commit ${tip} holds every accepted slice`;
+/** The warning when git, in the end, has no branch where the run had put it, and makes none. */
+export const partialGone = (why: string, tip: string): string =>
+  `partial branch sdlc/context-flag-partial is gone and was not created again: ${why}; commit ${tip} holds every accepted slice`;
 /** The stdout of the staged diff read (label `diff:`): the tree, then the diff. A fix's read (`fix-diff:`) prints the diff alone. */
 export const staged = (diff: string, tree: string = REVIEWED_TREE): string => `${tree}\n${diff}`;
 export const fileDiff = (path: string, lines: number): string =>
@@ -218,6 +226,8 @@ export function happyWorld(info: { plan: TddPlan; design: Design }, turns: Map<s
 export interface Step {
   effect: Effect;
   result: EffectResult;
+  /** The facts of the state that waited for the answer. */
+  run: RunFacts;
   inner?: InnerStep[];
 }
 
@@ -278,7 +288,7 @@ export function runMachine(
     const known = given(e);
     const wave = e.kind === "runWave" && known === undefined ? runBranches(e, opened, (x) => sure(x, given(x)), pick) : undefined;
     const result = wave === undefined ? sure(e, known) : deepFreeze(wave.result);
-    steps.push({ effect: e, result, ...(wave === undefined ? {} : { inner: wave.inner }) });
+    steps.push({ effect: e, result, run: adv.state.run, ...(wave === undefined ? {} : { inner: wave.inner }) });
     if (e.kind === "openWorktree" && result.ok) opened.set(e.worktree, result.value as { path: string; branch: string });
     const state = copyState ? JSON.parse(JSON.stringify(adv.state)) : adv.state;
     adv = m.advance(state, result, info.cfg);

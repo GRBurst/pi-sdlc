@@ -7,10 +7,8 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { SdlcConfig } from "../src/core/config.ts";
-import { partialCommand } from "../src/core/partial-branch.ts";
-import { initialFacts } from "../src/core/state.ts";
 import type { Effect, EffectResult, Ruling, Slice, TddPlan } from "../src/core/types.ts";
-import { WAVE_PROPERTIES } from "./support/ac4-properties.ts";
+import { END_PROPERTIES, WAVE_PROPERTIES } from "./support/ac4-properties.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
 import type { GitSandbox } from "./support/git.ts";
@@ -50,10 +48,12 @@ interface Options {
   ruling?: Partial<Ruling>;
   /** The queued questions ask for this slice. */
   adjustment?: Slice;
+  /** The owner at work: called before each effect is run. */
+  owner?: (e: Effect, box: GitSandbox) => void;
 }
 
 /** Runs `plan` in a fresh repository. `turns`: what the workers of each slice do, one entry a turn, whatever its label. */
-function real(plan: TddPlan, turns: Record<string, Turn[]>, { cfg = defaultConfig(), ruling = {}, adjustment }: Options = {}): RealRun {
+function real(plan: TddPlan, turns: Record<string, Turn[]>, { cfg = defaultConfig(), ruling = {}, adjustment, owner }: Options = {}): RealRun {
   const box = gitSandbox("pi-sdlc-wave-git-");
   boxes.push(box);
   const git = box.git();
@@ -71,6 +71,7 @@ function real(plan: TddPlan, turns: Record<string, Turn[]>, { cfg = defaultConfi
   const rng = new sim.Rng(7);
 
   function answer(e: Effect): EffectResult | undefined {
+    owner?.(e, box);
     switch (e.kind) {
       case "runWave": return undefined;
       case "openWorktree": {
@@ -123,7 +124,7 @@ function real(plan: TddPlan, turns: Record<string, Turn[]>, { cfg = defaultConfi
   return { t, box, exits, prompts, at };
 }
 
-const violations = (t: Trace): string[] => Object.entries(WAVE_PROPERTIES).flatMap(([name, check]) => check(t).map((v) => `${name}: ${v}`));
+const violations = (t: Trace): string[] => Object.entries({ ...WAVE_PROPERTIES, ...END_PROPERTIES }).flatMap(([name, check]) => check(t).map((v) => `${name}: ${v}`));
 const waves = (t: Trace): string[] => t.effects.flatMap((e) => (e.kind === "runWave" ? [e.branches.map((b) => b.id).join(" ")] : []));
 /** The caller's checkout is as it was: on its branch, at its commit, clean. */
 const untouched = ({ box }: RealRun): void => {
@@ -132,86 +133,71 @@ const untouched = ({ box }: RealRun): void => {
   assert.equal(box.git()("status", "--porcelain"), "");
 };
 
-describe("the partial branch's command on a real repository", () => {
-  const NAME = "sdlc/context-flag-partial";
-  /** A run that ends with one slice accepted, on the branch `done`, the caller on `main`. The command of a run without waves starts at
-   * the slice's commit, one with waves at the integration's. */
-  function stopped(): { box: GitSandbox; tip: string; commands: string[] } {
-    const box = gitSandbox("pi-sdlc-partial-");
-    boxes.push(box);
-    const git = box.git();
-    git("init", "-q", "-b", "main");
-    git("commit", "-q", "--allow-empty", "-m", "base");
-    git("switch", "-q", "-c", "done");
-    git("commit", "-q", "--allow-empty", "-m", "alpha");
-    const tip = git("rev-parse", "HEAD");
-    git("switch", "-q", "main");
-    const worktree = { id: "@integration", name: "integration", path: "/x", branch: "done" };
-    const outcome = { id: "alpha", commit: tip, attempts: 1, finalModel: "m", audited: false, implLines: 1, checks: [] };
-    const commands = [{ waves: 0, integration: null }, { waves: 1, integration: { worktree, commit: tip } }].map((over) => {
-      const command = partialCommand(defaultConfig(), { ...initialFacts(sim.baseInput(), true), slices: [outcome], ...over });
-      assert.ok(command !== null);
-      return command.cmd;
-    });
-    return { box, tip, commands };
-  }
-  /** What the command must leave alone: where the caller is, and what every ref and the tree hold. */
-  const state = (box: GitSandbox): string[] => [box.git()("symbolic-ref", "HEAD"), box.git()("rev-parse", "HEAD"), box.git()("status", "--porcelain"), box.git()("for-each-ref")];
+const PARTIAL = "sdlc/context-flag-partial";
+/** The run's own files that the partial branch holds, or null when there is none. */
+const onPartial = (box: GitSandbox): string[] | null => {
+  const r = box.sh(`git ls-tree -r --name-only refs/heads/${PARTIAL} -- src`);
+  return r.status === 0 ? r.stdout.split("\n").filter((x) => x !== "" && x !== "src/base.txt").map((x) => /^src\/(.*)\.txt$/.exec(x)?.[1] ?? x) : null;
+};
 
-  test("it makes the branch; run again it succeeds and changes nothing; the caller's checkout is as it was", () => {
-    for (const i of [0, 1]) {
-      const { box, tip, commands } = stopped();
-      const before = state(box);
-      assert.equal(box.sh(commands[i]).status, 0);
-      const made = state(box);
-      assert.equal(box.git()("rev-parse", `refs/heads/${NAME}`), tip);
-      assert.deepEqual(made.slice(0, 3), before.slice(0, 3));
-      assert.equal(box.sh(commands[i]).status, 0);
-      assert.deepEqual(state(box), made);
-      assert.equal(box.git()("config", "--default", "none", `branch.${NAME}.merge`), "none", "it tracks nothing");
+describe("the accepted slices while a run works and when it ends, on a real repository (A14)", () => {
+  const after = { dependsOn: ["base"] };
+  const plan: TddPlan = {
+    slices: [lineOf("base", { files: ["src/zero.txt"], check: "grep -q done src/zero.txt" }), lineOf("alpha", after), lineOf("beta", after), lineOf("gamma", { dependsOn: ["alpha", "beta"] })],
+    suiteCheck: null,
+  };
+  const turns = (): Record<string, Turn[]> =>
+    ({ ...Object.fromEntries(["alpha", "beta", "gamma"].map((id) => [id, plainTurns(id)])), base: [{ files: { "test/base.txt": "expects done\n" } }, { files: { "src/zero.txt": "done\n" } }] });
+  /** Without the cleanup agent, whose warnings are its own. */
+  const cfg = defaultConfig();
+  cfg.workflows.hybrid.finalizeCleanup = false;
+  /** What the owner does before the effect with this label. */
+  const at = (label: string, act: (box: GitSandbox) => void) => (e: Effect, box: GitSandbox): void => void (sim.keyOf(e) === label && act(box));
+
+  test("the owner sees them on the branch from the first one on; the finished run has the feature branch alone", () => {
+    const seen = new Map<string, string[] | null>();
+    const r = real(plan, turns(), { cfg, owner: (e, box) => void (e.kind === "agent" && e.step === "implement" && seen.set(e.label.split(":")[1], onPartial(box))) });
+    assert.equal(r.t.result.status, "completed", r.t.result.message);
+    assert.deepEqual(Object.fromEntries(seen), { base: null, alpha: ["zero"], beta: ["zero"], gamma: ["alpha", "beta", "zero"] });
+    assert.deepEqual(r.box.git()("for-each-ref", "--format=%(refname:short)").split("\n"), ["main", "sdlc/context-flag"]);
+    assert.deepEqual([r.t.result.partialBranch, r.t.result.warnings, violations(r.t)], [null, [], []]);
+    untouched(r);
+  });
+
+  test("it ends early: the branch holds what was accepted, and the result names it", () => {
+    const r = real(plan, { ...turns(), gamma: [{ says: err("EFFECT_FAILED", "the session is gone") }] }, { cfg });
+    assert.deepEqual([r.t.result.status, r.t.result.partialBranch, r.t.result.warnings, violations(r.t)], ["failed", PARTIAL, [], []], r.t.result.message);
+    assert.deepEqual(onPartial(r.box), ["alpha", "beta", "zero"]);
+    untouched(r);
+  });
+
+  test("the owner has it checked out to the end: it stays as it was, the run completes, one warning; a run that ends early says what it lacks", () => {
+    const look = (box: GitSandbox): string => `${box.base}/look`;
+    const owner = at("runWave 0", (box) => void box.git()("worktree", "add", "-q", look(box), PARTIAL));
+    const done = real(plan, turns(), { cfg, owner });
+    const base = done.t.run.slices[0].commit;
+    assert.equal(done.t.result.status, "completed", done.t.result.message);
+    assert.deepEqual(done.t.result.warnings, [
+      `partial branch ${PARTIAL} was left at commit ${base}: git branch exited 1: error: cannot delete branch '${PARTIAL}' used by worktree at '${look(done.box)}'; feature branch sdlc/context-flag holds every accepted slice`,
+    ]);
+    const early = real(plan, { ...turns(), gamma: [{ says: err("EFFECT_FAILED", "the session is gone") }] }, { cfg, owner });
+    const { result, run } = early.t;
+    assert.deepEqual([result.status, result.partialBranch], ["failed", null]);
+    assert.deepEqual(result.warnings, [
+      `partial branch ${PARTIAL} is still at commit ${run.slices[0].commit}: git branch exited 128: fatal: cannot force update the branch '${PARTIAL}' used by worktree at '${look(early.box)}'; ` +
+        `it lacks slices alpha, beta; commit ${run.integration?.commit} holds every accepted slice`,
+    ]);
+    for (const r of [done, early]) {
+      assert.deepEqual([onPartial(r.box), r.box.git(look(r.box))("status", "--porcelain"), violations(r.t)], [["zero"], "", []]);
+      untouched(r);
     }
   });
 
-  test("a branch of that name that is at the commit already, checked out by the owner too, is taken for made and stays", () => {
-    const { box, commands } = stopped();
-    box.git()("switch", "-q", "-c", NAME, "done");
-    const before = state(box);
-    assert.equal(box.sh(commands[0]).status, 0);
-    assert.deepEqual(state(box), before);
-  });
-
-  test("a branch of that name at another commit is refused with git's own words and code, and stays, checked out or not", () => {
-    for (const checkedOut of [false, true]) {
-      for (const i of [0, 1]) {
-        const { box, commands } = stopped();
-        box.git()(...(checkedOut ? ["switch", "-q", "-c", NAME, "main"] : ["branch", NAME, "main"]));
-        const before = state(box);
-        const bare = box.sh(`git branch ${NAME} done`);
-        const r = box.sh(commands[i]);
-        assert.notEqual(r.status, 0);
-        assert.deepEqual([r.status, r.stdout, r.stderr], [bare.status, "", bare.stderr]);
-        assert.deepEqual(state(box), before);
-      }
+  test("the owner has it checked out for a while, or deletes it: the next wave brings it up again, and nothing is said", () => {
+    for (const acts of [[["runWave 0", ["worktree", "add", "-q", "../look", PARTIAL]], ["runWave 1", ["worktree", "remove", "../look"]]], [["runWave 0", ["branch", "-D", PARTIAL]]]] as const) {
+      const r = real(plan, turns(), { cfg, owner: (e, box) => acts.forEach(([label, args]) => void at(label, (b) => void b.git()(...args))(e, box)) });
+      assert.deepEqual([r.t.result.status, r.t.result.warnings, onPartial(r.box), violations(r.t)], ["completed", [], null, []], r.t.result.message);
     }
-  });
-
-  test("a branch below the name (`<slug>-partial/x`) is in the way: git's words and code, nothing made", () => {
-    const { box, commands } = stopped();
-    box.git()("branch", `${NAME}/x`, "main");
-    const before = state(box);
-    const r = box.sh(commands[0]);
-    assert.equal(r.status, 128);
-    assert.match(r.stderr, /^fatal: .*sdlc\/context-flag-partial\/x/);
-    assert.deepEqual(state(box), before);
-  });
-
-  test("a start that is gone, or a name git does not take, is refused with git's words", () => {
-    const { box, tip, commands } = stopped();
-    const gone = box.sh(commands[0].replaceAll(tip, "0".repeat(39) + "1"));
-    assert.equal(gone.status, 128);
-    assert.match(gone.stderr, /^fatal: /);
-    box.git()("branch", "sdlc", "main"); // sdlc/… cannot be made beside it
-    assert.equal(box.sh(commands[1]).status, 128);
   });
 });
 

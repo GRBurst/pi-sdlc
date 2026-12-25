@@ -33,7 +33,7 @@ import { COMMIT_ID, clip, isObj, shellValue, textValue, usageRead, writeValue } 
 import { guidesFor, pathLanguages } from "./languages.ts";
 import { ledgerJson, ledgerMarkdown } from "./ledger.ts";
 import { featureBranch, quotePath } from "./plan.ts";
-import { orThere } from "./partial-branch.ts";
+import { deletePartial, orThere, partialDeleted } from "./partial-branch.ts";
 import { STATUS_CMD, headCmd, parseHead, parseStatus } from "./phase-slices.ts";
 import { cleanupPrompt, indentRest, requirementLine } from "./prompts.ts";
 import { isUsageReport, renderReport, reportFacts } from "./report.ts";
@@ -85,6 +85,7 @@ type Sub =
   | { step: "caller"; fin: Fin }
   | { step: "ancestry"; fin: Fin; index: number }
   | { step: "branch"; fin: Fin }
+  | { step: "delete_partial"; fin: Fin }
   | { step: "remove"; fin: Fin; index: number }
   | { step: "delete_branch"; fin: Fin; index: number }
   | { step: "usage"; fin: Fin }
@@ -96,7 +97,7 @@ const PLAIN: Readonly<Record<Step, "plain" | "index" | "failure" | "reason">> = 
   phase: "plain", cleanup: "plain", cleanup_head: "failure", cleanup_fold: "plain", cleanup_status: "plain",
   cleanup_check: "index", cleanup_suite: "plain", cleanup_staged: "plain", cleanup_commit: "plain", cleanup_commit_id: "plain",
   cleanup_reset: "reason", artifacts_write: "plain", artifacts_commit: "plain", artifacts_reset: "reason", caller: "plain",
-  ancestry: "index", branch: "plain", remove: "index", delete_branch: "index", usage: "plain", archive: "plain",
+  ancestry: "index", branch: "plain", delete_partial: "plain", remove: "index", delete_branch: "index", usage: "plain", archive: "plain",
 };
 
 const isStr = (v: unknown): v is string => typeof v === "string";
@@ -196,7 +197,8 @@ function whatOf(sub: Sub, c: Ctx, cfg: SdlcConfig, run: RunFacts): string {
     case "artifacts_reset": return `reset of ${last} after the artifacts`;
     case "caller": return "the caller's checkout";
     case "ancestry": return `ancestry of slice ${idAt(sub.index)}`;
-    case "branch": return `feature branch ${featureName(cfg, run)}`;
+    case "branch": return `it is not known whether the feature branch ${featureName(cfg, run)} was created`;
+    case "delete_partial": return "deleting the partial branch";
     case "remove": return removal(sub.index, (w) => `removal of ${worktreeOf(w)}`);
     case "delete_branch": return removal(sub.index, (w) => `${worktreeOf(w)} was removed; deleting its branch ${w.branch}`);
     case "usage": return "usage";
@@ -621,6 +623,18 @@ function askRemove(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, index: numb
   return proceed(at(run, { step: "usage", fin: next }), { kind: "usage" });
 }
 
+/** Between steps (3) and (4) the partial branch is deleted (`partial-branch.ts`): the feature branch is there by then, so a run that is cut at
+ * any point has the accepted slices on one of the two, and nothing of the run is removed before that. Whatever becomes of it, the run goes on. */
+function askDeletePartial(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance {
+  const command = deletePartial(cfg, run);
+  if (command === null) return afterBranches(run, cfg, c, fin);
+  return proceed(at(run, { step: "delete_partial", fin }), { kind: "shell", label: "delete-partial:-:0", worktree: null, ...command });
+}
+
+/** Step (4), or step (5) when the caller's checkout changed: then every worktree is kept. */
+const afterBranches = (run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance =>
+  fin.mismatch === null ? askRemove(run, cfg, c, fin, 0) : proceed(at(run, { step: "usage", fin }), { kind: "usage" });
+
 /** The deletion of the branch of the run's worktree `index`, which was removed. */
 function askDeleteBranch(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, index: number): PhaseAdvance {
   const w = runWorktrees(run)[index];
@@ -682,6 +696,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
   const fail = (line: string): Finished => failed(state, c, fin, line);
 
   if (sub.step === "usage") return afterUsage(state, cfg, c, { ...fin, usage: usageRead(r) });
+  if (sub.step === "delete_partial") return afterBranches(partialDeleted(cfg, run, featureName(cfg, run), r), cfg, c, fin);
   if (!r.ok) {
     const line = `${what}: ${clip(`${r.code}: ${r.message}`)}`;
     switch (sub.step) {
@@ -833,13 +848,12 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
     case "branch": {
       const name = featureName(cfg, run);
       if (out.exitCode !== 0) {
-        const line = out.exitCode === 1 && out.stdout.trim() === fin.tip
+        const line = out.exitCode === null ? `${what}: ${exitLine("git branch", out)}` : out.exitCode === 1 && out.stdout.trim() === fin.tip
           ? `the feature branch ${name} was not created: the commit ${fin.tip} with the accepted work is not an ancestor of ${c.last.branch} (${ownerOf(c.last)})`
           : exitLine(`the feature branch ${name} was not created: git branch`, out);
         return failed(state, c, fin, line, skippedAfter("branch", c, cfg, run, fin));
       }
-      const next = { ...fin, featureBranch: name };
-      return next.mismatch === null ? askRemove(run, cfg, c, next, 0) : proceed(at(run, { step: "usage", fin: next }), { kind: "usage" });
+      return askDeletePartial(run, cfg, c, { ...fin, featureBranch: name });
     }
     case "remove": {
       const w = runWorktrees(run)[sub.index];
