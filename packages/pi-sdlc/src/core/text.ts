@@ -31,10 +31,31 @@ export function utf8Bytes(text: string): number {
  * character (C0/C1 controls, U+2028/U+2029, zero-width U+200B–U+200D, the bidi marks LRM/RLM/ALM, embeddings, overrides and isolates) become one blank; trimmed. */
 export const oneLine = (s: string): string => s.replace(/[\s\p{Cc}\u2028\u2029\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069]+/gu, " ").trim();
 
-/** One line of prose with every markdown-significant ASCII character escaped: `oneLine`, then a backslash before each of
- * `` \ ` * _ { } [ ] ( ) # + - . ! | < > & ~ : ``. The core's one escape for model text it prints into markdown (the guardian's
- * proposals, the overview's appended sections): nothing in the result can open a heading, list, quote, table, link or tag. */
-export const inline = (s: string): string => oneLine(s).replace(/[\\`*_{}[\]()#+\-.!|<>&~:]/g, "\\$&");
+/** What in a line of prose could begin or end markup, for pi's Markdown view (marked and pi's own math) and for GitHub. What needs two
+ * ends is stopped at one of them, the one that prose has less often. "(" and "[" stay: pi reads "\(" and "\[" as math. */
+const MARKUP = new RegExp([
+  /\\(?=[!-/:-@[-`{-~]|$)/, // an escape, also of what the caller writes next
+  /[`\]$]/, // code; the end of the label of every link, image, definition, footnote and task; math
+  // emphasis, both ends: the caller may have opened it (an option's title is bold), and marked pairs some that CommonMark does not
+  /(?!(?<= )\* )\*/, // but not one between blanks
+  /(?!(?<= )_ |(?<=[A-Za-z0-9])_[A-Za-z0-9])_/, // nor inside a word
+  /(?<! )~|~$/, // the end of a strikethrough; a fence; GitHub looks past a "~" for the end of the caller's bold
+  /<(?! )/, // html, an address in angle brackets; marked looks for a tag's ">" across other markup
+  /&(?=#?[A-Za-z0-9]+;)/, // an entity
+  /:(?=\/\/)|(?<=www)\.|(?<=[\w.+-])@(?=[\w-]*\.)/, // a bare address: a URL, www, a mail address
+  // at the start of the line
+  /(?<=^\[)\^/, // a footnote's text: GitHub takes "\]" for the end of its label too
+  /^#(?=#{0,5} )|^>|^[-+](?= |$)|(?<=^\d{1,9})[.)](?= |$)/, // a heading, a quote, a list item
+  /^=(?==*$)|^[-:|](?=[-:| ]*$)/, // the whole line: a rule, or what makes the line above a heading or a table's head
+  // at its end
+  /(?<![^ ])#(?=#*$)/, // the end of a heading, which is not shown
+].map((r) => r.source).join("|"), "g");
+
+/** Free text as one line of prose that no renderer reads as markup, wherever it stands: `oneLine`, then a backslash before each
+ * character that could begin or end some (`MARKUP`), and before no other, so that the text stays readable. The core's one escape for
+ * model text it prints into markdown (the guardian's proposals, the overview's appended sections, the report, the artifacts).
+ * checks/inline-render renders its results with pi and with GitHub's parser. */
+export const inline = (s: string): string => oneLine(s).replace(MARKUP, "\\$&");
 
 /** An inline code span: one line, fenced by a backtick run longer than any inside. */
 export function code(s: string): string {

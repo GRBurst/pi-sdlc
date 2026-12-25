@@ -2223,10 +2223,10 @@ describe("M6.25 design.md lists the requirements, the assumptions, the alternati
       "# A --context flag", "", "Copy each file into the launch dir and name it in the call.", "",
       "## Design", "", "Parse the flags, stat the files, copy them, list them in args.startContext.", "",
       "## Requirements", "", "- AC-1 (ac): --context a.md b.md copies both", "- AC-2 (ac): a missing file is an error", "",
-      "## Assumptions", "", "- Files are UTF\\-8", "- Globs are \\*not\\* expanded by the shell", "",
-      "## Alternatives", "", "- Symlink the files (rejected: Breaks on Windows \\(no admin\\)\\.)", "- Copy lazily (rejected: Racy\\.)", "",
-      "## Risk signals", "", "- `public_or_wire_contract` at `src/cli.ts:12`: The flag is a public contract\\.",
-      "- `thin_or_missing_tests` at `src/copy.ts`: No tests \\| none", "",
+      "## Assumptions", "", "- Files are UTF-8", "- Globs are \\*not\\* expanded by the shell", "",
+      "## Alternatives", "", "- Symlink the files (rejected: Breaks on Windows (no admin).)", "- Copy lazily (rejected: Racy.)", "",
+      "## Risk signals", "", "- `public_or_wire_contract` at `src/cli.ts:12`: The flag is a public contract.",
+      "- `thin_or_missing_tests` at `src/copy.ts`: No tests | none", "",
       "## Tier", "", "standard (proposed low): The task names no tier.", "",
     ].join("\n"));
   });
@@ -2237,7 +2237,7 @@ describe("M6.25 design.md lists the requirements, the assumptions, the alternati
     const none = designOf({ ...RICH, alternatives: [], riskSignals: [] }).split("\n");
     assert.deepEqual(none.slice(none.indexOf("## Alternatives"), none.indexOf("## Alternatives") + 4), ["## Alternatives", "", "None.", ""]);
     assert.deepEqual(none.slice(none.indexOf("## Risk signals"), none.indexOf("## Risk signals") + 4), ["## Risk signals", "", "None.", ""]);
-    assert.ok(none.includes("- Files are UTF\\-8"));
+    assert.ok(none.includes("- Files are UTF-8"));
   });
 
   test("the model's text is one escaped line each: a line break cannot open a heading, a list item or a table", () => {
@@ -2247,7 +2247,7 @@ describe("M6.25 design.md lists the requirements, the assumptions, the alternati
     });
     const heads = text.split("\n").filter((l) => l.startsWith("#"));
     assert.deepEqual(heads, ["# A --context flag", "## Design", "## Requirements", "## Assumptions", "## Alternatives", "## Risk signals", "## Tier"]);
-    assert.ok(text.includes("- x \\# Not a heading \\- not an item\n"));
+    assert.ok(text.includes("- x # Not a heading - not an item\n"));
   });
 });
 
@@ -3883,7 +3883,7 @@ describe("M6.25 review N1/N2: blank list items and the plan's model text", () =>
   test("N2: plan.md's goal is one escaped line and the check a code span", () => {
     const plan: TddPlan = { slices: [slice("alpha", { goal: "Do it\n# Heading *x*", check: "sh -c 'a `b`'\n# x" })], suiteCheck: null };
     const lines = planOf(plan).split("\n");
-    assert.ok(lines.includes("- goal: Do it \\# Heading \\*x\\*"), lines.join("\n"));
+    assert.ok(lines.includes("- goal: Do it # Heading \\*x\\*"), lines.join("\n"));
     assert.ok(lines.includes("- check: ``sh -c 'a `b`' # x``"), lines.join("\n"));
     assert.equal(lines.filter((l) => l.startsWith("#")).length, 2);
   });

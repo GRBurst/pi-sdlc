@@ -5,9 +5,10 @@ import assert from "node:assert/strict";
 import { adjustCheckpoint, adjustProposal, MAX_FILES_LINE, NO_REASON, proposalMarkdown, shiftCheckpoint } from "../src/core/proposal.ts";
 import type { AdjustItem, ProposalInput } from "../src/core/proposal.ts";
 import { C1_CONTEXT_MAX, C1_PROMPT_MAX } from "../src/core/brief.ts";
-import { utf8Bytes } from "../src/core/text.ts";
+import { inline, utf8Bytes } from "../src/core/text.ts";
 import type { Question, Ruling, ScopePath, Slice } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
+import { withoutEscapes } from "./support/hostile-text.ts";
 import { pewInput, validateCheckpoint } from "./support/pew-validation.ts";
 import { Rng } from "./support/sim.ts";
 
@@ -73,7 +74,7 @@ describe("proposalMarkdown", () => {
     const l = lines(proposalMarkdown(input()));
     for (const want of [
       "Which unit?", "Second line", "Evidence:", "docs say ms", "The worker's default:", "seconds", "`ms` → `seconds`", "use seconds",
-      "\\[verified\\: code\\] fine", "moderate", "- `R1`", "- `R2`", "a new overview",
+      "[verified: code\\] fine", "moderate", "- `R1`", "- `R2`", "a new overview",
       "Yes = the run continues with this decision; No = the run stops (human_stop), accepted slices stay on the partial branch.",
     ]) assert.ok(l.includes(want), want);
   });
@@ -90,7 +91,7 @@ describe("proposalMarkdown", () => {
     const l = lines(md);
     const i = l.indexOf("## Options");
     assert.ok(i > l.indexOf("## Impacted requirements") && i < l.indexOf("## What would change the decision"));
-    assert.deepEqual(l.slice(i + 2, i + 9), ["1. **A \\| b**", "   slow", "2. **B**", "   ```", "   fast", "   risky", "   ```"]);
+    assert.deepEqual(l.slice(i + 2, i + 9), ["1. **A | b**", "   slow", "2. **B**", "   ```", "   fast", "   risky", "   ```"]);
   });
   test("empty model text renders (empty)", () => {
     const l = lines(proposalMarkdown(input({ ruling: ruling({ answer: " \n " }) })));
@@ -98,7 +99,7 @@ describe("proposalMarkdown", () => {
   });
   test("an option with an empty title is (untitled)", () => {
     const md = proposalMarkdown(input({ ruling: ruling({ options: [{ title: " \n ", consequence: "x" }] }) }));
-    assert.ok(lines(md).includes("1. **\\(untitled\\)**"));
+    assert.ok(lines(md).includes("1. **(untitled)**"));
   });
   test("added paths are listed; the maxFiles line iff they exceed the bound", () => {
     const cfg = defaultConfig();
@@ -147,19 +148,25 @@ describe("proposalMarkdown", () => {
     assert.deepEqual(f("\n\n a\nb \n\n"), ["```", "a", "b", "```"]);
     assert.deepEqual(f("\n\n only \n\n"), ["only"]);
   });
-  test("one-line model text escapes every markdown-significant ASCII character", () => {
+  test("one-line model text: what could be markup is escaped, the rest is as the model wrote it", () => {
     const answer = (t: string): string => { const l = lines(proposalMarkdown(input({ ruling: ruling({ answer: t }) }))); return l[l.indexOf("## Answer") + 2] ?? ""; };
     assert.equal(answer("[click](http://evil.example) ![i](u) <b>x</b> &amp; ~~s~~ www.evil.example"),
-      "\\[click\\]\\(http\\://evil\\.example\\) \\!\\[i\\]\\(u\\) \\<b\\>x\\</b\\> \\&amp; \\~\\~s\\~\\~ www\\.evil\\.example");
+      "[click\\](http\\://evil.example) ![i\\](u) \\<b>x\\</b> \\&amp; ~\\~s\\~\\~ www\\.evil.example");
     assert.equal(answer("# h"), "\\# h");
     assert.equal(answer("- l"), "\\- l");
     assert.equal(answer("+ l"), "\\+ l");
     assert.equal(answer("1. l"), "1\\. l");
-    assert.equal(answer("> q | t"), "\\> q \\| t");
-    assert.equal(answer("a\\b {x} _y_ *z* `c`"), "a\\\\b \\{x\\} \\_y\\_ \\*z\\* \\`c\\`");
+    assert.equal(answer("> q | t"), "\\> q | t");
+    assert.equal(answer("a\\b {x} _y_ *z* `c`"), "a\\b {x} \\_y\\_ \\*z\\* \\`c\\`");
+    assert.equal(answer("(int 0..20 / int 1..100), a-b, v1.2.3, f(x) in src/core/text.ts:37"), "(int 0..20 / int 1..100), a-b, v1.2.3, f(x) in src/core/text.ts:37");
   });
-  test("a backslash is escaped; an empty id or path is -; whitespace-only evidence is none; a title skips leading blank lines", () => {
-    assert.equal(lines(proposalMarkdown(input({ question: question({ question: "a\\b" }) })))[0], "# Shift proposal q3: a\\\\b");
+  test("one line that starts as pi's display math is a fenced block: pi reads its start as math whatever is escaped", () => {
+    const l = lines(proposalMarkdown(input({ ruling: ruling({ answer: "\\[x^2\\]", options: [{ title: "\\[t", consequence: "\\[c" }] }) })));
+    assert.deepEqual(l.slice(l.indexOf("## Answer") + 2, l.indexOf("## Assessment") - 1), ["```", "\\[x^2\\]", "```"]);
+    assert.deepEqual(l.slice(l.indexOf("## Options") + 2, l.indexOf("## What would change the decision") - 1), ["1. **\\\\[t**", "   ```", "   \\[c", "   ```"]);
+  });
+  test("a backslash before punctuation is escaped; an empty id or path is -; whitespace-only evidence is none; a title skips leading blank lines", () => {
+    assert.equal(lines(proposalMarkdown(input({ question: question({ question: "a\\*b\\c" }) })))[0], "# Shift proposal q3: a\\\\\\*b\\c");
     assert.ok(lines(proposalMarkdown(input({ run: " \n " }))).includes("- Run: -"));
     assert.ok(lines(proposalMarkdown(input({ ruling: ruling({ addPaths: [P("")] }) }))).includes("- file -"));
     assert.ok(lines(proposalMarkdown(input({ question: question({ evidence: " \n\t " }) }))).includes("Evidence: none"));
@@ -167,7 +174,7 @@ describe("proposalMarkdown", () => {
   });
   test("a title keeps to one line and escapes markdown characters", () => {
     const md = proposalMarkdown(input({ question: question({ question: "Use *x* [y](z) <b> `c`?\nmore" }) }));
-    assert.equal(lines(md)[0], "# Shift proposal q3: Use \\*x\\* \\[y\\]\\(z\\) \\<b\\> \\`c\\`?");
+    assert.equal(lines(md)[0], "# Shift proposal q3: Use \\*x\\* [y\\](z) \\<b> \\`c\\`?");
   });
   test("line ends of every kind stay inside the blockquote", () => {
     const md = proposalMarkdown(input({ ruling: ruling({ answer: "a\r\nb\rc\u2028d\u0085e" }) }));
@@ -249,16 +256,15 @@ describe("adjustProposal", () => {
     }));
     assert.equal(l.filter((x) => x.startsWith("```") || x.startsWith("|") || x === "# g").length, 0);
     assert.ok(l.includes("- Goal: \\# g \\`\\`\\`"));
-    assert.ok(l.includes("- Rationale: \\| r \\|"));
-    assert.ok(l.includes("- Why: \\# no \\- x"));
+    assert.ok(l.includes("- Rationale: | r |"));
+    assert.ok(l.includes("- Why: \\# no - x"));
     assert.deepEqual(l.filter((x) => x.startsWith("### ")), ["### q1: \\# t"]);
   });
 });
 
 // Structure: every fence opened is closed; a line with model text (marked ZQ) outside a fence, once our template prefix is
-// removed, has no unescaped markdown character, so it cannot open a heading, list, quote, table, link, image or HTML.
+// removed, is as `inline` escapes it (test/text.test.ts), so it cannot open a heading, list, quote, table, link, image or HTML.
 const TEMPLATE = /^(# Shift proposal q3: |### q\d+: |- Slice: `s1`: |- Goal: |- Rationale: |- Why: |- Escalated by the guardian: |Escalated by the guardian: |\d+\. \*\*|   )/;
-const MARKUP = new Set("\\`*_{}[]()#+-.!|<>&~:");
 function assertStructure(md: string, where: string): void {
   let fence = 0;
   for (const raw of md.split("\n")) {
@@ -271,10 +277,7 @@ function assertStructure(md: string, where: string): void {
     if (!raw.includes("ZQ")) continue;
     let rest = raw.replace(TEMPLATE, "");
     if (/^\d+\. \*\*/.test(raw)) rest = rest.replace(/\*\*$/, "");
-    for (let k = 0; k < rest.length; k++) {
-      if (rest[k] === "\\") { k++; continue; }
-      assert.ok(!MARKUP.has(rest[k]), `${where}: unescaped ${rest[k]} in ${JSON.stringify(raw)}`);
-    }
+    assert.equal(rest, inline(withoutEscapes(rest)), `${where}: ${JSON.stringify(raw)}`);
   }
   assert.equal(fence, 0, `${where}: a fence stays open`);
 }
@@ -330,7 +333,7 @@ describe("checkpoints", () => {
   });
   test("1000 seeded random proposals pass pew's validateCheckpoint (both checkpoints)", () => {
     const rng = new Rng(20261218);
-    const alphabet = ["a", "Z", " ", "\n", "\r", "|", "`", "#", "*", "\\", "é", "日本", "😀", "\u2028", "\u0000", "\ud800", "-", ">", "<", "]"];
+    const alphabet = ["a", "Z", " ", "\n", "\r", "|", "`", "#", "*", "\\", "é", "日本", "😀", "\u2028", "\u0000", "\ud800", "-", ">", "<", "]", "["];
     const raw = (max: number): string => Array.from({ length: rng.int(0, max) }, () => rng.pick(alphabet)).join("");
     const text = (max: number): string => raw(max).split(/\r\n|[\r\n\u0085\u2028\u2029]/).map((l) => `${l}ZQ`).join("\n");
     const cfg = defaultConfig();

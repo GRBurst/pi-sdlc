@@ -779,19 +779,19 @@ process's `PATH`.
   context for review and fix prompts are not supported yet.
 - A free-text note channel at a proposal's checkpoint (an ask tool) and design
   clarification rounds at C1 are follow-ups.
-- One-line model text is escaped character by character, so the text the owner
-  reads is hard to read. `inline`
-  (`packages/pi-sdlc/src/core/text.ts:37`) puts a backslash before every
-  markdown-significant ASCII character: a line the guardian wrote as
-  `(int 0..20 / int 1..100 / int 0..20 / int 1..10000)` reaches the owner as
-  `\(int 0\.\.20 / int 1\.\.100 / int 0\.\.20 / int 1\.\.10000\)`. It shapes
-  the guardian's `proposals/*.md` and the checkpoints that quote them
-  (`src/core/proposal.ts`), the overview's assumption bullets (`brief.ts:120`)
-  and `report.md` (`report.ts:232`, `phase-finalize.ts:364`). The escape is
-  what stops model text rendering as markup in pi's Markdown view, and
-  multi-line text is already fenced and readable; follow up on narrowing the
-  set to what can start a block, a link or emphasis, or on a code span, without
-  losing that guarantee.
+- Recovering a whole interrupted run is unverified. That a run in the background
+  goes on after an orderly shutdown was measured on pew's host alone, with a
+  scripted core and shell steps ("A stop and the function's result" in
+  `docs/runtime-facts.md`). A run that died with an owner checkpoint open and
+  was resumed after a machine restart re-ran the first slice's implementer
+  instead of continuing where it stopped, then ended `failed` on a
+  slice-checkout read (run
+  `e6b001a6-8776-4693-9e90-a0ceba6bd6d7`, 2026-12-21; five slices were already
+  committed on their own branches and none of them reached a feature branch).
+  Follow up: what a resume replays versus re-executes, how to tell a resumed run
+  from a fresh one, and how to keep the slices a dead run already committed.
+- Make finalize resumable: a run stopped after its first worktree was removed, or
+  while the feature branch was created, ends `failed` on a resume ("Recovery").
 - Open: phases as data, local-only and cloud-only workflows, a plan checkpoint
   for tier `critical`, pruning of launch directories.
 

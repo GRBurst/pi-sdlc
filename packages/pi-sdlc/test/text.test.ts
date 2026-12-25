@@ -5,6 +5,8 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { cell, code, inline, oneLine, span, utf8Bytes, utf8Encode } from "../src/core/text.ts";
+import { hostileText, withoutEscapes } from "./support/hostile-text.ts";
+import { Rng } from "./support/sim.ts";
 
 test("oneLine: whitespace runs, controls, line/paragraph separators and bidi controls become one blank; trimmed (M2.7 review L5)", () => {
   assert.equal(oneLine("  a\n\r\n b\tc\u0000d\u2028e\u2029f\u202eg\u2066h  "), "a b c d e f g h");
@@ -88,52 +90,84 @@ describe("one byte helper (N3)", () => {
   });
 });
 
-describe("inline (M6.8): the one markdown escape of the core's one-lined texts", () => {
-  /** Every ASCII character that can open or continue markup in one line of prose. */
-  const SPECIAL = "\\`*_{}[]()#+-.!|<>&~:";
+describe("inline: one line of prose, readable, that no renderer reads as markup", () => {
+  test("what a model writes in passing stays as it is", () => {
+    for (const text of [
+      "plain words", "(int 0..20 / int 1..100)", "a-b", "v1.2.3", "src/core/text.ts:37", "f(x)", "snake_case", "Use {x: 1} | null!", "a[0", "C:\\dir\\new", "\\d+",
+      "2 * 3", "a _ b", "a < b", "a > b", "x => y", "R&D & more", "&copy", "#12 and C# too", "#tag", "-5 to +5", "--flag", "1.5 s", "1.x", "a - b", "a = b",
+      "about ~5 ms", "@scope/name", "user@host", "ssh: a/b", "WWW.e.x", "wow. ok", "Az09 /,;\"'?=@^%éü日本😀",
+    ]) assert.equal(inline(text), text);
+  });
 
-  test("a line is oneLine's, with every markdown-significant ASCII character behind a backslash", () => {
-    assert.equal(inline("plain words"), "plain words");
-    assert.equal(inline("  a\n## b  "), "a \\#\\# b");
-    assert.equal(
-      inline("*a* _b_ `c` [d](e) #f 1. g | h <i> &j ~k !l +m -n {o} p:q \\r"),
-      "\\*a\\* \\_b\\_ \\`c\\` \\[d\\]\\(e\\) \\#f 1\\. g \\| h \\<i\\> \\&j \\~k \\!l \\+m \\-n \\{o\\} p\\:q \\\\r",
-    );
-    assert.equal(inline("a\u2028b\u202ec"), "a b c", "line separators and bidi controls are one blank, as in oneLine");
+  test("a line is oneLine's", () => {
+    assert.equal(inline("  a\n## b  "), "a ## b");
+    assert.equal(inline("a\u2028b\u202ec"), "a b c", "line separators and bidi controls are one blank");
     assert.equal(inline(" \n\t "), "");
   });
 
-  test("a character that is not special stays as it is: letters, digits, blanks, slash, comma, quotes, non-ASCII", () => {
-    const keep = "Az09 /,;\"'?=@^%$éü日本😀";
-    assert.equal(inline(keep), keep);
-  });
+  // one line per clause of the rule: [what it would be, the text, the text escaped]
+  const ESCAPED: readonly [string, string, string][] = [
+    ["an escape", "a\\*b \\\\ \\(x\\)", "a\\\\\\*b \\\\\\ \\\\(x\\\\)"],
+    ["an escape of what the caller writes next", "a\\", "a\\\\"],
+    ["code", "`a` ```", "\\`a\\` \\`\\`\\`"],
+    ["a link", "[a](http://e.x) [a][b] [a]", "[a\\](http\\://e.x) [a\\][b\\] [a\\]"],
+    ["an image", "![a](b)", "![a\\](b)"],
+    ["a definition, a footnote", "[a]: b [^1]", "[a\\]: b [^1\\]"],
+    ["a footnote's text, which GitHub shows nowhere", "[^1]: a", "[\\^1\\]: a"],
+    ["a task", "[x] done", "[x\\] done"],
+    ["math", "$x$ $$x$$ $", "\\$x\\$ \\$\\$x\\$\\$ \\$"],
+    ["emphasis", "*a* **b** 2*3", "\\*a\\* \\*\\*b\\*\\* 2\\*3"],
+    ["emphasis, with _ outside a word", "_a_ (_b_) é_é __c__", "\\_a\\_ (\\_b\\_) é\\_é \\_\\_c\\_\\_"],
+    ["a strikethrough", "~~a~~ ~b~", "\\~\\~a\\~\\~ ~b\\~"],
+    ["what GitHub looks past for the end of the caller's bold", "a ~", "a \\~"],
+    ["html", "<b>x</b> <!-- c --> a <= b", "\\<b>x\\</b> \\<!-- c --> a \\<= b"],
+    ["an entity", "&amp; &#35; &#x23;", "\\&amp; \\&#35; \\&#x23;"],
+    ["a bare address", "http://e.x www.e.x", "http\\://e.x www\\.e.x"],
+    ["a mail address", "m.a+b@e.co p@1.2.3", "m.a+b\\@e.co p\\@1.2.3"],
+    ["a heading", "# a", "\\# a"],
+    ["a heading of the lowest level", "###### a", "\\###### a"],
+    ["an empty heading", "##", "\\##"],
+    ["the end of a heading", "a ##", "a \\##"],
+    ["a quote", ">a", "\\>a"],
+    ["a bullet", "- a", "\\- a"],
+    ["a bullet with a plus", "+ a", "\\+ a"],
+    ["an empty bullet", "+", "\\+"],
+    ["a number", "1. a", "1\\. a"],
+    ["a number with a bracket", "12) a", "12\\) a"],
+    ["an empty item", "1.", "1\\."],
+    ["a rule, or the line that makes the one above it a heading", "---", "\\---"],
+    ["a rule with blanks", "- - -", "\\- - -"],
+    ["the line that makes the one above it a heading", "===", "\\==="],
+    ["the line that makes the one above it a table's head", "|:-:| - |", "\\|:-:| - |"],
+    ["the same of a table with one column", ":-", "\\:-"],
+  ];
+  for (const [what, text, escaped] of ESCAPED) {
+    test(`escaped, ${what}: ${text}`, () => assert.equal(inline(text), escaped));
+  }
 
-  test("property: the result is one line, oneLine's text with each special character escaped once, and no special character stays bare", () => {
-    let seed = 0x1d3a5;
-    const next = (): number => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;
-    const alphabet = [...SPECIAL, "a", "B", "7", " ", "\n", "\t", "é", "😀", "\u2028", "\u200b", "\r"];
-    for (let i = 0; i < 400; i++) {
-      let raw = "";
-      for (let n = Math.floor(next() * 40); n > 0; n--) raw += alphabet[Math.floor(next() * alphabet.length)];
-      const out = inline(raw);
-      assert.ok(!/[\n\r\u2028\u2029]/.test(out), `one line: ${JSON.stringify(raw)}`);
-      assert.equal(out, [...oneLine(raw)].map((c) => (SPECIAL.includes(c) ? `\\${c}` : c)).join(""), JSON.stringify(raw));
-      // read back: a backslash is always followed by the special character it escapes, nothing special is bare
-      const chars = [...out];
-      for (let k = 0; k < chars.length; k++) {
-        if (chars[k] === "\\") {
-          assert.ok(SPECIAL.includes(chars[k + 1]), `a backslash that escapes nothing: ${JSON.stringify(out)}`);
-          k++;
-        } else assert.ok(!SPECIAL.includes(chars[k]), `a bare ${chars[k]} in ${JSON.stringify(out)}`);
-      }
+  test("property: the result is one line, and without the backslashes that escape it is oneLine's text", () => {
+    const rng = new Rng(0x1d3a5);
+    for (let i = 0; i < 20000; i++) {
+      const text = hostileText(rng);
+      const out = inline(text);
+      assert.ok(!/[\n\r\u2028\u2029]/.test(out), JSON.stringify(text));
+      assert.equal(withoutEscapes(out), oneLine(text), JSON.stringify(text));
     }
   });
 
-  test("the escape class is written once in src/core: no module copies it (proposal.ts and brief.ts share text.ts's)", () => {
+  test("property: no bracket is behind a backslash that escapes it: pi reads \\( and \\[ as math", () => {
+    const rng = new Rng(0x3a7);
+    for (let i = 0; i < 20000; i++) {
+      const text = hostileText(rng);
+      assert.ok(!/(?<!\\)(?:\\\\)*\\[([]/.test(inline(text)), JSON.stringify(text));
+    }
+  });
+
+  test("the core has this one escape: no other module puts a backslash before what it matches", () => {
     const dir = new URL("../src/core/", import.meta.url);
     const holders = readdirSync(dir)
       .filter((n) => n.endsWith(".ts"))
-      .filter((f) => readFileSync(new URL(f, dir), "utf8").includes("`*_{}[\\]()#+\\-.!|<>&~:"));
+      .filter((f) => readFileSync(new URL(f, dir), "utf8").includes('"\\\\$&"'));
     assert.deepEqual(holders, ["text.ts"]);
   });
 });

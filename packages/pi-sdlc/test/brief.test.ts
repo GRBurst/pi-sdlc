@@ -11,7 +11,7 @@ import {
 } from "../src/core/brief.ts";
 import { contextListing, requirementsSection } from "../src/core/prompts.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
-import { oneLine, span } from "../src/core/text.ts";
+import { inline, oneLine, span } from "../src/core/text.ts";
 import { RISK_SIGNAL_KINDS } from "../src/core/types.ts";
 import type { Design, RiskSignalKind, StartContextItem, Tier } from "../src/core/types.ts";
 import { cpuTimed } from "./support/cpu-time.ts";
@@ -862,7 +862,7 @@ describe("overviewSections and appendOverviewSections: what the core adds to the
     assert.equal(overviewSections(DESIGN).split("\n").slice(-3).join("\n"), `## Risk signals\n\n${NOTE}`);
   });
 
-  test("a heading, a list, a quote or a code fence in the model's text is plain text: one line each, every special character escaped", () => {
+  test("a heading, a list, a quote or a code fence in the model's text is plain text: one line each, what could be markup escaped", () => {
     const d = withRisk(
       ["first line\n## Injected heading\n- injected bullet", "```\ncode\n```", "  a *bold* [link](http://x) <b>tag</b> & more  ", "line\u2028separator\r\nand CR"],
       [sig("auth_security_trust", "src/a b.ts\n# H", "why\n\n---\n> quote")],
@@ -873,17 +873,15 @@ describe("overviewSections and appendOverviewSections: what the core adds to the
     assert.deepEqual(lines.filter((l) => l.startsWith("- ")).length, 4 + 1, "one bullet per assumption and per signal");
     assert.equal(lines.length, 1 + 1 + 4 + 1 + 1 + 1 + 1 + 1 + 1, "no line beyond the structure");
     assert.ok(!/[\r\u2028\u2029]/.test(text));
-    assert.ok(lines.includes("- first line \\#\\# Injected heading \\- injected bullet"));
+    assert.ok(lines.includes("- first line ## Injected heading - injected bullet"));
     assert.ok(lines.includes("- \\`\\`\\` code \\`\\`\\`"));
-    assert.ok(lines.includes("- a \\*bold\\* \\[link\\]\\(http\\://x\\) \\<b\\>tag\\</b\\> \\& more"));
+    assert.ok(lines.includes("- a \\*bold\\* [link\\](http\\://x) \\<b>tag\\</b> & more"));
   });
 
   test("property (seeded): random designs: the structure is fixed, every field is one line, and the text reads back as the fields' escaped text", () => {
     const r = prng(0x5ec7);
     const ALPHA = ["a", "Z", "7", " ", "\n", "\r\n", "\t", "#", "*", "_", "-", "`", "[", "]", "(", ")", ".", ":", "|", "<", ">", "&", "~", "!", "+", "{", "}", "\\", "é", "😀", "\u2028", "\u202e", "\u200b", "x"];
     const text = (): string => Array.from({ length: int(r, 1, 30) }, () => pick(r, ALPHA)).join("");
-    const special = (s: string): string => s.replace(/[\\`*_{}[\]()#+\-.!|<>&~:]/g, "\\$&");
-    const one = (s: string): string => special(oneLine(s));
     for (let i = 0; i < 300; i++) {
       const k = int(r, 0, 6);
       const m = int(r, 0, 5);
@@ -892,8 +890,8 @@ describe("overviewSections and appendOverviewSections: what the core adds to the
       const out = overviewSections(withRisk(assumptions, signals)).split("\n");
       const kept = assumptions.filter((a) => oneLine(a) !== "");
       const want = [
-        "## Design assumptions", "", ...(kept.length === 0 ? ["None stated."] : kept.map((a) => `- ${one(a)}`)), "",
-        "## Risk signals", "", ...signals.map((s) => `- ${span(s.signal)} at ${span(s.path)}: ${one(s.why)}`), ...(m === 0 ? [] : [""]),
+        "## Design assumptions", "", ...(kept.length === 0 ? ["None stated."] : kept.map((a) => `- ${inline(a)}`)), "",
+        "## Risk signals", "", ...signals.map((s) => `- ${span(s.signal)} at ${span(s.path)}: ${inline(s.why)}`), ...(m === 0 ? [] : [""]),
         NOTE,
       ];
       assert.deepEqual(out, want, JSON.stringify({ assumptions, signals }));

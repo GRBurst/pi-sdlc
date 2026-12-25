@@ -637,7 +637,7 @@ describe("renderReport: the Conceptual Shift Overview (D22, GD §8)", () => {
       "- `beta`: 3 questions (0 blocking), S1/S2/S3 0/1/1, 0 added paths, 0 rounds",
       "- `adj` (adjustment slice): 0 questions (0 blocking), S1/S2/S3 0/0/0, 0 added paths, 0 rounds",
       "### Deferred backlog",
-      "- q3: Is the cache needed? (assessed: Later\\.)",
+      "- q3: Is the cache needed? (assessed: Later.)",
       "- q4: Which port? (not assessed)",
       "### Rejected by the owner",
       "- q5: Drop the flag?",
@@ -667,12 +667,12 @@ describe("renderReport: the Conceptual Shift Overview (D22, GD §8)", () => {
       assert.ok(s.includes("- slices without a shift: 2 of 2"), decision);
     }
   });
-  test("model text is inert: cells escaped, list items one line with markdown escaped", () => {
+  test("model text is inert: cells escaped, list items one line with what could be markup escaped", () => {
     const evil = E("q7", { shift: 3, decision: "approved", ruling: RU("q7", { baseline: "a|b\n## H", decision: "c\\" }) });
     const back = E("q8", { sources: [SRC("beta")], question: QN("w8", "## H [x](y) <b>", false), shift: 2, decision: "backlog", ruling: RU("q8", { assessment: "*bold*\n## G" }) });
     const s = sectionOf(v2Lines(V2, { ...FACTS, ledger: [evil, back] }), "Conceptual Shift Overview");
     assert.ok(s.includes("| q7 | alpha | S3 | guardian | a\\|b ## H | c\\\\ |"), s.join("\n"));
-    assert.ok(s.includes("- q8: \\#\\# H \\[x\\]\\(y\\) \\<b\\> (assessed: \\*bold\\* \\#\\# G)"), s.join("\n"));
+    assert.ok(s.includes("- q8: \\## H [x\\](y) \\<b> (assessed: \\*bold\\* ## G)"), s.join("\n"));
     assert.equal(s.some((l) => l.startsWith("## ")), false);
   });
   test("the backlog's question is its first line; S1 entries count every S1 whatever its decision", () => {
@@ -869,7 +869,7 @@ describe("M6.24 review: report survivors (R21, R30)", () => {
   test("R21: an unassessed entry that the guardian ruled (an owner route never asked) shows its assessment; one without a ruling does not", () => {
     const ruledUnasked = E("q9", { sources: [SRC("beta")], shift: 3, route: "owner", decision: "unassessed", decidedBy: "machine", ruling: RU("q9", { assessment: "Ruled." }) });
     const s = sectionOf(v2Lines(V2, { ...FACTS, ledger: [ruledUnasked, LEDGER[3]] }), "Conceptual Shift Overview");
-    assert.ok(s.includes("- q9: Question q9? (assessed: Ruled\\.)"), s.join("\n"));
+    assert.ok(s.includes("- q9: Question q9? (assessed: Ruled.)"), s.join("\n"));
     assert.ok(s.includes("- q4: Which port? (not assessed)"), s.join("\n"));
   });
 });

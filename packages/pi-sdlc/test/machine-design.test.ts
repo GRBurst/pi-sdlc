@@ -975,7 +975,7 @@ describe("the overview gate (spec §8, X11): every requirement id named, one mor
     const { effects, run } = handedOver(INPUT, defaultConfig(), a);
     const sections = [
       "## Design assumptions", "",
-      "- The files exist \\#\\# not a heading",
+      "- The files exist ## not a heading",
       "- Node 22 \\*is\\* installed", "",
       "## Risk signals", "",
       "- `auth_security_trust` at `src/auth.ts:10`: touches the token check", "",
