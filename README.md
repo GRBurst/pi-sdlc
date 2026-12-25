@@ -448,48 +448,71 @@ proposal's path, and counts questions by shift and those the owner decided.
 
 - **The accepted slices are on `<prefix><slug>-partial`** from the first one on,
   while the run works: the run makes the branch, and moves it on after each
-  accepted slice, or after each wave that landed one. A completed run deletes it:
-  the feature branch holds the work. A run that ends in any other way leaves it,
-  and the result's `partialBranch` names it; if finalize had made the feature
-  branch by then, that one holds the work, the end's message names it and the
-  partial branch is deleted. A run that was stopped, died or crashed leaves it
-  too, at the slices accepted by then.
+  accepted slice, or after each wave that landed one. A completed run deletes it,
+  once the feature branch is there and holds the work. A run that ends in any
+  other way leaves it, and at an end of the run's own the result's
+  `partialBranch` names it. A run that you end because the installed pi-sdlc
+  cannot continue it (below) may not name it: its message has the command that
+  lists the branches to look at. Once finalize has made the feature branch, that
+  one holds the work, and the partial branch is deleted. A run that was stopped or
+  interrupted, or whose process died, leaves it too, at the slices accepted by
+  then.
 - **To look at it while the run works,** use `git log` and `git diff`, or a
   worktree of its own (`git worktree add --detach ../look <branch>`); do not
   switch the checkout the run was started from. The run moves and deletes the
-  branch only from the commit where it put it, and never while a worktree has it
-  checked out; it leaves alone one that you moved or that it did not make, goes
-  on without it, and tries again after the next slice. If the branch is not
-  right in the end, one warning says why, where it is, what it lacks and which
-  commit holds every accepted slice.
-- **A launch is refused while the partial branch exists.** Look whose it is: a
-  run's that still works (let it end), one's that was stopped or interrupted
-  (resume it, below; it goes on with the branch), or one's that ended early. The
-  slug is only the start of a task's text, so it can also belong to another
-  task, or be the feature branch of a task whose name ends in "partial". What you
-  do not need there you can rename, or delete: `git branch -d` refuses work that
-  is not merged; `-D` deletes it even so, and that work is then on no branch of
-  yours.
-- **If a run died and its partial branch is missing or was not the run's,** look
-  at the run's own branches (they stay until `/workflow` → Delete removes them):
+  branch only from a commit where it put it, never while a worktree has it
+  checked out, and never if the name is a symbolic ref. It leaves alone one that
+  you moved or that it did not make, goes on without it, and tries again after
+  the next slice. If the branch is not right in the end, one warning says why,
+  where it is, what it lacks and which commit holds every accepted slice. A run
+  that made the feature branch says nothing of a partial branch it never made;
+  one of its own that it could not delete stays, and the warning names it.
+- **A launch is refused while the partial branch exists.** The slug is only the
+  start of a task's text, so the branch can be that of a run of this task, or of
+  a task that begins the same, or the feature branch of a task whose name ends in
+  "partial". Let a run that works end. Resume one that `/workflow` offers to
+  resume, an interrupted one for example (below): it goes on with the branch. A
+  run that was stopped (Stop in `/workflow`, or Esc) or that ended cannot be
+  resumed: its branch is yours to keep, rename (`git branch -m`) or delete (`git
+  branch -d` refuses work that is not merged; `-D` deletes it even so, and that
+  work is then on no branch of yours). To run a task beside it, begin its text
+  with other words.
+- **To find the accepted slices of a run that died or cannot go on,** list its
+  branches. `<slug>` is the start of the task's text, lower case with dashes, and
+  `<id>` the first 8 characters of the run id:
 
   ```sh
-  git log --basic-regexp --branches='pi-extensible-workflows/<runId>/*' --not HEAD --grep='^sdlc[(]' --format='%h %s'
+  git branch -lv '*/<slug>*' '*/<id>*'
   ```
 
-  The first commit `sdlc(<slug>): …` holds every accepted slice; if there is
-  none, the first `sdlc(<slug>/<slice>): …` does. Make a branch there.
+  Look first at the feature branch `<prefix><slug>`: finalize makes it from all
+  slices, so if the run made it, nothing is missing. If it is not there, look at the
+  partial branch `<prefix><slug>-partial`. If that is missing too, or is not the
+  run's, the slices are on the run's own branches, `pi-extensible-workflows/<id>…`,
+  which stay until `/workflow` → Delete removes them. These two lines make a branch
+  `my-<id>` from them that holds every accepted slice. Paste them into sh, bash or
+  zsh, in the checkout the run was started from, on the branch you started it on:
+
+  ```sh
+  own() { git rev-list -1 -E --branches='*/<id>*' --grep="$1" --not HEAD; }
+  git branch my-<id> "$(own '^sdlc[(][^/]*[)]' | grep . || own '^sdlc[(]')"
+  ```
+
+  They print nothing when the branch is made. `not a valid object name` means that
+  no accepted slice was found. If the run was stopped amid parallel slices, the last
+  commit can be a slice that is committed but not accepted yet.
 - **Quitting pi leaves the run resumable**, in the foreground too: Ctrl-C twice,
   Ctrl-D, `/quit`, a closed terminal, a `kill`. So does leaving the session with
   `/new`, `/resume`, `/fork` or `/clone`: the run waits in the session that it was
   started in. (Pew stops a foreground run then, for good; pi-sdlc sets a run that
   was cut in the last 10 seconds back to interrupted.)
 - **To end a run for good**, choose Stop in `/workflow`. Esc ends it for good too,
-  but only if pi runs on for 10 seconds: a quit before that counts as the reason,
-  and the next start offers the run. Choose `Skip` there, then Stop and Delete in
-  `/workflow`. The same holds for "Abort workflow" in pew's dialog after a
-  provider error. While a run asks you something, Ctrl-C only closes the question,
-  and pew asks it again: answer it, or close the terminal.
+  but not a run that was resumed or moved to the background: that one works on, and
+  only Stop ends it. If you quit pi within 10 seconds of Esc, the quit counts as
+  the reason, and the next start offers the run. Choose `Skip` there, then Stop
+  and Delete in `/workflow`. The same holds for "Abort workflow" in pew's dialog
+  after a provider error. While a run asks you something, Ctrl-C only closes the
+  question, and pew asks it again: answer it, or close the terminal.
 - **A failed run is relaunched** with `/sdlc-hybrid`, never retried
   (`workflow_retry` is blocked), and so is one that was stopped. Pew's per-run
   branches and worktrees never collide with a new run's, but the feature branch
@@ -504,10 +527,37 @@ proposal's path, and counts questions by shift and those the owner decided.
   that had ended, a failed one too, without new model requests or commands; the
   step that was in progress starts again. Only a person can resume, **in the
   TUI**: the model's `workflow_resume` is refused, and pi's RPC mode exits at
-  startup when that prompt is raised. A run whose state cannot be replayed stops
-  with an error that says to relaunch. Do not resume a run that an earlier
-  pi-sdlc version started; relaunch it. Such a run may be refused (a 0.2.0 run on
-  0.2.1 fails at its first replayed staged diff read) or be taken on and fail
+  startup when that prompt is raised. So if you quit pi in RPC mode during a run,
+  RPC mode does not open that session again until you have resumed or stopped the
+  run in the TUI. A run whose state cannot be replayed stops with an error that
+  says to relaunch. A run that goes on says so once in its log:
+  `resumed: 23 recorded steps are taken over, the first new one is agent implement:a:0`.
+- **A resumed run that the installed pi-sdlc cannot continue asks you**, before
+  any model, command or write. That is a run that another version began, the last
+  digit included, one whose configuration file cannot be read or is invalid, or one
+  that would now take another step than its record has, because the configuration
+  or the build changed. The question says which version began it, what is wrong with
+  the file or which two steps differ, how to finish the run, and where its accepted
+  slices are to be looked for:
+  - *Keep it* (also Escape or Ctrl-C): the run waits and says so in its log.
+    Nothing in it changes. Quit pi, install the version that began it, or repair
+    the configuration or put it back, start pi and resume the run: it goes on as if
+    you had not been asked (a run of 0.4 may not: see "Upgrading while a run is
+    open"). A pi that still cannot continue it asks you again. Pause and Resume in
+    `/workflow` do not: the run goes on waiting.
+  - *End it*: the run ends `failed` with the same facts and cannot be resumed.
+    The message has the command that lists the branches to look at. If two steps
+    differ, the run first sees to it that a branch holds the slices accepted before
+    that step, and the result names it: the feature branch, if it was made and holds
+    them, else the partial branch, which stays where it is if it is further on. If
+    that fails, there is a warning. At another version, or without a usable
+    configuration, the run's record is not read: no branch is changed, and none is
+    named. `ledger.json` and `ledger.md` in the launch directory stay as they were.
+
+  Without a dialog (pi's print mode) the run waits and its log has the facts.
+- **A git that was still at work when pi was killed** keeps its lock in the run's
+  worktree. The resumed run waits until the lock is gone or has not changed for
+  30 seconds, then removes it.
 - **A killed process (SIGKILL)** can leave pew's worker (`pi-wf-*/child.cjs`)
   running and `pi-wf-*` directories in the runtime temporary directory. Kill the
   worker and remove those directories before relaunching.
@@ -517,22 +567,22 @@ proposal's path, and counts questions by shift and those the owner decided.
 A resumed run reads the configuration again. What it has recorded stands, and the
 new values hold for the steps still to come. If a new value would have led to
 another step than the recorded one, or a recorded answer was given for something
-else than the run would show now (a review of other lines, say), the run is
-refused: it ends `failed` and names the step. So nothing passes unreviewed or
-unchecked because of a change (but for a gap of milliseconds that
-`docs/runtime-facts.md` names).
+else than the run would show now (a review of other lines, say), the run asks you
+before anything new runs, and names both steps: put the setting back, or end the
+run (see "Recovery"). So nothing passes unreviewed or unchecked because of a
+change (but for a gap of milliseconds that `docs/runtime-facts.md` names).
 
 | Settings | Changed between a stop and the resume |
 |---|---|
 | `aliases`, `models`, `timeouts`, `budget`, `steps`, `languages.max`, `languages.guides`, `childExtensions`, `providerRequirements`, `localHealthUrl`, `gitDotDirs`, `guardian.seedLedgerBytes`, `guardian.inForceBytes`, `artifacts.archiveDir` | Free. |
-| `ladder`, `localRetryCap`, `localProviders`, `planReviewRounds` | Refused if the run has taken more attempts or rounds than are allowed now. |
-| `askRaiseToCritical`, `startAtCloud`, `maxSlices` | Refused if the question to raise the run would come or go, or the recorded plan would not be valid. |
-| `slices.maxFiles`, `slices.maxImplLines`, `slices.mechanicalFactor`, `slices.onExceed` | Refused if a reviewed plan is over other limits now, or a path that was added to a slice no longer fits. |
-| `slices.maxParallel`, `concurrency` | Refused if a wave would have other slices, or the plan was reviewed for slices built one at a time and now is not, or the reverse. |
-| `scoring` | Refused if another command would run, or the plan's score gives another tier. |
-| `reviews`, `review.chunkLines`, `review.testPathMarkers`, `review.testKeep`, `review.hygieneMarkers`, `review.skipMarkers`, `review.tamper` | Refused if a diff that was reviewed would have met another gate, or been cut or flagged in another way. The role of a gate is free. |
-| `guardian.enable`, `guardian.humanAt`, `guardian.rotateAfterSends`, `guardian.rotateAtTokens`, `guardian.maxRoundsPerTurn`, `guardian.maxConsults`, `guardian.maxAddedPaths`, `guardian.queueMax`, `guardian.adjustment` | Refused if a recorded consult would have gone another way. |
-| `finalizeCleanup`, `featureBranchPrefix`, `artifacts.commit`, `artifacts.dir` | Refused once finalize has taken the step. |
+| `ladder`, `localRetryCap`, `localProviders`, `planReviewRounds` | Asks you if the run has taken more attempts or rounds than are allowed now. |
+| `askRaiseToCritical`, `startAtCloud`, `maxSlices` | Asks you if the question to raise the run would come or go, or the recorded plan would not be valid. |
+| `slices.maxFiles`, `slices.maxImplLines`, `slices.mechanicalFactor`, `slices.onExceed` | Asks you if a reviewed plan is over other limits now, or a path that was added to a slice no longer fits. |
+| `slices.maxParallel`, `concurrency` | Asks you if a wave would have other slices, or the plan was reviewed for slices built one at a time and now is not, or the reverse. |
+| `scoring` | Asks you if another command would run, or the plan's score gives another tier. |
+| `reviews`, `review.chunkLines`, `review.testPathMarkers`, `review.testKeep`, `review.hygieneMarkers`, `review.skipMarkers`, `review.tamper` | Asks you if a diff that was reviewed would have met another gate, or been cut or flagged in another way. The role of a gate is free. |
+| `guardian.enable`, `guardian.humanAt`, `guardian.rotateAfterSends`, `guardian.rotateAtTokens`, `guardian.maxRoundsPerTurn`, `guardian.maxConsults`, `guardian.maxAddedPaths`, `guardian.queueMax`, `guardian.adjustment` | Asks you if a recorded consult would have gone another way. |
+| `finalizeCleanup`, `featureBranchPrefix`, `artifacts.commit`, `artifacts.dir` | Asks you once finalize has taken the step. |
 
 What a prompt is made of besides (the steps' instructions, skills, guides,
 `AGENTS.md`) is free too. The evidence, the archive and the report name the models
@@ -578,9 +628,15 @@ nor ends it by itself. So finish the run first, or keep it and go back to its
 version for as long as it takes. A run of 0.4 or older has no version in its
 record; the question says so.
 
-The way back works for a run that the older version began, not for a newer one: 0.4
-refuses a run that a later version began (`call.json is not exactly {call,
-runId}`), and that run is then over.
+0.4 itself cannot resume every run that it began. If an agent turn had failed before
+the stop, or if the run was stopped while finalize removed worktrees, it may ask
+models again for what they have answered, and then end the run as `failed`. While a
+run works, 0.4 keeps no partial branch either. So before you go back to 0.4, make a
+branch of your own from the accepted slices, unless the feature branch is there: the
+question has the two lines for it, and so has "Recovery" above.
+
+And go back only for a run that the older version began: 0.4 refuses one that a later
+version began (`call.json is not exactly {call, runId}`), and that run is then over.
 
 ## Upgrading from 0.3
 
@@ -821,19 +877,6 @@ process's `PATH`.
   context for review and fix prompts are not supported yet.
 - A free-text note channel at a proposal's checkpoint (an ask tool) and design
   clarification rounds at C1 are follow-ups.
-- Recovering a whole interrupted run is unverified. That a run in the background
-  goes on after an orderly shutdown was measured on pew's host alone, with a
-  scripted core and shell steps ("A stop and the function's result" in
-  `docs/runtime-facts.md`). A run that died with an owner checkpoint open and
-  was resumed after a machine restart re-ran the first slice's implementer
-  instead of continuing where it stopped, then ended `failed` on a
-  slice-checkout read (run
-  `e6b001a6-8776-4693-9e90-a0ceba6bd6d7`, 2026-12-21; five slices were already
-  committed on their own branches and none of them reached a feature branch).
-  Follow up: what a resume replays versus re-executes, how to tell a resumed run
-  from a fresh one, and how to keep the slices a dead run already committed.
-- Make finalize resumable: a run stopped after its first worktree was removed, or
-  while the feature branch was created, ends `failed` on a resume ("Recovery").
 - Open: phases as data, local-only and cloud-only workflows, a plan checkpoint
   for tier `critical`, pruning of launch directories.
 

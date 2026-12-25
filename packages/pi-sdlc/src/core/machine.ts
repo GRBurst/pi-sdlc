@@ -37,9 +37,9 @@ const isHandover = (a: PhaseAdvance): a is Handover => a.effect === null && a.re
 /** The end flush (spec §5.6 Ledger, rev 6.1 M7): a `usage` effect, the machine's or a phase's (finalize (5)), of a run that
  * keeps ledger entries not yet written is preceded by one more write of `ledger.json` and `ledger.md` (outside every scope;
  * after the partial branch's effect, which comes before the run ends). The state waits for its answer with `flush` set; any other
- * effect passes. */
+ * effect passes. A run that is `behind` its record writes none: the file may hold decisions that its replay has not come to. */
 function beforeUsage(c: Continue): Continue {
-  if (c.effect.kind !== "usage" || !ledgerUnwritten(c.state.run)) return c;
+  if (c.effect.kind !== "usage" || c.state.run.behind === true || !ledgerUnwritten(c.state.run)) return c;
   return proceed({ ...c.state, flush: true }, ledgerWrite(c.state.run));
 }
 

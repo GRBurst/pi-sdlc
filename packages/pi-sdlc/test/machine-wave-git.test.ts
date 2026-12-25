@@ -6,6 +6,7 @@ import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { ownBranch } from "../src/core/cannot-continue.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import type { Effect, EffectResult, Ruling, Slice, TddPlan } from "../src/core/types.ts";
 import { END_PROPERTIES, WAVE_PROPERTIES } from "./support/ac4-properties.ts";
@@ -183,11 +184,11 @@ describe("the accepted slices while a run works and when it ends, on a real repo
     untouched(r);
   });
 
-  // the very command the README gives, run as an owner would run it, then its rule for which line to take
-  test("without that branch the run's own ones tell where the slices are, by the README's command: before a wave, after one, amid the cleanup, beside an earlier merged run of the same slug", { skip }, () => {
-    const commands = [...readFileSync(README, "utf8").matchAll(/^ *(git log .*--branches=.*)$/gm)].map((m) => m[1]);
-    assert.equal(commands.length, 1, commands.join("\n"));
-    const command = commands[0].replaceAll("<runId>", "r1");
+  // the very lines the README gives, run as an owner would run them; they are the question's, too (cannot-continue.test.ts)
+  test("without that branch the README's two lines make one of the owner's own from the run's branches: before a wave, after one, amid the cleanup, beside an earlier merged run of the same slug", { skip }, () => {
+    const { commands } = ownBranch("<id>");
+    assert.ok(readFileSync(README, "utf8").includes(`\n  ${commands.join("\n  ")}\n`), commands.join("\n"));
+    const command = commands.join("\n").replaceAll("<id>", "r1");
     /** An earlier run of the same slug that the owner merged: its commits are below this run's branches, and are none of its. */
     const merged = (git: ReturnType<GitSandbox["git"]>): void => {
       git("switch", "-qc", "earlier");
@@ -197,14 +198,14 @@ describe("the accepted slices while a run works and when it ends, on a real repo
       git("merge", "-q", "--no-ff", "-m", "merge the earlier run", "earlier");
       git("branch", "-qD", "earlier");
     };
-    /** The slices in the commit the README's rule picks, under the owner's `grep.patternType`. */
+    /** The slices on the branch that the lines make, under the owner's `grep.patternType`. */
     const found = ({ box }: RealRun, type: string): string[] => {
       box.git()("config", "grep.patternType", type);
       const r = box.sh(command);
-      assert.deepEqual([r.status, r.stderr], [0, ""], `${type}: ${command}`);
-      const lines = r.stdout.trim().split("\n");
-      const picked = (lines.find((x) => x.includes(" sdlc(context-flag): ")) ?? lines[0]).split(" ")[0];
-      return box.git()("ls-tree", "-r", "--name-only", picked, "--", "src").replaceAll(/src\/|\.txt/g, "").split("\n");
+      assert.deepEqual([r.status, r.stdout, r.stderr], [0, "", ""], `${type}: ${command}`);
+      const slices = box.git()("ls-tree", "-r", "--name-only", "my-r1", "--", "src").replaceAll(/src\/|\.txt/g, "").split("\n");
+      box.git()("branch", "-D", "my-r1");
+      return slices;
     };
     const gone = err("EFFECT_FAILED", "the session is gone");
     const chain: TddPlan = { slices: plan.slices.map((s, i) => ({ ...s, dependsOn: i === 0 ? [] : [plan.slices[i - 1].id] })), suiteCheck: null };

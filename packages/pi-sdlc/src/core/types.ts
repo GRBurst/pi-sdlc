@@ -598,8 +598,8 @@ export interface SdlcResult {
   overview: string | null; // absolute path of overview.md
   launchDir: string | null;
   message: string;
-  /** v0.2.0 (spec §5.6, §11): the absolute path of `ledger.md` as its last write answered; null iff the run kept no question, or
-   * its final write failed. */
+  /** v0.2.0 (spec §5.6, §11): the absolute path of `ledger.md` as its last write answered; null iff the run kept no question,
+   * its final write failed, or its owner ended it before its replay came to a write (the files are in `launchDir` all the same). */
   ledger: string | null;
   /** The absolute path of the proposal the owner rejected. */
   proposal: string | null;

@@ -144,6 +144,9 @@ export interface RunFacts {
   readonly restarts?: readonly Restart[];
   /** Absent: no slice was accepted yet, or the branch was deleted. */
   readonly kept?: KeptBranch;
+  /** The adapter ended the run while it replayed its record (`endFailed`): before that it may have accepted more slices than these facts
+   * know, and have brought the partial branch to them, or have made the feature branch. */
+  readonly behind?: true;
   /** v0.2.0 (spec §5.6, §14.3): every question of the run, one entry each, never removed (L1: a merged duplicate adds a source). */
   readonly ledger: readonly LedgerEntry[];
   /** The rotations and guardian failures, in arrival order, each with its consult number (L1). */

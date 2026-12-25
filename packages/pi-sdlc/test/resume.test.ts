@@ -12,6 +12,7 @@ import type { RecordedEffect } from "../src/adapter/effect-record.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import type { Effect, EffectResult, SdlcResult, TddPlan } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
+import { workflowError } from "./support/fake-ctx.ts";
 import { pewDisk } from "./support/fake-pew.ts";
 import type { PewDisk } from "./support/fake-pew.ts";
 import { fileDiff, keyOf, shell, slice, staged } from "./support/sim.ts";
@@ -277,13 +278,14 @@ describe("a run that this build cannot continue asks its owner before it does an
       const r = resultOf(cut);
       const last = cut.worlds[1];
       assert.equal(r.status, "failed");
-      for (const part of [...c.says, "--branches='pi-extensible-workflows/r1/*' ", c.now.version !== undefined && c.now.configText === undefined ? "git log sdlc/context-flag-partial`" : "git branch --list '*context-flag-partial'`"]) assert.ok(r.message.includes(part), r.message);
+      for (const part of [...c.says, "`git branch -lv '*/context-flag*' '*/r1*'`"]) assert.ok(r.message.includes(part), r.message);
+      assert.equal(r.message.includes("git branch my-r1 "), c.now.begun === null, r.message);
       if (c.now.configText !== undefined && c.now.version === undefined) assert.ok(r.message.includes(ORIGIN), r.message);
       if (!isUnread(c)) assert.ok(r.message.includes(ORIGIN) && r.message.includes("The configuration or the build changed since the run began."));
       assert.deepEqual([last.questions.length, last.ctx.logged], [1, []]);
       assert.deepEqual(r.slices.map((s) => s.id), c.accepted);
       assert.equal(r.partialBranch, c.accepted.length === 0 ? null : PARTIAL);
-      assert.deepEqual(work(last).filter((k) => !k.startsWith("write ") && k !== "usage"), c.accepted.length === 0 ? [] : ["partial:beta:1"]);
+      assert.deepEqual(work(last).filter((k) => k !== "usage"), c.accepted.length === 0 ? [] : ["partial:beta:1"], "no ledger either: the replay may not have come to all of its decisions");
       assert.deepEqual(last.log?.setups, [], "no agent");
       assert.equal(isUnread(c) || r.worktrees.length > 0, true, "the worktrees are named: the work is in them");
       assert.equal(r.usageError, isUnread(c) ? "no usage: the run ended before it was read" : null);
@@ -303,6 +305,7 @@ describe("a run that this build cannot continue asks its owner before it does an
     };
     const cut = await lives(o, [stopAt("commit:alpha:0"), { cfg: withoutPreReview, owner: "keep" }], {}, behind);
     assert.deepEqual([work(cut.worlds[1]), cut.kept[1] === cut.kept[0]], [[], true]);
+    assert.deepEqual(cut.worlds[1].ctx.logged.map((x) => x.slice(0, 23)), ["pi-sdlc cannot continue"], "it did not go on, so the log does not say so");
     assert.equal(cut.result, (await lives(o, [])).result);
   });
 
@@ -318,6 +321,44 @@ describe("a run that this build cannot continue asks its owner before it does an
     assert.notEqual(commands[0][0], commands[1][0]);
     const r = resultOf(cut);
     assert.deepEqual([r.status, r.partialBranch, r.slices.map((s) => s.id)], ["failed", PARTIAL, ["alpha"]]);
+  });
+});
+
+describe("after \"End it\", while the partial branch is brought up", () => {
+  const o = { plan: SERIAL, policy: eventful() };
+  const ended: Partial<WorldOptions> = { cfg: changed((c) => void (c.workflows.hybrid.finalizeCleanup = false)), owner: "end" };
+  const partial = (r: EffectResult): Partial<WorldOptions> => ({ ...ended, policy: (e, key, nth) => (key.startsWith("partial:") ? r : o.policy(e, key, nth)) });
+
+  test("a stop that the run's signal does not show yet is a stop: the run is not over, and its owner is asked again", async () => {
+    const cut = await lives(o, [stopAt("cleanup-commit:-:0"), partial({ ok: false, code: "CANCELLED", message: "Workflow cancelled" })], ended);
+    const [, stopped, last] = cut.worlds;
+    assert.deepEqual([stopped.questions.length, last.questions.length, cut.kept[1] === cut.kept[0]], [1, 1, true]);
+    const r = resultOf(cut);
+    assert.deepEqual([r.status, r.partialBranch, r.warnings], ["failed", PARTIAL, []]);
+  });
+
+  const unknown = (why: string): RegExp => new RegExp(`^it is not known whether partial branch ${PARTIAL} was moved to commit [0-9a-f]{40}: ${why}; commit [0-9a-f]{40} holds every slice accepted before this step$`);
+
+  test("its shell fails: the result names no branch, and warns", async () => {
+    const r = resultOf(await lives(o, [stopAt("cleanup-commit:-:0")], partial({ ok: false, code: "SHELL_FAILED", message: "spawn" })));
+    assert.deepEqual([r.status, r.partialBranch, r.featureBranch, r.warnings.length], ["failed", null, null, 1]);
+    assert.match(r.warnings[0], unknown("SHELL_FAILED: spawn"));
+  });
+
+  test("pew does not run it at all: the same", async () => {
+    await scratch(async (tmp) => {
+      const disk = pewDisk();
+      await assert.rejects(makeWorld({ tmp, pew: { disk, name: "p1" }, ...o, ...stopAt("cleanup-commit:-:0") }).run(), Killed);
+      const w = makeWorld({ tmp, pew: { disk, name: "p2" }, ...o, ...ended });
+      const r = await w.run(Object.assign(Object.create(w.ctx) as typeof w.ctx, { parallel: async () => { throw workflowError("INVALID_METADATA", "no place"); } }));
+      assert.deepEqual([r.status, r.partialBranch, r.warnings.length], ["failed", null, 1]);
+      assert.match(r.warnings[0], unknown("INVALID_METADATA: no place"));
+    });
+  });
+
+  test("the feature branch holds the slices: the result names it, and no partial branch", async () => {
+    const r = resultOf(await lives(o, [stopAt("cleanup-commit:-:0")], partial(shell(0, "held\n"))));
+    assert.deepEqual([r.status, r.partialBranch, r.featureBranch, r.warnings], ["failed", null, "sdlc/context-flag", []]);
   });
 });
 

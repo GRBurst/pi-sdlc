@@ -19,6 +19,8 @@ import { createLaunchStore } from "../src/adapter/launch-store.ts";
 import type { ConsumeResult } from "../src/adapter/launch-store.ts";
 import { makeSdlcHybrid } from "../src/adapter/workflow.ts";
 import type { SdlcHybridDeps } from "../src/adapter/workflow.ts";
+import { otherVersion } from "../src/core/cannot-continue.ts";
+import type { Question } from "../src/core/cannot-continue.ts";
 import { buildLaunchCall } from "../src/core/launch.ts";
 import type { Machine } from "../src/core/machine.ts";
 import { PEW_BRANCH_ROOT } from "../src/core/phase-finalize.ts";
@@ -203,6 +205,26 @@ describe("G2: the launch is checked before any agent (spec §7, §15)", () => {
       assert.deepEqual(s.consumed.map((c) => c.input), [INPUT]);
     });
   }
+
+  test("a record of another version in another shape: the owner is asked as about any other version, before the config is read; the machine never starts", async () => {
+    const m = scripted([]);
+    const asked: Question[] = [];
+    const io = { env: {}, home: "/home/u", readFile: async () => assert.fail("the config was read") };
+    const s = setup({ consume: { status: "foreign", version: "2.0.0" }, deps: { machine: m.machine, io, owner: { end: async (_ctx, q) => void asked.push(q) } } });
+    const r = await s.run();
+    assert.deepEqual(asked, [otherVersion({ slug: INPUT.slug, runId: "r1", begun: "2.0.0", installed: "1.0.0" })]);
+    assert.deepEqual([r.status, r.message, r.usageError, m.starts(), s.ctx.calls], ["failed", asked[0].ended, "no usage: the run ended before it was read", 0, []]);
+    assertStrict(r);
+  });
+
+  test("the slug in the commands for the owner is one that `slugify` makes, whatever the arguments of the run say", async () => {
+    const asked: Question[] = [];
+    const input = { ...INPUT, slug: "x*'; rm -rf ~ #" };
+    const s = setup({ input, consume: { status: "foreign", version: "2.0.0" }, deps: { machine: scripted([]).machine, owner: { end: async (_ctx, q) => void asked.push(q) } } });
+    const r = await s.run();
+    assert.ok(asked[0].dialog.includes("\ngit branch -lv '*/x-rm-rf*' '*/r1*'\n"), asked[0].dialog);
+    for (const text of [asked[0].dialog, asked[0].waiting, r.message]) assert.doesNotMatch(text, /rm -rf/);
+  });
 
   test("a function input that differs from the run's args fails before consume (defence in depth)", async () => {
     const m = scripted([]);

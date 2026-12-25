@@ -4,7 +4,7 @@
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { broughtTo, deletePartial, partialCommand, partialDeleted } from "../src/core/partial-branch.ts";
+import { broughtTo, deletePartial, isOnFeature, partialCommand, partialDeleted } from "../src/core/partial-branch.ts";
 import { initialFacts } from "../src/core/state.ts";
 import type { RunFacts } from "../src/core/state.ts";
 import type { EffectResult } from "../src/core/types.ts";
@@ -322,6 +322,113 @@ describe("a partial branch that is not the run's to move stays, and the run says
     assert.notEqual(r.status, 0);
     l.run = broughtTo(l.cfg, l.run, known(r));
     assert.match(String(l.problem), /^it is not known whether partial branch sdlc\/context-flag-partial was moved to commit [0-9a-f]{40}: git branch exited 128: fatal: not a git repository/);
+  });
+});
+
+/** pew's record of the run goes on after the step that it was ended at (R5): the facts are those of an earlier point of its life. */
+describe("the partial branch at the end of a run that had only begun to replay its record", () => {
+  const PLACES = { "after it has told where the branch was then": true, "before it has come to that": false };
+  for (const [when, told] of Object.entries(PLACES)) {
+    /** Three slices were accepted and kept; the replay has come to the first. */
+    const replaying = (): Live & { all: string; first: string } => {
+      const l = new Live();
+      const first = l.accept("alpha");
+      for (const id of ["beta", "gamma"]) {
+        l.keep();
+        l.accept(id);
+      }
+      l.keep();
+      const { kept: _kept, ...run } = l.run;
+      const all = l.tip;
+      l.run = { ...run, slices: run.slices.slice(0, 1), behind: true, ...(told ? { kept: { at: [first], problem: null } } : {}) };
+      return Object.assign(l, { all, first });
+    };
+
+    test(`${when}: the branch is further on by the run's own doing: it holds the slices, stays there, and nothing is said of it`, () => {
+      const l = replaying();
+      const before = l.state();
+      assert.deepEqual([l.keep().status, l.at, l.problem], [0, l.all, null]);
+      assert.deepEqual(l.state(), before);
+      l.git("worktree", "add", "-q", join(l.box.base, "look"), NAME); // the owner looks at it
+      assert.deepEqual([l.keep().status, l.at, l.problem], [0, l.all, null]);
+    });
+
+    test(`${when}: the branch is gone: it is made at the slices that are known`, () => {
+      const l = replaying();
+      l.git("branch", "-D", NAME);
+      assert.deepEqual([l.keep().status, l.at, l.problem], [0, l.first, null]);
+    });
+
+    test(`${when}: a branch that lacks them stays, and no more is said than that the commit holds the slices before this step`, () => {
+      const l = replaying();
+      l.git("branch", "-f", NAME, "main");
+      const theirs = String(l.at);
+      assert.equal(l.keep().status, 128);
+      assert.equal(l.problem, `partial branch ${NAME} is at commit ${theirs}, where this run did not put it${told ? " last" : ""}, and stays there: git branch exited 128: fatal: a branch named '${NAME}' already exists; it lacks slice alpha; commit ${l.first} holds every slice accepted before this step`);
+      assert.equal(l.at, theirs);
+    });
+  }
+
+  describe("the feature branch was made", () => {
+    /** Two slices were accepted, the replay has come to the first; finalize has made the feature branch at `at` and deleted the partial one. */
+    const finalized = (at: (l: Live, beta: string) => string = (_l, beta) => beta): Live => {
+      const l = new Live();
+      l.accept("alpha");
+      l.keep();
+      const beta = l.accept("beta");
+      l.keep();
+      l.finalize(at(l, beta));
+      l.delete();
+      l.run = { ...l.run, slices: l.run.slices.slice(0, 1), behind: true };
+      return l;
+    };
+
+    test("it holds the slices: no partial branch is made beside it, and the answer says so", () => {
+      for (const at of [undefined, (l: Live, beta: string) => l.commit(beta, "artifacts")]) {
+        const l = finalized(at);
+        const before = l.state();
+        const r = l.keep();
+        assert.deepEqual([r.status, isOnFeature(known(r)), l.at], [0, true, null], r.stderr);
+        assert.deepEqual(l.state(), before);
+      }
+    });
+
+    test("a partial branch that is still there beside it stays as it is", () => {
+      const l = finalized();
+      l.git("branch", NAME, "main");
+      const before = l.state();
+      assert.deepEqual([isOnFeature(known(l.keep())), l.state()], [true, before]);
+    });
+
+    test("it lacks them, is gone, or is only a tag: the partial branch is made", () => {
+      const lacks: [string, (l: Live) => void][] = [
+        ["elsewhere", (l) => void l.git("branch", "-f", FEATURE, "main")],
+        ["gone", (l) => void l.git("branch", "-D", FEATURE)],
+        ["a tag", (l) => (l.git("tag", FEATURE, l.tip), void l.git("branch", "-D", FEATURE))],
+      ];
+      for (const [what, act] of lacks) {
+        const l = finalized();
+        act(l);
+        const r = l.keep();
+        assert.deepEqual([r.status, isOnFeature(known(r)), l.at, l.problem], [0, false, l.tip, null], what);
+      }
+    });
+
+    test("a run that is not behind its record asks for the partial branch alone: a feature branch of the name is then somebody else's", () => {
+      const l = finalized();
+      const { behind: _behind, ...run } = l.run;
+      l.run = run;
+      assert.deepEqual([isOnFeature(known(l.keep())), l.at], [false, l.tip]);
+    });
+  });
+
+  test("the branch is still at the slice before: it is brought up, never back", () => {
+    const l = new Live();
+    l.accept("alpha");
+    l.keep();
+    const beta = l.accept("beta");
+    l.run = { ...l.run, behind: true };
+    assert.deepEqual([l.keep().status, l.at, l.problem], [0, beta, null]);
   });
 });
 

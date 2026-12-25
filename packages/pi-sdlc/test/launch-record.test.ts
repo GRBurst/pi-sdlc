@@ -335,6 +335,64 @@ describe("recallCall: the file", () => {
   }
 });
 
+// Which versions there will be, and what they write, nobody knows: `version` and the nonce stay in their places, and that is all we read.
+describe("recallCall: a record in a shape that this build does not write", () => {
+  const ALIEN = "2.0.0";
+  const [plain] = [call() as unknown as Record<string, unknown>];
+  const shapes: [string, unknown][] = [
+    ["a key more", { call: plain, runId: "run-1", version: ALIEN, extra: 1 }],
+    ["a key less", { call: plain, version: ALIEN }],
+    ["another run id", { call: plain, runId: { id: "run-1" }, version: ALIEN }],
+    ["another launch call", { call: { ...plain, script: "return 1", budget: 1 }, runId: "run-1", version: ALIEN }],
+    ["the arguments and nothing else", { call: { args: { nonce: NONCE } }, version: ALIEN }],
+  ];
+  for (const [what, record] of shapes) {
+    test(`${what}: refused, with the version it names and nothing else of it`, withTemp(async (base) => {
+      const b = await box(base, JSON.stringify(record));
+      const r = await recallCall(b.agent, NONCE, UID);
+      refused(r, /call\.json/);
+      assert.deepEqual(Object.keys(r).sort(), ["ok", "reason", "version"]);
+      assert.equal(!r.ok && r.version, ALIEN);
+    }));
+  }
+
+  const nameless: [string, unknown][] = [
+    ["no version", { call: plain, runId: "run-1", extra: 1 }],
+    ["a version that is none", { call: plain, runId: "run-1", version: "2.0.0; rm -rf ~", extra: 1 }],
+    ["another nonce", { call: { args: { nonce: "11111111-2222-4333-8444-555555555555" } }, version: ALIEN }],
+    ["no nonce", { nonce: NONCE, version: ALIEN }],
+    ["another nonce in the shape of this build", { call: call("11111111-2222-4333-8444-555555555555"), runId: "run-1", version: ALIEN }],
+  ];
+  for (const [what, record] of nameless) {
+    test(`${what}: refused, and no version is told`, withTemp(async (base) => {
+      const r = await recallCall((await box(base, JSON.stringify(record))).agent, NONCE, UID);
+      refused(r, /call\.json/);
+      assert.deepEqual(Object.keys(r).sort(), ["ok", "reason"]);
+    }));
+  }
+
+  test("a file or a directory that others may write, a foreign owner, a symbolic link: refused, and no version is told", withTemp(async (base) => {
+    const body = JSON.stringify(shapes[0][1]);
+    const b = await box(base, body);
+    const told = async (fs?: RecordFs): Promise<void> => {
+      const r = await recallCall(b.agent, NONCE, UID, fs);
+      assert.deepEqual([r.ok, "version" in r], [false, false], JSON.stringify(r));
+    };
+    await told(spyFs({ fileUid: UID + 1 }).fs);
+    await told(spyFs({ lstatUid: (p) => (p === b.dir ? UID + 1 : undefined) }).fs);
+    await chmod(b.file, 0o644);
+    await told();
+    await chmod(b.file, 0o600);
+    await chmod(b.dir, 0o755);
+    await told();
+    await chmod(b.dir, 0o700);
+    await rm(b.file);
+    await writeFile(join(base, "elsewhere"), body, { mode: 0o600 });
+    await symlink(join(base, "elsewhere"), b.file);
+    await told();
+  }));
+});
+
 describe("writeCallFile: the whole file at once, mode 0600", () => {
   test("writes the data with mode 0600 (also under umask 0) and leaves no temp file", withTemp(async (base) => {
     const b = await box(base, null);

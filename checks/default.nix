@@ -321,7 +321,7 @@ in {
       # a slice whose ref has moved before pi died: the command that runs again must know it
       real-pew-landing-once = realPew (planted "real-pew-landing-once" "sed -i 's/ || \\[ .*readRefCmd(input.ref).*\\]`,/`,/' packages/pi-sdlc/src/core/merge-queue.ts");
       # a run of 0.4 begins again under the owner's old Yes, unless a record without a version is another version's
-      real-pew-old-run = realPew (planted "real-pew-old-run" "sed -i 's/if (verdict.version !== deps.version) {/if (verdict.version !== null \\&\\& verdict.version !== deps.version) {/' packages/pi-sdlc/src/adapter/workflow.ts");
+      real-pew-old-run = realPew (planted "real-pew-old-run" "sed -i 's/|| verdict.version !== deps.version)/|| (verdict.version !== null \\&\\& verdict.version !== deps.version))/' packages/pi-sdlc/src/adapter/workflow.ts");
       # the escape: one that pi reads as math (\(…\)), one that GitHub reads as a footnote's text, one that lets bold through
       inline-render-round-bracket = inlineRender (planted "inline-render-round-bracket" "sed -i 's|^const MARKUP = new RegExp(\\[|&/[(]/,|' packages/pi-sdlc/src/core/text.ts");
       inline-render-footnote = inlineRender (planted "inline-render-footnote" "sed -i '/ a footnote.s text/d' packages/pi-sdlc/src/core/text.ts");

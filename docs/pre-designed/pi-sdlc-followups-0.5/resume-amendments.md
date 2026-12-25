@@ -29,6 +29,9 @@ and `resume.md` differ, this file holds.
   enters the other version's journal. "Keep it" waits until pi ends and asks again at the next
   start. Without a UI: `ctx.log`, then wait. AC-7 has a case with an owner question still to
   come in the old version.
+  (Changed while building: a run of 0.4 may not resume in 0.4 either (C1, C2), so its question says when, and gives two lines that
+  put a branch of the owner's own on the accepted slices first. From 0.5 on `version` and `call.args.nonce` keep their places in
+  `call.json`: a record in another shape is asked about by its version, and nothing else of it is used.)
 - **A6 (M4) A mismatch inside a wave** stops all branches like a cancellation, then the run loop
   asks. It never reaches the core as a slice's failure.
 - **A7 (H1, H4, "CANCELLED")** No failure of any kind is recorded once the run's signal has aborted.

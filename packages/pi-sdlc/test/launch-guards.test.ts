@@ -399,6 +399,21 @@ test("cold resume of a run that another version began: ok with that version, aga
   }
 }));
 
+test("cold resume of a record in another shape: foreign, with its version, if another version wrote it; this build's own is refused; nothing is cached or written", withBase(async (base) => {
+  const { agent, c, first, file } = await launched(base);
+  assert.equal((await first.consume(clone(c.args), "run-1")).status, "ok");
+  const store = createLaunchStore({ version: "1.0.0", agentDir: agent, writeFile: async () => assert.fail("no write") });
+  const written = (version: string): void => writeFileSync(file, JSON.stringify({ call: c, runId: "run-1", version, extra: 1 }));
+  for (const version of ["1.0.1", "0.9.9"]) {
+    written(version);
+    assert.deepEqual(await store.consume(clone(c.args), "run-1"), { status: "foreign", version });
+  }
+  written("1.0.0");
+  const own = await store.consume(clone(c.args), "run-1");
+  assert.equal(own.status, "unknown");
+  assert.match(own.reason ?? "", /call\.json is not exactly/);
+}));
+
 test("cold resume: a fresh store refuses another runId (reused) and changed args (altered), and caches neither", withBase(async (base) => {
   const { agent, c, first } = await launched(base);
   assert.equal((await first.consume(clone(c.args), "run-1")).status, "ok");

@@ -7,7 +7,9 @@
 //   is a regular file of this uid with no group or other bits, at most CALL_MAX_BYTES, opened without following a link or
 //   blocking, strict UTF-8 JSON of exactly `{call, runId, version}` with the launch call's constants and this nonce. Anything else is
 //   `{ok: false, reason}`. Residual risk (§15): a writer of our own uid can write a record that passes.
-// `version` is the pi-sdlc that wrote the record. 0.4 and older wrote none; such a record is read with the version null.
+// `version` is the pi-sdlc that wrote the record. 0.4 and older wrote none; such a record is read with the version null. A later version
+// may write a record of another shape. So `version` and `call.args.nonce` keep their places in every version, and a private record of this
+// nonce that is refused for its shape says which version it names. Nothing else of it is told.
 // Adapter: no pew import.
 import { constants } from "node:fs";
 import { lstat, open, rename, rm } from "node:fs/promises";
@@ -47,8 +49,8 @@ export interface RecordFile {
 }
 const NODE_FS: RecordFs = { lstat: (p) => lstat(p), open: (p, flags) => open(p, flags) };
 
-/** `version`: null for a record of 0.4 or older. */
-export type Recalled = { ok: true; path: string; call: LaunchCall; runId: string | null; version: string | null } | { ok: false; reason: string };
+/** `version`: null for a record of 0.4 or older; with a refusal, that of a record whose shape alone is wrong. */
+export type Recalled = { ok: true; path: string; call: LaunchCall; runId: string | null; version: string | null } | { ok: false; reason: string; version?: string };
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 /** What an error says without its paths: the system error code (a refusal's reason reaches the model and pew's result.json). */
@@ -111,15 +113,14 @@ async function readPrivate(fs: RecordFs, path: string, uid: number, label: strin
 /** A concurrency `buildLaunchCall` can have written: an integer in 1..MAX_CONCURRENCY. */
 const isConcurrency = (v: unknown): boolean => typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= MAX_CONCURRENCY;
 
+/** The version that a record of `nonce` names, whatever its shape. */
+function versionOf(raw: unknown, nonce: string): string | undefined {
+  if (!isRecord(raw) || !isRecord(raw.call) || !isRecord(raw.call.args) || raw.call.args.nonce !== nonce) return undefined;
+  return isVersion(raw.version) ? raw.version : undefined;
+}
+
 /** The record's parts, or why the text is not exactly `{call, runId, version}` of a launch call of `nonce`. */
-function parseRecord(bytes: Buffer, label: string, nonce: string): { call: LaunchCall; runId: string | null; version: string | null } | { fault: string } {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  } catch (e) {
-    // the parser's own message quotes the file: only the kind of failure is kept
-    return { fault: `${label} is not UTF-8 JSON${e instanceof TypeError ? " (invalid UTF-8)" : ""}` };
-  }
+function parseRecord(raw: unknown, label: string, nonce: string): { call: LaunchCall; runId: string | null; version: string | null } | { fault: string } {
   const without = isRecord(raw) && hasKeys(raw, RECORD_KEYS_0_4);
   if (!isRecord(raw) || (!without && !hasKeys(raw, RECORD_KEYS))) return { fault: `${label} is not exactly {call, runId, version}` };
   const { call, runId, version } = raw;
@@ -152,8 +153,19 @@ export async function recallCall(agentDir: string, nonce: string, uid: number | 
   const path = join(dir, CALL_FILE);
   const read = await readPrivate(fs, path, uid, `${shown}/${CALL_FILE}`);
   if ("fault" in read) return { ok: false, reason: read.fault };
-  const parsed = parseRecord(read.bytes, `${shown}/${CALL_FILE}`, nonce);
-  if ("fault" in parsed) return { ok: false, reason: parsed.fault };
+  const label = `${shown}/${CALL_FILE}`;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(read.bytes));
+  } catch (e) {
+    // the parser's own message quotes the file: only the kind of failure is kept
+    return { ok: false, reason: `${label} is not UTF-8 JSON${e instanceof TypeError ? " (invalid UTF-8)" : ""}` };
+  }
+  const parsed = parseRecord(raw, label, nonce);
+  if ("fault" in parsed) {
+    const version = versionOf(raw, nonce);
+    return { ok: false, reason: parsed.fault, ...(version === undefined ? {} : { version }) };
+  }
   return { ok: true, path, ...parsed };
 }
 

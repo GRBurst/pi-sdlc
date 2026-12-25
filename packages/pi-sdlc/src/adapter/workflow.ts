@@ -20,7 +20,7 @@ import type { Question } from "../core/cannot-continue.ts";
 import { LAUNCH_NAME, sameCall } from "../core/launch.ts";
 import { PHASES, createMachine, endFailed } from "../core/machine.ts";
 import type { Machine } from "../core/machine.ts";
-import { partialBranchName } from "../core/plan.ts";
+import { slugify } from "../core/plan.ts";
 import { aliasIsLocal } from "../core/routing.ts";
 import { SCHEMAS } from "../core/schemas.ts";
 import { initialFacts, resultOf } from "../core/state.ts";
@@ -96,7 +96,7 @@ const DESCRIPTION =
   "The pi-sdlc hybrid workflow: design, owner approval, a reviewed TDD plan, test-first slices in worktrees, a feature branch. Start it with /sdlc-hybrid.";
 const NO_USAGE = "no usage: the run ended before any agent";
 const USAGE_UNREAD = "no usage: the run ended before it was read";
-const G2_WHY: Record<Exclude<ConsumeResult["status"], "ok">, string> = {
+const G2_WHY: Record<Exclude<ConsumeResult["status"], "ok" | "foreign">, string> = {
   altered: "they differ from the recorded launch",
   reused: "the launch is bound to another run (a retry or a second launch)",
   unknown: "no pending launch has this nonce and no call.json binds it to this run",
@@ -133,19 +133,18 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
     if (!sameCall(input, ctx.run.args)) return refuse(g2("the function's input is not the run's args"));
     const verdict = await deps.launches.consume(input, runId);
     throwIfStopped();
-    if (verdict.status !== "ok") {
+    if (verdict.status !== "ok" && verdict.status !== "foreign") {
       return refuse(g2(verdict.reason === undefined ? G2_WHY[verdict.status] : `${G2_WHY[verdict.status]}: ${verdict.reason}`));
     }
     const args = input as RunInput;
-    const named = { slug: args.slug, runId };
+    const named = { slug: slugify(args.slug), runId }; // it stands in commands, and nobody has compared these arguments with a foreign record
     /** The end of a run whose record nobody has read, once its owner wants it. */
     async function endUnread(question: Question): Promise<SdlcResult> {
       await deps.owner.end(ctx, question);
       return cannotGoOn(initialFacts(args, false), question.ended);
     }
-    if (verdict.version !== deps.version) { // a resumed run: a new one has just been bound with this build's version
-      return endUnread(otherVersion({ ...named, begun: verdict.version, installed: deps.version }));
-    }
+    // a resumed run: a new one has just been bound with this build's version
+    if (verdict.status === "foreign" || verdict.version !== deps.version) return endUnread(otherVersion({ ...named, begun: verdict.version, installed: deps.version }));
     const loaded = await loadConfig(deps.io);
     throwIfStopped();
     if (!loaded.ok) return verdict.resumed ? endUnread(noConfig({ ...named, version: deps.version, error: loaded.error })) : refuse(`config: ${loaded.error}`);
@@ -188,8 +187,13 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
       if (e.kind !== "shell") return interpreter.run(e, ctx);
       const place = `end-${createHash("sha256").update(JSON.stringify(keyOf(e))).digest("hex").slice(0, 16)}`;
       const outcomes: EffectResult[] = [];
+      /** It never rejects: pew's `parallel` makes an `INTERNAL_ERROR` of a `CANCELLED` that is not its own, and a stop would end the run. */
+      const shell = async (): Promise<null> => {
+        outcomes.push(await deps.record.ask(ctx, e, (inner) => interpreter.run(e, inner)).then((answer) => answer.outcome, failure));
+        return null;
+      };
       try {
-        await ctx.parallel(place, { shell: async () => (outcomes.push((await deps.record.ask(ctx, e, (inner) => interpreter.run(e, inner))).outcome), null) });
+        await ctx.parallel(place, { shell });
         return outcomes[0];
       } catch (err) {
         return failure(err);
@@ -211,7 +215,7 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
       throwIfStopped(failure(err));
       const { run: facts } = step.state;
       if (err instanceof OtherStep) {
-        const question = otherStep({ ...named, version: deps.version, differs: err.differs, accepted: facts.slices.map((s) => s.id), branch: partialBranchName(cfg.featureBranchPrefix, args.slug) });
+        const question = otherStep({ ...named, version: deps.version, differs: err.differs, accepted: facts.slices.map((s) => s.id), prefix: cfg.featureBranchPrefix });
         await deps.owner.end(ctx, question);
         step = endFailed(step.state, question.ended, cfg);
         return drive(executeApart);

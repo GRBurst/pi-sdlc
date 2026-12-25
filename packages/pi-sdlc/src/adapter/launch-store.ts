@@ -4,7 +4,8 @@
 // is also on disk: `consume` passes only when the binding is written (fail closed), and a nonce missing from memory (a cold
 // resume: every `activate` starts a new store) is judged from its call.json when that record can be trusted
 // (`launch-record.ts`): bound to this runId with the same args → ok and cached as bound; unbound → unknown (no nonce replay: a
-// new launch goes through the command's pending nonce); bound to another run → reused (a `workflow_retry` child stays failed).
+// new launch goes through the command's pending nonce); bound to another run → reused (a `workflow_retry` child stays failed). A record
+// in another shape that names another version → foreign: this build cannot judge it, and only its version is used.
 import { join } from "node:path";
 import { sameCall } from "../core/launch.ts";
 import type { LaunchCall } from "../core/launch.ts";
@@ -30,11 +31,13 @@ export type RecordResult = { ok: true; path: string } | { ok: false; reason: str
 /** G2's verdict on a workflow's input: `ok` (bound now and written, or bound to this runId before: pause/resume, a cold
  * resume), `altered` (any difference from the recorded `args`, `startContext` included), `reused` (bound to another run: a
  * `workflow_retry` child, a second launch), `unknown` (no pending call and no call.json that binds it to a run),
- * `unpersisted` (the binding could not be written to call.json: a resume could not find it, so the run fails closed).
+ * `unpersisted` (the binding could not be written to call.json: a resume could not find it, so the run fails closed), `foreign` (another
+ * version wrote the record, in a shape that this build does not know: the run is not to go on, its owner is asked).
  * `version`: of the pi-sdlc that began the run, this build's for a run bound now; null: 0.4 or older. `resumed`: it was bound
  * before. `reason`: what the store found, when it says more than the status. */
 export type ConsumeResult =
   | { status: "ok"; version: string | null; resumed: boolean; reason?: undefined }
+  | { status: "foreign"; version: string; reason?: undefined }
   | { status: "altered" | "reused" | "unknown" | "unpersisted"; reason?: string };
 
 export interface LaunchStore {
@@ -141,7 +144,7 @@ export function createLaunchStore(deps: LaunchStoreDeps): LaunchStore {
       const found = await recallCall(deps.agentDir, nonce, uid, deps.fs);
       const meanwhile = entries.get(nonce); // recorded or recalled during the read: memory wins
       if (meanwhile !== undefined) return judge(meanwhile, input, runId);
-      if (!found.ok) return { status: "unknown", reason: found.reason };
+      if (!found.ok) return found.version === undefined || found.version === version ? { status: "unknown", reason: found.reason } : { status: "foreign", version: found.version };
       if (found.runId === null) {
         return { status: "unknown", reason: `launch/${nonce}/${CALL_FILE} is not bound to a run: an unbound launch of an ended pi process never binds one` };
       }

@@ -12,7 +12,7 @@ import { gitCmd, q } from "./commands.ts";
 import type { ShellCommand } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
 import { COMMIT_ID, clip, shellValue } from "./decode.ts";
-import { featureBranch, partialBranchName } from "./plan.ts";
+import { featureBranch, featureBranchRef, partialBranchName } from "./plan.ts";
 import { exited } from "./slice-attempt.ts";
 import { capWarnings, handOver, proceed, warningsOf } from "./state.ts";
 import type { Continue, Finished, KeptBranch, PhaseAdvance, RunFacts, RunState, SliceOutcome } from "./state.ts";
@@ -36,16 +36,23 @@ const tipOf = (run: RunFacts, last: SliceOutcome): string => (run.waves > 0 && r
 const SYMREF = "symref";
 /** What the deletion prints when the feature branch is not there or does not hold every accepted slice. */
 const UNHELD = "unheld";
+/** What the command of a run that is `behind` prints when the feature branch holds the slices. */
+const HELD = "held";
 
 /** `at`: the commit the branch is at, nothing when there is none, `?` when git could not look, `SYMREF`. */
 const LOOK = `at() { if git symbolic-ref -q "$b" >/dev/null; then echo ${SYMREF}; else git rev-parse -q --verify "$b^{commit}" || [ $? -eq 1 ] || echo '?'; fi; }; `;
 const look = (name: string): string => `b=${q(`refs/heads/${name}`)}; ${LOOK}`;
 const oneOf = (commits: readonly string[]): string => commits.map(q).join(" | ");
+/** Whether the feature branch is there and holds `commit`. */
+const isHeld = (cfg: SdlcConfig, run: RunFacts, commit: string): string =>
+  `git merge-base --is-ancestor ${q(commit)} ${q(featureBranchRef(cfg.featureBranchPrefix, run.input.slug))} 2>/dev/null`;
 
 /** Brings the branch to the commit that holds every accepted slice: makes it, moves it from where the run may have put it (`run.kept`), or
  * finds it there; null without an accepted slice. Run again it accepts what it did. Where the branch is anywhere else, `git branch` without
  * `-f` refuses it in git's words, as `-f` does for a branch that a worktree has checked out or rebases; a symbolic ref is left without git
  * being asked. A refusal prints where the branch is, then the run's commits it lacks. A text that cannot be quoted is a RangeError.
+ * A run that is `behind` its record may have done more than it knows. If the feature branch holds the slices, nothing is made beside it. A
+ * partial branch that holds them is as good, and stays where it is.
  *
  * What remains of the race: git looks for a checkout in the very process that writes, but the commit is compared just before it. A ref that
  * somebody moves in between without having it checked out (`git branch -f`, a fetch into it) is moved on; the branch's reflog has that commit. */
@@ -56,11 +63,12 @@ export function partialCommand(cfg: SdlcConfig, run: RunFacts): ShellCommand | n
   const name = nameOf(cfg, run);
   const to = `${q(name)} ${q(start)}`;
   const from = placesOf(run).filter((c) => c !== start);
+  const make = `${run.behind === true ? `git merge-base --is-ancestor ${q(start)} "$b" 2>/dev/null || ` : ""}git branch ${to}`;
   const own = [q(start), ...(run.launchHead === null ? [] : [q(`^${run.launchHead}`)]), '"^$a"'].join(" ");
-  return gitCmd(
-    `${look(name)}case $(at) in ${q(start)}) ;; ${from.length === 0 ? "" : `${oneOf(from)}) git branch -f ${to};; `}${SYMREF}) false;; *) git branch ${to};; esac || ` +
-      `{ s=$?; a=$(at); [ "$a" = ${q(start)} ] || { [ -z "$a" ] || { printf '%s\\n' "$a"; git rev-list ${own} 2>/dev/null || echo '?'; }; exit $s; }; }`,
-  );
+  const bring =
+    `${look(name)}case $(at) in ${q(start)}) ;; ${from.length === 0 ? "" : `${oneOf(from)}) git branch -f ${to};; `}${SYMREF}) false;; *) ${make};; esac || ` +
+      `{ s=$?; a=$(at); [ "$a" = ${q(start)} ] || { [ -z "$a" ] || { printf '%s\\n' "$a"; git rev-list ${own} 2>/dev/null || echo '?'; }; exit $s; }; }`;
+  return gitCmd(run.behind === true ? `if ${isHeld(cfg, run, start)}; then echo ${HELD}; else ${bring}; fi` : bring);
 }
 
 /** Deletes the branch from where the run may have put it, as `git branch -D` does it: not while a worktree has it. One that is gone is a
@@ -73,8 +81,7 @@ export function deletePartial(cfg: SdlcConfig, run: RunFacts): ShellCommand | nu
   const last = run.slices.at(-1);
   if (from.length === 0 || last === undefined) return null;
   const name = nameOf(cfg, run);
-  const feature = q(`refs/heads/${featureBranch(cfg.featureBranchPrefix, run.input.slug)}`);
-  const held = `held() { git merge-base --is-ancestor ${q(tipOf(run, last))} ${feature} 2>/dev/null; }; `;
+  const held = `held() { ${isHeld(cfg, run, tipOf(run, last))}; }; `;
   return gitCmd(
     `${look(name)}${held}case $(at) in '') ;; ${oneOf(from)}) held && git branch -q -D ${q(name)};; *) false;; esac || ` +
       `{ s=$?; a=$(at); [ -z "$a" ] || { printf '%s\\n' "$a"; held || echo ${UNHELD}; exit $s; }; }`,
@@ -100,6 +107,12 @@ function toldBy(r: EffectResult): Told {
   return { kind: "refused", git, place: place === "" ? null : place, rest };
 }
 
+/** Whether the answer of a run that is `behind` says that the feature branch holds the slices: the partial branch was not touched. */
+export function isOnFeature(r: EffectResult): boolean {
+  const out = r.ok ? shellValue(r.value) : null;
+  return out?.exitCode === 0 && out.stdout.trim() === HELD;
+}
+
 /** The slices a warning names, at most. */
 const NAMED_SLICES = 5;
 
@@ -123,10 +136,13 @@ const notPut = (at: readonly string[]): string => `where this run did not put it
 export function broughtTo(cfg: SdlcConfig, run: RunFacts, r: EffectResult): RunFacts {
   const last = run.slices.at(-1);
   if (last === undefined) return run;
+  const { kept: _kept, ...rest } = run;
+  if (isOnFeature(r)) return rest; // beside the feature branch there is nothing to say of the partial one
   const at = placesOf(run);
   const start = tipOf(run, last);
   const branch = `partial branch ${nameOf(cfg, run)}`;
-  const problem = (text: string): string => `${text}; commit ${start} holds every accepted slice`;
+  const all = run.behind === true ? "every slice accepted before this step" : "every accepted slice";
+  const problem = (text: string): string => `${text}; commit ${start} holds ${all}`;
   const told = toldBy(r);
   switch (told.kind) {
     case "done":
@@ -219,10 +235,11 @@ export function askPartial(cfg: SdlcConfig, done: Finished): Continue | Finished
 }
 
 /** The held end `result`, once the partial branch's effect answered `r`: its status and message stand whatever `r` says. The result names
- * the branch only if the command brought it to its commit or found it there. */
+ * the branch only if the command brought it to its commit or found it there, and the feature branch if that was found to hold the slices. */
 export function partialAnswered(cfg: SdlcConfig, state: RunState, result: SdlcResult, r: EffectResult): Finished {
   const { partial: _partial, ...rest } = state;
   const run = broughtTo(cfg, state.run, r);
   const done = endWith({ state: rest, effect: null, result }, run);
+  if (isOnFeature(r)) return { ...done, result: { ...done.result, featureBranch: featureBranch(cfg.featureBranchPrefix, run.input.slug) } };
   return run.kept?.problem === null ? { ...done, result: { ...done.result, partialBranch: nameOf(cfg, run) } } : done;
 }

@@ -53,7 +53,19 @@ slice was not on it.
 The refusal of a launch (P8) says which runs go on: what `/workflow` offers to resume, an interrupted one among them; a stopped or ended one
 does not, and its branch is the owner's. It offers `git branch -d`, and names `-D` as what loses work. The README's command for a run that
 died leaves out what the checkout's HEAD holds (`--not HEAD`: an earlier, merged run of the same slug has the same subjects) and fixes the
-pattern type (`grep.patternType`); a test runs it as written.
+pattern type (`-E`, against `grep.patternType`); a test runs it as written. It is `ownBranch` in `core/cannot-continue.ts`, which the question
+about a run of 0.4 has too.
+
+## A run that its owner ends at a resume (R5)
+
+It has replayed only a part of its record, so it may have accepted more slices, and have brought the branch further on, than the core
+knows by then (`RunFacts.behind`). It may even have made the feature branch and deleted the partial one. So its last command looks at the
+feature branch first: if that holds the known slices, no partial branch is made beside it, and the result names the feature branch. Else it
+takes a partial branch that holds them for right and leaves it where it is; it makes one that is gone, moves one from where the replay knows
+it, and else leaves it with a warning, which speaks of "every slice accepted before this step". The ledger files are not written: they may
+hold decisions that the replay has not come to. At another version, or without a usable configuration, the core never ran: no branch is
+touched. In every case the message has one command that lists the feature branch, the partial branch and the run's own ones, and says which
+to look at first.
 
 ## Not covered
 
