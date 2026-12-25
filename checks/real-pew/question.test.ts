@@ -356,12 +356,10 @@ describe("a run that this build cannot continue, under the real pi and the real 
       await w.until("the other waits", pi, () => w.logged(w.runs().find((r) => r.runId === kept)).length === 1);
       assert.equal(stateOf(kept), "running");
 
-      pi.say({ type: "get_state", id: "where" });
-      await w.until("the session's file", pi, () => pi.records.some((r) => r.id === "where"));
-      const { data } = pi.records.find((r) => r.id === "where") as { data: { sessionFile: string; sessionId: string } };
+      const { data } = (await pi.ask("get_state")) as { data: { sessionFile: string; sessionId: string } };
       assert.equal(data.sessionId, SESSION);
-      pi.say({ type: "new_session" });
-      await w.until("the run is interrupted", pi, () => stateOf(kept) === "interrupted");
+      await pi.ask("new_session"); // answered before the next change: pi runs two at once, and pew then refuses to load pi-sdlc
+      assert.equal(stateOf(kept), "interrupted");
       pi.say({ type: "switch_session", sessionPath: data.sessionFile });
       await w.until("the question again", pi, () => pi.questions.length === 3);
       assert.equal(runOf(pi.questions[2].title)?.runId, kept);
