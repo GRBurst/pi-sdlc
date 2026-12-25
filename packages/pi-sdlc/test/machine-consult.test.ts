@@ -648,7 +648,8 @@ describe("the consult's stop is the slices phase's ordinary human_stop (spec §5
     assert.equal(d.result.partialBranch, PARTIAL);
     assert.deepEqual(d.run.ledger.at(-1), unassessed("q2", Q("b"), src("beta", "red")));
     const partial = d.effects.at(-2);
-    assert.ok(partial?.kind === "shell" && partial.cmd.includes(`git branch '${PARTIAL}' '${sim.branchOf("alpha")}'`));
+    const accepted = d.run.slices.find((x) => x.id === "alpha")?.commit;
+    assert.ok(partial?.kind === "shell" && partial.cmd.includes(`git branch '${PARTIAL}' '${accepted}'`));
   });
 
   test("the limit in the first slice: no slice accepted, no partial branch", () => {
@@ -704,11 +705,13 @@ describe("the consult's stop is the slices phase's ordinary human_stop (spec §5
     assert.deepEqual(d.run.ledger.map((e) => [e.qid, e.route, e.decision]), [["q1", "owner", "rejected"]]);
   });
 
-  test("a fatal guardian code fails the run (no partial branch)", () => {
+  test("a fatal guardian code fails the run, and the accepted slice still gets its partial branch", () => {
     const d = drive({ "implement:beta:0": [asks("asks", Q("b"))], "guardian:-:1": err("RESUME_STATE", "no record") });
     assert.equal(d.result.status, "failed");
     assert.equal(d.result.message, "guardian: RESUME_STATE: no record");
-    assert.ok(!d.trace.some((x) => x.startsWith("shell partial:")));
+    // no slice stopped the run here: the effect carries the last accepted slice's name
+    assert.deepEqual(d.trace.slice(-2), ["shell partial:alpha:0 @-", "usage"]);
+    assert.equal(d.result.partialBranch, PARTIAL);
   });
 
   test("a failed ledger write fails the run", () => {

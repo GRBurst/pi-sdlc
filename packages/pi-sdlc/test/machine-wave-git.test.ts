@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { SdlcConfig } from "../src/core/config.ts";
-import { partialBranch } from "../src/core/phase-slices.ts";
+import { partialCommand } from "../src/core/partial-branch.ts";
 import { initialFacts } from "../src/core/state.ts";
 import type { Effect, EffectResult, Ruling, Slice, TddPlan } from "../src/core/types.ts";
 import { WAVE_PROPERTIES } from "./support/ac4-properties.ts";
@@ -133,7 +133,9 @@ const untouched = ({ box }: RealRun): void => {
 };
 
 describe("the partial branch's command on a real repository", () => {
-  /** A run stopped with one slice accepted, on the branch `done`: with an integration worktree the start is a commit, else that branch. */
+  const NAME = "sdlc/context-flag-partial";
+  /** A run that ends with one slice accepted, on the branch `done`, the caller on `main`. The command of a run without waves starts at
+   * the slice's commit, one with waves at the integration's. */
   function stopped(): { box: GitSandbox; tip: string; commands: string[] } {
     const box = gitSandbox("pi-sdlc-partial-");
     boxes.push(box);
@@ -144,41 +146,70 @@ describe("the partial branch's command on a real repository", () => {
     git("commit", "-q", "--allow-empty", "-m", "alpha");
     const tip = git("rev-parse", "HEAD");
     git("switch", "-q", "main");
-    const worktree = { id: "alpha", name: "slice-alpha", path: "/x", branch: "done" };
+    const worktree = { id: "@integration", name: "integration", path: "/x", branch: "done" };
     const outcome = { id: "alpha", commit: tip, attempts: 1, finalModel: "m", audited: false, implLines: 1, checks: [] };
-    const commands = [null, { worktree: { ...worktree, id: "@integration" }, commit: tip }].map((integration) => {
-      const p = partialBranch(defaultConfig(), { ...initialFacts(sim.baseInput(), true), slices: [outcome], worktrees: [worktree], integration });
-      assert.equal(p.kind, "branch");
-      return p.kind === "branch" ? p.build().cmd : "";
+    const commands = [{ waves: 0, integration: null }, { waves: 1, integration: { worktree, commit: tip } }].map((over) => {
+      const command = partialCommand(defaultConfig(), { ...initialFacts(sim.baseInput(), true), slices: [outcome], ...over });
+      assert.ok(command !== null);
+      return command.cmd;
     });
     return { box, tip, commands };
   }
+  /** What the command must leave alone: where the caller is, and what every ref and the tree hold. */
+  const state = (box: GitSandbox): string[] => [box.git()("symbolic-ref", "HEAD"), box.git()("rev-parse", "HEAD"), box.git()("status", "--porcelain"), box.git()("for-each-ref")];
 
-  test("run again after it made the branch, it succeeds and changes nothing; from a branch and from a commit", () => {
+  test("it makes the branch; run again it succeeds and changes nothing; the caller's checkout is as it was", () => {
     for (const i of [0, 1]) {
       const { box, tip, commands } = stopped();
-      assert.deepEqual([box.sh(commands[i]).status, box.sh(commands[i]).status], [0, 0]);
-      assert.equal(box.git()("rev-parse", "refs/heads/sdlc/context-flag-partial"), tip);
+      const before = state(box);
+      assert.equal(box.sh(commands[i]).status, 0);
+      const made = state(box);
+      assert.equal(box.git()("rev-parse", `refs/heads/${NAME}`), tip);
+      assert.deepEqual(made.slice(0, 3), before.slice(0, 3));
+      assert.equal(box.sh(commands[i]).status, 0);
+      assert.deepEqual(state(box), made);
+      assert.equal(box.git()("config", "--default", "none", `branch.${NAME}.merge`), "none", "it tracks nothing");
     }
   });
 
-  test("a branch of that name at another commit is refused with git's own words and code, and stays", () => {
-    for (const i of [0, 1]) {
-      const { box, commands } = stopped();
-      box.git()("branch", "sdlc/context-flag-partial", "main");
-      const bare = box.sh("git branch sdlc/context-flag-partial done");
-      const r = box.sh(commands[i]);
-      assert.deepEqual([r.status, r.stdout, r.stderr], [bare.status, "", bare.stderr]);
-      assert.equal(box.git()("rev-parse", "sdlc/context-flag-partial"), box.git()("rev-parse", "main"));
+  test("a branch of that name that is at the commit already, checked out by the owner too, is taken for made and stays", () => {
+    const { box, commands } = stopped();
+    box.git()("switch", "-q", "-c", NAME, "done");
+    const before = state(box);
+    assert.equal(box.sh(commands[0]).status, 0);
+    assert.deepEqual(state(box), before);
+  });
+
+  test("a branch of that name at another commit is refused with git's own words and code, and stays, checked out or not", () => {
+    for (const checkedOut of [false, true]) {
+      for (const i of [0, 1]) {
+        const { box, commands } = stopped();
+        box.git()(...(checkedOut ? ["switch", "-q", "-c", NAME, "main"] : ["branch", NAME, "main"]));
+        const before = state(box);
+        const bare = box.sh(`git branch ${NAME} done`);
+        const r = box.sh(commands[i]);
+        assert.notEqual(r.status, 0);
+        assert.deepEqual([r.status, r.stdout, r.stderr], [bare.status, "", bare.stderr]);
+        assert.deepEqual(state(box), before);
+      }
     }
+  });
+
+  test("a branch below the name (`<slug>-partial/x`) is in the way: git's words and code, nothing made", () => {
+    const { box, commands } = stopped();
+    box.git()("branch", `${NAME}/x`, "main");
+    const before = state(box);
+    const r = box.sh(commands[0]);
+    assert.equal(r.status, 128);
+    assert.match(r.stderr, /^fatal: .*sdlc\/context-flag-partial\/x/);
+    assert.deepEqual(state(box), before);
   });
 
   test("a start that is gone, or a name git does not take, is refused with git's words", () => {
-    const { box, commands } = stopped();
-    box.git()("branch", "-D", "done");
-    const r = box.sh(commands[0]);
-    assert.equal(r.status, 128);
-    assert.match(r.stderr, /^fatal: .*done/);
+    const { box, tip, commands } = stopped();
+    const gone = box.sh(commands[0].replaceAll(tip, "0".repeat(39) + "1"));
+    assert.equal(gone.status, 128);
+    assert.match(gone.stderr, /^fatal: /);
     box.git()("branch", "sdlc", "main"); // sdlc/… cannot be made beside it
     assert.equal(box.sh(commands[1]).status, 128);
   });

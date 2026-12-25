@@ -394,10 +394,13 @@ describe("every end of a branch beside every other (C9, C10)", () => {
     }
   });
 
-  test("the effect that makes the partial branch fails: failed, and the reason of the run's end is still told", () => {
+  test("the effect that makes the partial branch fails: the run's status and reason stay as they are, and a warning tells it (A9)", () => {
     const d = drive(TWO, { ...ending("beta", "failed"), "partial:beta:0": err("SHELL_FAILED", "spawn") }, { cfg: oneRung() });
     assert.equal(d.result.status, "failed");
-    assert.match(d.result.message, /^.*no status of beta.*\npartial branch of slice beta: SHELL_FAILED: spawn$/s);
+    assert.match(d.result.message, /no status of beta/);
+    assert.doesNotMatch(d.result.message, /partial branch/);
+    assert.equal(d.result.partialBranch, null);
+    assert.deepEqual(d.result.warnings, ["partial branch sdlc/context-flag-partial was not created: SHELL_FAILED: spawn"]);
   });
 
   const wholes: [string, EffectResult, RegExp][] = [
@@ -493,8 +496,9 @@ describe("a run that ends in a wave names every slice that has begun and has not
 
   test("the effect that makes the partial branch fails: the names are told all the same", () => {
     const d = drive(THREE, { "implement:alpha:0": askingFirst(Q("a")), "check:beta:0": FAIL, "partial:beta:0": err("SHELL_FAILED", "spawn") }, { cfg: oneRung() });
-    assert.equal(d.result.status, "failed");
-    assert.deepEqual(last(d, 2), ["unfinished: alpha (see its worktree)", "partial branch of slice beta: SHELL_FAILED: spawn"]);
+    assert.equal(d.result.status, "human_stop");
+    assert.deepEqual(last(d), ["unfinished: alpha (see its worktree)"]);
+    assert.ok(d.result.warnings.includes("partial branch sdlc/context-flag-partial was not created: SHELL_FAILED: spawn"), d.result.warnings.join("\n"));
   });
 });
 
@@ -1116,7 +1120,7 @@ describe("slices.maxParallel = 1: independent slices are built one after the oth
     assert.equal(d.result.status, "human_stop");
     assert.deepEqual(idsOf(d.result.slices), ["alpha"]);
     assert.equal(d.result.partialBranch, PARTIAL);
-    assert.equal(partialOf(d), `partial:beta:0 git branch '${PARTIAL}' '${branchOf("alpha")}'`);
+    assert.equal(partialOf(d), `partial:beta:0 git branch '${PARTIAL}' '${commitOf("alpha")}'`);
     assert.equal(d.trace.some((x) => x.includes("gamma")), false);
     assert.deepEqual(d.result.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta", "slice-gamma"]);
   });

@@ -606,7 +606,7 @@ describe("not_red: the next attempt is red-first, on a tree reset to the slice's
     const { result, trace, effects } = drive({ "red-check:beta:0": shell(0, "passes\n"), "verify:beta:1": shell(0, headOut("refs/heads/other", shaOf("alpha"))) }, { plan: TWO });
     assert.equal(result.status, "human_stop");
     assert.deepEqual(trace.slice(-3), [sh("verify:beta:1", "beta"), "shell partial:beta:0 @-", "usage"]);
-    assert.equal(shellOf(effects, "partial:beta:0").cmd, partialCmd(branchOf("alpha")));
+    assert.equal(shellOf(effects, "partial:beta:0").cmd, partialCmd(shaOf("alpha")));
     assert.equal(result.partialBranch, "sdlc/context-flag-partial");
     assert.equal(result.message, `checkout of slice beta before attempt 1: the checkout left branch ${branchOf("beta")} (attempt 0 failed with not_red: passes)`);
   });
@@ -827,11 +827,11 @@ describe("the ladder (spec §5.2): rungs, triggers, the stuck environment, exhau
 describe("human_stop and the partial branch (spec §9)", () => {
   const second = (n: number): Script => failing(n, "beta");
 
-  test("exhaustion in the second slice: the partial branch of the first slice's branch, outside every scope, then human_stop", () => {
+  test("exhaustion in the second slice: the partial branch at the first slice's commit, outside every scope, then human_stop", () => {
     const { trace, effects, result } = drive(second(4), { plan: TWO });
     assert.deepEqual(trace.slice(-2), ["shell partial:beta:4 @-", "usage"]);
     assert.deepEqual(shellOf(effects, "partial:beta:4"), {
-      kind: "shell", label: "partial:beta:4", worktree: null, ...gitCmd(partialCmd(branchOf("alpha"))),
+      kind: "shell", label: "partial:beta:4", worktree: null, ...gitCmd(partialCmd(shaOf("alpha"))),
     });
     assert.equal(result.status, "human_stop");
     assert.equal(result.partialBranch, "sdlc/context-flag-partial");
@@ -840,10 +840,10 @@ describe("human_stop and the partial branch (spec §9)", () => {
     assert.deepEqual(result.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta"]);
   });
 
-  test("the branch is the last accepted slice's, whichever slice stops: slice 3 of 3 takes slice 2's branch", () => {
+  test("the branch starts at the last accepted slice's commit, whichever slice stops: slice 3 of 3 takes slice 2's", () => {
     const three: TddPlan = { slices: [ALPHA, BETA, slice("gamma", { dependsOn: ["beta"] })], suiteCheck: "npm test" };
     const { effects, result } = drive(failing(4, "gamma"), { plan: three });
-    assert.equal(shellOf(effects, "partial:gamma:4").cmd, partialCmd(branchOf("beta")));
+    assert.equal(shellOf(effects, "partial:gamma:4").cmd, partialCmd(shaOf("beta")));
     assert.deepEqual(result.slices.map((s) => s.id), ["alpha", "beta"]);
   });
 
@@ -875,15 +875,14 @@ describe("human_stop and the partial branch (spec §9)", () => {
     assert.deepEqual(result.warnings, ["partial branch sdlc/context-flag-partial was not created: git branch exited 128: fatal: a branch named 'sdlc/context-flag-partial' already exists"]);
   });
 
-  test("a partial effect that fails (cancelled) fails the run, naming it", () => {
-    const { result } = drive({ ...second(4), "partial:beta:4": err("CANCELLED", "stopped") }, { plan: TWO });
-    assert.equal(result.status, "failed");
-    assert.equal(result.message, "partial branch of slice beta: CANCELLED: stopped");
-  });
-
-  test("an answer of no shape for the partial effect fails the run", () => {
-    const { result } = drive({ ...second(4), "partial:beta:4": ok("x") }, { plan: TWO });
-    assert.equal(result.message, "partial branch of slice beta: unexpected result (a shell result)");
+  test("a partial effect that fails, or answers nothing a shell would, is a warning: status and message of the end stay (A9)", () => {
+    for (const [answer, why] of [[err("SHELL_FAILED", "spawn"), "SHELL_FAILED: spawn"], [ok("x"), "unexpected result (a shell result)"]] as const) {
+      const { result } = drive({ ...second(4), "partial:beta:4": answer }, { plan: TWO });
+      assert.equal(result.status, "human_stop");
+      assert.equal(result.message, "slice beta: attempt 4 failed with check_failed; the ladder ends here\nfailure four");
+      assert.equal(result.partialBranch, null);
+      assert.deepEqual(result.warnings, [`partial branch sdlc/context-flag-partial was not created: ${why}`]);
+    }
   });
 
   test("the result is strict JSON, with usage read after the partial branch", () => {

@@ -33,7 +33,8 @@ import { COMMIT_ID, clip, isObj, shellValue, textValue, usageRead, writeValue } 
 import { guidesFor, pathLanguages } from "./languages.ts";
 import { ledgerJson, ledgerMarkdown } from "./ledger.ts";
 import { featureBranch, quotePath } from "./plan.ts";
-import { STATUS_CMD, headCmd, orThere, parseHead, parseStatus } from "./phase-slices.ts";
+import { orThere } from "./partial-branch.ts";
+import { STATUS_CMD, headCmd, parseHead, parseStatus } from "./phase-slices.ts";
 import { cleanupPrompt, indentRest, requirementLine } from "./prompts.ts";
 import { isUsageReport, renderReport, reportFacts } from "./report.ts";
 import { checkTail } from "./signature.ts";

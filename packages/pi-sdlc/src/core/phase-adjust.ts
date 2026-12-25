@@ -9,9 +9,8 @@
 // Any owner-routed ruling of the batches that ruled (S3 whatever its disposition, an escalation, an S1/S2 that `humanAt`
 // routes) → one proposal (`proposals/adjust.md`; the assess-only stage's `proposals/adjust-assess.md`) in the launch dir and
 // one checkpoint named after it (`sdlc-adjust`, `sdlc-adjust-assess`), both outside every scope: Yes → the owner's items take
-// their dispositions, decided by the owner, the ledger written; No → the owner's items `rejected`, the items disposed `adjustment` to the backlog (no adjustment
-// slice runs), the ledger written, then the run ends `human_stop` with the partial branch of the accepted slices (the slices
-// phase's `partialBranch`) and `run.proposal`.
+// their dispositions, decided by the owner, the ledger written; No → the owner's items `rejected`, the items disposed `adjustment`
+// to the backlog (no adjustment slice runs), the ledger written, then the run ends `human_stop` with `run.proposal`.
 //
 // The adjustment slice (§5.6 (4)–(7)): the plan agent `plan:-:adj` plans exactly one slice, `validatePlan(planned ++ [new])`
 // with the approved suiteCheck; one review round `plan_review:-:adj`; the evidence `plan:adjust`; an invalid or rejected plan
@@ -34,7 +33,7 @@ import { NO_FINDINGS, reviewBlocks, worstFirst } from "./gates.ts";
 import { guidesFor } from "./languages.ts";
 import { ledgerWrite } from "./ledger.ts";
 import { openEffect, openedWorktree, readHead } from "./open-slice.ts";
-import { afterPartial, partialBranch, startAt } from "./phase-slices.ts";
+import { startAt } from "./phase-slices.ts";
 import { validatePlan } from "./plan.ts";
 import { adjustCheckpoint, adjustName, adjustProposal } from "./proposal.ts";
 import type { AdjustItem } from "./proposal.ts";
@@ -66,8 +65,8 @@ type AfterLedger =
 
 /** Which effect the phase awaits: `phase adjust`, a step of the queue or assess-only consult, the proposal's write, the
  * owner's checkpoint, the adjustment slice's planner, its reviewer, its evidence (`plan`: planned ++ [new]; `why` ≠ null: no
- * adjustment slice runs, for that reason), its open and its HEAD read, the phase's own ledger write, the partial branch of a
- * stop; `done` is the hand-over, after which the phase is never advanced. */
+ * adjustment slice runs, for that reason), its open and its HEAD read, the phase's own ledger write; `done` is the hand-over,
+ * after which the phase is never advanced. */
 type Sub =
   | { step: "phase" }
   | { step: "consult"; cs: ConsultState }
@@ -79,7 +78,6 @@ type Sub =
   | { step: "open"; adjustment: Adjustment; plan: TddPlan }
   | { step: "head"; adjustment: Adjustment; plan: TddPlan }
   | { step: "ledger"; then: AfterLedger }
-  | { step: "partial"; message: string }
   | { step: "done" };
 
 const isDisposition = (v: unknown): v is DispositionKind => DISPOSITION_KINDS.some((d) => d === v);
@@ -121,8 +119,6 @@ function isSub(x: unknown, run: RunFacts): x is Sub {
       return planning && isAdjusting(x.adjustment) && isMerged(x.plan);
     case "ledger":
       return isAfterLedger(x.then, planning);
-    case "partial":
-      return isStr(x.message);
     default:
       return false;
   }
@@ -160,7 +156,7 @@ function consulting(state: RunState<Sub>, cfg: SdlcConfig, s: ConsultStep): Phas
       return resolved(s.run, cfg, s.outcome.items, s.outcome.adjustment);
     }
     case "stop":
-      return stop(at(s.run, state.sub), cfg, s.message);
+      return finish(at(s.run, state.sub), "human_stop", s.message);
     case "failed":
       return finish(at(s.run, state.sub), "failed", s.message);
   }
@@ -379,28 +375,11 @@ function written(state: RunState<Sub>, cfg: SdlcConfig, then: AfterLedger, r: Ef
   const run: RunFacts = { ...state.run, ledgerFile: path };
   switch (then.next) {
     case "stop":
-      return stop(at(run, state.sub), cfg, then.message);
+      return finish(at(run, state.sub), "human_stop", then.message);
     case "plan":
       return askPlanner(run, cfg, then.adjustment);
     case "finalize":
       return handOver(at(run, { step: "done" }));
-  }
-}
-
-/** The phase's ordinary stop (spec §9 human_stop): the partial branch of the accepted slices, labelled
- * `partial:<sliceId>:<a>` with the slice accepted last (the adjustment slice in the assess-only stage) and its last attempt (no
- * attempt failed in this phase). */
-function stop(state: RunState<Sub>, cfg: SdlcConfig, message: string): PhaseAdvance {
-  const last = state.run.slices.at(-1);
-  const p = partialBranch(cfg, state.run);
-  if (last === undefined || p.kind === "none") return finish(state, "human_stop", message);
-  if (p.kind === "lost") return finish(state, "failed", `adjust phase: the state has no ${p.fact}`);
-  const next = at(state.run, { step: "partial" as const, message });
-  try {
-    return proceed(next, { kind: "shell", label: `partial:${last.id}:${last.attempts - 1}`, worktree: null, ...p.build() });
-  } catch (e) {
-    if (!(e instanceof RangeError)) throw e;
-    return finish(next, "failed", `partial branch of slice ${last.id}: ${clip(e.message)}`);
   }
 }
 
@@ -431,13 +410,6 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       return headRead(state, cfg, sub, r);
     case "ledger":
       return written(state, cfg, sub.then, r);
-    case "partial": {
-      const what = `partial branch of slice ${run.slices.at(-1)?.id ?? "?"}`;
-      if (!r.ok) return failedEffect(state, what, r);
-      const out = shellValue(r.value);
-      if (out === null) return finish(state, "failed", `${what}: unexpected result (a shell result)`);
-      return afterPartial(state, cfg, out, sub.message);
-    }
     case "done":
       return finish(state, "failed", "adjust phase: advanced after its end");
   }

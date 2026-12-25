@@ -275,6 +275,8 @@ const OUTSIDE_TRACE = [
   "shell delete-branch:beta:0 @-",
   "usage",
 ];
+/** A run that fails before the feature branch is made keeps its accepted slices on the partial branch, before the usage (A9). */
+const PARTIAL = "shell partial:beta:0 @-";
 const CHECKS = ["node --test test/alpha.test.ts", "node --test test/beta.test.ts", "npm test"];
 const KEPT = [
   { name: "slice-alpha", path: pathOf("alpha"), branch: branchOf("alpha") },
@@ -323,7 +325,7 @@ describe("the phase", () => {
     const { result, trace } = drive({}, { facts: { plan: null } });
     assert.equal(result.status, "failed");
     assert.equal(result.message, "finalize phase: started without an opened plan");
-    assert.deepEqual(trace, ["usage"]);
+    assert.deepEqual(trace, [PARTIAL, "usage"]);
   });
 
   test("started before every slice was accepted it fails the run", () => {
@@ -331,7 +333,7 @@ describe("the phase", () => {
     const { result, trace } = drive({}, { facts: { slices: one } });
     assert.equal(result.status, "failed");
     assert.equal(result.message, "finalize phase: started before every slice of the plan was accepted");
-    assert.deepEqual(trace, ["usage"]);
+    assert.deepEqual(trace, ["shell partial:alpha:0 @-", "usage"]);
   });
 
   test("a slice accepted twice, or one the plan does not name: not the plan's slices, whether or not one is missing", () => {
@@ -340,7 +342,7 @@ describe("the phase", () => {
     for (const slices of [[alpha, alpha], [ghost, beta], [alpha, beta, alpha], [ghost, alpha, beta]]) {
       const { result, trace } = drive({}, { facts: { slices } });
       assert.equal(result.message, "finalize phase: started before every slice of the plan was accepted", slices.map((s) => s.id).join());
-      assert.deepEqual(trace, ["usage"]);
+      assert.deepEqual(trace, [`shell partial:${slices.at(-1)?.id}:0 @-`, "usage"]);
     }
   });
 
@@ -348,7 +350,7 @@ describe("the phase", () => {
     const { result, trace } = drive({ "phase finalize": err("CANCELLED", "stopped") });
     assert.equal(result.status, "failed");
     assert.equal(result.message, "phase finalize: CANCELLED: stopped");
-    assert.deepEqual(trace, ["phase finalize", "usage"]);
+    assert.deepEqual(trace, ["phase finalize", PARTIAL, "usage"]);
     assert.deepEqual(result.worktrees, KEPT);
     assert.equal(result.featureBranch, null);
   });
@@ -509,7 +511,7 @@ describe("the cleanup agent (spec §9, §15)", () => {
     const { result, trace } = drive({ "cleanup:-:0": ok({ summary: "x" }) });
     assert.equal(result.status, "failed");
     assert.equal(result.message, "cleanup agent: unexpected result (the agent's text)");
-    assert.deepEqual(trace.slice(-2), ["agent cleanup:-:0 @slice-beta", "usage"]);
+    assert.deepEqual(trace.slice(-3), ["agent cleanup:-:0 @slice-beta", PARTIAL, "usage"]);
   });
 
   for (const code of ["AGENT_FAILED", "AGENT_TIMEOUT", "RESULT_INVALID"]) {
@@ -542,7 +544,7 @@ describe("the cleanup agent (spec §9, §15)", () => {
       const { trace, result } = drive({ "cleanup:-:0": err(code, "no such thing") });
       assert.equal(result.status, "failed");
       assert.equal(result.message, `cleanup agent: ${code}: no such thing`);
-      assert.deepEqual(trace, ["phase finalize", "agent cleanup:-:0 @slice-beta", "usage"]);
+      assert.deepEqual(trace, ["phase finalize", "agent cleanup:-:0 @slice-beta", PARTIAL, "usage"]);
       assert.deepEqual(result.worktrees, KEPT);
       assert.equal(result.featureBranch, null);
       assert.equal(result.cleanup, null);
@@ -603,7 +605,7 @@ describe("the checkout after the cleanup (spec §3 R3's read, §9)", () => {
       const { trace, result } = drive({ "cleanup-head:-:0": shell(0, headOut(ref, MOVED)) });
       assert.equal(result.status, "failed");
       assert.equal(result.message, `cleanup: the checkout of slice beta left branch ${branchOf("beta")}; nothing was reset, every worktree and branch is kept`);
-      assert.deepEqual(trace.slice(-2), ["shell cleanup-head:-:0 @slice-beta", "usage"]);
+      assert.deepEqual(trace.slice(-3), ["shell cleanup-head:-:0 @slice-beta", PARTIAL, "usage"]);
       assert.deepEqual(result.worktrees, KEPT);
       assert.equal(result.featureBranch, null);
     });
@@ -848,7 +850,7 @@ describe("discarding the cleanup: git reset and clean, only on the run's own bra
     });
     assert.equal(result.status, "failed");
     assert.equal(result.message, `reset of slice beta after the cleanup exited 1: the checkout is not on ${branchOf("beta")}: nothing was reset`);
-    assert.deepEqual(trace.slice(-2), ["shell cleanup-reset:-:0 @slice-beta", "usage"]);
+    assert.deepEqual(trace.slice(-3), ["shell cleanup-reset:-:0 @slice-beta", PARTIAL, "usage"]);
     assert.deepEqual(result.worktrees, KEPT);
     assert.equal(result.featureBranch, null);
   });
@@ -1113,7 +1115,7 @@ describe("artifacts.commit (spec §9, OQ6, §19 A2)", () => {
     const { result, trace } = drive({ "write worktree": err("CANCELLED", "stopped") }, { cfg: ARTIFACTS() });
     assert.equal(result.status, "failed");
     assert.equal(result.message, "writing the artifacts: CANCELLED: stopped");
-    assert.deepEqual(trace.slice(-2), ["writeFiles worktree @slice-beta", "usage"]);
+    assert.deepEqual(trace.slice(-3), ["writeFiles worktree @slice-beta", PARTIAL, "usage"]);
     assert.equal(result.featureBranch, null);
   });
 
@@ -1239,7 +1241,7 @@ describe("finalize (1): the caller's checkout (spec §9; a mismatch is recorded,
     const { result, trace } = drive({ "caller:-:0": err("CANCELLED", "stopped") });
     assert.equal(result.status, "failed");
     assert.equal(result.message, "the caller's checkout: CANCELLED: stopped\nskipped: the ancestry checks, the feature branch sdlc/context-flag, removing the worktrees");
-    assert.deepEqual(trace.slice(-2), ["shell caller:-:0 @-", "usage"]);
+    assert.deepEqual(trace.slice(-3), ["shell caller:-:0 @-", PARTIAL, "usage"]);
     assert.equal(result.featureBranch, null);
   });
 
@@ -1294,7 +1296,7 @@ describe("finalize (2): every slice branch is an ancestor of the last (spec §9)
       `the branch ${branchOf("alpha")} of slice alpha is not an ancestor of ${branchOf("beta")} (slice beta)`,
       "skipped: the feature branch sdlc/context-flag, removing the worktrees",
     ].join("\n"));
-    assert.deepEqual(trace.slice(-3), ["shell caller:-:0 @-", "shell ancestry:alpha:0 @-", "usage"]);
+    assert.deepEqual(trace.slice(-4), ["shell caller:-:0 @-", "shell ancestry:alpha:0 @-", PARTIAL, "usage"]);
     assert.equal(result.featureBranch, null);
     assert.deepEqual(result.worktrees, KEPT);
     assert.deepEqual(result.usage, USAGE);
@@ -1309,7 +1311,7 @@ describe("finalize (2): every slice branch is an ancestor of the last (spec §9)
     const plan: TddPlan = { slices: [ALPHA, BETA, GAMMA], suiteCheck: null };
     const { result, trace } = drive({ "ancestry:beta:0": lacks(branchOf("beta")) }, { plan });
     assert.ok(trace.includes("shell ancestry:alpha:0 @-"));
-    assert.equal(trace.at(-2), "shell ancestry:beta:0 @-");
+    assert.equal(trace.at(-3), "shell ancestry:beta:0 @-");
     assert.ok(result.message.startsWith(`the branch ${branchOf("beta")} of slice beta is not an ancestor of ${branchOf("gamma")} (slice gamma)`));
   });
 
@@ -1372,7 +1374,7 @@ describe("finalize (3): the feature branch (spec §9)", () => {
       "the feature branch sdlc/context-flag was not created: git branch exited 128: fatal: a branch named 'sdlc/context-flag' already exists",
       "skipped: removing the worktrees",
     ].join("\n"));
-    assert.deepEqual(trace.slice(-2), ["shell branch:-:0 @-", "usage"]);
+    assert.deepEqual(trace.slice(-3), ["shell branch:-:0 @-", PARTIAL, "usage"]);
     assert.equal(result.featureBranch, null);
     assert.deepEqual(result.worktrees, KEPT);
   });
@@ -1391,7 +1393,7 @@ describe("finalize (3): the feature branch (spec §9)", () => {
         `the feature branch sdlc/context-flag was not created: the commit ${tip} with the accepted work is not an ancestor of ${branchOf("beta")} (slice beta)`,
         "skipped: removing the worktrees",
       ]);
-      assert.equal(trace.at(-2), "shell branch:-:0 @-");
+      assert.equal(trace.at(-3), "shell branch:-:0 @-");
       assert.deepEqual(result.worktrees, KEPT);
     }
   });
@@ -1750,7 +1752,7 @@ describe("the result (spec §14.3, §15)", () => {
     assert.deepEqual(result.checks, CHECKS);
     assert.equal(result.slices.length, 2);
     assert.equal(result.cleanup, "committed");
-    assert.equal(result.partialBranch, null);
+    assert.equal(result.partialBranch, "sdlc/context-flag-partial");
   });
 
   test("every terminal result is strict JSON, whichever way finalize ends", () => {
@@ -2946,13 +2948,16 @@ function integratedRepo(box: GitSandbox, name: string): RealRepo & { readonly pa
 const commitIn = (r: RealRepo, id: string): string => r.facts.slices?.find((s) => s.id === id)?.commit ?? "no such slice";
 
 describe("a slice's accepted commit against a real repository: its branch alone does not prove that the feature branch has it", () => {
-  /** The run ends failed on `line`; no feature branch, and every worktree and branch of the run is still there. */
+  /** The run ends failed on `line`; no feature branch, the partial branch at the accepted commit (A9), and every worktree and branch of the
+   * run is still there. */
   const refused = (r: RealRepo, facts: Partial<RunFacts>, line: string, kept: string[]): void => {
     const { result, effects } = driveReal(r, NO_CLEANUP(), { facts });
     assert.equal(result.status, "failed");
     assert.equal(result.message.split("\n")[0], line);
     assert.equal(result.featureBranch, null);
-    assert.deepEqual(branches(r, "sdlc/*"), []);
+    assert.deepEqual([result.partialBranch, branches(r, "sdlc/*")], ["sdlc/context-flag-partial", ["sdlc/context-flag-partial"]]);
+    const accepted = { ...r.facts, ...facts };
+    assert.equal(r.git("rev-parse", "sdlc/context-flag-partial"), accepted.waves === 1 ? accepted.integration?.commit : accepted.slices?.at(-1)?.commit);
     assert.equal(effects.some((e) => e.kind === "shell" && /worktree remove|branch -D/.test(e.cmd)), false);
     assert.deepEqual(branches(r, "pi-extensible-workflows/*"), kept);
     assert.equal(r.git("worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, kept.length + 1);
@@ -3026,7 +3031,7 @@ describe("a slice's accepted commit against a real repository: its branch alone 
         const tip = inSlice(scope)("rev-parse", "HEAD@{1}");
         assert.equal(r.git("log", "-1", "--format=%s", tip), "sdlc(context-flag): cleanup");
         assert.equal(result.message.split("\n")[0], noBranch(tip, last));
-        assert.deepEqual([result.status, branches(r, "sdlc/*"), branches(r, "pi-extensible-workflows/*")], ["failed", [], kept]);
+        assert.deepEqual([result.status, branches(r, "sdlc/*"), branches(r, "pi-extensible-workflows/*")], ["failed", ["sdlc/context-flag-partial"], kept]);
       });
     }
   });
@@ -3088,7 +3093,10 @@ describe("the integration worktree against a real repository: siblings merged, n
       const { result } = driveReal(r, NO_CLEANUP());
       assert.equal(result.status, "failed");
       assert.equal(result.message.split("\n")[0], `the commit ${commitIn(r, "alpha")} of slice alpha is not an ancestor of ${INTEGRATION.branch} (the integration worktree)`);
-      assert.equal(branches(r, "sdlc/*").length, 0);
+      // the integration branch has lost alpha's landing; the partial branch is at the accepted merge, which holds it (A9)
+      assert.deepEqual(branches(r, "sdlc/*"), ["sdlc/context-flag-partial"]);
+      assert.equal(r.git("rev-parse", "sdlc/context-flag-partial"), r.facts.integration?.commit);
+      assert.equal(r.git("merge-base", commitIn(r, "alpha"), "sdlc/context-flag-partial"), commitIn(r, "alpha"));
       assert.deepEqual(branches(r, "pi-extensible-workflows/*"), [INTEGRATION.branch, branchOf("alpha"), branchOf("beta")]);
       assert.equal(linked(r), 4);
     } finally {

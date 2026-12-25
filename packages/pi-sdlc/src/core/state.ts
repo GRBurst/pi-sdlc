@@ -264,6 +264,8 @@ export interface RunState<Sub = unknown> {
   readonly end?: Ended;
   /** Set by the machine, never by a phase: the end flush's ledger write is awaited, then the `usage` it precedes (spec §5.6 M7). */
   readonly flush?: true;
+  /** Set by the machine, never by a phase: the run's end, held while its partial branch's effect is awaited (`partial-branch.ts`). */
+  readonly partial?: SdlcResult;
 }
 
 /** The next effect to run; the adapter answers it with an `EffectResult` for `advance`. */
@@ -277,6 +279,8 @@ export interface Finished {
   state: RunState;
   effect: null;
   result: SdlcResult;
+  /** The slice the run stopped in and its attempt, for the label of the partial branch's effect; absent: no slice stopped it. */
+  readonly stoppedAt?: { readonly id: string; readonly attempt: number };
 }
 /** What `start` and `advance` of the machine return: spec §13's `{state, effect: Effect | null, result: SdlcResult | null}`
  * with exactly one of `effect` and `result` set. */

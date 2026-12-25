@@ -15,19 +15,17 @@
 // in the slice's scope, whose next result is handled as the turn's first, at most `guardian.maxRoundsPerTurn` rounds a
 // turn. An answered consult's `scopeDelta` extends the asking slice in `run.plan` (§5.6 Applying), which
 // every later reader of the slice reads; a handle keeps the guides of its create. The consult's `stop` is this phase's ordinary
-// `human_stop`, with the partial branch of the accepted slices.
+// `human_stop`. The partial branch that an end leaves is the machine's (`partial-branch.ts`); this phase says which slice stopped.
 // Pure: no node, pi or pew imports.
-import { gitCmd, q } from "./commands.ts";
-import type { ShellCommand, ShellOutput } from "./commands.ts";
+import type { ShellCommand } from "./commands.ts";
 import { batchWidth } from "./config.ts";
 import type { SdlcConfig } from "./config.ts";
 import { beginConsult, enterAsked, isConsultState, stepConsult } from "./consult.ts";
 import type { AskedQuestion, ConsultAnswer, ConsultState, ConsultStep } from "./consult.ts";
-import { clip, isObj, isStr, shellValue } from "./decode.ts";
+import { clip, isObj, shellValue } from "./decode.ts";
 import { openIntegration, openedIntegration, readHead } from "./open-slice.ts";
-import { featureBranch } from "./plan.ts";
 import { ANSWER_LINE_BYTES, declinedLines } from "./prompts.ts";
-import { advanceAttempt, answerTurn, capTurn, exitMessage, exited, firstWhere, isAskedTurn, isAttemptState, isWhere, lostFact, redAttempt } from "./slice-attempt.ts";
+import { advanceAttempt, answerTurn, capTurn, exitMessage, firstWhere, isAskedTurn, isAttemptState, isWhere, lostFact, redAttempt } from "./slice-attempt.ts";
 import type { AskedTurn, AttemptCtx, AttemptState, AttemptStep, Raised, Where } from "./slice-attempt.ts";
 import { advanceWave, isWaveState, startWave } from "./slice-barrier.ts";
 import type { WaveEnd, WaveState, WaveStep } from "./slice-barrier.ts";
@@ -36,7 +34,7 @@ import { forwardCmd, readMove, resetCmd } from "./slice-wave.ts";
 import { INTEGRATION_WORKTREE_NAME, failedEffect, finish, handOver, openedPlan, proceed } from "./state.ts";
 import type { Finished, Phase, PhaseAdvance, RunFacts, RunState } from "./state.ts";
 import { oneLine } from "./text.ts";
-import type { EffectResult, ScopePath, Slice, Status, WavePackResult } from "./types.ts";
+import type { EffectResult, ScopePath, Slice, WavePackResult } from "./types.ts";
 import { packWaves } from "./waves.ts";
 
 export { ANSWER_LINE_BYTES } from "./prompts.ts";
@@ -45,15 +43,14 @@ export type { AttemptFailure, FailedAttempt, Where } from "./slice-attempt.ts";
 
 /** Which effect the phase awaits: `phase slices`, the open of the integration worktree and its HEAD, the merge an inline slice
  * starts with, an attempt's (its own states), a step of the consult machine's state `cs` for the questions of a turn that
- * asked, the reset of the integration worktree to the inline slice accepted last, a wave's (its own states), or the
- * branch that the run's end leaves, with that end. `done` is the hand-over, after which the phase is never advanced. */
+ * asked, the reset of the integration worktree to the inline slice accepted last, or a wave's (its own states). `done`
+ * is the hand-over, after which the phase is never advanced. */
 type Sub =
   | { step: "phase" | "open" | "opened" | "sync" }
   | { step: "merge"; w: Where }
   | AttemptState
   | ({ step: "consult"; cs: ConsultState } & AskedTurn)
   | { step: "wave"; wave: WaveState }
-  | { step: "partial"; id: string; status: WaveEnd["status"]; message: string }
   | { step: "done" };
 
 /** A sub-state of this phase, as far as `advance` reads it. */
@@ -70,8 +67,6 @@ function isSub(x: unknown): x is Sub {
       return isWhere(x.w);
     case "wave":
       return isWaveState(x.wave);
-    case "partial":
-      return isStr(x.id) && (x.status === "human_stop" || x.status === "failed") && isStr(x.message);
     case "consult":
       // the consult's own guard: a state the phase did not build fails the run (M6.21a review L4)
       return isConsultState(x.cs, "blocking") && isAskedTurn(x);
@@ -94,67 +89,17 @@ function ask(state: RunState<Sub>, what: string, label: string, build: () => She
   }
 }
 
-// ---- the partial branch ----
-
-/** The branch a `human_stop` leaves for the accepted slices (spec §9). */
-const partialName = (cfg: SdlcConfig, run: RunFacts): string => `${featureBranch(cfg.featureBranchPrefix, run.input.slug)}-partial`;
-
-/** After a `git branch <name> <start>`: its failure stands (git's words and code), unless the branch is at that commit already. pew
- * runs a shell again that was cut. */
-export const orThere = (name: string, start: string): string =>
-  ` || { s=$?; a=$(git rev-parse -q --verify ${q(`refs/heads/${name}^{commit}`)}) && ` +
-  `[ "$a" = "$(git rev-parse -q --verify ${q(`${start}^{commit}`)})" ] || exit $s; }`;
-
-/** The partial branch of a `human_stop` (spec §9), for this phase and the adjust phase (M6.22): `none` when no slice was accepted
- * (the run stops without one), `lost` when the state has no worktree for the last accepted slice, else the command
- * `git branch <prefix><slug>-partial <start>`, run outside every scope, which also succeeds when that branch is at that commit
- * already: pew runs a shell again that was cut (a builder, so that a text that cannot be quoted fails the run where the caller asks
- * for it, RangeError). The start is the integration's commit when the run has an integration worktree (it holds every accepted
- * slice; the branch may be ahead of it), else the branch of the last accepted slice. */
-export type PartialBranch =
-  | { readonly kind: "none" }
-  | { readonly kind: "lost"; readonly fact: string }
-  | { readonly kind: "branch"; readonly build: () => ShellCommand };
-export function partialBranch(cfg: SdlcConfig, run: RunFacts): PartialBranch {
-  const last = run.slices.at(-1);
-  if (last === undefined) return { kind: "none" };
-  const start = run.integration?.commit ?? run.worktrees.find((x) => x.id === last.id)?.branch;
-  if (start === undefined) return { kind: "lost", fact: `worktree of slice ${last.id}` };
-  const name = partialName(cfg, run);
-  return { kind: "branch", build: () => gitCmd(`git branch ${q(name)} ${q(start)}${orThere(name, start)}`) };
+/** The run ends as `end` says, once a slice stopped it or a wave did; the worktrees are kept and listed by the result. */
+function stopRun(state: RunState<Sub>, { status, message, at: stoppedAt }: WaveEnd): PhaseAdvance {
+  const done = finish(state, status, message);
+  return stoppedAt === null ? done : { ...done, stoppedAt };
 }
-
-/** The run's end once the partial branch's `git branch` answered `out` (spec §9): `status` with `message` and the branch;
- * when git refused it, the same status, no branch, and a warning. */
-export function afterPartial(state: RunState, cfg: SdlcConfig, out: ShellOutput, message: string, status: Status = "human_stop"): Finished {
-  const { run } = state;
-  const name = partialName(cfg, run);
-  if (out.exitCode === 0) {
-    const done = finish(state, status, message);
-    return { ...done, result: { ...done.result, partialBranch: name } };
-  }
-  const why = out.stderr.trim();
-  const warning = `partial branch ${name} was not created: git branch ${exited(out.exitCode)}${why === "" ? "" : `: ${clip(why)}`}`;
-  return finish({ ...state, run: { ...run, warnings: [...run.warnings, warning] } }, status, message);
-}
-
-/** The run ends as `end` says, once a slice stopped it or a wave did: iff a slice was accepted, the partial branch first,
- * outside every scope; the worktrees are kept and listed by the result. */
-function stopRun(state: RunState<Sub>, cfg: SdlcConfig, { status, message, at: slice }: WaveEnd): PhaseAdvance {
-  const p = partialBranch(cfg, state.run);
-  const last = state.run.slices.at(-1);
-  if (p.kind === "none" || last === undefined) return finish(state, status, message);
-  if (p.kind === "lost") return lost(state, p.fact);
-  const { id, attempt } = slice ?? { id: last.id, attempt: last.attempts - 1 };
-  return ask(at(state.run, { step: "partial", id, status, message }), partialWhat(id), `partial:${id}:${attempt}`, p.build, null);
-}
-const partialWhat = (id: string): string => `partial branch of slice ${id}`;
 
 /** Inline slice `w.index` ends in `human_stop` with `message` (spec §9): its attempt stopped, or its consult did. `failed` is the
  * number of the attempt that failed last. */
-function stopSlice(state: RunState<Sub>, cfg: SdlcConfig, w: Where, failed: number, message: string): PhaseAdvance {
+function stopSlice(state: RunState<Sub>, w: Where, failed: number, message: string): PhaseAdvance {
   const c = look(state.run, w.index);
-  return c.ok ? stopRun(state, cfg, { status: "human_stop", message, at: { id: c.ctx.slice.id, attempt: failed } }) : lost(state, c.missing);
+  return c.ok ? stopRun(state, { status: "human_stop", message, at: { id: c.ctx.slice.id, attempt: failed } }) : lost(state, c.missing);
 }
 
 // ---- questions and consults ----
@@ -181,8 +126,7 @@ function askedTurn(state: RunState<Sub>, cfg: SdlcConfig, t: AskedTurn, raised: 
 
 /** A step of the consult of the questions of turn `t` (spec §5.6): its next effect (outside every scope), the answers
  * sent on the turn's handle (after the consult's `scopeDelta` extended the slice; a ruling past `slices.maxFiles` added
- * nothing and warned already, in the consult), the phase's ordinary stop (`human_stop`, the partial branch), or the run's
- * failure. */
+ * nothing and warned already, in the consult), the phase's ordinary stop (`human_stop`), or the run's failure. */
 function consulting(state: RunState<Sub>, cfg: SdlcConfig, t: AskedTurn, s: ConsultStep): PhaseAdvance {
   switch (s.kind) {
     case "effect":
@@ -197,7 +141,7 @@ function consulting(state: RunState<Sub>, cfg: SdlcConfig, t: AskedTurn, s: Cons
       return goOn(at(run, state.sub), cfg, t.w, (c) => answerTurn(c, t, answerPrompt(outcome.answers, t.turn, outcome.declined)));
     }
     case "stop":
-      return stopSlice(at(s.run, state.sub), cfg, t.w, t.w.a, s.message);
+      return stopSlice(at(s.run, state.sub), t.w, t.w.a, s.message);
     case "failed":
       return finish(at(s.run, state.sub), "failed", s.message);
   }
@@ -225,7 +169,7 @@ function taken(state: RunState<Sub>, cfg: SdlcConfig, w: Where, s: AttemptStep):
     case "accepted":
       return accepted({ ...run, slices: [...run.slices, s.outcome] }, cfg);
     case "stopped":
-      return stopSlice(heard, cfg, w, s.failed, s.message);
+      return stopSlice(heard, w, s.failed, s.message);
     case "failed":
       return finish(heard, "failed", s.message);
   }
@@ -289,7 +233,7 @@ function waving(state: RunState<Sub>, cfg: SdlcConfig, s: WaveStep): PhaseAdvanc
   switch (s.kind) {
     case "effect": return proceed(at(s.run, { step: "wave", wave: s.state }), s.effect);
     case "landed": return nextWave(s.run, cfg);
-    case "ended": return stopRun(at(s.run, state.sub), cfg, s.end);
+    case "ended": return stopRun(at(s.run, state.sub), s.end);
     case "lost": return lost(at(s.run, state.sub), s.fact);
   }
 }
@@ -373,16 +317,6 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const read = readMove(out);
       if (read.kind !== "ok") return finish(state, "failed", read.kind === "refused" ? `${what}: ${read.why}` : exitMessage(what, out));
       return taken(state, cfg, sub.w, redAttempt(cfg, c.ctx, sub.w));
-    }
-    case "partial": {
-      const { status, message } = sub;
-      const what = partialWhat(sub.id);
-      const out = r.ok ? shellValue(r.value) : null;
-      // git refused: the run ends as it would have, and the missing branch is a warning
-      if (out !== null) return afterPartial(state, cfg, out, message, status);
-      const why = r.ok ? `${what}: unexpected result (a shell result)` : `${what}: ${clip(`${r.code}: ${r.message}`)}`;
-      // in a run with waves the message names the slices whose work is in no branch
-      return finish(state, "failed", run.integration !== null ? `${message}\n${why}` : why);
     }
     case "done":
       return finish(state, "failed", "slices phase: advanced after its end");

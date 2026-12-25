@@ -19,7 +19,7 @@ import { QUEUE_BATCH_MAX } from "../src/core/guardian.ts";
 import { PHASES, createMachine } from "../src/core/machine.ts";
 import type { PhaseTable } from "../src/core/machine.ts";
 import { phaseAdjust } from "../src/core/phase-adjust.ts";
-import { partialBranch, phaseSlices } from "../src/core/phase-slices.ts";
+import { phaseSlices } from "../src/core/phase-slices.ts";
 import { ledgerJson, ledgerMarkdown } from "../src/core/ledger.ts";
 import { adjustCheckpoint, adjustProposal } from "../src/core/proposal.ts";
 import type { AdjustItem } from "../src/core/proposal.ts";
@@ -57,6 +57,7 @@ const LAUNCH_DIR = "/agent/pi-sdlc/launch/n-1/";
 const PROPOSAL = `${LAUNCH_DIR}proposals/adjust.md`;
 const PLAN: TddPlan = { slices: [sim.slice("alpha", { covers: ["AC-1"] }), sim.slice("beta", { covers: ["AC-2"], dependsOn: ["alpha"] })], suiteCheck: "npm test" };
 const PARTIAL = "sdlc/context-flag-partial";
+const commitOf = (d: { readonly run: RunFacts }, id: string): string => d.run.slices.find((s) => s.id === id)?.commit ?? "no such slice";
 
 type GuardianCfg = SdlcConfig["workflows"]["hybrid"]["guardian"];
 const withGuardian = (g: Partial<GuardianCfg>, cfg: SdlcConfig = defaultConfig()): SdlcConfig => {
@@ -443,7 +444,7 @@ describe("(3) owner-routed rulings: one proposal proposals/adjust.md and one che
     assert.equal(d.result.message, "adjustment proposal rejected (owner-routed: q2, q3)");
     assert.equal(d.result.partialBranch, PARTIAL);
     const partial = d.effects.at(-2);
-    assert.ok(partial?.kind === "shell" && partial.worktree === null && partial.cmd.includes(`git branch '${PARTIAL}' '${sim.branchOf("beta")}'`));
+    assert.ok(partial?.kind === "shell" && partial.worktree === null && partial.cmd.includes(`git branch '${PARTIAL}' '${commitOf(d, "beta")}'`));
     assert.deepEqual(decisions(d), [["q1", "guardian", "moot", "guardian"], ["q2", "owner", "rejected", "owner"], ["q3", "owner", "rejected", "owner"]]);
     assert.equal(d.run.proposal, PROPOSAL);
     assert.deepEqual(writtenLedger(ledgerFiles(d).at(-1) as Extract<Effect, { kind: "writeFiles" }>), d.run.ledger);
@@ -861,7 +862,8 @@ describe("H2: the adjustment slice's open (spec §5.6 (6) rev 6.1, §9, §15; pl
       const d = drive(adjusting({ "open slice-gamma": err(code, message) }), defaultConfig(), withQueue(3));
       assert.equal(d.result.status, "failed");
       assert.equal(d.result.message, `openWorktree slice-gamma: ${code}: ${message}`);
-      assert.deepEqual(afterSlices(d), [...PLANNED, "open slice-gamma", "usage"]);
+      // the core sees every failed answer as an end; a stopped run never gets this far (the adapter rejects it first, A9)
+      assert.deepEqual(afterSlices(d), [...PLANNED, "open slice-gamma", "shell partial:beta:0 @-", "usage"]);
       assert.ok(!d.reachedFinalize);
     }
     const odd = drive(adjusting({ "open slice-gamma": ok({ path: "/runs/r1/slice-gamma" }) }), defaultConfig(), withQueue(3));
@@ -921,7 +923,7 @@ describe("inside and after the adjustment slice (spec §5.6 (7), (8), Consult co
     const partial = d.effects.filter((e) => e.kind === "shell" && e.label.startsWith("partial:"));
     assert.equal(partial.length, 1);
     assert.ok(partial[0].kind === "shell" && partial[0].label === "partial:gamma:0" && partial[0].worktree === null, JSON.stringify(partial[0]));
-    assert.ok(partial[0].kind === "shell" && partial[0].cmd.includes(`'${sim.branchOf("beta")}'`), JSON.stringify(partial[0]));
+    assert.ok(partial[0].kind === "shell" && partial[0].cmd.includes(`'${commitOf(d, "beta")}'`), JSON.stringify(partial[0]));
     assert.match(d.result.message, /^slice gamma: attempt 0 failed with check_failed/);
     assert.equal(guardians(d).length, 1);
     assert.equal(d.run.adjust, "slice");
@@ -977,7 +979,7 @@ describe("inside and after the adjustment slice (spec §5.6 (7), (8), Consult co
     assert.equal(d.result.message, "adjustment proposal rejected (owner-routed: q4)");
     assert.equal(d.result.partialBranch, PARTIAL);
     const partial = d.effects.find((e) => e.kind === "shell" && e.label === "partial:gamma:0");
-    assert.ok(partial?.kind === "shell" && partial.cmd.includes(`'${sim.branchOf("gamma")}'`), JSON.stringify(partial));
+    assert.ok(partial?.kind === "shell" && partial.cmd.includes(`'${commitOf(d, "gamma")}'`), JSON.stringify(partial));
     assert.equal(d.run.proposal, `${LAUNCH_DIR}proposals/adjust-assess.md`);
     assert.deepEqual([entry(d, "q4").decision, entry(d, "q4").decidedBy], ["rejected", "owner"]);
     assert.deepEqual(d.result.slices.map((s) => s.id), ["alpha", "beta", "gamma"]);
@@ -1124,7 +1126,7 @@ describe("a queue batch failing twice ends the consult (spec §5.6 Guardian fail
 
   test("a code no retry mends fails the run, the ledger written first", () => {
     const d = drive({ "guardian:-:1": err("RESUME_STATE", "no record") }, defaultConfig(), withQueue(2));
-    assert.deepEqual(afterSlices(d), ["phase adjust", "agent guardian:-:1 @-", LEDGER, "usage"]);
+    assert.deepEqual(afterSlices(d), ["phase adjust", "agent guardian:-:1 @-", LEDGER, "shell partial:beta:0 @-", "usage"]);
     assert.equal(d.result.status, "failed");
     assert.equal(d.result.message, "guardian: RESUME_STATE: no record");
     assert.ok(!d.reachedFinalize);
@@ -1144,7 +1146,7 @@ describe("the adjust phase's own effects failing (spec §15)", () => {
   });
   test("the proposal write fails: failed", () => {
     const d = drive({ ...owner, "write launch": (n) => (n === 1 ? err("WRITE_FAILED", "disk full") : ok({ dir: LAUNCH_DIR, files: [`${LAUNCH_DIR}ledger.json`, `${LAUNCH_DIR}ledger.md`] })) }, defaultConfig(), withQueue(1));
-    assert.deepEqual(afterSlices(d).slice(-2), ["write launch proposals/adjust.md", "usage"]);
+    assert.deepEqual(afterSlices(d).slice(-3), ["write launch proposals/adjust.md", "shell partial:beta:0 @-", "usage"]);
     assert.equal(d.result.status, "failed");
     assert.equal(d.result.message, "adjust proposal write: WRITE_FAILED: disk full");
   });
@@ -1168,16 +1170,16 @@ describe("the adjust phase's own effects failing (spec §15)", () => {
     assert.equal(d.result.message, "adjust ledger write: WRITE_FAILED: disk full");
     assert.ok(!d.reachedFinalize);
     // the owner's decisions came after the queue consult's good write: not yet written, so the end flush writes them (M6.24)
-    assert.deepEqual(d.trace.slice(-3), [LEDGER, LEDGER, "usage"]);
+    assert.deepEqual(d.trace.slice(-4), [LEDGER, "shell partial:beta:0 @-", LEDGER, "usage"]);
     assert.deepEqual(writtenLedger(ledgerFiles(d).at(-1) as Extract<Effect, { kind: "writeFiles" }>), d.run.ledger);
     assert.equal(d.result.ledger, `${LAUNCH_DIR}ledger.md`);
   });
-  test("the ledger write after the owner's No fails: failed, the No's message in front; no partial branch", () => {
+  test("the ledger write after the owner's No fails: failed, the No's message in front; the partial branch all the same (A9)", () => {
     const d = drive({ ...owner, "checkpoint sdlc-adjust": ok({ approved: false, viewWarning: null }), "write launch": (n, e) => (n === 2 ? err("WRITE_FAILED", "disk full") : sim.happyWorld({ plan: PLAN, design: DESIGN }, new Map())(e)) }, defaultConfig(), withQueue(1));
     assert.equal(d.result.status, "failed");
     assert.equal(d.result.message, "adjustment proposal rejected (owner-routed: q1); ledger write failed: WRITE_FAILED: disk full");
-    assert.ok(!d.trace.some((x) => x.startsWith("shell partial:")));
-    assert.deepEqual(d.trace.slice(-3), [LEDGER, LEDGER, "usage"]);
+    assert.equal(d.result.partialBranch, PARTIAL);
+    assert.deepEqual(d.trace.slice(-4), [LEDGER, "shell partial:beta:0 @-", LEDGER, "usage"]);
     assert.ok(d.run.ledger.some((e) => e.decision === "rejected"));
   });
   test("the ledger write after the owner's Yes answers another value: failed, unexpected result (M6.24)", () => {
@@ -1196,10 +1198,10 @@ describe("the adjust phase's own effects failing (spec §15)", () => {
     assert.equal(d.run.ledgerFile, `${LAUNCH_DIR}ledger.md`);
     assert.equal(d.result.ledger, `${LAUNCH_DIR}ledger.md`);
   });
-  test("the partial branch answered ok: false: failed", () => {
+  test("the partial branch answered ok: false: human_stop all the same, a warning (A9)", () => {
     const d = drive({ ...owner, "checkpoint sdlc-adjust": ok({ approved: false, viewWarning: null }), "partial:beta:0": err("SHELL_FAILED", "spawn") }, defaultConfig(), withQueue(1));
-    assert.equal(d.result.status, "failed");
-    assert.equal(d.result.message, "partial branch of slice beta: SHELL_FAILED: spawn");
+    assert.deepEqual([d.result.status, d.result.message, d.result.partialBranch], ["human_stop", "adjustment proposal rejected (owner-routed: q1)", null]);
+    assert.ok(d.result.warnings.includes(`partial branch ${PARTIAL} was not created: SHELL_FAILED: spawn`), JSON.stringify(d.result.warnings));
   });
 });
 
@@ -1389,8 +1391,9 @@ describe("M6.22 review: survivors", () => {
     run: { ...initialFacts(INPUT, true), ...opened(), ...withQueue(1), slices: [accepted("alpha"), accepted("beta")], ...over },
     sub: { step: "ledger", then: { next: "stop", message: "adjustment proposal rejected (owner-routed: q1)" } },
   });
-  const settle = (flush: Advance): Advance => {
-    const adv = flushed(flush);
+  const settle = (end: Advance): Advance => {
+    const asks = end.effect?.kind === "shell" && end.effect.label.startsWith("partial:");
+    const adv = flushed(asks ? createMachine(PHASES).advance(end.state, ok({ exitCode: 0, stdout: "", stderr: "" }), defaultConfig()) : end);
     assert.equal(adv.effect?.kind, "usage", JSON.stringify(adv.effect));
     return createMachine(PHASES).advance(adv.state, ok({ usage: USAGE, usageError: null }), defaultConfig());
   };
@@ -1405,29 +1408,20 @@ describe("M6.22 review: survivors", () => {
     }
   });
 
-  // R6, R27: the last accepted slice without a worktree is a lost fact, never a stop without the branch
-  test("the stop with no worktree for the last accepted slice: failed, naming the lost fact (and partialBranch says lost)", () => {
+  // R6, R27: never a stop without the branch; its start is the slice's commit, so no worktree is needed (A9)
+  test("the stop with no worktree for the last accepted slice: the branch is made from its commit all the same", () => {
     const worktrees = (opened().worktrees ?? []).filter((w) => w.id !== "beta");
-    const state = stopping({ worktrees });
-    assert.deepEqual(partialBranch(defaultConfig(), state.run), { kind: "lost", fact: "worktree of slice beta" });
-    const done = settle(createMachine(PHASES).advance(state, LEDGER_OK, defaultConfig()));
-    assert.equal(done.result?.status, "failed");
-    assert.equal(done.result?.message, "adjust phase: the state has no worktree of slice beta");
+    const adv = createMachine(PHASES).advance(stopping({ worktrees }), LEDGER_OK, defaultConfig());
+    assert.ok(adv.effect?.kind === "shell" && adv.effect.cmd.startsWith(`git branch '${PARTIAL}' '${"c".repeat(40)}'`), JSON.stringify(adv.effect));
   });
 
-  // R21: a branch text that cannot be quoted fails the run where it is asked for
-  test("the partial branch's command cannot be built (a NUL in the slice's branch): failed, no throw", () => {
-    const worktrees = (opened().worktrees ?? []).map((w) => (w.id === "beta" ? { ...w, branch: "bad\u0000branch" } : w));
-    const done = settle(createMachine(PHASES).advance(stopping({ worktrees }), LEDGER_OK, defaultConfig()));
-    assert.equal(done.result?.status, "failed");
-    assert.equal(done.result?.message, "partial branch of slice beta: q: a shell word cannot contain NUL");
-  });
-
-  // R7: the partial branch's answer must be a shell result
-  test("the partial branch answered something else than a shell result: failed", () => {
+  // R7: an answer of no shape is one warning; the stop stays the stop (A9)
+  test("the partial branch answered something else than a shell result: human_stop all the same, a warning", () => {
     const d = drive({ ...ownerYes(false), "partial:beta:0": ok("branched") }, shift2Owner(), withQueue(2));
-    assert.equal(d.result.status, "failed");
-    assert.equal(d.result.message, "partial branch of slice beta: unexpected result (a shell result)");
+    assert.equal(d.result.status, "human_stop");
+    assert.equal(d.result.message, "adjustment proposal rejected (owner-routed: q1)");
+    assert.equal(d.result.partialBranch, null);
+    assert.ok(d.result.warnings.includes(`partial branch ${PARTIAL} was not created: unexpected result (a shell result)`), JSON.stringify(d.result.warnings));
   });
 
   // R9–R12: the sub-state guard covers every step's fields

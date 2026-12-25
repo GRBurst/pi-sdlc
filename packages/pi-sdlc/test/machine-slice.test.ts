@@ -14,7 +14,8 @@ import type { SdlcConfig } from "../src/core/config.ts";
 import { implValue } from "../src/core/decode.ts";
 import { PHASES, createMachine } from "../src/core/machine.ts";
 import { phasePlan } from "../src/core/phase-plan.ts";
-import { afterPartial, commitCmd, parseStatus, partialBranch, phaseSlices, startAt } from "../src/core/phase-slices.ts";
+import { partialCommand } from "../src/core/partial-branch.ts";
+import { commitCmd, parseStatus, phaseSlices, startAt } from "../src/core/phase-slices.ts";
 import { phaseAdjust } from "../src/core/phase-adjust.ts";
 import { forwardCmd } from "../src/core/slice-wave.ts";
 import { implementPrompt, reviewPrompt } from "../src/core/prompts.ts";
@@ -434,7 +435,8 @@ describe("stacking (spec §9)", () => {
     const { result, trace } = drive({ ...happy(), merge: () => shell(1, "", "fatal: Not possible to fast-forward, aborting.\n") });
     assert.equal(result.status, "failed");
     assert.equal(result.message, "merge of slice alpha into slice beta exited 1: fatal: Not possible to fast-forward, aborting.");
-    assert.equal(trace.at(-2), "shell merge:beta:0 @slice-beta");
+    // alpha is accepted and no branch of the owner's holds it yet (A9)
+    assert.deepEqual(trace.slice(-3), ["shell merge:beta:0 @slice-beta", "shell partial:alpha:0 @-", "usage"]);
     assert.equal(trace.filter((t) => t.includes("implement:beta")).length, 0);
   });
 
@@ -1508,28 +1510,16 @@ describe("a slice starts from the last accepted one, whichever the plan names be
     assert.equal(lost.result?.message, "slices phase: the state has no worktree of slice delta");
   });
 
-  test("the partial branch starts from the integration's commit when the run has one, not from a branch; none without an accepted slice", () => {
+  test("the partial branch starts at the last accepted slice's commit; once a wave has run, at the integration's; none without an accepted slice", () => {
     const integration = { worktree: { id: "@integration", name: "integration", path: "/runs/r1/integration", branch: "pi-extensible-workflows/r1/integration" }, commit: "ab".repeat(20) };
-    const cmd = (over: Partial<RunFacts>): string => {
-      const p = partialBranch(cfg, facts(over));
-      return p.kind === "branch" ? p.build().cmd : p.kind;
-    };
+    const cmd = (over: Partial<RunFacts>): string | undefined => partialCommand(cfg, facts(over))?.cmd;
     const slices = [outcome("beta"), outcome("alpha")];
-    assert.equal(cmd({ slices, integration }), partialCmd("ab".repeat(20)));
-    assert.equal(cmd({ slices }), partialCmd(branchOf("alpha")));
-    assert.equal(cmd({ integration }), "none");
-  });
-
-  test("the run ends after its partial branch with the status it is given, human_stop by default, whether git made the branch or not", () => {
-    const state: RunState = { phase: "slices", run: facts({ slices: [outcome("alpha")] }), sub: null };
-    const end = (exitCode: number, ...status: ["failed"] | []) => {
-      const { result } = afterPartial(state, cfg, { exitCode, stdout: "", stderr: "" }, "why", ...status);
-      return [result.status, result.message, result.partialBranch, result.warnings.length];
-    };
-    assert.deepEqual(end(0), ["human_stop", "why", "sdlc/context-flag-partial", 0]);
-    assert.deepEqual(end(1), ["human_stop", "why", null, 1]);
-    assert.deepEqual(end(0, "failed"), ["failed", "why", "sdlc/context-flag-partial", 0]);
-    assert.deepEqual(end(1, "failed"), ["failed", "why", null, 1]);
+    const last = outcome("alpha").commit;
+    assert.equal(cmd({ slices, integration, waves: 1 }), partialCmd("ab".repeat(20)));
+    // before the first wave the integration worktree may not have been brought to the last slice yet
+    assert.equal(cmd({ slices, integration }), partialCmd(last));
+    assert.equal(cmd({ slices }), partialCmd(last));
+    assert.equal(cmd({ integration, waves: 1 }), undefined);
   });
 });
 

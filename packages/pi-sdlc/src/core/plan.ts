@@ -191,6 +191,9 @@ export function slugify(text: string): string {
 export const featureBranch = (prefix: string, slug: string): string => `${prefix}${slug}`;
 /** Its full ref, as P8 asks git about it. */
 export const featureBranchRef = (prefix: string, slug: string): string => `refs/heads/${featureBranch(prefix, slug)}`;
+/** Where a run that does not complete keeps its accepted slices (A9): the one source of the rule, for the machine and P8. */
+export const partialBranchName = (prefix: string, slug: string): string => `${featureBranch(prefix, slug)}-partial`;
+export const partialBranchRef = (prefix: string, slug: string): string => `refs/heads/${partialBranchName(prefix, slug)}`;
 
 /** Whether `path` is a test file of `slice`: listed in `slice.tests`, or hit by a marker. A marker
  * ending in `/` is a directory (its segments, in a row, among the path's directory segments: the

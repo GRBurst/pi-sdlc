@@ -22,7 +22,7 @@ import { GATE_STEPS, TIERS } from "../src/core/types.ts";
 import { packWaves } from "../src/core/waves.ts";
 import type { Effect, EffectResult, LedgerEntry, LedgerSource, Question, ReviewGate, RunWaveEffect, ScopePath, Slice, Status, TddPlan, Tier, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../src/core/types.ts";
 import type { RunState } from "../src/core/state.ts";
-import { CONSULT_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, WAVE_SCRIPTS, describe as tag, fieldsOf, traceWaveEffect } from "./support/ac4-properties.ts";
+import { CONSULT_PROPERTIES, END_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, WAVE_SCRIPTS, describe as tag, fieldsOf, traceWaveEffect } from "./support/ac4-properties.ts";
 import type { WaveAnswer } from "./support/ac4-properties.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import * as sim from "./support/sim.ts";
@@ -38,7 +38,7 @@ const blocker = (message: string, file = "src/alpha.ts"): EffectResult =>
 /** Every property of AC4 over one run, and its replay on the same results (plain, and on a state copied through JSON). */
 function violations(t: Trace): string[] {
   const out: string[] = [];
-  for (const [name, check] of Object.entries({ ...SYNC_PROPERTIES, ...CONSULT_PROPERTIES, ...WAVE_PROPERTIES })) for (const v of check(t)) out.push(`${name}: ${v}`);
+  for (const [name, check] of Object.entries({ ...SYNC_PROPERTIES, ...CONSULT_PROPERTIES, ...WAVE_PROPERTIES, ...END_PROPERTIES })) for (const v of check(t)) out.push(`${name}: ${v}`);
   out.push(...nondeterminism(t));
   return out;
 }

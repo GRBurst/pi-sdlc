@@ -551,6 +551,64 @@ export const acceptedIsHeld: Check = (t) => {
   return out;
 };
 
+// --- where the accepted slices of a run are (follow-ups 0.5, A9) ---
+
+/** The commits that `start` holds, read from the trace alone: a merge made by the landing queue, else the stack of inline slices up to it
+ * (each starts at the commit of the one before it). */
+function heldBy(steps: Parameters<Check>[0]["steps"], start: string): string[] {
+  const merges = new Map<string, readonly [string, string]>();
+  const stack: string[] = [];
+  let waved = false;
+  for (const { effect, result } of steps) {
+    waved ||= effect.kind === "runWave";
+    if (effect.kind !== "shell" || !result.ok) continue;
+    const { exitCode, stdout } = result.value as { exitCode: number | null; stdout: string };
+    if (exitCode !== 0) continue;
+    const kind = effect.label.split(":")[0];
+    if (kind === "commit-id" && !waved) stack.push(stdout.trim());
+    if (kind !== "merge-commit") continue;
+    const [, tip, slice] = [...effect.cmd.matchAll(/'([0-9a-f]{40})'/g)].map((m) => m[1]);
+    merges.set(stdout.trim(), [tip, slice]);
+  }
+  const reach = (c: string): string[] => {
+    const parents = merges.get(c);
+    if (parents !== undefined) return [c, ...reach(parents[0]), parents[1]];
+    const i = stack.lastIndexOf(c);
+    return i === -1 ? [c] : stack.slice(0, i + 1);
+  };
+  return reach(start);
+}
+
+/** A run that does not complete keeps its accepted slices in sight: on the partial branch, made at a commit that holds them all; on the
+ * feature branch, which the message names; or in a warning that says why there is no branch. Any other run makes no partial branch. */
+export const acceptedSlicesInSight: Check = ({ info, steps, result, run }) => {
+  const name = `${info.cfg.featureBranchPrefix}${info.input.slug}-partial`;
+  const made = steps.filter((s) => s.effect.kind === "shell" && s.effect.label.startsWith("partial:"));
+  const open = result.status !== "completed" && run.slices.length > 0;
+  const out: string[] = [];
+  if (!open || result.featureBranch !== null) {
+    if (made.length > 0) out.push(`a partial branch that nothing needs: ${result.status}, ${run.slices.length} slices, feature branch ${String(result.featureBranch)}`);
+    if (result.partialBranch !== null) out.push(`partialBranch is ${result.partialBranch}, which nothing needs`);
+    if (open && !result.message.includes(`feature branch ${String(result.featureBranch)}`)) out.push("the message does not name the feature branch");
+    return out;
+  }
+  if (made.length !== 1) return [`${made.length} partial branch effects in a ${result.status} run with ${run.slices.length} accepted slices and no feature branch`];
+  const [{ effect, result: answer }] = made;
+  if (effect.kind !== "shell") return out;
+  if (effect.worktree !== null) out.push(`the partial branch is made in ${effect.worktree}`);
+  const start = effect.cmd.startsWith(`git branch '${name}' '`) ? effect.cmd.slice(`git branch '${name}' '`.length).split("'")[0] : undefined;
+  if (start === undefined) return [...out, `not the partial branch's command: ${effect.cmd}`];
+  const held = heldBy(steps, start);
+  for (const s of run.slices) if (!held.includes(s.commit)) out.push(`the partial branch at ${start} does not hold slice ${s.id} (${s.commit})`);
+  const there = answer.ok && (answer.value as { exitCode?: unknown } | null)?.exitCode === 0;
+  const warned = result.warnings.filter((w) => w.startsWith(`partial branch ${name} was not created: `)).length;
+  if (result.partialBranch !== (there ? name : null)) out.push(`partialBranch is ${String(result.partialBranch)}, the command ${there ? "made it" : "did not make it"}`);
+  if (warned !== (there ? 0 : 1)) out.push(`${warned} warnings that the partial branch was not created`);
+  return out;
+};
+
+export const END_PROPERTIES: Record<string, Check> = { "the accepted slices of a run that does not complete are on a branch": acceptedSlicesInSight };
+
 export const WAVE_PROPERTIES: Record<string, Check> = {
   "nothing but landings in the integration worktree": integrationScope,
   "a wave's branches: own worktree, own sessions, no slice twice, none that landed": waveBranches,
