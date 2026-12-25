@@ -209,11 +209,7 @@ interface Gathered {
 }
 
 /** Activate the read tools (P11), then gather P0–P13's facts. `text` is the command's argument text. */
-export async function gatherFacts(deps: FactDeps, text: string, ctx: CommandContext): Promise<PrecheckFacts> {
-  return (await gather(deps, text, ctx)).facts;
-}
-
-async function gather(deps: FactDeps, text: string, ctx: CommandContext): Promise<Gathered> {
+export async function gather(deps: FactDeps, text: string, ctx: CommandContext): Promise<Gathered> {
   activateReadTools(deps, ctx);
   const idle = ctx.isIdle();
   const pewLoaded = deps.pi.getAllTools().some((t) => t.name === "workflow");

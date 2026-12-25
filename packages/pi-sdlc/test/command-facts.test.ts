@@ -2,7 +2,7 @@
 // fact alone → one error notification naming exactly its check, no message, no launch dir, no record.
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { GIT_TIMEOUT_MS, gatherFacts, makeCommand } from "../src/adapter/command.ts";
+import { GIT_TIMEOUT_MS, gather, makeCommand } from "../src/adapter/command.ts";
 import { START_NOTICE } from "../src/core/launch.ts";
 import { LOCAL_HEALTH_TIMEOUT_MS, evaluatePrechecks } from "../src/core/precheck.ts";
 import { ALL_TOOLS, HOME, REPO, cleanRepo, failedChecks, makeWorld } from "./support/command-world.ts";
@@ -12,6 +12,7 @@ const TASK = "fix the bug";
 const BRANCH_KEY = "show-ref --verify --quiet refs/heads/sdlc/fix-the-bug";
 const PARTIAL_KEY = `${BRANCH_KEY}-partial`;
 const without = (xs: string[], ...drop: string[]) => xs.filter((x) => !drop.includes(x));
+const gatherFacts = async (...args: Parameters<typeof gather>) => (await gather(...args)).facts;
 const repoWith = (over: WorldOptions["git"]) => ({ ...cleanRepo(), ...over });
 
 async function runHandler(o: WorldOptions, text = TASK) {
