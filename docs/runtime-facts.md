@@ -195,7 +195,8 @@ worktree and launch writes; `session_shutdown` during a shell, then a new proces
 
 - **Mechanism** (candidate (a), chosen). At extension load:
   `pi.registerEntryRenderer("sdlc-overview", (entry, {expanded}, theme) => new Box(1, 1, bg) ⊃ Text(title) + Markdown(text) + Markdown(summary) + Text("Full text: <path>"))`,
-  the whole text unchanged (`entry.data.text`) and the footer (`summary`, the pointer) from the pure `overviewFooter(text, path)`
+  the whole text unchanged (`entry.data.text`; an `overview.md` in two Markdown components, the brief and the core's sections, split by
+  `overviewParts` at the sections' heading, since pi parses each component alone) and the footer (`summary`, the pointer) from the pure `overviewFooter(text, path)`
   (`src/core/overview-footer.ts`), computed at render time from the stored entry — the document's title, what is being decided
   and the pointer to the full file; each footer child is left out when empty, and both only when `data.path` is a string
   (imports `@earendil-works/pi-tui`, `@earendil-works/pi-coding-agent`; `pi` is captured in the registration closure). In the function, right before `ctx.checkpoint({name, prompt, context})`:
@@ -217,8 +218,11 @@ worktree and launch writes; `session_shutdown` during a shell, then a new proces
   code span or a fence. A tab is three blanks, so a fence behind a tab is a fence. GitHub's parser takes `[^1\]:` for a footnote's text,
   prints footnotes after everything else, links a mail address after its escapes are gone, and takes a backslash behind a bare address as
   the address's own, so that `http://e.x\<b>` holds a tag. `inline`, `code` and `cutLine` (`src/core/text.ts`), for a text the core
-  prints in a line of its own, and `contained` (`src/core/contained.ts`), for markdown a model wrote that the core's text follows, are
-  written to this, and `checks/inline-render` measures them.
+  prints in a line of its own, are written to this, and `checks/inline-render` measures them. Markdown a model wrote keeps its own
+  constructs and may leave one open: in pi it ends with its component; in the file the core's sections may be taken in. Control
+  characters pass through a Markdown component to the terminal, where a scroll region or a charset switch reaches every other one, so
+  `tidyBrief` (`src/core/brief.ts`) takes them out of the text itself. A definition (`[AC-1]: text`) shows nothing in either renderer,
+  `[AC-1]\: text` shows the text in both.
 - **Taller than a screen**: an in-process render of the 6087-byte overview gives 139 lines at width 100; the top stays
   in scrollback and the select sits under the tail. The decision footer (title, question/decision, `Full text: <path>`) sits
   under the tail, directly above the select, so what is being decided stays visible however long the text is. A real TUI

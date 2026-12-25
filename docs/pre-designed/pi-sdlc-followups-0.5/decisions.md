@@ -47,6 +47,25 @@ pi's own renderer (the `marked` version it ships), not a reading of the CommonMa
 text: for generated hostile input the rendered text equals the input's one line and
 holds no markup token.
 
+Text that stays Markdown (the brief in `overview.md`, the design's summary and
+design in `design.md`) is separated, not sanitized. Two rounds of escaping
+whatever a brief may leave open still leaked and put backslashes into its code.
+
+- **T1. The view separates.** pi shows an `overview.md` as two components, the
+  brief and the core's sections, split at the last `## Design assumptions`
+  line. What a brief leaves open ends there. The file is unchanged, and entries of
+  older versions are split too.
+- **T2. Control characters go** where the text enters, before the overview's gate:
+  a terminal obeys them across components. Bidi controls go too; the zero-width
+  characters stay, as emoji need them.
+- **T3. Three rules are left** (`tidyBrief`): a comment opener shows as text, an
+  open fence is closed, and a link definition with a requirement id for its label
+  shows as text, as the gate counts the id.
+- **Known limit.** On GitHub `overview.md` and `design.md` are one text: an html
+  element, math or a definition the model left open may swallow the core's sections
+  there. The brief comes from the same design work as the assumptions, so the rules
+  guard against accidents, not an attacker; the owner decides in pi.
+
 ## W: F3 on top of 0.4.0
 
 `f3-witness-commands/` holds the design (31 requirements) and overview the owner
