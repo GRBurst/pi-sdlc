@@ -317,7 +317,7 @@ export function renderReport(result: SdlcResult, startContext: readonly StartCon
     `- overview: ${result.overview === null ? "none" : code(result.overview)}`,
     ...(result.ledger === null ? [] : [`- ledger: ${code(result.ledger)}`]),
     ...(result.proposal === null ? [] : [`- proposal: ${code(result.proposal)}`]),
-    "", "## Message", "", ...result.message.split(/\r\n|\r|\n/).map((l) => `> ${oneLine(l)}`).map((l) => l.trimEnd()),
+    "", "## Message", "", ...result.message.split(/\r\n|\r|\n/).map((l) => `> ${inline(l)}`).map((l) => l.trimEnd()),
     "", "## Tier", "", ...tierLines(facts.tier),
     "", "## Branches", "",
     `- feature branch: ${result.featureBranch === null ? "none" : code(result.featureBranch)}`,

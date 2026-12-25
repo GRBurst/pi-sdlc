@@ -280,6 +280,11 @@ describe("renderReport", () => {
     const l = lines({ ...RESULT, message: "first\nsecond" });
     assert.ok(l.includes("> first") && l.includes("> second"));
   });
+  test("a check's output in the message is text: no heading, bullet, link or bold of its own", () => {
+    const l = lines({ ...RESULT, message: "# Subtest\n* 3 passed\nsrc/__init__.py [a](http://e.x) (exit 1)" });
+    const at = l.indexOf("## Message");
+    assert.deepEqual(l.slice(at + 2, at + 5), ["> \\# Subtest", "> \\* 3 passed", "> src/\\_\\_init\\_\\_.py [a\\](http\\://e.x) (exit 1)"]);
+  });
   test("an empty message leaves no trailing blanks in the quote", () => assert.equal(lines({ ...RESULT, message: "" }).some((x) => x !== x.trimEnd()), false));
   test("branches: the feature branch", () => assert.ok(lines().includes("- feature branch: `sdlc/flag`")));
   test("branches: no partial branch", () => assert.ok(lines().includes("- partial branch: none")));
@@ -486,7 +491,7 @@ describe("renderReport: untrusted strings stay inert (review F4, F5)", () => {
     const l = withR({ message: "x\r## H" });
     noHeading(l, "## H");
     assert.ok(l.includes("> x"));
-    assert.ok(l.includes("> ## H"));
+    assert.ok(l.includes("> \\## H"));
   });
   test("a check with a backtick is fenced by a longer run", () => assert.deepEqual(sectionOf(withR({ checks: ["npm `a` test"] }), "Checks"), ["- ``npm `a` test``"]));
   test("a check that starts or ends with a backtick is padded", () => assert.deepEqual(sectionOf(withR({ checks: ["`a`"] }), "Checks"), ["- `` `a` ``"]));
