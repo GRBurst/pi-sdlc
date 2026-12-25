@@ -2,6 +2,8 @@
 // accepts, and when the question rate is worth a notice.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { parseTierRecord, tierAudit, tierRecord } from "../src/core/tier-audit.ts";
 import { decideTier } from "../src/core/tier-question.ts";
 import { RISK_SIGNAL_KINDS, TIERS } from "../src/core/types.ts";
@@ -205,4 +207,20 @@ test("AC-11: the notice names the kept old tiers and the questions of partly bli
     "tier question: asked in 4 of the last 12 runs that could ask (33 %, target at most 20 %). " +
       "You kept the old tier in 3 of the 4. In 2 of the 4 the repository had no surfaces manifest. See README, \"Tier audit\".",
   );
+});
+
+// --- AC-14: the README's example (the package's own nix build has no README: skipped there) ---
+
+const README = join(import.meta.dirname, "..", "..", "..", "README.md");
+
+test("AC-14: the record the README shows is one the parser accepts, and its notice is the audit's text", { skip: existsSync(README) ? false : "no README beside the package" }, () => {
+  const section = readFileSync(README, "utf8").split("\n## Tier audit\n")[1]?.split("\n## ")[0] ?? "";
+  const shown = /```json\n([\s\S]*?)```/.exec(section)?.[1] ?? "";
+  assert.ok(parseTierRecord(shown) !== null, "the README's tier.json");
+  const records = [
+    askedRecord(false, BLIND), askedRecord(false, BLIND), askedRecord(false), askedRecord(true),
+    ...Array.from({ length: 8 }, quiet),
+  ];
+  const quoted = section.split("\n").filter((l) => l.startsWith("> ")).map((l) => l.slice(2)).join(" ");
+  assert.equal(quoted, tierAudit(records));
 });

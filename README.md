@@ -80,7 +80,8 @@ mid-conversation.
    planned files are scored (see "Requirements, tier scoring and flags") and the
    run's tier is set. When the scored tier and the design's tier fall on
    different sides of the standard/critical line, checkpoint **C3**
-   (`sdlc-confirm-tier`) asks one yes/no question.
+   (`sdlc-confirm-tier`) asks one yes/no question. The decision is recorded
+   (see "Tier audit").
 4. **Slices**, each in its own worktree, in waves that follow the plan's
    `dependsOn`. Before the first one the plan's suite check runs once in the
    fresh worktree of the slice that is built first; if it is already red the run
@@ -230,6 +231,14 @@ cap (`thinTestsCap`) is 2 points. Fan-in is level 1 at 5 referencing files and
 level 2 at 10 (`fanIn`). `docExtensions` lists documentation extensions. A score
 that could not be decided (a read or a witness command failed) is `critical`.
 
+The built-in extractors find only high fan-in and thin or missing tests. The
+other five kinds come from the surfaces manifest or a witness command. Without
+`.pi-sdlc/surfaces.json` at the launch HEAD and without `scoring.commands`
+nothing measured them: C3 then starts with a `not measured:` line that names
+them, and the report's `## Tier` section lists them, so that a `low` or
+`standard` score is not read as "no security risk". The score, the tier and
+whether you are asked stay the same.
+
 The scored tier is never below `--tier`. When it and the design's tier fall on
 different sides of the standard/critical line, the owner gets one question,
 `sdlc-confirm-tier` (C3): Approve gives the recommended tier, Reject keeps the
@@ -244,6 +253,76 @@ Tamper flags sit in test files that already existed: a removed assertion
 Reviewers see the flags; by default they never block by themselves.
 `review.tamper = "fail"` makes a tamper flag fail the attempt before the review
 gates (a failure on the ladder like any other); the default is `"flag"`.
+
+## Tier audit
+
+C3 should reach you in at most 20 % of the runs; above that the rules need a
+look, never more questions. To measure it, each run writes `tier.json` into its
+launch directory once its tier is settled, before the first worktree opens:
+
+```json
+{
+  "version": 1,
+  "tier": "standard",
+  "design": "critical",
+  "floor": null,
+  "score": {
+    "tier": "standard",
+    "points": 3,
+    "undecided": false,
+    "levels": {
+      "high_fan_in": 2,
+      "public_or_wire_contract": 0,
+      "auth_security_trust": 0,
+      "schema_serialization_migration": 0,
+      "concurrency_unsafe_ffi": 0,
+      "thin_or_missing_tests": 0,
+      "destructive_irreversible": 0
+    },
+    "unmeasured": [
+      "public_or_wire_contract",
+      "auth_security_trust",
+      "schema_serialization_migration",
+      "concurrency_unsafe_ffi",
+      "destructive_irreversible"
+    ]
+  },
+  "askable": true,
+  "question": {"recommended": "standard", "previous": "critical", "direction": "lower", "approved": true}
+}
+```
+
+`tier` is the tier the run went on with, `design` the design's, `floor` your
+`--tier` (or `null`), `score` the plan-time score. `askable` is false when no
+score could have led to the question (`--tier critical`, or an approved C2).
+`question` is `null` when you were not asked. The file holds these words,
+numbers and booleans only: no path and no text.
+
+At each launch, once the prechecks have passed, the records are read, newest
+first by the file's time. When at least 10 of the newest 20 askable runs are
+there and more than 20 % of them asked, one warning says so, for example:
+
+> tier question: asked in 4 of the last 12 runs that could ask (33 %, target at most 20 %). You kept the old tier in 3 of the 4. In 2 of the 4 the repository had no surfaces manifest. See README, "Tier audit".
+
+What to do:
+
+- **No surfaces manifest** (the count means: neither a manifest nor a witness
+  command, so five kinds of risk were not measured): write a manifest or add a
+  command (see "Extension points").
+- **You often kept the old tier**: the rules or their weights do not fit. The
+  report's `## Tier` section and the `score` evidence of those runs show what
+  counted; change `workflows.hybrid.scoring.*`.
+
+Limits:
+
+- It is a hint to look, not a finding: of 10 runs, a true rate of 20 % gives 3
+  or more questions about one time in three.
+- Nothing is said below 10 askable runs. Runs with `--tier critical` do not count,
+  nor do runs that ended before their plan was accepted or that an earlier
+  version ran.
+- A run that is resumed writes its record again, and so counts as a newer one.
+- It reads, and that is all: it never changes a tier and never stops a launch.
+  A record that cannot be written is one warning of its run. There is no setting.
 
 ## Language guides
 
@@ -548,8 +627,9 @@ per pi process).
 ## Artifacts
 
 - Each run's **launch directory** `<agentDir>/pi-sdlc/launch/<nonce>/` (the
-  recorded call, the `--context` snapshot, `overview.md`, and with questions
-  `ledger.json`, `ledger.md` and `proposals/`) is kept.
+  recorded call, the `--context` snapshot, `overview.md`, `tier.json` (see
+  "Tier audit"), and with questions `ledger.json`, `ledger.md` and `proposals/`)
+  is kept.
 - `artifacts.commit = true` also commits `overview.md`, `design.md` (with the
   design's assumptions, rejected alternatives and risk signals), `plan.md` (each
   slice's `covers` and `dependsOn`; the adjustment slice marked) and a non-empty
@@ -633,11 +713,17 @@ process's `PATH`.
 
 ## Limits and follow-ups
 
-- F1: an isolated annotator that may only raise the tier, with a mechanical verifier.
-- F2: per-slice diff-time scoring (comment and doc hunk filter, destructive deny-list); it may raise slice gates.
-- F4: a cross-run audit of the question rate that warns above 20%.
-- F5: remove the design's risk signals once F1 lands.
-- F6: a labelled corpus of real tasks as a regression harness.
+- F1: an isolated annotator that may only raise the tier, with a mechanical
+  verifier. When: the records hold at least 10 askable runs, and in one run at
+  `low` or `standard`, in a repository with a manifest, a review or the owner
+  found a risk of the five declared kinds that the score had missed.
+- F2: per-slice diff-time scoring (comment and doc hunk filter, destructive
+  deny-list); it may raise slice gates. When: a run at `low` or `standard`
+  accepts a slice with a destructive line, or a ruling adds a non-test path that
+  the manifest lists.
+- F6: a labelled corpus of real tasks as a regression harness. When: a default
+  weight, threshold or built-in extractor is about to change; the corpus is then
+  the first slice of that work.
 
 - Normal git repositories only: no dotfile repositories, none without a commit.
 - Only slices are built in parallel: the other phases, and the turns and reviews
