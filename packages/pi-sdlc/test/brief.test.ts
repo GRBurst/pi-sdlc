@@ -962,6 +962,12 @@ describe("tidyBrief: what the owner sees is what the gate counts and what the co
     assert.ok(!tidyBrief("a<!--b\n  <!-- c").includes("<!--"));
   });
 
+  test("a fence indented by four blanks or more outside a list is code by indentation, not a fence", () => {
+    assert.equal(tidyBrief("Text.\n\n    ```\n    code\n\n<!-- shown"), "Text.\n\n    ```\n    code\n\n&lt;!-- shown");
+    assert.equal(tidyBrief("Text.\n\n\t```\n<!-- shown"), "Text.\n\n\t```\n&lt;!-- shown", "a tab is four columns");
+    assert.equal(tidyBrief("Text.\n\n   ```\n<!-- hidden\n   ```"), "Text.\n\n   ```\n<!-- hidden\n   ```", "three blanks are still a fence");
+  });
+
   test("a text without a comment opener or an open fence is returned as it is", () => {
     for (const t of ["", "# T\n\nAC-1 AC-2\n", "a <! b -- c <!- d", "```\ncode\n```\n", "~~~\ncode\n~~~", "````\na\n```\nb\n````\n", "no newline"]) {
       assert.equal(tidyBrief(t), t, JSON.stringify(t));
