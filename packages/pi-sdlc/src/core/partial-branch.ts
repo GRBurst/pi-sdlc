@@ -109,8 +109,7 @@ function toldBy(r: EffectResult): Told {
 
 /** Whether the answer of a run that is `behind` says that the feature branch holds the slices: the partial branch was not touched. */
 export function isOnFeature(r: EffectResult): boolean {
-  const out = r.ok ? shellValue(r.value) : null;
-  return out?.exitCode === 0 && out.stdout.trim() === HELD;
+  return r.ok && shellValue(r.value)?.stdout.trim() === HELD;
 }
 
 /** The slices a warning names, at most. */

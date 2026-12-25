@@ -386,9 +386,10 @@ describe("the partial branch at the end of a run that had only begun to replay i
     test("it holds the slices: no partial branch is made beside it, and the answer says so", () => {
       for (const at of [undefined, (l: Live, beta: string) => l.commit(beta, "artifacts")]) {
         const l = finalized(at);
+        l.run = { ...l.run, kept: { at: [l.tip], problem: "what an earlier refusal said" } };
         const before = l.state();
         const r = l.keep();
-        assert.deepEqual([r.status, isOnFeature(known(r)), l.at], [0, true, null], r.stderr);
+        assert.deepEqual([r.status, isOnFeature(known(r)), l.at, l.run.kept], [0, true, null, undefined], r.stderr);
         assert.deepEqual(l.state(), before);
       }
     });
