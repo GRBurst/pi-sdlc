@@ -120,7 +120,7 @@ directories, newest first, takes the last 20 askable ones and shows one warning 
 and more than 20 % of them asked:
 
 > tier question: asked in 4 of the last 12 runs that could ask (33 %, target at most 20 %). You kept the old
-> tier in 3 of the 4. In 2 of the 4 the repository had no surfaces manifest. See README, "Tier audit".
+> tier in 3 of the 4. In 2 of the 4 the repository had neither a surfaces manifest nor a witness command. See README, "Tier audit".
 
 The last two numbers point to the remedy: often rejected means the rules or weights are off; no manifest
 means write one.
