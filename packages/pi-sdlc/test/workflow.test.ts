@@ -117,7 +117,7 @@ function setup(o: SetupOptions = {}) {
       agentDir: `${home}/.pi/agent`,
       consume: async (i, runId) => {
         consumed.push({ input: i, runId, runsHad: runs.has(runId) });
-        return o.consume ?? { status: "ok", version: "1.0.0" };
+        return o.consume ?? { status: "ok", version: "1.0.0", resumed: false };
       },
     },
     runs,
@@ -272,7 +272,7 @@ describe("G2: the launch is checked before any agent (spec §7, §15)", () => {
     }
   });
 
-  test("an unreadable config fails before any agent, naming the file", async () => {
+  test("an unreadable config at the first launch fails before any agent, naming the file, and nobody is asked", async () => {
     const m = scripted([]);
     const s = setup({ home: "/nowhere", deps: { machine: m.machine } });
     s.deps.io.readFile = async (p) => {
@@ -529,7 +529,7 @@ describe("per-run bindings: write directories and the overview's delivery probe"
     try {
       const m = scripted([{ kind: "writeFiles", target: "launch", worktree: null, files: { "overview.md": "# O\n" } }]);
       const agentDir = join(tmp, "store-agent");
-      const s = setup({ home: tmp, deps: { machine: m.machine, launches: { agentDir, consume: async () => ({ status: "ok", version: "1.0.0" }) } } });
+      const s = setup({ home: tmp, deps: { machine: m.machine, launches: { agentDir, consume: async () => ({ status: "ok", version: "1.0.0", resumed: false }) } } });
       await s.run();
       const launch = join(agentDir, "pi-sdlc/launch/n-1");
       assert.deepEqual(m.seen.map((x) => x.result), [{ ok: true, value: { dir: launch, files: [join(launch, "overview.md")] } }]);
@@ -1377,7 +1377,7 @@ describe("a stopped run: `run` rejects with CANCELLED, the machine gets no answe
   });
 
   test("before the first effect, while the launch is checked or the config read: the machine does not start, and a refusal is no result", async () => {
-    const verdicts: ConsumeResult[] = [{ status: "ok", version: "1.0.0" }, { status: "unpersisted", reason: "EROFS" }];
+    const verdicts: ConsumeResult[] = [{ status: "ok", version: "1.0.0", resumed: false }, { status: "unpersisted", reason: "EROFS" }];
     for (const verdict of verdicts) {
       const r = await stopped({ effects: [write], deps: (stop) => ({ launches: { agentDir: "/a", consume: async () => (stop(), verdict) } }) });
       assert.deepEqual([r.code, r.asked, r.starts], ["CANCELLED", [], 0], verdict.status);

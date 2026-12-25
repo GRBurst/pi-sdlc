@@ -112,6 +112,31 @@ describe("a run that this build cannot continue, under the real pi and the real 
     assert.deepEqual(w.box.git(w.repo)("for-each-ref", "--format=%(refname)", "refs/heads/sdlc").trim(), "");
   });
 
+  test("a typo in the config file made while the run was stopped; kept, and repaired: the run completes as the one that nobody stopped", async () => {
+    const spoil = ({ box }: World): void => {
+      const file = join(box.home, ".pi", "agent", "pi-sdlc", "config.json");
+      writeFileSync(file, readFileSync(file, "utf8").slice(0, -1));
+    };
+    const cut = await play({
+      plan: ONE_SLICE, stops: [{ when: "after", args: ACCEPTED }, { owner: "keeps", by: "SIGTERM" }],
+      between: (w, life) => (life === 1 ? spoil(w) : w.configure(() => undefined)),
+    });
+    assert.deepEqual(cut.questions.map((q) => q.length), [0, 1, 0]);
+    const [text] = cut.questions[1];
+    assert.match(text, /^The configuration cannot be used: \/\S+\/pi-sdlc\/config\.json is not valid JSON: .+\.$/m);
+    assert.deepEqual([cut.kept[1] === cut.kept[0], cut.requests[1]], [true, []]);
+    assert.equal(cut.w.result().status, "completed", cut.w.result().message);
+    assert.deepEqual(essence(cut.w.result()), essence((await whole).w.result()));
+    assert.equal(tipOf(cut), tipOf(await whole));
+    assert.deepEqual(counted(cut.requests.flat()), counted((await whole).requests.flat()));
+    nothingLeft(cut.w);
+
+    const { repo, box } = cut.w;
+    box.git(repo)("branch", PARTIAL);
+    const command = /git branch --list '\*.*$/m.exec(text)?.[0] ?? "";
+    assert.equal(execFileSync("sh", ["-c", command], { cwd: repo, env: box.env, encoding: "utf8" }).trim(), PARTIAL);
+  });
+
   const scoring = (cmd: string) => (c: SdlcConfig): void => void (c.workflows.hybrid.scoring.commands = [{ name: "mine", cmd }]);
   const NONE = `echo '{"version":1,"witnesses":[]}'`;
   interface Change extends Pick<PlayOptions, "stops" | "cfg"> {

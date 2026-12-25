@@ -481,17 +481,19 @@ proposal's path, and counts questions by shift and those the owner decided.
   `resumed: 23 recorded steps are taken over, the first new one is agent implement:a:0`.
 - **A resumed run that the installed pi-sdlc cannot continue asks you**, before
   any model, command or write. That is a run that another version began, the last
-  digit included, or one that would now take another step than its record has,
-  because the configuration or the build changed. The question says which version
-  began it or names both steps, and how to finish the run:
+  digit included, one whose configuration file cannot be read or is invalid, or one
+  that would now take another step than its record has, because the configuration
+  or the build changed. The question says which version began it, what is wrong with
+  the file or which two steps differ, and how to finish the run:
   - *Keep it* (also Escape): the run waits and says so in its log. Nothing in it
-    changes. Quit pi, install the version that began it, or put the configuration
-    back, start pi and resume the run: it goes on as if it had not been asked.
-    Until then the question comes at every resume.
+    changes. Quit pi, install the version that began it, or repair the
+    configuration or put it back, start pi and resume the run: it goes on as if you
+    had not been asked. Until then the question comes at every resume.
   - *End it*: the run ends `failed` with the same facts and cannot be resumed.
     After a changed configuration the slices accepted before the step in question
-    go on the partial branch. At another version nothing of the run is read, so no
-    branch is made: the command above lists what it has accepted.
+    go on the partial branch. At another version, or without a usable configuration,
+    the run's record is not read, so no branch is made: the command above lists what
+    the run has accepted.
 
   Without a dialog (pi's print mode) the run waits and its log has the facts.
 - **A killed process (SIGKILL)** can leave pew's worker (`pi-wf-*/child.cjs`)

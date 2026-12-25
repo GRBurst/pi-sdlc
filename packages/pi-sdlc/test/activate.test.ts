@@ -421,7 +421,7 @@ describe("activate: production I/O made from injectable defaults", () => {
       assert.equal(statSync(file).mode & 0o777, 0o600);
       assert.deepEqual(readdirSync(dirname(file)).sort(), ["call.json", "context"], "no temp file left");
       const second = storeOf(); // a pi restart or a /resume reload: a new store, nothing in memory
-      assert.deepEqual(await second.consume(structuredClone(CALL.args), "r1"), { status: "ok", version: VERSION });
+      assert.deepEqual(await second.consume(structuredClone(CALL.args), "r1"), { status: "ok", version: VERSION, resumed: true });
       assert.equal((JSON.parse(readFileSync(file, "utf8")) as { version?: unknown }).version, VERSION, "the build that began the run is in its record");
       assert.equal((await second.consume(structuredClone(CALL.args), "r2")).status, "reused");
     } finally {

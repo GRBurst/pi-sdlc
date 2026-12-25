@@ -8,13 +8,15 @@
 // (`host-runtime.ts:428-430`), so the `failed` the core makes of a `CANCELLED` would be the end of an interrupted run. Between pew's
 // mark and the signal's abort a stop does not show to `writeFiles` and `usage`, which are no pew calls: they still run, and a run that
 // ends there stores its result, a true one. Nor to `ctx.phase`: it returns, and pew rejects when the function ends (`:420,429`).
-// A run that another version began, or whose record has another step than it asks for, is its owner's to end (`owner-question.ts`): it
-// asks before anything new runs, so that the version or the configuration that began the run can still go on with it.
+// A resumed run that another version began, that finds no usable configuration, or whose record has another step than it asks for, is
+// its owner's to end (`owner-question.ts`): it asks before anything new runs, so that the version or the configuration that began the
+// run can still go on with it.
 // Adapter: no pew or typebox import; `WorkflowContext` is the structural part of pew's function context it touches
 // (pi-extensible-workflows 6.4.0, `src/types.ts:243-246`).
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { otherStep, otherVersion } from "../core/cannot-continue.ts";
+import { noConfig, otherStep, otherVersion } from "../core/cannot-continue.ts";
+import type { Question } from "../core/cannot-continue.ts";
 import { LAUNCH_NAME, sameCall } from "../core/launch.ts";
 import { PHASES, createMachine, endFailed } from "../core/machine.ts";
 import type { Machine } from "../core/machine.ts";
@@ -134,14 +136,17 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
     }
     const args = input as RunInput;
     const named = { slug: args.slug, runId };
-    if (verdict.version !== deps.version) { // a resumed run: a new one has just been bound with this build's version
-      const question = otherVersion({ ...named, begun: verdict.version, installed: deps.version });
+    /** The end of a run whose record nobody has read, once its owner wants it. */
+    async function endUnread(question: Question): Promise<SdlcResult> {
       await deps.owner.end(ctx, question);
       return cannotGoOn(initialFacts(args, false), question.ended);
     }
+    if (verdict.version !== deps.version) { // a resumed run: a new one has just been bound with this build's version
+      return endUnread(otherVersion({ ...named, begun: verdict.version, installed: deps.version }));
+    }
     const loaded = await loadConfig(deps.io);
     throwIfStopped();
-    if (!loaded.ok) return refuse(`config: ${loaded.error}`);
+    if (!loaded.ok) return verdict.resumed ? endUnread(noConfig({ ...named, version: deps.version, error: loaded.error })) : refuse(`config: ${loaded.error}`);
     const cfg = loaded.value;
 
     const opened: RunEffects["opened"] = new Map();

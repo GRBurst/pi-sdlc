@@ -2,7 +2,7 @@
 // owner-question.test.ts, resume.test.ts.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { END, KEEP, branchesOf, otherStep, otherVersion } from "../src/core/cannot-continue.ts";
+import { END, KEEP, branchesOf, noConfig, otherStep, otherVersion } from "../src/core/cannot-continue.ts";
 import type { Question } from "../src/core/cannot-continue.ts";
 
 const RUN = { slug: "context-flag", runId: "3f2b-8c1e" };
@@ -44,6 +44,36 @@ describe("another version", () => {
 
   test("no branch is promised", () => {
     for (const text of texts(q)) assert.doesNotMatch(text, /partial/);
+  });
+});
+
+describe("a configuration that cannot be used", () => {
+  const of = (error: string): Question => noConfig({ ...RUN, version: "0.5.0", error });
+  const q = of("/home/u/.pi/agent/pi-sdlc/config.json is not valid JSON: Unexpected end of JSON input");
+
+  test("the dialog names the file, what is wrong with it, and how to go on", () => {
+    assert.deepEqual(q.dialog.split("\n"), [
+      "pi-sdlc cannot continue the run context-flag (3f2b-8c1e).",
+      "It was begun by pi-sdlc 0.5.0.",
+      "pi-sdlc 0.5.0 is installed.",
+      "The configuration cannot be used: /home/u/.pi/agent/pi-sdlc/config.json is not valid JSON: Unexpected end of JSON input.",
+      "To finish it: keep it, quit pi, repair that file, start pi in this session again and resume the run.",
+      `The slices that it has accepted are commits on its own branches, which this command lists: ${LIST}`,
+      "Ending it makes no partial branch. If it has one already, this command lists it: git branch --list '*context-flag-partial'",
+    ]);
+  });
+
+  test("the result has the same facts, says how to look for a partial branch and claims none", () => {
+    assert.match(q.ended, /The configuration cannot be used: \/home\/u\/\S+ is not valid JSON: Unexpected end of JSON input\. /);
+    assert.match(q.ended, /Its end made no partial branch\. If it had one already, this command lists it: git branch --list '\*context-flag-partial'/);
+    assert.doesNotMatch(q.ended, /To finish/);
+    assert.doesNotMatch(q.waiting, /partial/);
+  });
+
+  test("a long error on many lines stays one line", () => {
+    const long = of(`/c.json is invalid: a\n${"b; ".repeat(9000)}`);
+    assert.equal(long.dialog.split("\n").length, 7);
+    for (const text of texts(long)) assert.ok(text.length < 3000);
   });
 });
 

@@ -1,9 +1,10 @@
-// A run that this build cannot continue (follow-ups 0.5, resume.md D3; amendment A5): another version of pi-sdlc began it, or a step
-// differs from the one its record has. What its owner is asked, what the run's log says while it waits, and what its result says once
+// A run that this build cannot continue (follow-ups 0.5, resume.md D3; amendment A5): another version of pi-sdlc began it, the
+// configuration cannot be used, or a step differs from the one its record has. What its owner is asked, what the run's log says while it waits, and what its result says once
 // the owner has ended it. No text promises a branch: another version's record is not read, and git may refuse one.
 // Pure: no node, pi or pew imports.
 import { clip } from "./decode.ts";
 import { PEW_BRANCH_ROOT } from "./phase-finalize.ts";
+import { partialBranchName } from "./plan.ts";
 import { oneLine } from "./text.ts";
 
 /** The answers, the default first. Any end of the dialog but the second one keeps the run. */
@@ -56,6 +57,19 @@ export const otherVersion = ({ begun, installed, ...run }: Run & { readonly begu
     why: ["Only the version that began a run can go on with it, because another one may take other steps."],
     before: `install ${begun === null ? "the pi-sdlc that began it" : `pi-sdlc ${begun}`}`,
   });
+
+/** `error` names the file. The prefix of the partial branch is in the configuration, so a branch that an earlier life of the run has
+ * made is looked for by the rest of its name. */
+export const noConfig = ({ version, error, ...run }: Run & { readonly version: string; readonly error: string }): Question => {
+  const look = `already, this command lists it: git branch --list '${partialBranchName("*", run.slug)}'`;
+  return question(run, {
+    begun: version,
+    installed: version,
+    why: [`The configuration cannot be used: ${clip(oneLine(error))}.`],
+    before: "repair that file",
+    end: { does: `Ending it makes no partial branch. If it has one ${look}`, did: `Its end made no partial branch. If it had one ${look}` },
+  });
+};
 
 export interface OtherStep extends Run {
   readonly version: string;

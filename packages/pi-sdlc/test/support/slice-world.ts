@@ -83,6 +83,8 @@ export interface WorldOptions {
   /** The version of this build (default "1.0.0") and of the one that began the run (default: this one). */
   readonly version?: string;
   readonly begun?: string | null;
+  /** The text of the config file, in place of `cfg`; null: it cannot be read. */
+  readonly configText?: string | null;
   /** The owner's answer about a run that cannot go on. After "keep" pi shuts down once the run waits: `run` rejects with `CANCELLED`.
    * For a pew process. Absent: the owner is not to be asked. */
   readonly owner?: "keep" | "end";
@@ -281,8 +283,8 @@ export function makeWorld(o: WorldOptions): World {
   };
   const configPath = join(o.tmp, ".pi/agent/pi-sdlc/config.json");
   const deps: SdlcHybridDeps = {
-    io: { env: {}, home: o.tmp, readFile: async (p) => (p === configPath ? JSON.stringify(cfg) : Promise.reject(new Error(`ENOENT: ${p}`))) },
-    launches: { agentDir: join(o.tmp, ".pi/agent"), consume: async () => ({ status: "ok", version: o.begun === undefined ? version : o.begun }) },
+    io: { env: {}, home: o.tmp, readFile: async (p) => (p === configPath && o.configText !== null ? o.configText ?? JSON.stringify(cfg) : Promise.reject(new Error(`ENOENT: ${p}`))) },
+    launches: { agentDir: join(o.tmp, ".pi/agent"), consume: async () => ({ status: "ok", version: o.begun === undefined ? version : o.begun, resumed: (o.pew?.disk.record.size ?? 0) > 0 }) },
     version,
     owner,
     runs: new Set(),

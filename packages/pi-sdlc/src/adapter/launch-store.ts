@@ -31,10 +31,10 @@ export type RecordResult = { ok: true; path: string } | { ok: false; reason: str
  * resume), `altered` (any difference from the recorded `args`, `startContext` included), `reused` (bound to another run: a
  * `workflow_retry` child, a second launch), `unknown` (no pending call and no call.json that binds it to a run),
  * `unpersisted` (the binding could not be written to call.json: a resume could not find it, so the run fails closed).
- * `version`: of the pi-sdlc that began the run, this build's for a run bound now; null: 0.4 or older. `reason`: what the store found,
- * when it says more than the status. */
+ * `version`: of the pi-sdlc that began the run, this build's for a run bound now; null: 0.4 or older. `resumed`: it was bound
+ * before. `reason`: what the store found, when it says more than the status. */
 export type ConsumeResult =
-  | { status: "ok"; version: string | null; reason?: undefined }
+  | { status: "ok"; version: string | null; resumed: boolean; reason?: undefined }
   | { status: "altered" | "reused" | "unknown" | "unpersisted"; reason?: string };
 
 export interface LaunchStore {
@@ -86,7 +86,8 @@ export function createLaunchStore(deps: LaunchStoreDeps): LaunchStore {
   /** G2 on an entry in memory; binds a pending one to `runId` and writes the binding. */
   async function judge(e: Entry, input: Record<string, unknown>, runId: string): Promise<ConsumeResult> {
     if (!sameCall(e.call.args, input)) return { status: "altered" };
-    if (e.runId === null) {
+    const resumed = e.runId !== null;
+    if (!resumed) {
       e.runId = runId; // bound before the write: a concurrent consume sees it
       e.written = deps.writeFile(e.path, fileText(e.call, runId)).then(
         () => undefined,
@@ -95,7 +96,7 @@ export function createLaunchStore(deps: LaunchStoreDeps): LaunchStore {
     }
     if (e.runId !== runId) return { status: "reused" };
     const unwritten = await e.written;
-    return unwritten === undefined ? { status: "ok", version: e.version } : { status: "unpersisted", reason: unwritten };
+    return unwritten === undefined ? { status: "ok", version: e.version, resumed } : { status: "unpersisted", reason: unwritten };
   }
 
   return {
@@ -147,7 +148,7 @@ export function createLaunchStore(deps: LaunchStoreDeps): LaunchStore {
       if (!sameCall(found.call.args, input)) return { status: "altered" };
       if (found.runId !== runId) return { status: "reused" };
       entries.set(nonce, { call: deepFreeze(found.call), path: found.path, runId, version: found.version, written: ON_DISK });
-      return { status: "ok", version: found.version };
+      return { status: "ok", version: found.version, resumed: true };
     },
   };
 }

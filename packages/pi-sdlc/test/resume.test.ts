@@ -227,6 +227,9 @@ describe("a run that this build cannot continue asks its owner before it does an
       what: `begun by ${begun ?? "0.4 or older"}`, plan: SERIAL, at: "commit:beta:1", now: { version: "1.0.1", begun },
       says: [`It was begun by pi-sdlc ${begun ?? "0.4 or older"}.`, "pi-sdlc 1.0.1 is installed."], accepted: [],
     })),
+    ...([["a typo in the config file", "{", "is not valid JSON"], ["a config file that is gone", null, "cannot read"], ["a config of an unknown key", '{"bogus":1}', "is invalid"]] as const).map(([what, configText, why]): Case => ({
+      what, plan: SERIAL, at: "commit:beta:1", now: { configText }, says: ["The configuration cannot be used: ", ".pi/agent/pi-sdlc/config.json", why], accepted: [],
+    })),
     {
       what: "no cleanup any more, after the cleanup was committed", plan: SERIAL, at: "cleanup-commit:-:0", now: { cfg: changed((c) => void (c.workflows.hybrid.finalizeCleanup = false)) },
       says: ["agent cleanup:-:0", "shell caller:-:0"], accepted: ["alpha", "beta"],
@@ -241,7 +244,8 @@ describe("a run that this build cannot continue asks its owner before it does an
     },
     { what: "one review less, in a wave", plan: WAVE, at: "commit:alpha:0", now: { cfg: withoutPreReview }, says: ["agent pre_review:", "agent final_review:"], accepted: [] },
   ];
-  const isOtherVersion = (c: Case): boolean => c.now.version !== undefined;
+  /** Asked before the record is read. */
+  const isUnread = (c: Case): boolean => c.now.version !== undefined || c.now.configText !== undefined;
 
   for (const c of cases) {
     const o = { plan: c.plan, policy: eventful() };
@@ -259,7 +263,7 @@ describe("a run that this build cannot continue asks its owner before it does an
         assert.equal(asked.questions.length, 1, "at every start");
         assert.equal(asked.ctx.logged.length, 1);
         for (const text of [asked.questions[0], asked.ctx.logged[0]]) for (const part of c.says) assert.ok(text.includes(part), text);
-        if (isOtherVersion(c)) assert.deepEqual([asked.interpreted, asked.asked], [[], []], "no phase, and its record is not read");
+        if (isUnread(c)) assert.deepEqual([asked.interpreted, asked.asked], [[], []], "no phase, and its record is not read");
       }
       assert.match(cut.worlds[1].ctx.logged[0], /it waits: nothing runs in it/);
     });
@@ -270,14 +274,15 @@ describe("a run that this build cannot continue asks its owner before it does an
       const last = cut.worlds[1];
       assert.equal(r.status, "failed");
       for (const part of [...c.says, "git branch --list 'pi-extensible-workflows/r1/*'"]) assert.ok(r.message.includes(part), r.message);
-      if (!isOtherVersion(c)) assert.ok(r.message.includes(ORIGIN) && r.message.includes("The configuration or the build changed since the run began."));
+      if (c.now.configText !== undefined) assert.ok(r.message.includes(ORIGIN) && r.message.includes("git branch --list '*context-flag-partial'"), r.message);
+      if (!isUnread(c)) assert.ok(r.message.includes(ORIGIN) && r.message.includes("The configuration or the build changed since the run began."));
       assert.deepEqual([last.questions.length, last.ctx.logged], [1, []]);
       assert.deepEqual(r.slices.map((s) => s.id), c.accepted);
       assert.equal(r.partialBranch, c.accepted.length === 0 ? null : PARTIAL);
       assert.deepEqual(work(last).filter((k) => !k.startsWith("write ") && k !== "usage"), c.accepted.length === 0 ? [] : ["partial:beta:1"]);
       assert.deepEqual(last.log?.setups, [], "no agent");
-      assert.equal(isOtherVersion(c) || r.worktrees.length > 0, true, "the worktrees are named: the work is in them");
-      assert.equal(r.usageError, isOtherVersion(c) ? "no usage: the run ended before it was read" : null);
+      assert.equal(isUnread(c) || r.worktrees.length > 0, true, "the worktrees are named: the work is in them");
+      assert.equal(r.usageError, isUnread(c) ? "no usage: the run ended before it was read" : null);
     });
   }
 

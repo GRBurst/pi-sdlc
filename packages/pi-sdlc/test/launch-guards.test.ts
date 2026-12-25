@@ -132,9 +132,9 @@ test("discard: an unknown nonce, a bound nonce and a nonce still being recorded 
   const store = createLaunchStore({ version: "1.0.0", agentDir: AGENT, writeFile: fs.writeFile });
   assert.equal(store.discard(NONCE), false);
   await store.record(call());
-  assert.deepEqual(await store.consume(clone(call().args), "run-1"), { status: "ok", version: "1.0.0" });
+  assert.deepEqual(await store.consume(clone(call().args), "run-1"), { status: "ok", version: "1.0.0", resumed: false });
   assert.equal(store.discard(NONCE), false);
-  assert.deepEqual(await store.consume(clone(call().args), "run-1"), { status: "ok", version: "1.0.0" }, "still bound to run-1");
+  assert.deepEqual(await store.consume(clone(call().args), "run-1"), { status: "ok", version: "1.0.0", resumed: true }, "still bound to run-1");
   assert.deepEqual(await store.consume(clone(call().args), "run-2"), { status: "reused" });
 
   let release!: () => void;
@@ -163,7 +163,7 @@ test("consume: ok binds the nonce to the runId in memory and in call.json; the c
   const c = call();
   await store.record(c);
   const r = await store.consume(clone(c.args), "run-1");
-  assert.deepEqual(r, { status: "ok", version: "1.0.0" });
+  assert.deepEqual(r, { status: "ok", version: "1.0.0", resumed: false });
   assert.equal(fs.writes.length, 2);
   assert.equal(fs.writes[1].path, callJson(AGENT, NONCE));
   assert.deepEqual(JSON.parse(fs.writes[1].data), { call: c, runId: "run-1", version: "1.0.0" });
@@ -363,7 +363,7 @@ function countingFs() {
 
 test("cold resume: the first consume writes the binding into call.json, mode 0600", withBase(async (base) => {
   const { c, first, file } = await launched(base);
-  assert.deepEqual(await first.consume(clone(c.args), "run-1"), { status: "ok", version: "1.0.0" });
+  assert.deepEqual(await first.consume(clone(c.args), "run-1"), { status: "ok", version: "1.0.0", resumed: false });
   assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { call: c, runId: "run-1", version: "1.0.0" });
   assert.equal(statSync(file).mode & 0o777, 0o600);
 }));
@@ -373,13 +373,13 @@ test("cold resume: a fresh store on the same agentDir passes the bound run (call
   assert.equal((await first.consume(clone(c.args), "run-1")).status, "ok");
   const spy = countingFs();
   const fresh = createLaunchStore({ version: "1.0.0", agentDir: agent, writeFile: async () => assert.fail("a cold pass writes nothing"), fs: spy.fs });
-  assert.deepEqual(await fresh.consume(clone(c.args), "run-1"), { status: "ok", version: "1.0.0" });
+  assert.deepEqual(await fresh.consume(clone(c.args), "run-1"), { status: "ok", version: "1.0.0", resumed: true });
   const reads = spy.calls.length;
   assert.ok(reads > 0);
   assert.equal(fresh.pending(NONCE), undefined, "bound, never pending: G1 never rewrites a call to it");
   assert.equal(fresh.discard(NONCE), false);
   await assert.rejects(fresh.record(c), RangeError, "the nonce is known now");
-  assert.deepEqual(await fresh.consume(clone(c.args), "run-1"), { status: "ok", version: "1.0.0" }, "pause/resume again");
+  assert.deepEqual(await fresh.consume(clone(c.args), "run-1"), { status: "ok", version: "1.0.0", resumed: true }, "pause/resume again");
   assert.equal((await fresh.consume(clone(c.args), "run-2")).status, "reused", "a workflow_retry child");
   assert.equal((await fresh.consume({ ...clone(c.args), task: "x" }, "run-1")).status, "altered");
   assert.equal(spy.calls.length, reads, "memory from now on");
@@ -393,8 +393,8 @@ test("cold resume of a run that another version began: ok with that version, aga
   for (const [record, version] of [[begun, "1.0.0"], [older, null]] as const) { // 0.4 wrote no version
     writeFileSync(file, record);
     const later = createLaunchStore({ version: "1.0.1", agentDir: agent, writeFile: async () => assert.fail("no write") });
-    assert.deepEqual(await later.consume(clone(c.args), "run-1"), { status: "ok", version });
-    assert.deepEqual(await later.consume(clone(c.args), "run-1"), { status: "ok", version }, "from memory");
+    assert.deepEqual(await later.consume(clone(c.args), "run-1"), { status: "ok", version, resumed: true });
+    assert.deepEqual(await later.consume(clone(c.args), "run-1"), { status: "ok", version, resumed: true }, "from memory");
     assert.equal(readFileSync(file, "utf8"), record);
   }
 }));
