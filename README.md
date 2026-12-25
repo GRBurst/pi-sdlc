@@ -128,10 +128,10 @@ mid-conversation.
    resumed run starts it again. Wait for it to end, or stop it, first.
 
    Set the limit before you launch. A stopped run reads the configuration again
-   when it is resumed. If it would now take other steps than it has taken (another
-   `slices.maxParallel`, other `scoring.commands`, another branch prefix), it ends
-   `failed` and names the step. Longer time limits are fine. After any other
-   change, launch anew.
+   when it is resumed. Prompts, models and time limits may be other ones then. If
+   the run would now take other steps than it has taken (another
+   `slices.maxParallel`, other `scoring.commands`, another branch prefix), it does
+   nothing before it has asked you (see "Recovery").
 5. **Adjustment** (only if questions were queued and the guardian is on). The
    queued non-blocking questions get a disposition in a batched consult; at most
    one extra slice may result, none if the plan is full (see "Owner proposals
@@ -477,10 +477,23 @@ proposal's path, and counts questions by shift and those the owner decided.
   commands; the step that was in progress starts again. Only a person can resume, **in the TUI**: the model's
   `workflow_resume` is refused, and pi's RPC mode exits at startup when that
   prompt is raised. A run whose state cannot be replayed stops with an error
-  that says to relaunch. Do not resume a run that an earlier pi-sdlc version
-  started; relaunch it. Such a run may be refused (a 0.2.0 run on 0.2.1 fails at
-  its first replayed staged diff read) or be taken on and fail later (see
-  "Upgrading from 0.3").
+  that says to relaunch. A run that goes on says so once in its log:
+  `resumed: 23 recorded steps are taken over, the first new one is agent implement:a:0`.
+- **A resumed run that the installed pi-sdlc cannot continue asks you**, before
+  any model, command or write. That is a run that another version began, the last
+  digit included, or one that would now take another step than its record has,
+  because the configuration or the build changed. The question says which version
+  began it or names both steps, and how to finish the run:
+  - *Keep it* (also Escape): the run waits and says so in its log. Nothing in it
+    changes. Quit pi, install the version that began it, or put the configuration
+    back, start pi and resume the run: it goes on as if it had not been asked.
+    Until then the question comes at every resume.
+  - *End it*: the run ends `failed` with the same facts and cannot be resumed.
+    After a changed configuration the slices accepted before the step in question
+    go on the partial branch. At another version nothing of the run is read, so no
+    branch is made: the command above lists what it has accepted.
+
+  Without a dialog (pi's print mode) the run waits and its log has the facts.
 - **A killed process (SIGKILL)** can leave pew's worker (`pi-wf-*/child.cjs`)
   running and `pi-wf-*` directories in the runtime temporary directory. Kill the
   worker and remove those directories before relaunching.
@@ -516,13 +529,25 @@ proposal's path, and counts questions by shift and those the owner decided.
   slice commit is always exactly the reviewed tree. The start of a slice built
   inline no longer runs a `post-merge` hook; that of a wave's slice never did.
 
+## Upgrading while a run is open
+
+An open run belongs to the version that began it. After an update pi-sdlc asks
+what to do with it when it is resumed (see "Recovery"); it neither goes on with it
+nor ends it by itself. So finish the run first, or keep it and go back to its
+version for as long as it takes. A run of 0.4 or older has no version in its
+record; the question says so.
+
+The way back works for a run that the older version began, not for a newer one: 0.4
+refuses a run that a later version began (`call.json is not exactly {call,
+runId}`), and that run is then over.
+
 ## Upgrading from 0.3
 
 - **Finish every open run before the upgrade**, or stop and delete it in
-  `/workflow` (Delete also removes its worktrees and their branches). Nothing
-  refuses to resume a 0.3 run on 0.4, and resuming one with independent slices
-  can reset the finished slices' branches, build and pay for every slice again,
-  and still end `failed` without a feature branch.
+  `/workflow` (Delete also removes its worktrees and their branches). Version 0.4.0
+  itself resumes a 0.3 run without a question, and resuming one with independent
+  slices can reset the finished slices' branches, build and pay for every slice
+  again, and still end `failed` without a feature branch.
 - **Checks of independent slices now overlap.** 0.3 built one slice at a time;
   0.4 builds independent slices at the same time. A check or suite check that
   needs what only one process on the machine can have may now fail. If your
@@ -765,20 +790,6 @@ process's `PATH`.
   multi-line text is already fenced and readable; follow up on narrowing the
   set to what can start a block, a link or emphasis, or on a code span, without
   losing that guarantee.
-- Recovering a whole interrupted run is unverified. That a run in the background
-  goes on after an orderly shutdown was measured on pew's host alone, with a
-  scripted core and shell steps ("A stop and the function's result" in
-  `docs/runtime-facts.md`). A run that died with an owner checkpoint open and
-  was resumed after a machine restart re-ran the first slice's implementer
-  instead of continuing where it stopped, then ended `failed` on a
-  slice-checkout read (run
-  `e6b001a6-8776-4693-9e90-a0ceba6bd6d7`, 2026-12-21; five slices were already
-  committed on their own branches and none of them reached a feature branch).
-  Follow up: what a resume replays versus re-executes, how to tell a resumed run
-  from a fresh one. A run that dies or is stopped makes no partial branch: its
-  slices stay on pew's branches until you take them ("Recovery").
-- Make finalize resumable: a run stopped after its first worktree was removed ends
-  `failed` on a resume ("Recovery").
 - Open: phases as data, local-only and cloud-only workflows, a plan checkpoint
   for tier `critical`, pruning of launch directories.
 

@@ -6,7 +6,7 @@ import { designOf, s1Ruling, slice } from "../../packages/pi-sdlc/test/support/s
 import type { SdlcConfig } from "../../packages/pi-sdlc/src/core/config.ts";
 import type { SdlcResult, TddPlan } from "../../packages/pi-sdlc/src/core/types.ts";
 import { world } from "./world.ts";
-import type { Answer, GitStop, Request, World } from "./world.ts";
+import type { Answer, GitStop, Pi, Request, World } from "./world.ts";
 
 export const SUITE = 'for t in test/*.sh; do [ -e "$t" ] || continue; sh "$t" || exit 1; done';
 export const sliceOf = (id: string, dependsOn: string[]) => slice(id, { files: [`src/${id}.txt`], tests: [`test/${id}.sh`], check: `sh test/${id}.sh`, estImplLines: 1, dependsOn });
@@ -48,7 +48,12 @@ export function answer(r: Request, plan: TddPlan): Answer {
 
 /** pi is killed once the models have been asked all of this (`told`); they never answer it. */
 export interface AskedStop { readonly asked: readonly string[] }
-export type Stop = GitStop | AskedStop;
+/** The owner is asked about the run, which this pi cannot continue, and keeps it, or leaves the question open; then pi gets the signal. */
+export interface QuestionStop {
+  readonly owner: "keeps" | "escapes" | "is silent";
+  readonly by: "SIGTERM" | "SIGKILL";
+}
+export type Stop = GitStop | AskedStop | QuestionStop;
 
 export interface Played {
   readonly w: World;
@@ -56,6 +61,10 @@ export interface Played {
   readonly requests: string[][];
   /** The run's state in pew at the end of each life. */
   readonly states: string[];
+  /** What a resume reads (`World.kept`), at the end of each life. */
+  readonly kept: string[];
+  /** The questions about the run, by the life of pi. */
+  readonly questions: string[][];
   readonly head: string;
 }
 
@@ -68,8 +77,10 @@ export interface PlayOptions {
   readonly answers?: (r: Request, life: number) => Answer | undefined;
   readonly plan?: TddPlan;
   readonly cfg?: (cfg: SdlcConfig) => void;
-  /** Changes the configuration while the run is stopped for the first time. */
-  readonly recfg?: (cfg: SdlcConfig) => void;
+  /** Changes the installation while the run is stopped, after its `life` (from 1). */
+  readonly between?: (w: World, life: number) => void;
+  /** In the last life the owner is asked about the run and ends it. */
+  readonly ends?: boolean;
 }
 
 /** Between two looks at something; it keeps no process alive. */
@@ -80,7 +91,7 @@ export const closeAll = async (): Promise<void> => void (await Promise.all(world
 /** A run that hangs fails, with its log. It measures nothing: a run takes seconds, or minutes on a busy machine. */
 const HANGS_MS = 1_200_000;
 
-export async function play({ stops = [], hold, answers, plan = PLAN, cfg, recfg }: PlayOptions = {}): Promise<Played> {
+export async function play({ stops = [], hold, answers, plan = PLAN, cfg, between, ends = false }: PlayOptions = {}): Promise<Played> {
   const lives: string[][] = [[]];
   let reached: () => void = () => undefined;
   const never = new Promise<void>(() => undefined);
@@ -104,8 +115,20 @@ export async function play({ stops = [], hold, answers, plan = PLAN, cfg, recfg 
   });
   worlds.push(w);
   const states: string[] = [];
+  const kept: string[] = [];
+  const questions: string[][] = [];
   const head = w.box.git(w.repo)("rev-parse", "HEAD").trim();
   const ended = (): boolean => ["completed", "failed", "stopped"].includes(w.run()?.state ?? "");
+
+  /** Plays the owner who is asked about the run. */
+  async function owner(pi: Pi, does: QuestionStop["owner"] | "ends"): Promise<void> {
+    await w.until("the question about the run", pi, () => pi.questions.length > 0);
+    const [question] = pi.questions;
+    const before = w.logged().length;
+    if (does === "is silent") return;
+    pi.answer(question, does === "escapes" ? undefined : question.options[does === "keeps" ? 0 : 1]);
+    if (does !== "ends") await w.until("the line in the log", pi, () => w.logged().length > before);
+  }
 
   async function live(): Promise<void> {
     for (const stop of [...stops, null]) {
@@ -113,16 +136,19 @@ export async function play({ stops = [], hold, answers, plan = PLAN, cfg, recfg 
       if (stop !== null && "when" in stop) w.stopAt(stop);
       const pi = w.start();
       if (lives.length === 1) w.launch(pi, "Add a context flag");
-      if (stop === null) await w.until("the end of the run", pi, ended);
+      if (stop === null) await Promise.all([w.until("the end of the run", pi, ended), ends ? owner(pi, "ends") : undefined]);
       else {
         if ("asked" in stop) void asked.then(() => pi.child.kill("SIGKILL"));
+        if ("owner" in stop) void owner(pi, stop.owner).then(() => pi.child.kill(stop.by), () => undefined); // pi's end is reported below
         await w.until(`the stop ${JSON.stringify(stop)}`, pi, () => ended() || pi.child.exitCode !== null || pi.child.signalCode !== null);
         assert.ok(!ended(), `the run ended before the stop ${JSON.stringify(stop)}`);
         await pi.exited;
-        if (lives.length === 1 && recfg !== undefined) w.configure(recfg);
+        between?.(w, lives.length);
         lives.push([]);
       }
       states.push(w.run()?.state ?? "none");
+      kept.push(w.kept());
+      questions.push(pi.questions.map((q) => q.title));
     }
   }
   let timer: NodeJS.Timeout | undefined;
@@ -134,7 +160,7 @@ export async function play({ stops = [], hold, answers, plan = PLAN, cfg, recfg 
   } finally {
     clearTimeout(timer);
   }
-  return { w, requests: lives, states, head };
+  return { w, requests: lives, states, kept, questions, head };
 }
 
 /** The result without the paths of its installation, and without the usage, which is compared apart. */

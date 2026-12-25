@@ -1,6 +1,5 @@
 // What a resume must keep under the real pew and the real pi, each in a run of one slice: every outcome of the run so far, a failed
-// turn's too, is answered from the record, whatever ended pi; and a run whose steps are others now than they were gets no answer of
-// another step.
+// turn's too, is answered from the record, whatever ended pi. A run whose steps are others now than they were: question.test.ts.
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { PlayOptions } from "./play.ts";
@@ -23,7 +22,7 @@ describe("a resumed run under the real pi and the real pew", { concurrency: true
       play({
         ...failsOnce(),
         stops: [{ when: "after", args: ACCEPTED }, { when: "shutdown", args: "*branch --no-track*" }, { when: "shutdown", args: "*worktree remove*" }],
-        recfg: (c) => void (c.timeouts.checkMs *= 2),
+        between: (w, life) => life === 1 && w.configure((c) => void (c.timeouts.checkMs *= 2)),
       }),
     ]);
     const [a, b] = [whole.w.result(), cut.w.result()];
@@ -35,27 +34,4 @@ describe("a resumed run under the real pi and the real pew", { concurrency: true
     assert.deepEqual(b.usage?.total, a.usage?.total);
     nothingLeft(cut.w);
   });
-
-  const scoring = (cmd: string): PlayOptions["cfg"] => (c) => void (c.workflows.hybrid.scoring.commands = [{ name: "mine", cmd }]);
-  const NONE = `echo '{"version":1,"witnesses":[]}'`;
-  const changes: Record<string, PlayOptions & { readonly message: RegExp }> = {
-    "a scoring command was replaced": {
-      stops: [{ when: "after", args: ACCEPTED }], cfg: scoring(NONE), recfg: scoring(`true; ${NONE}`),
-      message: /the record has shell score-command:-:0 where the run now asks for the same step with another command/,
-    },
-    "the prefix of the feature branch was changed after it was made": {
-      stops: [{ when: "before", args: "*worktree remove*" }], recfg: (c) => void (c.featureBranchPrefix = "feature/"),
-      message: /the record has shell branch:-:0 where the run now asks for the same step with another command/,
-    },
-  };
-  for (const [name, { message, ...o }] of Object.entries(changes)) {
-    test(`${name}: the run ends and names the step, asks no model and runs no command`, async () => {
-      const { w, requests, head } = await play({ plan: ONE_SLICE, ...o });
-      assert.equal(w.result().status, "failed");
-      assert.match(w.result().message, message);
-      assert.match(w.result().message, /the configuration or the build changed since the run began/);
-      assert.deepEqual(requests[1], []);
-      assert.equal(w.box.git(w.repo)("rev-parse", "HEAD").trim(), head);
-    });
-  }
 });

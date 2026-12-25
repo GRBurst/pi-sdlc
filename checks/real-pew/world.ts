@@ -72,11 +72,11 @@ function send(res: ServerResponse, model: string, a: Answer): void {
   res.end(`${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`);
 }
 
-/** pew offers an interrupted run while the session starts. pi's RPC mode reads its input only after that (1.10.0) and would end; so
- * this extension gives the owner's answer, "Resume", in its place. Every other dialog goes to the client. */
+/** pew offers the interrupted runs while the session starts. pi's RPC mode reads its input only after that (1.10.0) and would end; so
+ * this extension gives the owner's answer in its place: resume it, or all. Every other dialog goes to the client. */
 const OWNER = `export default (pi) => pi.on("session_start", (_event, { ui }) => {
   const select = ui.select.bind(ui);
-  ui.select = (title, options, ...rest) => (options[0].startsWith("Resume: ") ? Promise.resolve(options[0]) : select(title, options, ...rest));
+  ui.select = (title, options, ...rest) => (options[0].startsWith("Resume: ") ? Promise.resolve(options.includes("Resume all") ? "Resume all" : options[0]) : select(title, options, ...rest));
 });
 `;
 
@@ -111,8 +111,19 @@ async function modelServer(script: Script): Promise<Server> {
   return server;
 }
 
+/** A dialog about a run that this build cannot continue. */
+export interface Question {
+  readonly id: unknown;
+  readonly title: string;
+  readonly options: readonly string[];
+}
+
 /** What one pi process says. */
-interface Pi {
+export interface Pi {
+  /** Those dialogs, in order. They stay open until `answer` is called. */
+  readonly questions: Question[];
+  /** Answers with an option; without one the dialog is closed, as by Escape. */
+  answer(question: Question, option?: string): void;
   readonly child: ChildProcess;
   readonly records: Record<string, unknown>[];
   readonly stderr: () => string;
@@ -133,6 +144,8 @@ export interface World {
   readonly repo: string;
   readonly requests: Request[];
   stopAt(stop: GitStop): void;
+  /** Puts another version of the extension in place; a pi that starts later loads it. */
+  install(version: string): void;
   /** Changes the configuration; a pi that starts later reads it. */
   configure(change: (cfg: SdlcConfig) => void): void;
   /** Where each git call that ended pi ran, in order: the name of the worktree in the run, for any other directory its own. */
@@ -141,7 +154,13 @@ export interface World {
   start(): Pi;
   /** Launches with the command; ends when the process does or the run has ended. */
   launch(pi: Pi, task: string): void;
+  /** All runs, by their ids, and the one of a world that has one. */
+  runs(): RunOnDisk[];
   run(): RunOnDisk | null;
+  /** The run's log, as pew keeps it. */
+  logged(run?: RunOnDisk | null): string[];
+  /** All that a resume reads of the run: pew's journal and the launch's record. */
+  kept(): string;
   result(): SdlcResult;
   /** Whether pew has journaled an operation (an agent's turn, a shell) whose path holds `part`: a resume replays it. */
   journaled(part: string): boolean;
@@ -174,7 +193,11 @@ export interface GitStop {
 
 /** Every commit of two runs with the same content has the same id. */
 const DATES = { GIT_AUTHOR_DATE: "2001-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2001-01-01T00:00:00Z" };
-const SESSION = "0196f0a0-0000-7000-8000-000000000001";
+/** The longest wait. It measures nothing: a run takes seconds, or minutes on a busy machine. */
+const HANGS_MS = 900_000;
+export const SESSION = "0196f0a0-0000-7000-8000-000000000001";
+/** How the dialog about a run that cannot go on begins. */
+const QUESTION = "pi-sdlc cannot continue the run ";
 
 export async function world(o: WorldOptions): Promise<World> {
   const box = gitSandbox("sdlc-pew-");
@@ -282,9 +305,11 @@ exec ${realGit} "$@"
     let err = "";
     let rest = "";
     const decoder = new StringDecoder("utf8");
+    const say = (record: object): void => void child.stdin.write(`${JSON.stringify(record)}\n`);
     const pi: Pi = {
-      child, records, stderr: () => err,
-      say: (record) => void child.stdin.write(`${JSON.stringify(record)}\n`),
+      child, records, stderr: () => err, say,
+      questions: [],
+      answer: ({ id }, value) => say({ type: "extension_ui_response", id, ...(value === undefined ? { cancelled: true } : { value }) }),
       exited: new Promise((done) => child.once("close", () => { alive.delete(pi); done(); })),
     };
     alive.add(pi);
@@ -298,26 +323,30 @@ exec ${realGit} "$@"
         const r = JSON.parse(line) as Record<string, unknown>;
         records.push(r);
         if (r.type !== "extension_ui_request" || r.method !== "select") continue;
-        pi.say({ type: "extension_ui_response", id: r.id, value: o.approve?.(String(r.title)) === false ? "Reject" : "Approve" });
+        const title = String(r.title);
+        if (title.startsWith(QUESTION)) pi.questions.push({ id: r.id, title, options: r.options as string[] });
+        else pi.say({ type: "extension_ui_response", id: r.id, value: o.approve?.(title) === false ? "Reject" : "Approve" });
       }
     });
     return pi;
   }
 
-  function run(): RunOnDisk | null {
+  function runs(): RunOnDisk[] {
+    const found: RunOnDisk[] = [];
     const projects = join(home, ".pi", "workflows", "projects");
-    if (!existsSync(projects)) return null;
+    if (!existsSync(projects)) return found;
     for (const p of readdirSync(projects)) {
-      const runs = join(projects, p, "sessions", SESSION, "runs");
-      for (const id of existsSync(runs) ? readdirSync(runs) : []) {
-        const file = join(runs, id, "state.json");
+      const dir = join(projects, p, "sessions", SESSION, "runs");
+      for (const id of existsSync(dir) ? readdirSync(dir).sort() : []) {
+        const file = join(dir, id, "state.json");
         if (id.startsWith(".") || !existsSync(file)) continue;
         const s = JSON.parse(readFileSync(file, "utf8")) as { state: string; error?: unknown };
-        return { runId: id, dir: join(runs, id), state: s.state, error: s.error };
+        found.push({ runId: id, dir: join(dir, id), state: s.state, error: s.error });
       }
     }
-    return null;
+    return found;
   }
+  const run = (): RunOnDisk | null => runs()[0] ?? null;
 
   /** The run's worktrees: the name each was opened by, and its directory (pew keeps the record when git has removed it). */
   const worktrees = (): { name: string; dir: string }[] =>
@@ -333,7 +362,22 @@ exec ${realGit} "$@"
   ].join("\n");
 
   return {
-    box, repo, requests, start, run, log,
+    box, repo, requests, start, runs, run, log,
+    logged: (of = run()) => {
+      const { events = [] } = JSON.parse(readFileSync(join(of?.dir ?? "", "state.json"), "utf8")) as { events?: { type: string; message: string }[] };
+      return events.filter((e) => e.type === "log").map((e) => e.message);
+    },
+    kept: () => {
+      const launches = join(agentDir, "pi-sdlc", "launch");
+      return [join(run()?.dir ?? "", "journal.json"), ...readdirSync(launches).map((nonce) => join(launches, nonce, "call.json"))].map((file) => readFileSync(file, "utf8")).join("\n");
+    },
+    install: (version) => {
+      const file = at("ext", "src", "adapter", "activate.ts");
+      const text = readFileSync(file, "utf8");
+      const other = text.replace(/^export const VERSION = .*$/m, `export const VERSION = ${JSON.stringify(version)};`);
+      if (!other.includes(JSON.stringify(version))) throw new Error("activate.ts names no VERSION");
+      writeFileSync(file, other);
+    },
     journaled: (part) => {
       const file = join(run()?.dir ?? "", "journal.json");
       return existsSync(file) && Object.keys((JSON.parse(readFileSync(file, "utf8")) as { completed: object }).completed).some((path) => path.includes(part));
@@ -353,8 +397,10 @@ exec ${realGit} "$@"
     async until(what, pi, holds) {
       let ended = false;
       void pi.exited.then(() => { ended = true; });
+      const begun = Date.now();
       while (!holds()) {
         if (ended && !holds()) throw new Error(`pi ended before: ${what}`);
+        if (Date.now() - begun > HANGS_MS) throw new Error(`still waiting for: ${what}`);
         await new Promise((done) => setTimeout(done, 20));
       }
     },
