@@ -208,8 +208,10 @@ auth/security/trust, schema or migration, concurrency or unsafe FFI, thin or
 missing tests, destructive or irreversible) are notes: they do not set the tier.
 After the plan is accepted the planned files are **scored** from built-in
 extractors: the repository's surfaces manifest, fan-in (files that reference a
-planned file's name) and related tests. Each witness has a kind and a level (1
-or 2) and adds points by `workflows.hybrid.scoring.weights`. Defaults, as
+planned file's name) and related tests; and from the witness commands you
+configure (`scoring.commands`, see "Extension points"), by default none. Each
+witness has a kind and a level (1 or 2) and adds points by
+`workflows.hybrid.scoring.weights`. Defaults, as
 level 1 / level 2 points: high_fan_in 1/3, public_or_wire_contract 1/4,
 auth_security_trust 2/5, schema_serialization_migration 2/5,
 concurrency_unsafe_ffi 1/4, thin_or_missing_tests 1/2, destructive_irreversible
@@ -218,7 +220,7 @@ schema_serialization_migration or destructive_irreversible alone makes the run
 `critical`. Thresholds: `standard` at 2 points, `critical` at 5. The thin-tests
 cap (`thinTestsCap`) is 2 points. Fan-in is level 1 at 5 referencing files and
 level 2 at 10 (`fanIn`). `docExtensions` lists documentation extensions. A score
-that could not be decided (a read failed) is `critical`.
+that could not be decided (a read or a witness command failed) is `critical`.
 
 The scored tier is never below `--tier`. When it and the design's tier fall on
 different sides of the standard/critical line, the owner gets one question,
@@ -562,10 +564,46 @@ entry, an instructions file, a config default and a module option.
 `{"version": 1, "surfaces": [{"glob": "src/auth/**", "kind": "auth_security_trust", "level": 1}]}`.
 Globs are toplevel-relative; `kind` is a risk kind and `level` 1 or 2.
 
-**Witness format.** A witness is `{kind, level, path, rule, detail}`.
+**Witness format.** A witness is `{kind, level, path, rule, detail}`: a risk of
+one `kind` and `level`, as in the manifest, at one file. `rule` says what found it:
+`surface`, `command`, `fan_in` or `tests`.
 
-**Planned witness commands.** Configured commands that emit witnesses in this
-JSON format are planned (F3); none exist yet.
+**Witness commands.** `workflows.hybrid.scoring.commands` lists up to 8 commands of
+your own that report risks, for example a wrapper around a linter:
+
+```nix
+programs.piSdlc.workflows.hybrid.scoring.commands = [
+  {
+    name = "secrets";
+    cmd = "sh tools/scan-secrets.sh";
+  }
+];
+```
+
+Once the plan is approved they are run in this order, each by `/bin/sh -c` at the
+top of the checkout the run was launched from. A command prints one JSON document
+on stdout:
+
+```json
+{"version": 1, "witnesses": [
+  {"kind": "auth_security_trust", "level": 2, "path": "src/login.ts", "rule": "command", "detail": "reads a token"}
+]}
+```
+
+- A document holds at most 256 witnesses, each with exactly these keys. `rule` is
+  always `command`, `path` is relative to the top of the repository, without `.`
+  and `..`, and `detail` has 1 to 256 characters.
+- A command is told nothing about the plan and reports on the whole repository.
+  Witnesses on files outside the plan are dropped without a trace; of several on
+  one file and kind the highest level counts. What counts adds points and vetoes
+  like the built-in witnesses and is shown as `command <name>: <detail>` in the
+  tier question and the report. A command can raise a level, never lower one.
+- A command has 120 s and may print 1 MiB. If it fails, takes longer or prints
+  anything but the document, none of its witnesses counts and the score is
+  undecided, so `critical`; the run goes on.
+- Commands run as you, without a sandbox and with an empty stdin. They must leave
+  the checkout clean: pew opens no worktree beside uncommitted or new files, and
+  the run would fail.
 
 ## Prerequisites
 
@@ -579,7 +617,6 @@ work with 2.36), and GNU coreutils (`timeout`, `mktemp`, `tail`, `wc`, `cat`,
 
 - F1: an isolated annotator that may only raise the tier, with a mechanical verifier.
 - F2: per-slice diff-time scoring (comment and doc hunk filter, destructive deny-list); it may raise slice gates.
-- F3: configured witness commands that emit the witness JSON.
 - F4: a cross-run audit of the question rate that warns above 20%.
 - F5: remove the design's risk signals once F1 lands.
 - F6: a labelled corpus of real tasks as a regression harness.
