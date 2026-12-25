@@ -7,6 +7,7 @@
     { "glob": "packages/pi-sdlc/src/core/text.ts", "kind": "auth_security_trust", "level": 1 },
     { "glob": "packages/pi-sdlc/src/core/extract.ts", "kind": "auth_security_trust", "level": 1 },
     { "glob": "packages/pi-sdlc/src/core/surfaces.ts", "kind": "auth_security_trust", "level": 1 },
+    { "glob": "packages/pi-sdlc/src/core/witness-doc.ts", "kind": "auth_security_trust", "level": 1 },
     { "glob": "packages/pi-sdlc/src/core/config.ts", "kind": "public_or_wire_contract", "level": 1 },
     { "glob": "packages/pi-sdlc/src/core/schemas.ts", "kind": "public_or_wire_contract", "level": 1 },
     { "glob": "packages/pi-sdlc/src/core/report.ts", "kind": "public_or_wire_contract", "level": 1 },
