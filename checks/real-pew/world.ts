@@ -133,6 +133,8 @@ export interface World {
   readonly repo: string;
   readonly requests: Request[];
   stopAt(stop: GitStop): void;
+  /** Changes the configuration; a pi that starts later reads it. */
+  configure(change: (cfg: SdlcConfig) => void): void;
   /** Where each git call that ended pi ran, in order: the name of the worktree in the run, for any other directory its own. */
   kills(): string[];
   /** Starts pi on the one session; a run that is interrupted is resumed. */
@@ -161,8 +163,9 @@ export interface WorldOptions {
 
 /** A way to end pi: at the next git command whose arguments match the shell pattern. */
 export interface GitStop {
-  /** `before` it runs or `after` it has: pi and the shell are killed. `quit`: pi is asked to end (SIGTERM) and the command hangs until pew cancels its shell. */
-  readonly when: "before" | "after" | "quit";
+  /** `before` it runs or `after` it has: pi and the shell are killed. `quit`: pi is asked to end (SIGTERM) and the command hangs until pew cancels its shell.
+   * `shutdown`: both are asked to end at once, as by a machine that goes down: the shell may answer before pew cancels it. */
+  readonly when: "before" | "after" | "quit" | "shutdown";
   readonly args: string;
   /** Only in this worktree, which the run has opened in an earlier life. A command that matches in another one waits until pi has
    * ended and ends with it, so that no other slice goes on in the meantime. */
@@ -243,6 +246,7 @@ if [ -f ${at("kill")} ]; then
     if rm ${at("kill")} 2>/dev/null; then
       printf '%s\\n' "\${PWD##*/}" >>${at("killed")}
       if [ "$when" = quit ]; then kill -TERM "$pi"; exec sleep 600; fi
+      if [ "$when" = shutdown ]; then kill -TERM "$pi" 0; exec sleep 600; fi
       [ "$when" = before ] || ${realGit} "$@"
       kill -9 "$pi"
       kill -9 0
@@ -338,6 +342,10 @@ exec ${realGit} "$@"
       const dir = name === undefined ? "*" : worktrees().find((w) => w.name === name)?.dir;
       if (dir === undefined) throw new Error(`the run has no worktree ${name}`);
       writeFileSync(at("kill"), `${when}\n${dir}\n${args}\n`);
+    },
+    configure: (change) => {
+      change(cfg);
+      writeFileSync(join(agentDir, "pi-sdlc", "config.json"), JSON.stringify(cfg));
     },
     kills: () => (existsSync(at("killed")) ? readFileSync(at("killed"), "utf8").trimEnd().split("\n") : []).map((dir) => worktrees().find((w) => w.dir === dir)?.name ?? dir),
     launch: (pi, task) => pi.say({ type: "prompt", message: `/sdlc-hybrid ${task}` }),

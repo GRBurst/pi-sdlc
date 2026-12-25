@@ -6,133 +6,11 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { designOf, s1Ruling, slice } from "../../packages/pi-sdlc/test/support/sim.ts";
 import { RESULT_MAX_BYTES } from "../../packages/pi-sdlc/src/core/state.ts";
-import type { WitnessCommand } from "../../packages/pi-sdlc/src/core/config.ts";
-import type { SdlcResult, TddPlan, UsageReport } from "../../packages/pi-sdlc/src/core/types.ts";
-import { TOKENS, world } from "./world.ts";
-import type { Answer, GitStop, Request, World } from "./world.ts";
-
-const SUITE = 'for t in test/*.sh; do [ -e "$t" ] || continue; sh "$t" || exit 1; done';
-const sliceOf = (id: string, dependsOn: string[]) => slice(id, { files: [`src/${id}.txt`], tests: [`test/${id}.sh`], check: `sh test/${id}.sh`, estImplLines: 1, dependsOn });
-const PLAN: TddPlan = { slices: [sliceOf("base", []), ...["left", "middle", "right"].map((id) => sliceOf(id, ["base"]))], suiteCheck: SUITE };
-const FEATURE = "refs/heads/sdlc/add-a-context-flag";
-
-/** The slice a worker's or a reviewer's prompt is about. */
-const about = (r: Request): string => (["implement", "fix", "pre_review", "final_review"].includes(r.step) ? /(?:src|test)\/([a-z]+)\.(?:txt|sh)/.exec(r.prompt)?.[1] ?? "?" : "-");
-/** A request in short: the step, the slice, which send of its session, how many tools that send has called. */
-const told = (r: Request): string => `${r.step}:${about(r)}:${r.send}.${r.calls}`;
-
-const result = (value: unknown): Answer => ({ tool: "workflow_result", args: value });
-const QUESTION = { id: "unit", blocking: true, kind: "gap", question: "Seconds or milliseconds?", evidence: "", proposedDefault: "seconds" };
-const RESUMED = "An earlier session of this attempt asked these questions";
-
-function answer(r: Request, plan: TddPlan): Answer {
-  switch (r.step) {
-    case "design": return result(designOf("standard"));
-    case "brief": return result({ overview: "# A context flag\n\nAC-1 and AC-2.\n" });
-    case "plan": return result(plan);
-    case "guardian": return result({ rulings: [s1Ruling("q1")] });
-    case "plan_review":
-    case "pre_review":
-    case "final_review": return result({ verdict: "pass", findings: [] });
-    case "implement":
-    case "fix": {
-      const id = about(r);
-      const red = r.step === "implement" && r.send === 1;
-      if (red && id === "right" && !r.prompt.includes(RESUMED)) return result({ claimedPassed: false, summary: "asking", questions: [QUESTION] });
-      if (r.calls > 0) return result({ claimedPassed: false, summary: red ? "wrote the test" : "wrote the code" });
-      if (!red) return { tool: "write", args: { path: `src/${id}.txt`, content: `${id} ok${id === "middle" && r.step === "implement" ? " loud" : ""}\n` } };
-      return { tool: "write", args: { path: `test/${id}.sh`, content: `grep -q '${id} ok' src/${id}.txt${id === "left" ? " && ! grep -q loud src/*.txt" : ""}\n` } };
-    }
-    default: return { tool: "workflow_result", args: { result: "Nothing to say." } }; // recon, cleanup: an answer in words
-  }
-}
-
-/** pi is killed once the models have been asked all of this (`told`); they never answer it. */
-interface AskedStop { readonly asked: readonly string[] }
-type Stop = GitStop | AskedStop;
-
-interface Played { readonly w: World; readonly requests: string[][]; readonly states: string[]; readonly head: string }
-
-/** Between two looks at something; it keeps no process alive. */
-const pause = (): Promise<void> => new Promise((done) => void setTimeout(done, 20).unref());
-
-const worlds: World[] = [];
-/** A run that hangs fails, with its log. It measures nothing: a run takes seconds, or minutes on a busy machine. */
-const HANGS_MS = 1_200_000;
-
-/** Launches a run in a world of its own and lets every stop end one pi; a new pi goes on each time. `hold` delays an answer. */
-async function play(stops: readonly Stop[], hold: (r: Request, w: World, life: number) => Promise<void>, plan: TddPlan = PLAN, commands?: WitnessCommand[]): Promise<Played> {
-  const lives: string[][] = [[]];
-  let reached: () => void = () => undefined;
-  const never = new Promise<void>(() => undefined);
-  const w = await world({
-    cfg: (c) => {
-      Object.assign(c.workflows.hybrid.concurrency, { local: 3, cloud: 3 });
-      if (commands !== undefined) c.workflows.hybrid.scoring.commands = commands;
-    },
-    approve: (prompt) => !prompt.includes("critical"),
-    script: async (r) => {
-      const requests = lives[lives.length - 1];
-      requests.push(told(r));
-      const stop = stops[lives.length - 1];
-      if (stop !== undefined && "asked" in stop) {
-        if (stop.asked.every((x) => requests.includes(x))) reached();
-        if (stop.asked.includes(told(r))) await never;
-      }
-      await hold(r, w, lives.length);
-      return answer(r, plan);
-    },
-  });
-  worlds.push(w);
-  const states: string[] = [];
-  const head = w.box.git(w.repo)("rev-parse", "HEAD").trim();
-  const ended = (): boolean => ["completed", "failed", "stopped"].includes(w.run()?.state ?? "");
-
-  async function live(): Promise<void> {
-    for (const stop of [...stops, null]) {
-      const asked = new Promise<void>((done) => { reached = done; });
-      if (stop !== null && "when" in stop) w.stopAt(stop);
-      const pi = w.start();
-      if (lives.length === 1) w.launch(pi, "Add a context flag");
-      if (stop === null) await w.until("the end of the run", pi, ended);
-      else {
-        if ("asked" in stop) void asked.then(() => pi.child.kill("SIGKILL"));
-        await w.until(`the stop ${JSON.stringify(stop)}`, pi, () => ended() || pi.child.exitCode !== null || pi.child.signalCode !== null);
-        assert.ok(!ended(), `the run ended before the stop ${JSON.stringify(stop)}`);
-        await pi.exited;
-        lives.push([]);
-      }
-      states.push(w.run()?.state ?? "none");
-    }
-  }
-  let timer: NodeJS.Timeout | undefined;
-  const hangs = new Promise<never>((_, fail) => { timer = setTimeout(() => fail(new Error("the run hangs")), HANGS_MS); });
-  try {
-    await Promise.race([live(), hangs]);
-  } catch (e) {
-    throw new Error(`life ${lives.length}: ${e instanceof Error ? e.message : String(e)}\n${w.log()}`, { cause: e });
-  } finally {
-    clearTimeout(timer);
-  }
-  return { w, requests: lives, states, head };
-}
-
-/** The result without the paths of its installation, and without the usage, which is compared apart. */
-const essence = ({ usage: _u, launchDir: _d, overview: _o, ledger: _l, ...rest }: SdlcResult): object => rest;
-/** How often each of `xs` occurs. */
-const counted = (xs: readonly string[]): Record<string, number> => {
-  const out: Record<string, number> = {};
-  for (const x of [...xs].sort()) out[x] = (out[x] ?? 0) + 1;
-  return out;
-};
-
-function nothingLeft({ box, repo }: World): void {
-  const git = box.git(repo);
-  assert.equal(git("worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, 1);
-  assert.deepEqual(git("for-each-ref", "--format=%(refname)").trimEnd().split("\n"), ["refs/heads/main", FEATURE]);
-}
+import type { UsageReport } from "../../packages/pi-sdlc/src/core/types.ts";
+import { FEATURE, ONE_SLICE, SUITE, about, closeAll, counted, essence, nothingLeft, pause, play, tipOf, told } from "./play.ts";
+import type { Played } from "./play.ts";
+import { TOKENS } from "./world.ts";
 
 const GUARDIAN = "guardian:-:1.0";
 
@@ -142,30 +20,30 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
   before(() => {
     // no answer to a green turn of the first wave until both slices are at theirs: they work at the same time
     const green = new Set<string>();
-    whole = play([], async (r) => {
+    whole = play({ hold: async (r) => {
       const [step, id, at] = told(r).split(":");
       if (step !== "implement" || at !== "2.0" || !["left", "middle"].includes(id)) return;
       green.add(id);
       while (green.size < 2) await pause();
-    });
-    cut = play([
+    } });
+    cut = play({ stops: [
       { when: "after", args: "*commit -q -m *: Do left*" }, // in the first wave: left is committed, middle's model is silent, right has asked
       { asked: [GUARDIAN] }, // the wave is over, its consult has no answer
       { when: "after", args: "*update-ref*" }, // left has landed, nobody has heard of it
       { when: "quit", args: "*checkout*--detach*" }, // SIGTERM: the merged tree of middle is about to be checked
       { when: "before", args: "*cherry-pick*", in: "slice-middle" }, // the second wave: middle's tree has been reset to the tip, its work is not on it yet
       { asked: ["fix:middle:1.0", "implement:right:2.0"] }, // middle's rework and right's green turn are under way
-    ], async (r, w, life) => {
+    ], hold: async (r, w, life) => {
       if (life > 1 || r.step !== "implement" || r.send !== 2 || r.calls > 0) return;
       if (about(r) === "middle") await new Promise(() => undefined);
       if (about(r) === "left") while (!(w.journaled("right-a0w0/turn") && w.requests.some((x) => told(x) === "implement:middle:2.0"))) await pause();
-    });
+    } });
     // a failure is each test's to report
     whole.catch(() => undefined);
     cut.catch(() => undefined);
   });
   after(async () => {
-    await Promise.all(worlds.map((w) => w.close()));
+    await closeAll();
   });
 
   test("a run nobody stops: two waves on one integration branch, the feature branch, every request counted once", async () => {
@@ -197,8 +75,7 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
     assert.deepEqual(b.states, ["running", "running", "running", "interrupted", "running", "running", "completed"]);
     // the slice whose commit it was, the landing (twice), the one slice of the second wave that has work to lose
     assert.deepEqual(b.w.kills(), ["slice-left", "integration", "integration", "slice-middle"]);
-    const tip = (p: Played): string => p.w.box.git(p.w.repo)("rev-parse", FEATURE).trim();
-    assert.equal(tip(b), tip(a));
+    assert.equal(tipOf(b), tipOf(a));
     assert.deepEqual(essence(b.w.result()), essence(a.w.result()));
     const unanswered = ["implement:middle:2.0", GUARDIAN, "fix:middle:1.0", "implement:right:2.0"];
     assert.deepEqual(counted(b.requests.flat()), counted([...a.requests.flat(), ...unanswered]));
@@ -227,10 +104,10 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
   test("configured witness commands: each run at the top of the owner's checkout with an empty stdin; a finding on a planned file is put to the owner", async () => {
     const finding = { kind: "auth_security_trust", level: 2, path: "src/base.txt", rule: "command", detail: "holds a secret" };
     const print = (...witnesses: object[]): string => `echo '${JSON.stringify({ version: 1, witnesses })}'`;
-    const { w, head } = await play([], () => Promise.resolve(), { slices: [sliceOf("base", [])], suiteCheck: SUITE }, [
+    const { w, head } = await play({ plan: ONE_SLICE, cfg: (c) => void (c.workflows.hybrid.scoring.commands = [
       { name: "here", cmd: `test "$PWD" = "$(git rev-parse --show-toplevel)" && test "\${PWD##*/}" = work && test -z "$(cat)" && ${print()}` },
       { name: "secrets", cmd: print(finding, { ...finding, path: "README.md" }) },
-    ]);
+    ]) });
     const r = w.result();
     assert.deepEqual([r.status, r.tier], ["completed", "standard"], r.message); // the owner declined the raise
     assert.ok(readFileSync(r.ledger ?? "", "utf8").includes("tier question: recommended critical (raise from standard)"));
@@ -243,7 +120,7 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
     nothingLeft(w);
   });
 
-  // Two defects of finalize, older than the waves: the run ends failed, its work is safe. Of each, one run and two tests: what holds
+  // Two commands of finalize that cannot run twice: the run ends failed, its work is safe. Of each, one run and two tests: what holds
   // today, and what should, a `todo`, which is reported and does not fail the check. A fix turns the first one red: take that out then,
   // and the `todo` off the second.
   for (const [where, args, message, todo] of [
@@ -251,11 +128,11 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
       /^the feature branch sdlc\/add-a-context-flag was not created: git branch exited 128: fatal: a branch named 'sdlc\/add-a-context-flag' already exists\nskipped: removing the worktrees$/,
       "the `git branch` that runs again finds the branch and the run ends failed"],
     ["when a worktree has just been removed", "worktree remove *",
-      /^openWorktree slice-base: WORKTREE_FAILED: ENOENT: no such file or directory, access '[^']*\/worktrees\/[0-9a-f]{16}'$/,
-      "pew cannot open the removed worktree again (WORKTREE_FAILED) and the run ends failed"],
+      /^removing the worktree of slice base failed: git exited 1: the worktree [^\n]*\nfeature branch sdlc\/add-a-context-flag created$/,
+      "the command that runs again finds no worktree and the run ends failed"],
   ] as const) {
     let played: Promise<Played> | undefined;
-    const cutOnce = (): Promise<Played> => (played ??= play([{ when: "after", args }], () => Promise.resolve(), { slices: [sliceOf("base", [])], suiteCheck: SUITE }));
+    const cutOnce = (): Promise<Played> => (played ??= play({ stops: [{ when: "after", args }], plan: ONE_SLICE }));
 
     test(`a run of one slice, ended ${where}, fails with the known message, its work on the feature branch`, async () => {
       const { w, head } = await cutOnce();

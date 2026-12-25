@@ -1,0 +1,154 @@
+// A run in a world of its own (world.ts), ended and resumed as a list of stops says, and what is compared of two such runs. The plan:
+// a foundation slice, then three that do not depend on each other. `right` asks a question and `middle` breaks `left`'s test once
+// they are merged, so both go on in a second wave.
+import assert from "node:assert/strict";
+import { designOf, s1Ruling, slice } from "../../packages/pi-sdlc/test/support/sim.ts";
+import type { SdlcConfig } from "../../packages/pi-sdlc/src/core/config.ts";
+import type { SdlcResult, TddPlan } from "../../packages/pi-sdlc/src/core/types.ts";
+import { world } from "./world.ts";
+import type { Answer, GitStop, Request, World } from "./world.ts";
+
+export const SUITE = 'for t in test/*.sh; do [ -e "$t" ] || continue; sh "$t" || exit 1; done';
+export const sliceOf = (id: string, dependsOn: string[]) => slice(id, { files: [`src/${id}.txt`], tests: [`test/${id}.sh`], check: `sh test/${id}.sh`, estImplLines: 1, dependsOn });
+export const PLAN: TddPlan = { slices: [sliceOf("base", []), ...["left", "middle", "right"].map((id) => sliceOf(id, ["base"]))], suiteCheck: SUITE };
+export const ONE_SLICE: TddPlan = { slices: [sliceOf("base", [])], suiteCheck: SUITE };
+export const FEATURE = "refs/heads/sdlc/add-a-context-flag";
+
+/** The slice a worker's or a reviewer's prompt is about. */
+export const about = (r: Request): string => (["implement", "fix", "pre_review", "final_review"].includes(r.step) ? /(?:src|test)\/([a-z]+)\.(?:txt|sh)/.exec(r.prompt)?.[1] ?? "?" : "-");
+/** A request in short: the step, the slice, which send of its session, how many tools that send has called. */
+export const told = (r: Request): string => `${r.step}:${about(r)}:${r.send}.${r.calls}`;
+
+const result = (value: unknown): Answer => ({ tool: "workflow_result", args: value });
+const QUESTION = { id: "unit", blocking: true, kind: "gap", question: "Seconds or milliseconds?", evidence: "", proposedDefault: "seconds" };
+const RESUMED = "An earlier session of this attempt asked these questions";
+
+/** What the models say. */
+export function answer(r: Request, plan: TddPlan): Answer {
+  switch (r.step) {
+    case "design": return result(designOf("standard"));
+    case "brief": return result({ overview: "# A context flag\n\nAC-1 and AC-2.\n" });
+    case "plan": return result(plan);
+    case "guardian": return result({ rulings: [s1Ruling("q1")] });
+    case "plan_review":
+    case "pre_review":
+    case "final_review": return result({ verdict: "pass", findings: [] });
+    case "implement":
+    case "fix": {
+      const id = about(r);
+      const red = r.step === "implement" && r.send === 1;
+      if (red && id === "right" && !r.prompt.includes(RESUMED)) return result({ claimedPassed: false, summary: "asking", questions: [QUESTION] });
+      if (r.calls > 0) return result({ claimedPassed: false, summary: red ? "wrote the test" : "wrote the code" });
+      if (!red) return { tool: "write", args: { path: `src/${id}.txt`, content: `${id} ok${id === "middle" && r.step === "implement" ? " loud" : ""}\n` } };
+      return { tool: "write", args: { path: `test/${id}.sh`, content: `grep -q '${id} ok' src/${id}.txt${id === "left" ? " && ! grep -q loud src/*.txt" : ""}\n` } };
+    }
+    default: return { tool: "workflow_result", args: { result: "Nothing to say." } }; // recon, cleanup: an answer in words
+  }
+}
+
+/** pi is killed once the models have been asked all of this (`told`); they never answer it. */
+export interface AskedStop { readonly asked: readonly string[] }
+export type Stop = GitStop | AskedStop;
+
+export interface Played {
+  readonly w: World;
+  /** What the models were asked (`told`), by the life of pi. */
+  readonly requests: string[][];
+  /** The run's state in pew at the end of each life. */
+  readonly states: string[];
+  readonly head: string;
+}
+
+export interface PlayOptions {
+  /** Each ends one pi; a new one resumes the run. */
+  readonly stops?: readonly Stop[];
+  /** Delays an answer. */
+  readonly hold?: (r: Request, w: World, life: number) => Promise<void>;
+  /** Answers in place of the script. */
+  readonly answers?: (r: Request, life: number) => Answer | undefined;
+  readonly plan?: TddPlan;
+  readonly cfg?: (cfg: SdlcConfig) => void;
+  /** Changes the configuration while the run is stopped for the first time. */
+  readonly recfg?: (cfg: SdlcConfig) => void;
+}
+
+/** Between two looks at something; it keeps no process alive. */
+export const pause = (): Promise<void> => new Promise((done) => void setTimeout(done, 20).unref());
+
+const worlds: World[] = [];
+export const closeAll = async (): Promise<void> => void (await Promise.all(worlds.splice(0).map((w) => w.close())));
+/** A run that hangs fails, with its log. It measures nothing: a run takes seconds, or minutes on a busy machine. */
+const HANGS_MS = 1_200_000;
+
+export async function play({ stops = [], hold, answers, plan = PLAN, cfg, recfg }: PlayOptions = {}): Promise<Played> {
+  const lives: string[][] = [[]];
+  let reached: () => void = () => undefined;
+  const never = new Promise<void>(() => undefined);
+  const w = await world({
+    cfg: (c) => {
+      Object.assign(c.workflows.hybrid.concurrency, { local: 3, cloud: 3 });
+      cfg?.(c);
+    },
+    approve: (prompt) => !prompt.includes("critical"),
+    script: async (r) => {
+      const requests = lives[lives.length - 1];
+      requests.push(told(r));
+      const stop = stops[lives.length - 1];
+      if (stop !== undefined && "asked" in stop) {
+        if (stop.asked.every((x) => requests.includes(x))) reached();
+        if (stop.asked.includes(told(r))) await never;
+      }
+      await hold?.(r, w, lives.length);
+      return answers?.(r, lives.length) ?? answer(r, plan);
+    },
+  });
+  worlds.push(w);
+  const states: string[] = [];
+  const head = w.box.git(w.repo)("rev-parse", "HEAD").trim();
+  const ended = (): boolean => ["completed", "failed", "stopped"].includes(w.run()?.state ?? "");
+
+  async function live(): Promise<void> {
+    for (const stop of [...stops, null]) {
+      const asked = new Promise<void>((done) => { reached = done; });
+      if (stop !== null && "when" in stop) w.stopAt(stop);
+      const pi = w.start();
+      if (lives.length === 1) w.launch(pi, "Add a context flag");
+      if (stop === null) await w.until("the end of the run", pi, ended);
+      else {
+        if ("asked" in stop) void asked.then(() => pi.child.kill("SIGKILL"));
+        await w.until(`the stop ${JSON.stringify(stop)}`, pi, () => ended() || pi.child.exitCode !== null || pi.child.signalCode !== null);
+        assert.ok(!ended(), `the run ended before the stop ${JSON.stringify(stop)}`);
+        await pi.exited;
+        if (lives.length === 1 && recfg !== undefined) w.configure(recfg);
+        lives.push([]);
+      }
+      states.push(w.run()?.state ?? "none");
+    }
+  }
+  let timer: NodeJS.Timeout | undefined;
+  const hangs = new Promise<never>((_, fail) => { timer = setTimeout(() => fail(new Error("the run hangs")), HANGS_MS); });
+  try {
+    await Promise.race([live(), hangs]);
+  } catch (e) {
+    throw new Error(`life ${lives.length}: ${e instanceof Error ? e.message : String(e)}\n${w.log()}`, { cause: e });
+  } finally {
+    clearTimeout(timer);
+  }
+  return { w, requests: lives, states, head };
+}
+
+/** The result without the paths of its installation, and without the usage, which is compared apart. */
+export const essence = ({ usage: _u, launchDir: _d, overview: _o, ledger: _l, ...rest }: SdlcResult): object => rest;
+/** How often each of `xs` occurs. */
+export const counted = (xs: readonly string[]): Record<string, number> => {
+  const out: Record<string, number> = {};
+  for (const x of [...xs].sort()) out[x] = (out[x] ?? 0) + 1;
+  return out;
+};
+export const tipOf = ({ w }: Played): string => w.box.git(w.repo)("rev-parse", FEATURE).trim();
+
+export function nothingLeft({ box, repo }: World): void {
+  const git = box.git(repo);
+  assert.equal(git("worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, 1);
+  assert.deepEqual(git("for-each-ref", "--format=%(refname)").trimEnd().split("\n"), ["refs/heads/main", FEATURE]);
+}

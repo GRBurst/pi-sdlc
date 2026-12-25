@@ -43,6 +43,10 @@
     inherit pkgs;
     modules = npm.withPew;
   };
+  pewRecord = import ./pew-record.nix {
+    inherit pkgs;
+    modules = npm.withPew;
+  };
   realPew = import ./real-pew.nix {
     inherit pkgs;
     modules = npm.withPew;
@@ -128,6 +132,7 @@ in {
     core-purity = corePurity.check root;
     boundary = boundary.check root;
     pew-validation = pewValidation root;
+    pew-record = pewRecord root;
     real-pew = realPew root;
     format = format root;
     module-eval = moduleEval {};
@@ -298,6 +303,11 @@ in {
       typecheck-pew-types = typecheck (pkgOf (planted "typecheck-pew-types" "echo 'export const planted: number = RunStore;' >> packages/pi-sdlc/index.ts"));
       pew-validation-prompt-cap = pewValidation (planted "pew-validation-prompt-cap" "sed -i 's/> 1024)/> 2048)/' packages/pi-sdlc/test/support/pew-validation.ts");
       pew-validation-json-value = pewValidation (planted "pew-validation-json-value" "sed -i 's/return Number.isFinite(value)/return true/' packages/pi-sdlc/test/support/pew-validation.ts");
+      # the record: a key without the command, a shell through the workflow function's context, a wave without its entry, a killed shell's answer taken
+      pew-record-key = pewRecord (planted "pew-record-key" "sed -i 's/, sha256(e.bare)\\]/]/' packages/pi-sdlc/src/adapter/effect-record.ts");
+      pew-record-context = pewRecord (planted "pew-record-context" "sed -i 's/await ctx.shell(/await own.shell(/' packages/pi-sdlc/src/adapter/interpreter.ts");
+      pew-record-wave = pewRecord (planted "pew-record-wave" "sed -i '/await deps.record.ask(ctx, e, () => Promise/d' packages/pi-sdlc/src/adapter/workflow.ts");
+      pew-record-killed = pewRecord (planted "pew-record-killed" "sed -i 's/(job.undecided(outcome) ? { again: true } : {})/{}/' packages/pi-sdlc/src/adapter/effect-record.ts");
       # a slice whose ref has moved before pi died: the command that runs again must know it
       real-pew-landing-once = realPew (planted "real-pew-landing-once" "sed -i 's/ || \\[ .*readRefCmd(input.ref).*\\]`,/`,/' packages/pi-sdlc/src/core/merge-queue.ts");
       format-unformatted = format (planted "format-unformatted" "printf '{a=1;}\\n' > checks/unformatted.nix");
