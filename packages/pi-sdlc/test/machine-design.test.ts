@@ -222,7 +222,7 @@ describe("start", () => {
   test("the first effect reads the launch HEAD, outside every scope", () => {
     const adv = start(INPUT, defaultConfig());
     assert.deepEqual(adv.effect, {
-      kind: "shell", label: "launch-head", cmd: "git rev-parse HEAD", worktree: null, timeoutMs: GIT_TIMEOUT_MS,
+      kind: "shell", label: "launch-head", cmd: "git rev-parse HEAD", bare: "git rev-parse HEAD", worktree: null, timeoutMs: GIT_TIMEOUT_MS,
     });
     assert.equal(adv.result, null);
     assert.equal(adv.state.phase, "design");
@@ -239,7 +239,7 @@ describe("the happy path", () => {
     const cfg = defaultConfig();
     const { effects } = handedOver(INPUT, cfg, happy());
     assert.deepEqual(effects, [
-      { kind: "shell", label: "launch-head", cmd: "git rev-parse HEAD", worktree: null, timeoutMs: GIT_TIMEOUT_MS },
+      { kind: "shell", label: "launch-head", cmd: "git rev-parse HEAD", bare: "git rev-parse HEAD", worktree: null, timeoutMs: GIT_TIMEOUT_MS },
       LS_FILES,
       { kind: "phase", name: "design" },
       {

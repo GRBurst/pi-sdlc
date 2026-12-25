@@ -730,9 +730,9 @@ describe("opening the slices (spec §9)", () => {
     const from = effects.findIndex((e) => e.kind === "openWorktree");
     assert.deepEqual(effects.slice(from, from + 4), [
       { kind: "openWorktree", worktree: "slice-alpha" },
-      { kind: "shell", label: "slice-head:alpha:0", cmd: "git rev-parse HEAD", worktree: "slice-alpha", timeoutMs: GIT_TIMEOUT_MS },
+      { kind: "shell", label: "slice-head:alpha:0", cmd: "git rev-parse HEAD", bare: "git rev-parse HEAD", worktree: "slice-alpha", timeoutMs: GIT_TIMEOUT_MS },
       { kind: "openWorktree", worktree: "slice-beta" },
-      { kind: "shell", label: "slice-head:beta:0", cmd: "git rev-parse HEAD", worktree: "slice-beta", timeoutMs: GIT_TIMEOUT_MS },
+      { kind: "shell", label: "slice-head:beta:0", cmd: "git rev-parse HEAD", bare: "git rev-parse HEAD", worktree: "slice-beta", timeoutMs: GIT_TIMEOUT_MS },
     ]);
     assert.ok(effects.slice(0, from).every((e) => e.kind !== "openWorktree"), "no worktree before the plan is approved");
     assert.ok(effects.every((e) => e.kind !== "agent" || e.step === "plan" || e.step === "plan_review"), "no implementer");
@@ -805,7 +805,7 @@ describe("the suite baseline (spec §9)", () => {
     const cfg = defaultConfig();
     const { effects, run } = handedOver(happy(), cfg);
     const bounded = userCheckCmd("npm test", cfg.timeouts.checkMs);
-    assert.deepEqual(effects.at(-1), { kind: "shell", label: "baseline:alpha:0", cmd: bounded.cmd, worktree: "slice-alpha", timeoutMs: bounded.timeoutMs });
+    assert.deepEqual(effects.at(-1), { kind: "shell", label: "baseline:alpha:0", worktree: "slice-alpha", ...bounded });
     assert.equal(effects.filter((e) => e.kind === "shell" && e.cmd === bounded.cmd).length, 1);
     assert.equal(run.baseline, "green");
   });

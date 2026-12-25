@@ -403,9 +403,8 @@ describe("stacking (spec §9)", () => {
     const { effects } = finalized();
     assert.deepEqual(effects.find((e) => e.kind === "shell" && e.label === "merge:beta:0"), {
       kind: "shell", label: "merge:beta:0", worktree: "slice-beta",
-      cmd: "git merge --ff-only 'pi-extensible-workflows/r1/slice-alpha'", timeoutMs: 120000,
+      ...gitCmd("git merge --ff-only 'pi-extensible-workflows/r1/slice-alpha'"),
     });
-    assert.deepEqual(shellOf(effects, "merge:beta:0"), { kind: "shell", label: "merge:beta:0", worktree: "slice-beta", ...gitCmd("git merge --ff-only 'pi-extensible-workflows/r1/slice-alpha'") });
   });
 
   test("the first slice has no merge: its red turn follows the phase effect", () => {

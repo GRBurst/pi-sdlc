@@ -403,8 +403,8 @@ describe("the happy run (cleanup on, artifacts and archive off)", () => {
       "shell remove:gamma:0 @-",
       "shell delete-branch:gamma:0 @-",
     ]);
-    const { cmd, timeoutMs } = shellOf(effects, "ancestry:beta:0");
-    assert.deepEqual({ cmd, timeoutMs }, ANCESTRY("beta", branchOf("gamma")));
+    const { cmd, bare, timeoutMs } = shellOf(effects, "ancestry:beta:0");
+    assert.deepEqual({ cmd, bare, timeoutMs }, ANCESTRY("beta", branchOf("gamma")));
     assert.ok(trace.includes("agent cleanup:-:0 @slice-gamma"));
   });
 
@@ -511,8 +511,8 @@ describe("the cleanup agent (spec §9, §15)", () => {
         "shell cleanup-reset:-:0 @slice-beta",
         ...OUTSIDE_TRACE,
       ]);
-      const { cmd, timeoutMs } = shellOf(effects, "cleanup-reset:-:0");
-      assert.deepEqual({ cmd, timeoutMs }, RESET(branchOf("beta"), shaOf("beta")));
+      const { cmd, bare, timeoutMs } = shellOf(effects, "cleanup-reset:-:0");
+      assert.deepEqual({ cmd, bare, timeoutMs }, RESET(branchOf("beta"), shaOf("beta")));
       assert.equal(result.status, "completed");
       assert.equal(result.cleanup, "discarded");
       assert.deepEqual(result.warnings, [DISPLAY_WARNING, SIZE_WARNING, `cleanup discarded: the cleanup agent failed: ${code}: slow`]);
@@ -566,8 +566,8 @@ describe("the checkout after the cleanup (spec §3 R3's read, §9)", () => {
     assert.deepEqual(trace.slice(from, from + 3), [
       "shell cleanup-head:-:0 @slice-beta", "shell cleanup-fold:-:0 @slice-beta", "shell cleanup-status:-:0 @slice-beta",
     ]);
-    const { cmd, timeoutMs } = shellOf(effects, "cleanup-fold:-:0");
-    assert.deepEqual({ cmd, timeoutMs }, FOLD(shaOf("beta")));
+    const { cmd, bare, timeoutMs } = shellOf(effects, "cleanup-fold:-:0");
+    assert.deepEqual({ cmd, bare, timeoutMs }, FOLD(shaOf("beta")));
     assert.equal(result.cleanup, "committed");
   });
 
