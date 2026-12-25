@@ -450,13 +450,13 @@ describe("the branch of one slice (C5, C10, C11)", () => {
     assert.deepEqual([end.news.raised, end.news.flags], [[], []]);
   });
 
-  test("begun again: its turns are told why, the run is told once; a first attempt is told nothing", () => {
+  test("begun again by the barrier: its turns are told why, and the branch does not tell the run again; a first attempt is told nothing", () => {
     const again = againFor("ruling", ["src/a b.ts", "x\ny"]);
     const r = run(beginAgain(W0, again));
-    const note = 'This slice began again: a ruling gave another slice a path that an earlier attempt had built on ("src/a b.ts", "x\\ny"). Your tree is therefore not the one that attempt left: it holds accepted slices and none of its work. Read it before you write.';
+    const note = 'This slice began again: a ruling gave another slice a path that an earlier attempt had built on ("src/a b.ts", "x\\ny"). Your tree is therefore not the one that attempt left: it holds none of that attempt\'s work. Read it before you write.';
     const turns = r.effects.filter((e) => e.kind === "agent" && e.label === "implement:alpha:1");
     assert.deepEqual(turns.map((e) => e.kind === "agent" && e.prompt.includes(note)), [true, true], "the red and the green turn");
-    assert.deepEqual(ends(r, "accepted").news.restart, { sliceId: "alpha", attempt: 1, ...again });
+    assert.equal("restart" in ends(r, "accepted").news, false, "the barrier has told it");
 
     const first = run({ kind: "fresh", w: W0 });
     assert.equal(agentOf(first, "implement:alpha:0").prompt.includes("began again"), false);

@@ -136,7 +136,7 @@ export interface BranchNews {
   readonly raised: readonly Raised[];
   readonly evidence: readonly KeptEvidence[];
   readonly flags: readonly AttemptFlags[];
-  /** Absent: the branch did not begin its slice again. */
+  /** A restart that the branch decided (its unfinished work met a conflict); absent: none. The barrier's own it tells itself. */
   readonly restart?: Restart;
 }
 
@@ -267,9 +267,8 @@ export function waveBranch(cfg: SdlcConfig, c: AttemptCtx, start: BranchStart, t
       }
     }
   }
-  /** A red-first attempt on the tip; of a slice that begins again with it, the run is told why. */
-  const begin = (w: Where): Step =>
-    follow(w.again === undefined ? NO_NEWS : { ...NO_NEWS, restart: { sliceId: id, attempt: w.a, ...w.again } }, w, redAttempt(cfg, c, w));
+  /** A red-first attempt on the tip. `news` holds a restart that this branch decided; one of the barrier's it has told itself. */
+  const begin = (w: Where, news: BranchNews = NO_NEWS): Step => follow(news, w, redAttempt(cfg, c, w));
 
   /** The tree is on the tip: the slice goes on. */
   function onTip(s: BranchStart): Step {
@@ -294,7 +293,8 @@ export function waveBranch(cfg: SdlcConfig, c: AttemptCtx, start: BranchStart, t
         // the slice begins again on the tip, which the command has left; the fix that never ran leaves its number to that attempt
         const w = { ...whereOf(s), base: tip };
         const again = againFor("conflict", []); // the command names no paths
-        return begin(s.kind === "resume" ? whereOf(beginAgain(w, again)) : { ...w, again });
+        const next = s.kind === "resume" ? whereOf(beginAgain(w, again)) : { ...w, again };
+        return begin(next, { ...NO_NEWS, restart: { sliceId: id, attempt: next.a, ...again } });
       }
       case "ok": {
         if (step !== "carry") return onTip(s);

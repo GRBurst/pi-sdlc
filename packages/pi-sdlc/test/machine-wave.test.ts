@@ -717,7 +717,7 @@ describe("a ruling extends the scope of a slice (C4, C9)", () => {
     assert.deepEqual(d.run.slices.map((s) => [s.id, s.attempts]), [["alpha", 1], ["beta", 2]]);
     assert.equal(d.trace.filter((x) => x.startsWith("merge-tree:")).join(), "merge-tree:alpha:0 @integration,merge-tree:beta:1 @integration");
     assert.deepEqual(d.run.restarts, [{ sliceId: "beta", attempt: 1, why: "ruling", files: ["src/beta.ts"], more: 0 }]);
-    assert.ok(d.result.warnings.includes("slice beta: attempt 1 began again: a ruling gave another slice a path that an earlier attempt had built on (`src/beta.ts`)"), d.result.warnings.join("\n"));
+    assert.deepEqual(d.result.warnings, ["slice beta: began again as attempt 1: a ruling gave another slice a path that an earlier attempt had built on (`src/beta.ts`)"]);
     const again = innerOf(d, 2, "beta").find((e) => e.kind === "agent");
     assert.ok(again?.kind === "agent" && again.prompt.includes('a ruling gave another slice a path that an earlier attempt had built on ("src/beta.ts")'), again?.kind === "agent" ? again.prompt : "none");
   });
@@ -727,6 +727,11 @@ describe("a ruling extends the scope of a slice (C4, C9)", () => {
     assert.deepEqual(wavesOf(d), ["0 alpha beta gamma", "1 alpha beta", "2 gamma"]);
     assert.deepEqual(d.run.slices.map((s) => [s.id, s.attempts]), [["beta", 1], ["alpha", 1], ["gamma", 2]]);
     assert.deepEqual(d.run.restarts?.map((r) => [r.sliceId, r.files]), [["gamma", ["src/gamma.ts"]]]);
+  });
+
+  test("a slice that begins again is told its own paths only, of all that the ruling added", () => {
+    const d = drive(TWO, { "implement:alpha:0": askingFirst(scope("s")) }, { policy: adding({ q1: ["src/new.ts", "src/beta.ts"] }) });
+    assert.deepEqual(d.run.restarts?.map((r) => [r.sliceId, r.files]), [["beta", ["src/beta.ts"]]]);
   });
 
   test("the added path is nobody's: the sibling lands", () => {
@@ -762,7 +767,7 @@ describe("a ruling extends the scope of a slice (C4, C9)", () => {
 
 // ---- what the merge queue sends back ----
 
-const BEGAN_AGAIN = "slice beta: attempt 1 began again: the work of an earlier attempt did not merge with the accepted slices (conflicts in `src/shared.ts`)";
+const BEGAN_AGAIN = "slice beta: began again as attempt 1: the work of an earlier attempt did not merge with the accepted slices (conflicts in `src/shared.ts`)";
 
 const CONFLICT = shell(1, `${"3e9e".repeat(10)}\u0000src/shared.ts\u0000\u0000`);
 
@@ -792,6 +797,70 @@ describe("a slice that does not land (C5, C6)", () => {
       assert.equal(d.result.status, status, d.result.message);
       assert.ok(d.result.warnings.includes(BEGAN_AGAIN), d.result.warnings.join("\n"));
     }
+  });
+
+  test("the reason is kept when the run ends before the slice's next branch has started, or that start fails: once", () => {
+    const scope = askingFirst(Q("s", { kind: "scope" }));
+    const overtaken = adding({ q1: ["src/gamma.ts"] });
+    const conflict = { "merge-tree:beta:0": CONFLICT };
+    const cases: [string, TddPlan, Script, Options, string, SdlcResult["status"]][] = [
+      ["a sibling stops in the same batch", THREE, { ...conflict, "check:gamma:0": FAIL }, { cfg: oneRung() }, "beta", "human_stop"],
+      ["the queue fails after it", THREE, { ...conflict, "merge-commit:gamma:0": shell(128, "", "fatal: no space\n") }, {}, "beta", "failed"],
+      ["a later consult fails", THREE, { "implement:alpha:0": scope, "implement:beta:0": askingFirst(Q("b")) }, {
+        policy: (e, k, n) => (e.kind === "agent" && e.step === "guardian" && sim.askedIds(e.prompt).includes("q2") ? err("AGENT_FAILED", "gone") : overtaken(e, k, n)),
+      }, "gamma", "human_stop"],
+      ["its start is refused", TWO, { ...conflict, "start:beta:1": shell(3, "", "the checkout is not on x: nothing was changed\n") }, {}, "beta", "human_stop"],
+      ["its start fails", TWO, { ...conflict, "start:beta:1": err("SHELL_FAILED", "boom") }, {}, "beta", "failed"],
+    ];
+    for (const [name, plan, script, options, id, status] of cases) {
+      const d = drive(plan, script, options);
+      assert.equal(d.result.status, status, `${name}: ${d.result.message}`);
+      assert.deepEqual(d.run.restarts?.map((r) => [r.sliceId, r.attempt]), [[id, 1]], name);
+      assert.deepEqual(d.result.warnings.filter((w) => w.includes("began again")).map((w) => w.split(":")[0]), [`slice ${id}`], name);
+    }
+  });
+
+  test("a slice that begins again twice is told twice", () => {
+    const d = drive(TWO, { "merge-tree:beta:0": CONFLICT, "merge-tree:beta:1": CONFLICT });
+    assert.equal(d.result.status, "completed", d.result.message);
+    assert.deepEqual(d.run.restarts?.map((r) => [r.sliceId, r.attempt]), [["beta", 1], ["beta", 2]]);
+    assert.deepEqual(d.result.warnings, [BEGAN_AGAIN, BEGAN_AGAIN.replace("attempt 1", "attempt 2")]);
+  });
+
+  test("a queue state of 0.4.0, its eviction without the files, gives the reason without them", () => {
+    const seen: RunFacts[] = [];
+    const m = machineOf(opened(THREE), seen);
+    const aged = (state: ReturnType<Machine["start"]>["state"]): typeof state => {
+      const copy = JSON.parse(JSON.stringify(state));
+      for (const e of copy.sub?.wave?.queue?.evicted ?? []) delete e.files;
+      return copy;
+    };
+    const happy = sim.happyWorld({ plan: THREE, design: DESIGN }, new Map());
+    const t = sim.runMachine({ input: sim.baseInput({ startContext: [] }), cfg: defaultConfig(), design: DESIGN, plan: THREE }, (e, key) =>
+      key === "merge-tree:beta:0" ? CONFLICT : e.kind === "runWave" ? undefined : happy(e), false, { start: m.start, advance: (s, r, c) => m.advance(aged(s), r, c) });
+    assert.equal(t.result.status, "completed", t.result.message);
+    assert.deepEqual(t.run.restarts, [{ sliceId: "beta", attempt: 1, why: "conflict", files: [], more: 0 }]);
+  });
+
+  test("a warning names three files and counts the rest; fewer when their code spans would not fit it", () => {
+    const warning = (files: string[]): string => {
+      const d = drive(TWO, { "merge-tree:beta:0": shell(1, `${"3e9e".repeat(10)}\u0000${files.join("\u0000")}\u0000\u0000`) });
+      assert.equal(d.result.warnings.length, 1, d.result.warnings.join("\n"));
+      return d.result.warnings[0];
+    };
+    const many = Array.from({ length: 12 }, (_, i) => `f${i}`);
+    assert.ok(warning(many).endsWith("(conflicts in `f0`, `f1`, `f10`, 9 more)"), warning(many));
+    const ticks = warning([1, 2, 3].map((i) => `${i}${"`".repeat(100)}.ts`));
+    assert.ok(utf8Bytes(ticks) <= 1024 && ticks.endsWith(", 1 more)"), ticks);
+  });
+
+  test("restarts leave room for the warnings that follow them", () => {
+    const files = Array.from({ length: 10 }, (_, i) => `src/${"n".repeat(38)}${i}.ts`);
+    const conflict = shell(1, `${"3e9e".repeat(10)}\u0000${files.join("\u0000")}\u0000\u0000`);
+    const plan = planOf(Array.from({ length: 12 }, (_, i) => slice(`s${i}`)));
+    const d = drive(plan, {}, { policy: (_e, key) => (/^merge-tree:s\d+:[01]$/.test(key) ? conflict : undefined) });
+    assert.equal(d.result.status, "completed", d.result.message);
+    assert.equal(d.result.warnings.length, 24, d.result.warnings.at(-1));
   });
 
   test("many restarts: the result stays within its budget, and no file name's code span is cut", () => {
@@ -842,6 +911,7 @@ describe("a slice that does not land (C5, C6)", () => {
     assert.deepEqual(labels(d, 1, "beta"), named("beta", ["carry:X:0", "apply:X:0", ...freshBranch("X", 1).slice(1)]));
     assert.equal(d.run.slices.find((s) => s.id === "beta")?.attempts, 2);
     assert.deepEqual(d.run.restarts, [{ sliceId: "beta", attempt: 1, why: "conflict", files: [], more: 0 }]);
+    assert.deepEqual(d.result.warnings, ["slice beta: began again as attempt 1: the work of an earlier attempt did not merge with the accepted slices"]);
   });
 
   test("evicted again and again: every wave has new sessions and every merge its own labels", () => {

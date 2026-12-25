@@ -306,10 +306,10 @@ describe("renderReport", () => {
     ];
     assert.deepEqual(sectionOf(renderReport(RESULT, CONTEXT, { ...NONE, restarts }).split("\n"), "Slices"), [
       "- `alpha`: 1 attempt, `local/small:high`, not audited, 42 impl lines",
-      "  - attempt 1 began again: the work of an earlier attempt did not merge with the accepted slices",
+      "  - began again as attempt 1: the work of an earlier attempt did not merge with the accepted slices",
       "- `beta`: 3 attempts, `cloud/big:high`, audited, 7 impl lines",
-      "  - attempt 1 began again: the work of an earlier attempt did not merge with the accepted slices (conflicts in `src/b.ts`, ``a` # b``, 2 more)",
-      "  - attempt 2 began again: a ruling gave another slice a path that an earlier attempt had built on (`src/x.ts`)",
+      "  - began again as attempt 1: the work of an earlier attempt did not merge with the accepted slices (conflicts in `src/b.ts`, ``a` # b``, 2 more)",
+      "  - began again as attempt 2: a ruling gave another slice a path that an earlier attempt had built on (`src/x.ts`)",
     ]);
   });
   test("checks, in order, as code", () => assert.deepEqual(sectionOf(lines(), "Checks"), ["- `npm test`", "- `node --test a.test.ts`"]));

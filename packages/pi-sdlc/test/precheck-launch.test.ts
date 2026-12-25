@@ -154,6 +154,11 @@ describe("P13: git 2.41 or newer, for slices built in parallel", () => {
       assert.match(e.message, /slices\.maxParallel = 1/);
     }
   });
+  test("the found version is quoted on one line and capped", () => {
+    const [e] = errs(printed(`git version 2.30.0\nhint: ${"x".repeat(5000)}`));
+    assert.match(e.message, /git version 2\.30\.0 hint: x/);
+    assert.ok(!e.message.includes("\n") && Buffer.byteLength(e.message) < GIT_ERROR_MAX_BYTES + 300, String(e.message.length));
+  });
   test("a version that cannot be read fails and quotes what git said, one line and capped", () => {
     for (const said of ["", "hub version 2.14", "git version x.y", "git version 3", "warning: x\ngit version 2.45.0"]) {
       const [e, ...more] = errs(withVersion({ printed: said }));

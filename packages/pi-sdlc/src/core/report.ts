@@ -219,7 +219,7 @@ function sliceLines(result: SdlcResult, f: ReportFacts): string[] {
   if (result.slices.length === 0) return ["none"];
   return result.slices.flatMap((s) => [
     `- ${code(s.id)}: ${count(s.attempts, "attempt")}, ${code(s.finalModel)}, ${s.audited ? "audited" : "not audited"}, ${s.implLines} impl lines`,
-    ...f.restarts.filter((r) => r.sliceId === s.id).map((r) => `  - attempt ${r.attempt} began again: ${againReason(r, span)}`),
+    ...f.restarts.filter((r) => r.sliceId === s.id).map((r) => `  - began again as attempt ${r.attempt}: ${againReason(r, span)}`),
   ]);
 }
 

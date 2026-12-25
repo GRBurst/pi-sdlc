@@ -94,7 +94,7 @@ const againSection = (e: PromptExtras | undefined): string =>
   e?.again === undefined
     ? ""
     : `This slice began again: ${againReason(e.again, quotePath)}. Your tree is therefore not the one that attempt left: it ` +
-      "holds accepted slices and none of its work. Read it before you write.";
+      "holds none of that attempt's work. Read it before you write.";
 
 /** Every section below is "" when `extras` is undefined: the prompts of the phases that have none. */
 const coveredSection = (e: PromptExtras | undefined): string =>

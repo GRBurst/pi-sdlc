@@ -280,6 +280,13 @@ test("L2: every git call carries the command's timeout (GIT_TIMEOUT_MS), in ctx.
   );
 });
 
+test("P13's message says how `git --version` failed", async () => {
+  for (const [answer, said] of [[{ code: 1, stdout: "git version 2.56.1\n", stderr: "boom" }, /git --version exited 1: boom/], [{ code: null }, /git --version did not finish/]] as const) {
+    const w = await runHandler({ git: repoWith({ "--version": answer }) });
+    assert.match(w.log.notes.find((n) => n.type === "error")!.message, said);
+  }
+});
+
 test("P13 asks git for its version only when the config can build slices in parallel", async () => {
   const old = repoWith({ "--version": { code: 0, stdout: "git version 2.30.0\n" } });
   const oneAtATime: WorldOptions["config"] = (c) => void (c.slices.maxParallel = 1);

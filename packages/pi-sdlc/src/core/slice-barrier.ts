@@ -24,12 +24,12 @@ import { againFor, firstWhere, isAskedTurn, isWhere, nextAttempt } from "./slice
 import type { AskedTurn, AttemptCtx, AttemptFailure, Where } from "./slice-attempt.ts";
 import { applyScope, hear, kept, look } from "./slice-facts.ts";
 import { advanceMergeQueue, isMergeQueueState, isOutcome, startMergeQueue } from "./slice-merge.ts";
-import type { MergeQueueAdvance, MergeQueueContext, MergeQueueResult, MergeQueueState } from "./slice-merge.ts";
+import type { MergeCandidate, MergeQueueAdvance, MergeQueueContext, MergeQueueResult, MergeQueueState } from "./slice-merge.ts";
 import { beginAgain, chooseBatch, isBranchStart, metPaths, readWave, waveBranch, whereOf } from "./slice-wave.ts";
 import type { BranchEnd, BranchStart } from "./slice-wave.ts";
 import type { RunFacts, SliceOutcome } from "./state.ts";
 import { oneLine, span, utf8Bytes } from "./text.ts";
-import type { Effect, EffectResult, LedgerEntry, LedgerSource, Restart, TddPlan } from "./types.ts";
+import type { Again, Effect, EffectResult, LedgerEntry, LedgerSource, Restart, TddPlan } from "./types.ts";
 
 /** Why the run ends after this wave. `at`: the slice that ends it and the number of its attempt; null when no single one does. */
 export interface WaveEnd {
@@ -152,20 +152,32 @@ function enter(run: RunFacts, cfg: SdlcConfig, start: BranchStart, end: BranchEn
       next = heard.run;
     } else next = enterAsked(heard.run, heard.asked, source);
   });
-  const { restart } = end.news;
-  if (restart !== undefined) next = { ...next, restarts: [...(next.restarts ?? []), restart], warnings: [...next.warnings, restartWarning(restart)] };
+  if (end.news.restart !== undefined) next = restarted(next, end.news.restart);
   return { run: kept(next, end.news), waiting };
 }
 
-/** A restart as the result tells it, however the run ends. It names as many of the files as one warning holds, so that no
- * code span is cut. */
+// ---- the slices that begin again ----
+
+/** The most files a warning names: the warnings of a run share their bytes, and those of restarts come before most others. */
+const WARNED_FILES = 3;
+
+/** A restart as the result tells it, however the run ends. It names fewer files when their code spans would not fit one
+ * warning, so that none is cut. */
 function restartWarning(r: Restart): string {
-  for (let named = r.files.length; ; named--) {
+  for (let named = Math.min(WARNED_FILES, r.files.length); ; named--) {
     const reason = againReason({ ...r, files: r.files.slice(0, named), more: r.more + r.files.length - named }, span);
-    const text = `slice ${r.sliceId}: attempt ${r.attempt} began again: ${reason}`;
+    const text = `slice ${r.sliceId}: began again as attempt ${r.attempt}: ${reason}`;
     if (named === 0 || utf8Bytes(text) <= CLIP_BYTES) return clip(text);
   }
 }
+
+/** The run with a restart, for its report and its result. */
+const restarted = (run: RunFacts, r: Restart): RunFacts => ({ ...run, restarts: [...(run.restarts ?? []), r], warnings: [...run.warnings, restartWarning(r)] });
+
+/** The barrier's decision that the slice of `w` begins again. The run is told now, so that it keeps the reason however it
+ * ends, also before the slice's next branch has started; that branch does not tell it again. */
+const beginsAgain = (run: RunFacts, sliceId: string, w: Where, again: Again): { run: RunFacts; start: BranchStart } =>
+  ({ run: restarted(run, { sliceId, attempt: w.a + 1, ...again }), start: beginAgain(w, again) });
 
 /** What the attempt that asks has asked before: what its session of this wave was told, if it is the same attempt, and what its workers
  * said in passing since. The ledger is no source for this: it drops a question when the queue is full, and keeps one of two alike. */
@@ -260,12 +272,22 @@ const queueContext = (run: RunFacts, cfg: SdlcConfig, plan: TddPlan, launchHead:
 function land(run: RunFacts, cfg: SdlcConfig, tally: Tally): WaveStep {
   const { plan, integration, launchHead } = run;
   if (plan === null || integration === null || launchHead === null) return lost(run, "integration worktree");
-  if (tally.finished.some(({ w }) => plan.slices[w.index] === undefined)) return lost(run, "finished slice");
-  const finished = tally.finished.map((f) => ({ ...f, met: metPaths(plan.slices[f.w.index], tally.added) }));
-  const overtaken = finished.filter((f) => f.met.length > 0).map((f) => beginAgain(f.w, againFor("ruling", f.met)));
+  let told = run;
+  const overtaken: BranchStart[] = [];
+  const candidates: MergeCandidate[] = [];
+  for (const { w, outcome } of tally.finished) {
+    const slice = plan.slices[w.index];
+    if (slice === undefined) return lost(run, "finished slice");
+    const met = metPaths(slice, tally.added);
+    if (met.length === 0) candidates.push({ outcome });
+    else {
+      const again = beginsAgain(told, slice.id, w, againFor("ruling", met));
+      told = again.run;
+      overtaken.push(again.start);
+    }
+  }
   const next: Tally = { ...tally, rest: [...tally.rest, ...overtaken] };
-  const candidates = finished.filter((f) => f.met.length === 0).map(({ outcome }) => ({ outcome }));
-  return candidates.length === 0 ? goOn(run, cfg, next) : queued(run, cfg, next, startMergeQueue(candidates, integration, queueContext(run, cfg, plan, launchHead)));
+  return candidates.length === 0 ? goOn(told, cfg, next) : queued(told, cfg, next, startMergeQueue(candidates, integration, queueContext(told, cfg, plan, launchHead)));
 }
 
 function queued(run: RunFacts, cfg: SdlcConfig, tally: Tally, q: MergeQueueAdvance): WaveStep {
@@ -275,7 +297,7 @@ function queued(run: RunFacts, cfg: SdlcConfig, tally: Tally, q: MergeQueueAdvan
 /** The queue has ended. A slice that conflicts with those that landed begins again; one whose merged tree failed is an attempt that
  * failed, and the ladder says what follows. */
 function landed(before: RunFacts, cfg: SdlcConfig, tally: Tally, q: MergeQueueResult): WaveStep {
-  const run: RunFacts = { ...before, integration: q.integration, slices: [...before.slices, ...q.landed] };
+  let run: RunFacts = { ...before, integration: q.integration, slices: [...before.slices, ...q.landed] };
   const rest = [...tally.rest];
   const ends = [...tally.ends];
   for (const e of q.evicted) {
@@ -283,7 +305,9 @@ function landed(before: RunFacts, cfg: SdlcConfig, tally: Tally, q: MergeQueueRe
     const c = w === undefined ? null : look(run, w.index);
     if (w === undefined || c === null || !c.ok) return lost(run, `finished slice ${e.sliceId}`);
     if (e.why === "conflict") {
-      rest.push(beginAgain(w, againFor("conflict", e.files ?? [])));
+      const again = beginsAgain(run, e.sliceId, w, againFor("conflict", e.files ?? []));
+      run = again.run;
+      rest.push(again.start);
       continue;
     }
     const fail: AttemptFailure = { kind: "regression", detail: e.detail, findings: [] };
