@@ -22,6 +22,7 @@ import type { GuardDeps } from "../src/adapter/guards.ts";
 import { makeSdlcStepHook } from "../src/adapter/hook.ts";
 import { EFFECT_FUNCTION } from "../src/adapter/effect-record.ts";
 import { makeInterpreter } from "../src/adapter/interpreter.ts";
+import { RUN_STATE_EVENT } from "../src/adapter/quit.ts";
 import type { InterpreterDeps } from "../src/adapter/interpreter.ts";
 import { contextFacts, createLaunchDir } from "../src/adapter/launch-dir.ts";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
@@ -91,9 +92,10 @@ function fakeTui() {
 }
 
 function world(system: ActivateDeps["system"] = {}) {
-  const log = { on: [] as { event: string; handler: unknown }[], commands: [] as unknown[][], renderers: [] as unknown[][], entries: [] as unknown[][], registered: [] as unknown[], running: 0, sleeps: [] as number[], reads: [] as string[], writes: [] as string[], made: [] as unknown[][] };
+  const log = { on: [] as { event: string; handler: unknown }[], events: [] as { event: string; handler: unknown }[], commands: [] as unknown[][], renderers: [] as unknown[][], entries: [] as unknown[][], registered: [] as unknown[], running: 0, sleeps: [] as number[], reads: [] as string[], writes: [] as string[], made: [] as unknown[][] };
   const pi = {
     on: (event: string, handler: unknown) => void log.on.push({ event, handler }),
+    events: { on: (event: string, handler: unknown) => void log.events.push({ event, handler }) },
     registerCommand: (...a: unknown[]) => void log.commands.push(a),
     registerEntryRenderer: (...a: unknown[]) => void log.renderers.push(a),
     appendEntry: (...a: unknown[]) => void log.entries.push(a),
@@ -165,9 +167,9 @@ describe("activate: registration with pew and pi", () => {
     assert.equal(r.agentSetupHooks.sdlcTurns, w.one("makeTurnBudgetHook").result);
   });
 
-  test("pi: exactly one tool_call handler (the guards), the command sdlc-hybrid, the overview and launch renderers at load", () => {
+  test("pi: one tool_call handler (the guards), one for the session's end, the command sdlc-hybrid, the overview and launch renderers at load", () => {
     const w = world();
-    assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start"]);
+    assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start", "session_shutdown"]);
     assert.equal(w.log.on[0].handler, w.one("makeToolCallGuard").result);
     assert.deepEqual(w.log.commands, [[COMMAND_NAME, w.one("makeCommand").result]]);
     const renderer = w.one("makeOverviewRenderer");
@@ -201,6 +203,23 @@ describe("activate: one shared object each", () => {
     await w.one<ReturnType<typeof makeSdlcHybrid>>("makeSdlcHybrid").result.run(structuredClone(CALL.args), runCtx as never);
     assert.ok(runs.has("r1"));
     assert.deepEqual((w.log.on[0].handler as (e: unknown) => unknown)({ toolName: "workflow_retry", input: { runId: "r1" } }), { block: true, reason: RETRY_REASON });
+  });
+
+  test("a quit: pew's event of a run in the runs set, then pi's shutdown, reach pew's store of that run", async () => {
+    const w = world();
+    const [{ event, handler }] = w.log.events;
+    assert.deepEqual([w.log.events.length, event], [1, RUN_STATE_EVENT]);
+    const stopped = { runId: "r1", cwd: "/repo", sessionId: "sess", state: "stopped", reason: "CANCELLED" };
+    const quit = async (): Promise<number> => {
+      (handler as (e: unknown) => void)(stopped);
+      await (w.log.on[1].handler as (e: unknown) => Promise<void>)({ type: "session_shutdown", reason: "quit" });
+      return w.log.made.length;
+    };
+    assert.equal(await quit(), 0, "no run of ours");
+    (w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps).runs.add("r1");
+    assert.equal(await quit(), 1);
+    assert.deepEqual(w.log.made, [["/repo", "sess", "r1"]]);
+    assert.ok(w.log.sleeps.length > 0, "the injected sleep: this store never shows the stop");
   });
 
   test("one budgetMarks: the setup hook's and the run's interpreter's", async () => {
@@ -241,7 +260,7 @@ describe("activate: one shared object each", () => {
     const b = world();
     for (const w of [a, b]) {
       assert.equal(w.log.registered.length, 1, "no process-global 'registered' guard");
-      assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start"]);
+      assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start", "session_shutdown"]);
       assert.equal(w.log.commands.length, 1);
       assert.equal(w.log.renderers.length, 2); // the overview's and the launch line's
     }
@@ -454,7 +473,7 @@ describe("activate: the production default path (no factories override)", () => 
     assert.equal(typeof turns.setup, "function");
     assert.equal("prepare" in turns, false);
     assert.equal("optionsSchema" in turns, false);
-    assert.deepEqual(log.on.map((h) => h.event), ["tool_call", "session_start"]);
+    assert.deepEqual(log.on.map((h) => h.event), ["tool_call", "session_start", "session_shutdown"]);
     assert.equal(log.on[0].handler({ toolName: "read", input: {} }), undefined);
     assert.equal(log.commands[0][0], COMMAND_NAME);
     assert.equal(typeof (log.commands[0][1] as { handler: unknown }).handler, "function");

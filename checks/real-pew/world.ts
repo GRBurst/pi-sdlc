@@ -72,11 +72,18 @@ function send(res: ServerResponse, model: string, a: Answer): void {
   res.end(`${chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")}data: [DONE]\n\n`);
 }
 
-/** pew offers the interrupted runs while the session starts. pi's RPC mode reads its input only after that (1.10.0) and would end; so
- * this extension gives the owner's answer in its place: resume it, or all. Every other dialog goes to the client. */
-const OWNER = `export default (pi) => pi.on("session_start", (_event, { ui }) => {
+/** pew offers an interrupted run while the session starts. pi's RPC mode reads its input only after that (1.10.0) and would end; so
+ * this extension gives the owner's answer, "Resume", in its place, and keeps what pew has on disk by then in a new directory under
+ * `offered`. Every other dialog goes to the client. */
+const owner = (workflows: string, offered: string): string => `import { cpSync, existsSync } from "node:fs";
+const next = (n) => (existsSync(${JSON.stringify(offered)} + "/" + n) ? next(n + 1) : ${JSON.stringify(offered)} + "/" + n);
+export default (pi) => pi.on("session_start", (_event, { ui }) => {
   const select = ui.select.bind(ui);
-  ui.select = (title, options, ...rest) => (options[0].startsWith("Resume: ") ? Promise.resolve(options.includes("Resume all") ? "Resume all" : options[0]) : select(title, options, ...rest));
+  ui.select = (title, options, ...rest) => {
+    if (!options[0].startsWith("Resume: ")) return select(title, options, ...rest);
+    cpSync(${JSON.stringify(workflows)}, next(1), { recursive: true, filter: (path) => !path.endsWith("/worktrees") });
+    return Promise.resolve(options[0]);
+  };
 });
 `;
 
@@ -120,14 +127,12 @@ export interface Question {
 
 /** What one pi process says. */
 export interface Pi {
-  /** Those dialogs, in order. They stay open until `answer` is called. */
-  readonly questions: Question[];
-  /** Answers with an option; without one the dialog is closed, as by Escape. */
-  answer(question: Question, option?: string): void;
   readonly child: ChildProcess;
   readonly records: Record<string, unknown>[];
   readonly stderr: () => string;
   say(record: object): void;
+  /** Says a command and waits for its response; a pi that has started a session answers after the session's start. */
+  ask(type: string, more?: object): Promise<Record<string, unknown>>;
   readonly exited: Promise<void>;
 }
 
@@ -143,6 +148,8 @@ export interface World {
   readonly box: GitSandbox;
   readonly repo: string;
   readonly requests: Request[];
+  /** Every pi started so far; the last one is the one that runs, if one does. */
+  readonly lives: readonly Pi[];
   stopAt(stop: GitStop): void;
   /** Puts another version of the extension in place; a pi that starts later loads it. */
   install(version: string): void;
@@ -157,10 +164,8 @@ export interface World {
   /** All runs, by their ids, and the one of a world that has one. */
   runs(): RunOnDisk[];
   run(): RunOnDisk | null;
-  /** The run's log, as pew keeps it. */
-  logged(run?: RunOnDisk | null): string[];
-  /** All that a resume reads of the run: pew's journal and the launch's record. */
-  kept(): string;
+  /** What pew had on disk each time that it offered to resume the run. */
+  offered(): RunOnDisk[];
   result(): SdlcResult;
   /** Whether pew has journaled an operation (an agent's turn, a shell) whose path holds `part`: a resume replays it. */
   journaled(part: string): boolean;
@@ -176,8 +181,10 @@ export interface WorldOptions {
   readonly script: Script;
   readonly cfg?: (cfg: SdlcConfig) => void;
   readonly files?: Readonly<Record<string, string>>;
-  /** The owner's answer to a checkpoint, by its prompt. */
-  readonly approve?: (prompt: string) => boolean;
+  /** The owner's answer to a checkpoint, by its prompt; undefined leaves the question open. */
+  readonly approve?: (prompt: string) => boolean | undefined;
+  /** The owner's choice in any other list; without it the first entry. */
+  readonly choose?: (options: readonly string[]) => string;
 }
 
 /** A way to end pi: at the next git command whose arguments match the shell pattern. */
@@ -248,7 +255,7 @@ export async function world(o: WorldOptions): Promise<World> {
   symlinkSync(join(MODULES, "pi-extensible-workflows"), pewLink);
   put(join(agentDir, "pi-extensible-workflows", "settings.json"), JSON.stringify({ concurrency: local + cloud, modelAliases: cfg.aliases }));
   put(join(agentDir, "models.json"), JSON.stringify({ providers: { local: providerOf("local"), cloud: providerOf("cloud") } }));
-  put(at("owner.js"), OWNER);
+  put(at("owner.js"), owner(join(home, ".pi", "workflows"), at("offered")));
   put(join(agentDir, "settings.json"), JSON.stringify({
     extensions: [at("owner.js"), at("ext", "index.ts")],
     packages: [{ source: pewLink, extensions: ["-dist/starter/index.js", "-dist/subagents/index.js", "-dist/trajectory/index.js"], prompts: [], skills: [] }],
@@ -306,12 +313,18 @@ exec ${realGit} "$@"
     const records: Record<string, unknown>[] = [];
     let err = "";
     let rest = "";
+    let asked = 0;
+    const answers = new Map<string, (response: Record<string, unknown>) => void>();
     const decoder = new StringDecoder("utf8");
     const say = (record: object): void => void child.stdin.write(`${JSON.stringify(record)}\n`);
     const pi: Pi = {
-      child, records, stderr: () => err, say,
-      questions: [],
-      answer: ({ id }, value) => say({ type: "extension_ui_response", id, ...(value === undefined ? { cancelled: true } : { value }) }),
+      child, records, stderr: () => err,
+      say: (record) => void child.stdin.write(`${JSON.stringify(record)}\n`),
+      ask: (type, more = {}) => new Promise((done) => {
+        const id = `ask-${++asked}`;
+        answers.set(id, done);
+        pi.say({ id, type, ...more });
+      }),
       exited: new Promise((done) => child.once("close", () => { alive.delete(pi); done(); })),
     };
     alive.add(pi);
@@ -324,19 +337,21 @@ exec ${realGit} "$@"
       for (const line of lines) {
         const r = JSON.parse(line) as Record<string, unknown>;
         records.push(r);
-        if (r.type !== "extension_ui_request" || r.method !== "select") continue;
-        const title = String(r.title);
-        if (title.startsWith(QUESTION)) pi.questions.push({ id: r.id, title, options: r.options as string[] });
-        else pi.say({ type: "extension_ui_response", id: r.id, value: o.approve?.(title) === false ? "Reject" : "Approve" });
+        if (r.type === "response") answers.get(String(r.id))?.(r);
+        if (r.type !== "extension_ui_request") continue;
+        if (r.method === "confirm") pi.say({ type: "extension_ui_response", id: r.id, confirmed: true });
+        if (r.method !== "select") continue;
+        const options = r.options as string[];
+        const yes = options[0] !== "Approve" || o.approve === undefined || o.approve(String(r.title));
+        if (yes !== undefined) pi.say({ type: "extension_ui_response", id: r.id, value: yes ? (options[0] === "Approve" ? "Approve" : (o.choose?.(options) ?? options[0])) : "Reject" });
       }
     });
     return pi;
   }
 
-  function runs(): RunOnDisk[] {
-    const found: RunOnDisk[] = [];
-    const projects = join(home, ".pi", "workflows", "projects");
-    if (!existsSync(projects)) return found;
+  function run(workflows = join(home, ".pi", "workflows")): RunOnDisk | null {
+    const projects = join(workflows, "projects");
+    if (!existsSync(projects)) return null;
     for (const p of readdirSync(projects)) {
       const dir = join(projects, p, "sessions", SESSION, "runs");
       for (const id of existsSync(dir) ? readdirSync(dir).sort() : []) {
@@ -364,22 +379,9 @@ exec ${realGit} "$@"
   ].join("\n");
 
   return {
-    box, repo, requests, start, runs, run, log,
-    logged: (of = run()) => {
-      const { events = [] } = JSON.parse(readFileSync(join(of?.dir ?? "", "state.json"), "utf8")) as { events?: { type: string; message: string }[] };
-      return events.filter((e) => e.type === "log").map((e) => e.message);
-    },
-    kept: () => {
-      const launches = join(agentDir, "pi-sdlc", "launch");
-      return [join(run()?.dir ?? "", "journal.json"), ...readdirSync(launches).map((nonce) => join(launches, nonce, "call.json"))].map((file) => readFileSync(file, "utf8")).join("\n");
-    },
-    install: (version) => {
-      const file = at("ext", "src", "adapter", "activate.ts");
-      const text = readFileSync(file, "utf8");
-      const other = text.replace(/^export const VERSION = .*$/m, `export const VERSION = ${JSON.stringify(version)};`);
-      if (!other.includes(JSON.stringify(version))) throw new Error("activate.ts names no VERSION");
-      writeFileSync(file, other);
-    },
+    box, repo, requests, lives, start, log,
+    run: () => run(),
+    offered: () => (existsSync(at("offered")) ? readdirSync(at("offered")) : []).map((n) => run(at("offered", n))).filter((r) => r !== null),
     journaled: (part) => {
       const file = join(run()?.dir ?? "", "journal.json");
       return existsSync(file) && Object.keys((JSON.parse(readFileSync(file, "utf8")) as { completed: object }).completed).some((path) => path.includes(part));

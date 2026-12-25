@@ -50,14 +50,15 @@ export function answer(r: Request, plan: TddPlan): Answer {
   }
 }
 
-/** pi is killed once the models have been asked all of this (`told`); they never answer it. */
-export interface AskedStop { readonly asked: readonly string[] }
-/** The owner is asked about the run, which this pi cannot continue, and keeps it, or leaves the question open; then pi gets the signal. */
-export interface QuestionStop {
-  readonly owner: "keeps" | "escapes" | "is silent";
-  readonly by: "SIGTERM" | "SIGKILL";
-}
+/** How pi is made to end; without one it is killed. */
+export type End = (pi: Pi, w: World) => unknown;
+/** pi ends once the models have been asked all of this (`told`); they never answer it. */
+export interface AskedStop { readonly asked: readonly string[]; readonly end?: End }
+/** pi ends once the owner has been asked a question that says this; it stays open. */
+export interface QuestionStop { readonly question: string; readonly end?: End }
 export type Stop = GitStop | AskedStop | QuestionStop;
+/** An orderly end, as by `kill`. */
+export const term: End = (pi) => pi.child.kill("SIGTERM");
 
 export interface Played {
   readonly w: World;
@@ -75,16 +76,16 @@ export interface Played {
 export interface PlayOptions {
   /** Each ends one pi; a new one resumes the run. */
   readonly stops?: readonly Stop[];
-  /** Delays an answer. */
+  /** Delays an answer; what it throws fails the run at once. */
   readonly hold?: (r: Request, w: World, life: number) => Promise<void>;
   /** Answers in place of the script. */
   readonly answers?: (r: Request, life: number) => Answer | undefined;
   readonly plan?: TddPlan;
   readonly cfg?: (cfg: SdlcConfig) => void;
-  /** Changes the installation while the run is stopped, after its `life` (from 1). */
-  readonly between?: (w: World, life: number) => void;
-  /** In the last life the owner is asked about the run and ends it. */
-  readonly ends?: boolean;
+  /** Changes the configuration while the run is stopped for the first time. */
+  readonly recfg?: (cfg: SdlcConfig) => void;
+  /** The owner's choice in a list that is no question of the run. */
+  readonly choose?: (options: readonly string[], w: World) => string;
 }
 
 /** Between two looks at something; it keeps no process alive. */
@@ -95,16 +96,25 @@ export const closeAll = async (): Promise<void> => void (await Promise.all(world
 /** A run that hangs fails, with its log. It measures nothing: a run takes seconds, or minutes on a busy machine. */
 const HANGS_MS = 1_200_000;
 
-export async function play({ stops = [], hold, answers, plan = PLAN, cfg, between, ends = false }: PlayOptions = {}): Promise<Played> {
+export async function play({ stops = [], hold, answers, plan = PLAN, cfg, recfg, choose }: PlayOptions = {}): Promise<Played> {
   const lives: string[][] = [[]];
   let reached: () => void = () => undefined;
+  let broke: (e: unknown) => void = () => undefined;
+  const broken = new Promise<never>((_, fail) => { broke = fail; });
+  broken.catch(() => undefined);
   const never = new Promise<void>(() => undefined);
-  const w = await world({
+  const w: World = await world({
     cfg: (c) => {
       Object.assign(c.workflows.hybrid.concurrency, { local: 3, cloud: 3 });
       cfg?.(c);
     },
-    approve: (prompt) => !prompt.includes("critical"),
+    approve: (prompt) => {
+      const stop = stops[lives.length - 1];
+      if (stop === undefined || !("question" in stop) || !prompt.includes(stop.question)) return !prompt.includes("critical");
+      reached();
+      return undefined;
+    },
+    ...(choose === undefined ? {} : { choose: (options) => choose(options, w) }),
     script: async (r) => {
       const requests = lives[lives.length - 1];
       requests.push(told(r));
@@ -113,7 +123,7 @@ export async function play({ stops = [], hold, answers, plan = PLAN, cfg, betwee
         if (stop.asked.every((x) => requests.includes(x))) reached();
         if (stop.asked.includes(told(r))) await never;
       }
-      await hold?.(r, w, lives.length);
+      await hold?.(r, w, lives.length).catch((e: unknown) => (broke(e), never));
       return answers?.(r, lives.length) ?? answer(r, plan);
     },
   });
@@ -122,7 +132,8 @@ export async function play({ stops = [], hold, answers, plan = PLAN, cfg, betwee
   const kept: string[] = [];
   const questions: string[][] = [];
   const head = w.box.git(w.repo)("rev-parse", "HEAD").trim();
-  const ended = (): boolean => ["completed", "failed", "stopped"].includes(w.run()?.state ?? "");
+  /** A run that a quit cuts is `stopped` for a moment, in the life that launched it. */
+  const ended = (): boolean => ["completed", "failed", ...(lives.length > 1 ? ["stopped"] : [])].includes(w.run()?.state ?? "");
 
   /** Plays the owner who is asked about the run. */
   async function owner(pi: Pi, does: QuestionStop["owner"] | "ends"): Promise<void> {
@@ -142,8 +153,7 @@ export async function play({ stops = [], hold, answers, plan = PLAN, cfg, betwee
       if (lives.length === 1) w.launch(pi, "Add a context flag");
       if (stop === null) await Promise.all([w.until("the end of the run", pi, ended), ends ? owner(pi, "ends") : undefined]);
       else {
-        if ("asked" in stop) void asked.then(() => pi.child.kill("SIGKILL"));
-        if ("owner" in stop) void owner(pi, stop.owner).then(() => pi.child.kill(stop.by), () => undefined); // pi's end is reported below
+        if (!("when" in stop)) void asked.then(() => (stop.end === undefined ? pi.child.kill("SIGKILL") : stop.end(pi, w)));
         await w.until(`the stop ${JSON.stringify(stop)}`, pi, () => ended() || pi.child.exitCode !== null || pi.child.signalCode !== null);
         assert.ok(!ended(), `the run ended before the stop ${JSON.stringify(stop)}`);
         await pi.exited;
@@ -158,7 +168,7 @@ export async function play({ stops = [], hold, answers, plan = PLAN, cfg, betwee
   let timer: NodeJS.Timeout | undefined;
   const hangs = new Promise<never>((_, fail) => { timer = setTimeout(() => fail(new Error("the run hangs")), HANGS_MS); });
   try {
-    await Promise.race([live(), hangs]);
+    await Promise.race([live(), hangs, broken]);
   } catch (e) {
     throw new Error(`life ${lives.length}: ${e instanceof Error ? e.message : String(e)}\n${w.log()}`, { cause: e });
   } finally {

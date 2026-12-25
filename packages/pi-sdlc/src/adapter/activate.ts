@@ -5,8 +5,8 @@
 // from them; M6.28); one record of the effects, asked by the workflow and registered beside it. Every call makes its own: pi
 // activates again in each runtime instance (a `/resume` or a session switch reloads the extensions in the same process, P6b), so
 // there is no process-global guard and no module-level state. Then it registers with pew (the functions `sdlcHybrid` and
-// `sdlcEffect`, the preparation hook `sdlcStep`, the setup hook `sdlcTurns`) and with pi (one `tool_call` handler for G1–G3, the
-// command `/sdlc-hybrid`, and at load the overview's entry renderer, U15).
+// `sdlcEffect`, the preparation hook `sdlcStep`, the setup hook `sdlcTurns`) and with pi (one `tool_call` handler for G1–G3, one for
+// the session's end with a listener for pew's event (`quit.ts`), the command `/sdlc-hybrid`, and at load the overview's entry renderer, U15).
 // The production I/O (fs, child_process, crypto, fetch, timers) is made here from defaults that a test replaces.
 // Adapter: no pew, typebox, pi or pi-tui import; `index.ts` injects pew's `register` and `RunStore`, pi-tui's
 // constructors and pi's markdown theme. `ActivatePi` is the structural part of pi's `ExtensionAPI` it touches.
@@ -36,6 +36,7 @@ import { makeOwnerQuestion } from "./owner-question.ts";
 import type { SessionContext } from "./owner-question.ts";
 import { OVERVIEW_ENTRY, makeOverviewRenderer } from "./overview-view.ts";
 import type { TuiConstructors } from "./overview-view.ts";
+import { RUN_STATE_EVENT, makeQuit } from "./quit.ts";
 import { readTierNotice } from "./tier-records.ts";
 import { makeBudgetMarks, makeTurnBudgetHook } from "./turn-budget.ts";
 import type { TurnBudgetHook } from "./turn-budget.ts";
@@ -52,6 +53,9 @@ export const EXEC_MAX_BUFFER = 16 * 1024 * 1024;
 export interface ActivatePi extends CommandPi {
   on(event: "tool_call", handler: (event: ToolCallEvent) => ToolCallVerdict): void;
   on(event: "session_start", handler: (event: unknown, ctx: SessionContext) => void): void;
+  on(event: "session_shutdown", handler: ReturnType<typeof makeQuit>["shutdown"]): void;
+  /** The bus between extensions; pew tells there how a run goes on. */
+  events?: { on(channel: string, handler: (data: unknown) => void): unknown };
   registerCommand(name: string, options: { description: string; handler(args: string, ctx: CommandContext): Promise<void> }): void;
   registerEntryRenderer(customType: string, renderer: ReturnType<typeof makeOverviewRenderer>): void;
   appendEntry(customType: string, data: unknown): void;
@@ -225,6 +229,9 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
 
   pi.on("tool_call", make.makeToolCallGuard({ store: launches, runs }));
   pi.on("session_start", (_event, ctx) => owner.started(ctx));
+  const quit = makeQuit({ RunStore: deps.RunStore, runs, sleep: sys.sleep });
+  pi.events?.on(RUN_STATE_EVENT, quit.stateChanged);
+  pi.on("session_shutdown", quit.shutdown);
   pi.registerCommand(
     COMMAND_NAME,
     make.makeCommand({
