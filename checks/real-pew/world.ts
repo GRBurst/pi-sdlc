@@ -282,7 +282,9 @@ exec ${realGit} "$@"
 
   const env: NodeJS.ProcessEnv = {
     ...box.env, ...DATES, PATH: `${at("bin")}:${process.env.PATH ?? ""}`, PI_OFFLINE: "1",
+    TMPDIR: at("tmp"), // a pi that is killed leaves the directory of pew's worker there
   };
+  mkdirSync(at("tmp"));
   for (const key of Object.keys(env)) if (key.startsWith("PI_") && key !== "PI_OFFLINE") delete env[key];
   const cli = join(MODULES, "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
   const alive = new Set<Pi>();
