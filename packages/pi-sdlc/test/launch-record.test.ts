@@ -85,12 +85,20 @@ function spyFs(over: { lstatUid?: (path: string) => number | undefined; fileUid?
 describe("recallCall: a record that can be trusted", () => {
   test("a bound record: {ok, path, call, runId}", withTemp(async (base) => {
     const b = await box(base);
-    assert.deepEqual(await recallCall(b.agent, NONCE, UID), { ok: true, path: b.file, call: call(), runId: "run-1" });
+    assert.deepEqual(await recallCall(b.agent, NONCE, UID), { ok: true, path: b.file, call: call(), runId: "run-1", version: null });
   }));
 
   test("an unbound record (runId null) is returned as unbound: the store refuses it", withTemp(async (base) => {
     const b = await box(base, text(call(), null));
-    assert.deepEqual(await recallCall(b.agent, NONCE, UID), { ok: true, path: b.file, call: call(), runId: null });
+    assert.deepEqual(await recallCall(b.agent, NONCE, UID), { ok: true, path: b.file, call: call(), runId: null, version: null });
+  }));
+
+  test("a record names the version that wrote it; 0.4 and older wrote none", withTemp(async (base) => {
+    const b = await box(base, null);
+    for (const version of ["0.5.0", "1.0.0-rc.1+build.7"]) {
+      await writeFile(b.file, JSON.stringify({ call: call(), runId: "run-1", version }), { mode: 0o600 });
+      assert.deepEqual(await recallCall(b.agent, NONCE, UID), { ok: true, path: b.file, call: call(), runId: "run-1", version });
+    }
   }));
 
   test("exactly CALL_MAX_BYTES (trailing JSON whitespace) passes; one byte more is refused", withTemp(async (base) => {
@@ -256,6 +264,9 @@ describe("recallCall: the file", () => {
     ["an array", "[]"],
     ["null", "null"],
     ["an extra key", JSON.stringify({ call: call(), runId: "run-1", extra: 1 })],
+    ["an extra key beside the version", JSON.stringify({ call: call(), runId: "run-1", version: "0.5.0", extra: 1 })],
+    ...[null, "", 5, "0.5", "0.5.0; rm -rf ~", "0.5.0\n", `0.5.0-${"x".repeat(100)}`].map((version): [string, string] => [`version ${JSON.stringify(version)}`, JSON.stringify({ call: call(), runId: "run-1", version })]),
+    ["no runId beside the version", JSON.stringify({ call: call(), version: "0.5.0" })],
     ["no runId", JSON.stringify({ call: call() })],
     ["no call", JSON.stringify({ runId: "run-1" })],
     ["runId a number", text(call(), 7)],
@@ -277,7 +288,7 @@ describe("recallCall: the file", () => {
     test(`a record with concurrency ${concurrency}: recalled with it`, withTemp(async (base) => {
       const recorded = { ...call(), concurrency };
       const b = await box(base, text(recorded, "run-1"));
-      assert.deepEqual(await recallCall(b.agent, NONCE, UID), { ok: true, path: b.file, call: recorded, runId: "run-1" });
+      assert.deepEqual(await recallCall(b.agent, NONCE, UID), { ok: true, path: b.file, call: recorded, runId: "run-1", version: null });
     }));
   }
 
@@ -406,6 +417,6 @@ describe("writeCallFile: the whole file at once, mode 0600", () => {
   test("round trip: what writeCallFile writes, recallCall reads", withTemp(async (base) => {
     const b = await box(base, null);
     await writeCallFile(b.file, text(call(), "run-9"));
-    assert.deepEqual(await recallCall(b.agent, NONCE, UID), { ok: true, path: b.file, call: call(), runId: "run-9" });
+    assert.deepEqual(await recallCall(b.agent, NONCE, UID), { ok: true, path: b.file, call: call(), runId: "run-9", version: null });
   }));
 });

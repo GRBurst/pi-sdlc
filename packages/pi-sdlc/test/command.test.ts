@@ -136,7 +136,7 @@ test("on the real file system: the snapshots, call.json = the sent call, context
     writeFileSync(join(base, "b c.md"), "bravo!\n");
     const w = makeWorld({ cwd: repo, home, git: cleanRepo(repo) });
     const agentDir = join(home, ".pi", "agent");
-    const store = createLaunchStore({ agentDir, writeFile: (p, d) => writeFile(p, d, "utf8") });
+    const store = createLaunchStore({ version: "1.0.0", agentDir, writeFile: (p, d) => writeFile(p, d, "utf8") });
     const deps = { ...w.deps, contextFacts, createLaunchDir, launches: store };
     await makeCommand(deps).handler(`--context a.md --context "${join(base, "b c.md")}" fix it`, w.ctx);
     assert.deepEqual(w.log.notes.filter((n) => n.type === "error"), []);
@@ -147,7 +147,7 @@ test("on the real file system: the snapshots, call.json = the sent call, context
       { path: join(dir, "context", "2-b_c.md"), bytes: 7 },
     ]);
     assert.equal(readFileSync(join(dir, "context", "2-b_c.md"), "utf8"), "bravo!\n");
-    assert.deepEqual(JSON.parse(readFileSync(join(dir, "call.json"), "utf8")), { call, runId: null });
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, "call.json"), "utf8")), { call, runId: null, version: "1.0.0" });
     assert.deepEqual(store.pending(NONCE), call);
   } finally {
     rmSync(base, { recursive: true, force: true });
@@ -247,7 +247,7 @@ test("M1 on the real file system: a record failure leaves no launch dir", async 
     writeFileSync(join(repo, "a.md"), "alpha\n");
     const w = makeWorld({ cwd: repo, home, git: cleanRepo(repo) });
     const agentDir = join(home, ".pi", "agent");
-    const store = createLaunchStore({ agentDir, writeFile: async () => { throw new Error("EROFS: read-only"); } });
+    const store = createLaunchStore({ version: "1.0.0", agentDir, writeFile: async () => { throw new Error("EROFS: read-only"); } });
     const deps = { ...w.deps, contextFacts, createLaunchDir, launches: store, removeLaunchDir: (p: string) => rm(p, { recursive: true, force: true }) };
     await makeCommand(deps).handler("--context a.md fix it", w.ctx);
     assert.match(w.log.notes.find((n) => n.type === "error")?.message ?? "", /EROFS/);

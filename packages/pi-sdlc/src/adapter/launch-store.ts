@@ -1,5 +1,5 @@
 // The launch store (spec §7, G1/G2): the pending `/sdlc-hybrid` calls, in memory and in
-// `<launch dir>/call.json` (`{call, runId}`), and G2's `consume`, which binds a nonce to one run.
+// `<launch dir>/call.json` (`{call, runId, version}`), and G2's `consume`, which binds a nonce to one run.
 // A pending (unbound) call lives in memory only: a pi restart ends every pending launch (recovery = relaunch, §15). A bound one
 // is also on disk: `consume` passes only when the binding is written (fail closed), and a nonce missing from memory (a cold
 // resume: every `activate` starts a new store) is judged from its call.json when that record can be trusted
@@ -14,6 +14,8 @@ import type { RecordFs } from "./launch-record.ts";
 
 export interface LaunchStoreDeps {
   agentDir: string;
+  /** This build's version, written into every record. */
+  version: string;
   /** Writes the whole file (production: `writeCallFile`, 0600 by temp file and rename); the launch dir exists already
    * (`createLaunchDir`). */
   writeFile: (path: string, data: string) => Promise<void>;
@@ -29,11 +31,11 @@ export type RecordResult = { ok: true; path: string } | { ok: false; reason: str
  * resume), `altered` (any difference from the recorded `args`, `startContext` included), `reused` (bound to another run: a
  * `workflow_retry` child, a second launch), `unknown` (no pending call and no call.json that binds it to a run),
  * `unpersisted` (the binding could not be written to call.json: a resume could not find it, so the run fails closed).
- * `reason`: what the store found, when it says more than the status. */
-export interface ConsumeResult {
-  status: "ok" | "altered" | "reused" | "unknown" | "unpersisted";
-  reason?: string;
-}
+ * `version`: of the pi-sdlc that began the run, this build's for a run bound now; null: 0.4 or older. `reason`: what the store found,
+ * when it says more than the status. */
+export type ConsumeResult =
+  | { status: "ok"; version: string | null; reason?: undefined }
+  | { status: "altered" | "reused" | "unknown" | "unpersisted"; reason?: string };
 
 export interface LaunchStore {
   /** The agent dir every launch dir lies under: the one source the command and the workflow read (M2.9). */
@@ -55,13 +57,13 @@ interface Entry {
   call: LaunchCall;
   path: string;
   runId: string | null;
+  version: string | null;
   /** The binding's write (set with `runId`): undefined once it is on disk, else why it is not (the entry is then dead). */
   written?: Promise<string | undefined>;
 }
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const fileText = (call: LaunchCall, runId: string | null): string => `${JSON.stringify({ call, runId }, null, 2)}\n`;
 const ON_DISK: Promise<string | undefined> = Promise.resolve(undefined);
 
 function deepFreeze<T>(v: T): T {
@@ -78,6 +80,8 @@ export function createLaunchStore(deps: LaunchStoreDeps): LaunchStore {
    * before it writes (file = memory). */
   const reserved = new Set<string>();
   const uid = "uid" in deps ? deps.uid : process.getuid?.();
+  const { version } = deps;
+  const fileText = (call: LaunchCall, runId: string | null): string => `${JSON.stringify({ call, runId, version }, null, 2)}\n`;
 
   /** G2 on an entry in memory; binds a pending one to `runId` and writes the binding. */
   async function judge(e: Entry, input: Record<string, unknown>, runId: string): Promise<ConsumeResult> {
@@ -91,7 +95,7 @@ export function createLaunchStore(deps: LaunchStoreDeps): LaunchStore {
     }
     if (e.runId !== runId) return { status: "reused" };
     const unwritten = await e.written;
-    return unwritten === undefined ? { status: "ok" } : { status: "unpersisted", reason: unwritten };
+    return unwritten === undefined ? { status: "ok", version: e.version } : { status: "unpersisted", reason: unwritten };
   }
 
   return {
@@ -113,7 +117,7 @@ export function createLaunchStore(deps: LaunchStoreDeps): LaunchStore {
       } finally {
         reserved.delete(nonce);
       }
-      entries.set(nonce, { call: deepFreeze(copy), path, runId: null });
+      entries.set(nonce, { call: deepFreeze(copy), path, runId: null, version });
       return { ok: true, path };
     },
 
@@ -142,8 +146,8 @@ export function createLaunchStore(deps: LaunchStoreDeps): LaunchStore {
       }
       if (!sameCall(found.call.args, input)) return { status: "altered" };
       if (found.runId !== runId) return { status: "reused" };
-      entries.set(nonce, { call: deepFreeze(found.call), path: found.path, runId, written: ON_DISK });
-      return { status: "ok" };
+      entries.set(nonce, { call: deepFreeze(found.call), path: found.path, runId, version: found.version, written: ON_DISK });
+      return { status: "ok", version: found.version };
     },
   };
 }

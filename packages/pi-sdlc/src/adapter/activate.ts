@@ -189,7 +189,7 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
   const sys: ActivateSystem = { ...defaultSystem(), ...deps.system };
   const make: ActivateFactories = { ...FACTORIES, ...deps.factories };
   const io: IoDeps = { env: sys.env, home: sys.home, readFile: sys.readFile };
-  const launches = make.createLaunchStore({ agentDir: agentDir(io.env, io.home), writeFile: sys.writeFile });
+  const launches = make.createLaunchStore({ agentDir: agentDir(io.env, io.home), version: VERSION, writeFile: sys.writeFile });
   const runs = new Set<string>();
   const budgetMarks = make.makeBudgetMarks();
   const contextTokens = make.makeContextTokenEntries();

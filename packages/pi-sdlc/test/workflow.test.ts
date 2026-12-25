@@ -117,7 +117,7 @@ function setup(o: SetupOptions = {}) {
       agentDir: `${home}/.pi/agent`,
       consume: async (i, runId) => {
         consumed.push({ input: i, runId, runsHad: runs.has(runId) });
-        return o.consume ?? { status: "ok" };
+        return o.consume ?? { status: "ok", version: "1.0.0" };
       },
     },
     runs,
@@ -211,7 +211,7 @@ describe("G2: the launch is checked before any agent (spec §7, §15)", () => {
   });
 
   test("an altered startContext fails before any agent (the real launch store)", async () => {
-    const launches = createLaunchStore({ agentDir: "/home/u/.pi/agent", writeFile: async () => {} });
+    const launches = createLaunchStore({ version: "1.0.0", agentDir: "/home/u/.pi/agent", writeFile: async () => {} });
     const call = buildLaunchCall({ task: "Add a flag", seed: "ab12cd34", nonce: "n-2", startContext: [{ path: "/l/context/1-a.md", bytes: 3 }] });
     assert.deepEqual(await launches.record(call), { ok: true, path: "/home/u/.pi/agent/pi-sdlc/launch/n-2/call.json" });
     const altered = { ...call.args, startContext: [{ path: "/etc/passwd", bytes: 3 }] };
@@ -527,7 +527,7 @@ describe("per-run bindings: write directories and the overview's delivery probe"
     try {
       const m = scripted([{ kind: "writeFiles", target: "launch", worktree: null, files: { "overview.md": "# O\n" } }]);
       const agentDir = join(tmp, "store-agent");
-      const s = setup({ home: tmp, deps: { machine: m.machine, launches: { agentDir, consume: async () => ({ status: "ok" }) } } });
+      const s = setup({ home: tmp, deps: { machine: m.machine, launches: { agentDir, consume: async () => ({ status: "ok", version: "1.0.0" }) } } });
       await s.run();
       const launch = join(agentDir, "pi-sdlc/launch/n-1");
       assert.deepEqual(m.seen.map((x) => x.result), [{ ok: true, value: { dir: launch, files: [join(launch, "overview.md")] } }]);
@@ -1375,7 +1375,7 @@ describe("a stopped run: `run` rejects with CANCELLED, the machine gets no answe
   });
 
   test("before the first effect, while the launch is checked or the config read: the machine does not start, and a refusal is no result", async () => {
-    const verdicts: ConsumeResult[] = [{ status: "ok" }, { status: "unpersisted", reason: "EROFS" }];
+    const verdicts: ConsumeResult[] = [{ status: "ok", version: "1.0.0" }, { status: "unpersisted", reason: "EROFS" }];
     for (const verdict of verdicts) {
       const r = await stopped({ effects: [write], deps: (stop) => ({ launches: { agentDir: "/a", consume: async () => (stop(), verdict) } }) });
       assert.deepEqual([r.code, r.asked, r.starts], ["CANCELLED", [], 0], verdict.status);

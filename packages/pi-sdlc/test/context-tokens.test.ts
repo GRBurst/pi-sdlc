@@ -305,7 +305,7 @@ interface ProcessOptions {
 /** One pi process as `activate` wires it: a new launch store on the shared agent dir (nothing in memory), the setup hook's entries
  * shared with the run, a pew view of the shared disk; the run is `sdlcHybrid.run(args, ctx)`, G2 first. */
 function piProcess(agent: string, disk: PewDisk, name: string, cfg: SdlcConfig, o: ProcessOptions = {}) {
-  const launches = createLaunchStore({ agentDir: agent, writeFile: writeCallFile });
+  const launches = createLaunchStore({ version: "1.0.0", agentDir: agent, writeFile: writeCallFile });
   const entries = makeContextTokenEntries();
   const budgetMarks = makeBudgetMarks();
   const hook = makeTurnBudgetHook({ contextTokens: entries, budgetMarks, cfg: async () => ({ ok: true, value: cfg }) });
@@ -385,7 +385,7 @@ describe("M6.28b: KILL and cold resume of the registered function: G2 passes the
     assert.deepEqual(tokensOf(u.results), TOKENS);
     assert.deepEqual(u.rotations, ROTATIONS);
     assert.deepEqual(u.log.setups, AT.map(([g, turn]) => ({ handle: ID(g), turn, token: `r1:guardian-g${g}` })));
-    assert.deepEqual(u.call, { call: LAUNCH_CALL, runId: "r1" });
+    assert.deepEqual(u.call, { call: LAUNCH_CALL, runId: "r1", version: "1.0.0" });
     assert.ok(!u.files.some((name) => name.includes("token")), u.files.join(", "));
   });
 
@@ -452,7 +452,7 @@ describe("M6.28b: KILL and cold resume of the registered function: G2 passes the
     assert.equal(p2.trace().end, "not started");
     assert.deepEqual([p2.log.replayed, p2.log.setups, p2.log.prepared], [[], [], []]);
     assert.equal(disk.journal.size, journal);
-    assert.deepEqual(JSON.parse(await readFile(join(l.dir, "call.json"), "utf8")), { call: LAUNCH_CALL, runId: "r1" }, "the binding stays r1's");
+    assert.deepEqual(JSON.parse(await readFile(join(l.dir, "call.json"), "utf8")), { call: LAUNCH_CALL, runId: "r1", version: "1.0.0" }, "the binding stays r1's");
     await rm(l.base, { recursive: true });
   });
 
@@ -466,7 +466,7 @@ describe("M6.28b: KILL and cold resume of the registered function: G2 passes the
     assert.match(r.message, /not bound/);
     assert.equal(p2.trace().end, "not started");
     assert.deepEqual(p2.log.setups, []);
-    assert.deepEqual(JSON.parse(await readFile(join(l.dir, "call.json"), "utf8")), { call: LAUNCH_CALL, runId: null });
+    assert.deepEqual(JSON.parse(await readFile(join(l.dir, "call.json"), "utf8")), { call: LAUNCH_CALL, runId: null, version: "1.0.0" });
     await rm(l.base, { recursive: true });
   });
 
@@ -484,7 +484,7 @@ describe("M6.28b: KILL and cold resume of the registered function: G2 passes the
     } finally {
       await chmod(l.dir, 0o700);
     }
-    assert.deepEqual(JSON.parse(await readFile(join(l.dir, "call.json"), "utf8")), { call: LAUNCH_CALL, runId: null });
+    assert.deepEqual(JSON.parse(await readFile(join(l.dir, "call.json"), "utf8")), { call: LAUNCH_CALL, runId: null, version: "1.0.0" });
     await rm(l.base, { recursive: true });
   });
 });

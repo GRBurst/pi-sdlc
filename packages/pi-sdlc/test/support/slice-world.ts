@@ -258,7 +258,7 @@ export function makeWorld(o: WorldOptions): World {
   const configPath = join(o.tmp, ".pi/agent/pi-sdlc/config.json");
   const deps: SdlcHybridDeps = {
     io: { env: {}, home: o.tmp, readFile: async (p) => (p === configPath ? JSON.stringify(cfg) : Promise.reject(new Error(`ENOENT: ${p}`))) },
-    launches: { agentDir: join(o.tmp, ".pi/agent"), consume: async () => ({ status: "ok" }) },
+    launches: { agentDir: join(o.tmp, ".pi/agent"), consume: async () => ({ status: "ok", version: "1.0.0" }) },
     runs: new Set(),
     record: watched,
     budgetMarks,

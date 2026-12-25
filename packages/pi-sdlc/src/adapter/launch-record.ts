@@ -1,12 +1,13 @@
-// The launch record `<launch dir>/call.json` = `{call, runId}` on disk (spec §7 G1/G2, §15; M6.28b): written whole, read back
+// The launch record `<launch dir>/call.json` = `{call, runId, version}` on disk (spec §7 G1/G2, §15; M6.28b): written whole, read back
 // for G2 when a nonce is not in memory (a cold resume: a pi restart, or a `/resume` reload, activates a new launch store).
 // - `writeCallFile`: the whole file to a temp file (mode 0600, no symbolic link followed, synced), renamed over the record, the
 //   directory synced (best effort). A crash leaves the old record or the new one, never a torn one.
 // - `recallCall`: the record of a nonce, trusted only when the nonce is one path segment (checked before any file-system call),
 //   the launch dir and its parent are real directories (no symbolic link) of this process's uid with mode 0700, and call.json
 //   is a regular file of this uid with no group or other bits, at most CALL_MAX_BYTES, opened without following a link or
-//   blocking, strict UTF-8 JSON of exactly `{call, runId}` with the launch call's constants and this nonce. Anything else is
+//   blocking, strict UTF-8 JSON of exactly `{call, runId, version}` with the launch call's constants and this nonce. Anything else is
 //   `{ok: false, reason}`. Residual risk (§15): a writer of our own uid can write a record that passes.
+// `version` is the pi-sdlc that wrote the record. 0.4 and older wrote none; such a record is read with the version null.
 // Adapter: no pew import.
 import { constants } from "node:fs";
 import { lstat, open, rename, rm } from "node:fs/promises";
@@ -24,7 +25,10 @@ const TEMP_FILE = `.${CALL_FILE}.tmp`;
 const READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_NOCTTY;
 /** No group or other bit: the launch dir and its parent are 0700, call.json 0600. */
 const PRIVATE = 0o077;
-const RECORD_KEYS = ["call", "runId"];
+const RECORD_KEYS = ["call", "runId", "version"];
+const RECORD_KEYS_0_4 = ["call", "runId"];
+/** It is shown to the owner as the version to install. */
+const isVersion = (v: unknown): v is string => typeof v === "string" && v.length <= 64 && /^\d+\.\d+\.\d+[0-9A-Za-z.+-]*$/.test(v);
 const CALL_KEYS = ["args", "concurrency", "foreground", "name", "script"];
 
 interface Owned {
@@ -43,7 +47,8 @@ export interface RecordFile {
 }
 const NODE_FS: RecordFs = { lstat: (p) => lstat(p), open: (p, flags) => open(p, flags) };
 
-export type Recalled = { ok: true; path: string; call: LaunchCall; runId: string | null } | { ok: false; reason: string };
+/** `version`: null for a record of 0.4 or older. */
+export type Recalled = { ok: true; path: string; call: LaunchCall; runId: string | null; version: string | null } | { ok: false; reason: string };
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 /** What an error says without its paths: the system error code (a refusal's reason reaches the model and pew's result.json). */
@@ -106,8 +111,8 @@ async function readPrivate(fs: RecordFs, path: string, uid: number, label: strin
 /** A concurrency `buildLaunchCall` can have written: an integer in 1..MAX_CONCURRENCY. */
 const isConcurrency = (v: unknown): boolean => typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= MAX_CONCURRENCY;
 
-/** The record's call and runId, or why the text is not exactly `{call, runId}` of a launch call of `nonce`. */
-function parseRecord(bytes: Buffer, label: string, nonce: string): { call: LaunchCall; runId: string | null } | { fault: string } {
+/** The record's parts, or why the text is not exactly `{call, runId, version}` of a launch call of `nonce`. */
+function parseRecord(bytes: Buffer, label: string, nonce: string): { call: LaunchCall; runId: string | null; version: string | null } | { fault: string } {
   let raw: unknown;
   try {
     raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
@@ -115,8 +120,10 @@ function parseRecord(bytes: Buffer, label: string, nonce: string): { call: Launc
     // the parser's own message quotes the file: only the kind of failure is kept
     return { fault: `${label} is not UTF-8 JSON${e instanceof TypeError ? " (invalid UTF-8)" : ""}` };
   }
-  if (!isRecord(raw) || !hasKeys(raw, RECORD_KEYS)) return { fault: `${label} is not exactly {call, runId}` };
-  const { call, runId } = raw;
+  const without = isRecord(raw) && hasKeys(raw, RECORD_KEYS_0_4);
+  if (!isRecord(raw) || (!without && !hasKeys(raw, RECORD_KEYS))) return { fault: `${label} is not exactly {call, runId, version}` };
+  const { call, runId, version } = raw;
+  if (!without && !isVersion(version)) return { fault: `${label}: version is no version of pi-sdlc` };
   if (runId !== null && (typeof runId !== "string" || runId === "")) return { fault: `${label}: runId is neither null nor a run id` };
   if (
     !isRecord(call) || !hasKeys(call, CALL_KEYS) || call.name !== LAUNCH_NAME || call.script !== LAUNCH_SCRIPT ||
@@ -125,7 +132,7 @@ function parseRecord(bytes: Buffer, label: string, nonce: string): { call: Launc
     return { fault: `${label}: call is not the /sdlc-hybrid launch call` };
   }
   if (call.args.nonce !== nonce) return { fault: `${label}: the call is not the one of nonce ${nonce}` };
-  return { call: call as unknown as LaunchCall, runId };
+  return { call: call as unknown as LaunchCall, runId, version: isVersion(version) ? version : null };
 }
 
 /** The record of `nonce` under `agentDir`, when it can be trusted (header); `uid`: this process's (`process.getuid()`). */
@@ -147,7 +154,7 @@ export async function recallCall(agentDir: string, nonce: string, uid: number | 
   if ("fault" in read) return { ok: false, reason: read.fault };
   const parsed = parseRecord(read.bytes, `${shown}/${CALL_FILE}`, nonce);
   if ("fault" in parsed) return { ok: false, reason: parsed.fault };
-  return { ok: true, path, call: parsed.call, runId: parsed.runId };
+  return { ok: true, path, ...parsed };
 }
 
 /** The directory's entries to disk after the rename. Best effort: some file systems refuse it, and the rename is done. */

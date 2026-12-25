@@ -158,7 +158,7 @@ async function scenario(o: Options = {}): Promise<Scenario> {
     const made = await createLaunchDir(agentDir, "n-1", contextFiles);
     assert.ok(made.ok, made.ok ? "" : made.reason);
     const call = buildLaunchCall({ task: TASK, seed: "ab12cd34", nonce: "n-1", startContext: made.startContext });
-    const launches = createLaunchStore({ agentDir, writeFile: (p, d) => writeFile(p, d) });
+    const launches = createLaunchStore({ version: "1.0.0", agentDir, writeFile: (p, d) => writeFile(p, d) });
     assert.equal((await launches.record(call)).ok, true);
     const input = call.args;
 
