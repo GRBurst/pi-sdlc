@@ -11,6 +11,7 @@ import {
   READ_CAP,
   READ_STDERR_BYTES,
   READ_TIMEOUT_MS,
+  boundedReadCmd,
   checkCmd,
   checkSeconds,
   classifyCheck,
@@ -86,11 +87,16 @@ const SPEC_MARK_TEXT =
 /** The check text of a user command: the same wrapper, the marking between the temp file and `timeout`. */
 const userCheckText = (s: string, word: string): string =>
   checkText(s, word).replace("; timeout -k", () => `; ${SPEC_MARK_TEXT}timeout -k`);
-const readText = (word: string): string =>
-  `f= e=; trap 'rm -f "$f" "$e"; exit 143' TERM; ` +
-  `f=$(trap '' TERM; exec mktemp) || exit 126; e=$(trap '' TERM; exec mktemp) || { rm -f "$f"; exit 126; }; /bin/sh -c ${word} >"$f" 2>"$e"; c=$?; [ $c -eq 125 ] && c=1; ` +
-  `if [ $c -eq 0 ]; then if n=$(wc -c <"$f"); then if [ $n -le 1048576 ]; then cat "$f" || c=126; ` +
+const PRINT_TEXT =
+  `[ $c -eq 125 ] && c=1; if [ $c -eq 0 ]; then if n=$(wc -c <"$f"); then if [ $n -le 1048576 ]; then cat "$f" || c=126; ` +
   `else c=125; fi; else c=126; fi; fi; tail -c 8192 "$e" >&2; rm -f "$f" "$e"; exit $c`;
+const TWO_FILES_TEXT = `f=$(trap '' TERM; exec mktemp) || exit 126; e=$(trap '' TERM; exec mktemp) || { rm -f "$f"; exit 126; }; `;
+const readText = (word: string): string =>
+  `f= e=; trap 'rm -f "$f" "$e"; exit 143' TERM; ${TWO_FILES_TEXT}/bin/sh -c ${word} >"$f" 2>"$e"; c=$?; ${PRINT_TEXT}`;
+/** The read that ends itself: the read's files and printing around the check's `timeout` and traps. */
+const boundedReadText = (s: string, word: string): string =>
+  `f= e=; trap '{ kill -TERM -$! || { kill -KILL $! -$!; wait $!; }; } 2>/dev/null; rm -f "$f" "$e"; exit 143' TERM; ${TWO_FILES_TEXT}` +
+  `timeout -k 10 ${s} /bin/sh -c ${word} >"$f" 2>"$e" & wait $!; c=$?; trap 'kill -TERM -$! 2>/dev/null; rm -f "$f" "$e"; exit 143' TERM; ${PRINT_TEXT}`;
 const out = (exitCode: number | null, stdout = "", stderr = ""): ShellOutput => ({ exitCode, stdout, stderr });
 
 describe("the oracle shWord", () => {
@@ -219,6 +225,21 @@ describe("readCmd and gitCmd", () => {
   test("git plumbing is unwrapped, 120 s", () => {
     assert.equal(GIT_TIMEOUT_MS, 120000);
     assert.deepEqual(gitCmd("git rev-parse HEAD"), { cmd: "git rev-parse HEAD", timeoutMs: 120000 });
+  });
+});
+
+describe("boundedReadCmd", () => {
+  test("a read bounded by `timeout` like a check, pew's timer CHECK_GRACE_MS above it; no new file is marked", () => {
+    assert.deepEqual(boundedReadCmd("scan --json", 120000), { cmd: boundedReadText("120", "'scan --json'"), timeoutMs: 150000 });
+    const r = prng(0xb0d);
+    for (let i = 0; i < 200; i++) {
+      const c = randomString(r);
+      assert.deepEqual(boundedReadCmd(c, 1500), { cmd: boundedReadText("1.5", q(c)), timeoutMs: 31500 });
+    }
+  });
+  test("the bound is a check's: RangeError outside of it", () => {
+    for (const ms of [0, -1, NaN, Infinity, MAX_CHECK_MS + 1]) assert.throws(() => boundedReadCmd("x", ms), RangeError, String(ms));
+    assert.throws(() => boundedReadCmd("a\u0000b", 1000), RangeError);
   });
 });
 

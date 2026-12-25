@@ -1,8 +1,8 @@
 // Bounded shell commands (spec §5.5). Pure: no node, pi or pew imports. Every shell effect the core
 // emits goes through one of three wrappers: a check (bounded by `timeout`, its output tailed through a
 // temp file; the user's own commands also mark the checkout's new files intent-to-add, see `userCheckCmd`), a read
-// (its output printed only up to READ_CAP) or git plumbing (unwrapped). pew runs
-// the text with `spawn(cmd, {shell: true})` and resolves `{exitCode, stdout, stderr}` for any exit.
+// (its output printed only up to READ_CAP; a configured command's is also bounded by `timeout`) or git plumbing
+// (unwrapped). pew runs the text with `spawn(cmd, {shell: true})` and resolves `{exitCode, stdout, stderr}` for any exit.
 import { CHECK_GRACE_MS, MAX_TIMER_MS } from "./config.ts";
 import type { Effect } from "./types.ts";
 
@@ -77,21 +77,24 @@ const MARK_NEW_FILES =
  * making the file and printing its name. The shell's own trap runs after the assignment. */
 const MKTEMP = `$(trap '' TERM; exec mktemp)`;
 
-/** What a check's wrapper does on TERM, right at any step of it: `$f` is empty until the file is made, `$!` until the check is
- * forked. The check's group gets the TERM (`timeout` follows with its KILL). No such group: `timeout` has not made it yet, and
- * the forked process may have missed the TERM (some shells lose one there), so it is killed, with the group it may just have
- * made, and waited for: its redirection would make `$f` anew after the `rm`. */
-const ON_TERM = `{ kill -TERM -$! || { kill -KILL $! -$!; wait $!; }; } 2>/dev/null; rm -f "$f"; exit 143`;
+/** What a wrapper does on TERM that has `timeout` in the background, right at any step of it: a name in `files` is empty until
+ * the file is made, `$!` until the check is forked. The check's group gets the TERM (`timeout` follows with its KILL). No such
+ * group: `timeout` has not made it yet, and the forked process may have missed the TERM (some shells lose one there), so it is
+ * killed, with the group it may just have made, and waited for: its redirection would make `$f` anew after the `rm`. */
+const onTerm = (files: string): string => `{ kill -TERM -$! || { kill -KILL $! -$!; wait $!; }; } 2>/dev/null; rm -f ${files}; exit 143`;
 /** The same once the check has been waited for: its pid may be another process's by then, so only what is left of its group gets
  * the TERM. */
-const ON_TERM_ENDED = `kill -TERM -$! 2>/dev/null; rm -f "$f"; exit 143`;
+const onTermEnded = (files: string): string => `kill -TERM -$! 2>/dev/null; rm -f ${files}; exit 143`;
+
+/** The user's or the plan's text under `timeout`, which puts it in a process group of its own. */
+const underTimeout = (cmd: string, n: number): string => `timeout -k ${CHECK_KILL_AFTER_S} ${seconds(n)} /bin/sh -c ${q(cmd)}`;
 
 /** `mark` (empty or MARK_NEW_FILES) is run between the temp file and `timeout`; the temp file is reused after it. */
 function boundedCheck(cmd: string, ms: number, mark: string): ShellCommand {
   const n = checkMillis(ms);
   return {
-    cmd: `f=; trap '${ON_TERM}' TERM; f=${MKTEMP} || exit 125; ` +
-      `${mark}timeout -k ${CHECK_KILL_AFTER_S} ${seconds(n)} /bin/sh -c ${q(cmd)} >"$f" 2>&1 & wait $!; c=$?; trap '${ON_TERM_ENDED}' TERM; ` +
+    cmd: `f=; trap '${onTerm('"$f"')}' TERM; f=${MKTEMP} || exit 125; ` +
+      `${mark}${underTimeout(cmd, n)} >"$f" 2>&1 & wait $!; c=$?; trap '${onTermEnded('"$f"')}' TERM; ` +
       `tail -c ${CHECK_OUTPUT_BYTES} "$f"; rm -f "$f"; exit $c`,
     timeoutMs: n + CHECK_GRACE_MS,
   };
@@ -113,6 +116,14 @@ export function userCheckCmd(cmd: string, ms: number): ShellCommand {
   return boundedCheck(cmd, ms, MARK_NEW_FILES);
 }
 
+/** A read's two temp files, `$f` for stdout and `$e` for stderr. */
+const READ_FILES = '"$f" "$e"';
+const MAKE_READ_FILES = `f=${MKTEMP} || exit 126; e=${MKTEMP} || { rm -f "$f"; exit 126; }; `;
+/** The end of a read's wrapper, `$c` being the command's exit code. */
+const PRINT_READ = `[ $c -eq 125 ] && c=1; ` +
+  `if [ $c -eq 0 ]; then if n=$(wc -c <"$f"); then if [ $n -le ${READ_CAP} ]; then cat "$f" || c=126; ` +
+  `else c=125; fi; else c=126; fi; fi; tail -c ${READ_STDERR_BYTES} "$e" >&2; rm -f ${READ_FILES}; exit $c`;
+
 /** A read: stdout into a temp file, printed iff it holds ≤ READ_CAP bytes, else exit 125; stderr into
  * a second temp file, whose last READ_STDERR_BYTES go to stderr. 125 means oversized only: the
  * command's own 125 becomes 1, and the wrapper's own failures (mktemp, wc, cat) exit 126. Any other
@@ -121,11 +132,20 @@ export function userCheckCmd(cmd: string, ms: number): ShellCommand {
  * it was being forked and missed it (rare; the KILL ends it either way). */
 export function readCmd(cmd: string): ShellCommand {
   return {
-    cmd: `f= e=; trap 'rm -f "$f" "$e"; exit 143' TERM; f=${MKTEMP} || exit 126; e=${MKTEMP} || { rm -f "$f"; exit 126; }; ` +
-      `/bin/sh -c ${q(cmd)} >"$f" 2>"$e"; c=$?; [ $c -eq 125 ] && c=1; ` +
-      `if [ $c -eq 0 ]; then if n=$(wc -c <"$f"); then if [ $n -le ${READ_CAP} ]; then cat "$f" || c=126; ` +
-      `else c=125; fi; else c=126; fi; fi; tail -c ${READ_STDERR_BYTES} "$e" >&2; rm -f "$f" "$e"; exit $c`,
+    cmd: `f= e=; trap 'rm -f ${READ_FILES}; exit 143' TERM; ${MAKE_READ_FILES}/bin/sh -c ${q(cmd)} >"$f" 2>"$e"; c=$?; ${PRINT_READ}`,
     timeoutMs: READ_TIMEOUT_MS,
+  };
+}
+
+/** A read of a command that is not the machine's own and may hang: `readCmd`, bounded like a check. `timeout` ends it with 124
+ * (137 if it took the KILL) before pew's timer would: pew records an exit code, and a resumed run gets it again, while a shell
+ * that pew's own timer ended is not recorded and would be run a second time, perhaps with another answer. The command's own 124 reads as a timeout. */
+export function boundedReadCmd(cmd: string, ms: number): ShellCommand {
+  const n = checkMillis(ms);
+  return {
+    cmd: `f= e=; trap '${onTerm(READ_FILES)}' TERM; ${MAKE_READ_FILES}` +
+      `${underTimeout(cmd, n)} >"$f" 2>"$e" & wait $!; c=$?; trap '${onTermEnded(READ_FILES)}' TERM; ${PRINT_READ}`,
+    timeoutMs: n + CHECK_GRACE_MS,
   };
 }
 

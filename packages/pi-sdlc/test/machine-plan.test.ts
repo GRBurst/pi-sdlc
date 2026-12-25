@@ -1535,7 +1535,8 @@ describe("configured witness commands in the plan phase (F3: AC-11, AC-13..AC-15
     ["a signal", shell(null), "command tokens: exited by signal"],
     ["no output", shell(0), "command tokens: (root): not JSON"],
     ["a bad document beside a good witness", doc(auth, { ...auth, path: "/etc/passwd" }), "command tokens: witnesses.1.path: must be a toplevel-relative path"],
-    ["a timeout", err("TIMEOUT", "after 120000 ms\nkilled"), "command tokens: TIMEOUT: after 120000 ms"],
+    ["a timeout", shell(124), "command tokens: timed out after 120 s"],
+    ["pew's own timeout", err("TIMEOUT", "after 150000 ms\nkilled"), "command tokens: TIMEOUT: after 150000 ms"],
     ["a failed effect", err("EFFECT_FAILED", "spawn"), "command tokens: EFFECT_FAILED: spawn"],
   ];
   for (const [what, answer, undecided] of FAILURES) {

@@ -13,7 +13,7 @@ import { createLaunchDir } from "../src/adapter/launch-dir.ts";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
 import { makeSdlcHybrid } from "../src/adapter/workflow.ts";
 import type { SdlcHybridDeps } from "../src/adapter/workflow.ts";
-import { CHECK_GRACE_MS, CHECK_OUTPUT_BYTES, READ_CAP, READ_STDERR_BYTES, READ_TIMEOUT_MS, checkCmd, classifyCheck, q, readCmd, userCheckCmd } from "../src/core/commands.ts";
+import { CHECK_GRACE_MS, CHECK_OUTPUT_BYTES, READ_CAP, READ_STDERR_BYTES, READ_TIMEOUT_MS, boundedReadCmd, checkCmd, classifyCheck, q, readCmd, userCheckCmd } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { buildLaunchCall } from "../src/core/launch.ts";
 import { STATUS_CMD, commitCmd, parseStatus } from "../src/core/phase-slices.ts";
@@ -1500,6 +1500,40 @@ describe("the read wrapper on a real sh (§5.5, M1.10a review F12)", () => {
   });
 });
 
+describe("F3: the wrapper of a witness command on a real sh", () => {
+  test("a command that hangs is an exit code well before pew's timer, so pew records it: its group is ended, nothing is printed, no temp file stays", async () => {
+    const box = gitSandbox("sdlc-bound-");
+    try {
+      const tmp = join(box.base, "tmp");
+      mkdirSync(tmp);
+      const late = join(box.base, "late");
+      const run = (cmd: string, ms = 60000) => {
+        const bounded = boundedReadCmd(cmd, ms);
+        // the KILL after 10 s comes sooner, for the test's sake only
+        return box.exec(bounded.cmd.replace("timeout -k 10 ", "timeout -k 0.3 "), { timeoutMs: bounded.timeoutMs, env: { TMPDIR: tmp } });
+      };
+      const hung = await run(`echo '{}'; echo why >&2; (sleep 1.5; : >${q(late)}) & sleep 60`, 300);
+      assert.deepEqual(hung, { exitCode: 124, stdout: "", stderr: "why\n" });
+      const stubborn = await run("trap '' TERM; echo '{}'; while :; do sleep 0.05; done", 300);
+      assert.deepEqual([stubborn.exitCode, stubborn.stdout], [137, ""]);
+      await new Promise((r) => setTimeout(r, 1500));
+      assert.ok(!existsSync(late), "what the command had started has ended with it");
+
+      const cases: [string, number, string][] = [
+        ["echo '{}'", 0, "{}\n"], ["echo '{}'; exit 124", 124, ""], ["echo '{}'; exit 125", 1, ""], ["echo '{}'; exit 3", 3, ""],
+        ["head -c 1048577 /dev/zero", 125, ""], ["cat", 0, ""],
+      ];
+      for (const [cmd, exitCode, stdout] of cases) {
+        const r = await run(cmd);
+        assert.deepEqual([r.exitCode, r.stdout], [exitCode, stdout], cmd);
+      }
+      assert.deepEqual(readdirSync(tmp), []);
+    } finally {
+      box.remove();
+    }
+  });
+});
+
 // A cancel is one TERM to the wrapper's group, and it can arrive between any two steps of the wrapper. Each window is held open
 // (a stand-in on the PATH that waits for the test, or the shell's own trace), never hit by luck.
 const NEEDS_PROC = { skip: existsSync("/proc/self/cwd") ? false : "reads /proc" };
@@ -1509,6 +1543,7 @@ describe("a cancel at any moment of a wrapper leaves no temp file and no running
   const check: Wrapper = (cmd) => checkCmd(cmd, 120000).cmd;
   const userCheck: Wrapper = (cmd) => userCheckCmd(cmd, 120000).cmd;
   const read: Wrapper = (cmd) => readCmd(cmd).cmd;
+  const boundedRead: Wrapper = (cmd) => boundedReadCmd(cmd, 120000).cmd;
 
   interface Held {
     box: GitSandbox;
@@ -1587,7 +1622,7 @@ describe("a cancel at any moment of a wrapper leaves no temp file and no running
     }
   };
 
-  for (const [name, wrapper, nth] of [["checkCmd", check, 1], ["userCheckCmd", userCheck, 1], ["readCmd, first file", read, 1], ["readCmd, second file", read, 2]] as const) {
+  for (const [name, wrapper, nth] of [["checkCmd", check, 1], ["userCheckCmd", userCheck, 1], ["readCmd, first file", read, 1], ["readCmd, second file", read, 2], ["boundedReadCmd, first file", boundedRead, 1], ["boundedReadCmd, second file", boundedRead, 2]] as const) {
     test(`${name}: a cancel while mktemp has made the file and not yet printed its name`, async () => {
       const made = await cancelWhile(wrapper, "mktemp", ({ tmp, hold }) =>
         `f=$(PATH=${q(PATH)} mktemp) || exit\nif [ "$(ls ${q(tmp)} | wc -l)" -eq ${nth} ]; then ${hold}; fi\necho "$f"`);
@@ -1595,7 +1630,7 @@ describe("a cancel at any moment of a wrapper leaves no temp file and no running
     });
   }
 
-  for (const [name, wrapper] of [["checkCmd", check], ["userCheckCmd", userCheck]] as const) {
+  for (const [name, wrapper] of [["checkCmd", check], ["userCheckCmd", userCheck], ["boundedReadCmd", boundedRead]] as const) {
     // ignoring the TERM: a forked child that has not reset the wrapper's trap yet misses the signal (dash)
     test(`${name}: a cancel that the check's process misses, before \`timeout\` has made its own group`, async () => {
       const missed = await cancelWhile(wrapper, "timeout", ({ hold }) => `trap '' TERM\n${hold}\nPATH=${q(PATH)} exec timeout "$@"`);
@@ -1604,7 +1639,7 @@ describe("a cancel at any moment of a wrapper leaves no temp file and no running
   }
 
   // bash expands PS4 before each step it traces: a PS4 that sends the TERM puts it exactly between two steps
-  for (const [name, wrapper] of [["checkCmd", check], ["userCheckCmd", userCheck], ["readCmd", read]] as const) {
+  for (const [name, wrapper] of [["checkCmd", check], ["userCheckCmd", userCheck], ["readCmd", read], ["boundedReadCmd", boundedRead]] as const) {
     test(`${name}: a TERM before each step of the wrapper in turn`, async (t) => {
       const s = sandbox();
       try {

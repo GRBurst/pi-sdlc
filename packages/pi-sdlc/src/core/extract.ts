@@ -1,7 +1,7 @@
 // Plan-time extractors for the deterministic tier scoring (AC-4..AC-8, CT-7, CT-8): the planned
 // paths, the test/doc/subject classification, the tree/manifest/refs read commands, and the reducer
 // from their outputs to witnesses, levels and the `score` evidence. Pure: no node, pi or pew imports.
-import { READ_CAP, classifyRead, q, readCmd } from "./commands.ts";
+import { READ_CAP, READ_TIMEOUT_MS, boundedReadCmd, classifyRead, q, readCmd } from "./commands.ts";
 import type { ShellOutput } from "./commands.ts";
 import type { ScoringConfig } from "./config.ts";
 import { clip } from "./decode.ts";
@@ -42,9 +42,9 @@ export function refsShell(launchHead: string, basename: string, index = 0): Shel
   };
 }
 
-/** A configured witness command as it is: a bounded read in the launch checkout, never a check (those mark the checkout's new files). */
+/** A configured witness command as it is: a read in the launch checkout that ends itself, never a check (those mark the checkout's new files). */
 export function commandShell(cmd: string, index: number): ShellEffect {
-  return { kind: "shell", label: commandLabel(index), worktree: null, ...readCmd(cmd) };
+  return { kind: "shell", label: commandLabel(index), worktree: null, ...boundedReadCmd(cmd, READ_TIMEOUT_MS) };
 }
 
 // --- AC-5: the planned paths and their classification ---
@@ -179,6 +179,7 @@ export function applyCommand(state: ScoreState, out: ShellOutput, name: string):
   if (state.undecided !== null) return state;
   const read = `command ${name}`;
   if (classifyRead(out) === "oversized") return undecide(state, `${read}: stdout over ${READ_CAP} bytes`);
+  if (out.exitCode === 124) return undecide(state, `${read}: timed out after ${READ_TIMEOUT_MS / 1000} s`);
   if (out.exitCode !== 0) return undecide(state, failed(read, out));
   const parsed = parseWitnessDoc(out.stdout);
   if (!parsed.ok) return markUndecided(state, read, parsed.errors[0] ?? "invalid"); // an unknown key's name may hold line ends

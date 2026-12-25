@@ -3,7 +3,7 @@
 // the undecided reason and the byte-stable `score` evidence.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { READ_CAP, READ_TIMEOUT_MS, q, readCmd } from "../src/core/commands.ts";
+import { READ_CAP, READ_TIMEOUT_MS, boundedReadCmd, q, readCmd } from "../src/core/commands.ts";
 import type { ShellOutput } from "../src/core/commands.ts";
 import type { ScoringConfig } from "../src/core/config.ts";
 import {
@@ -437,11 +437,11 @@ const docOut = (...witnesses: readonly unknown[]): ShellOutput => out(JSON.strin
 /** A decided score of a plan with `files`, before its reads. */
 const scoring = (...files: string[]): ScoreState => scoreStart(plan([{ files, tests: [] }]), SCORING, MARKERS);
 
-test("CT-3, NEG-1: a command is a plain bounded read outside every worktree, its text as it is, labelled by its position", () => {
+test("CT-3, NEG-1: a command is a read that ends itself after 120 s, outside every worktree, its text as it is, labelled by its position", () => {
   assert.equal(commandLabel(0), "score-command:-:0");
   assert.equal(commandLabel(7), "score-command:-:7");
   for (const cmd of ["scan --json", "f() { echo '{}'; }\nf \"$HOME\" # it's"]) {
-    assert.deepEqual(commandShell(cmd, 3), { kind: "shell", label: "score-command:-:3", worktree: null, ...readCmd(cmd) });
+    assert.deepEqual(commandShell(cmd, 3), { kind: "shell", label: "score-command:-:3", worktree: null, ...boundedReadCmd(cmd, 120000) });
     assert.ok(commandShell(cmd, 3).cmd.includes(`/bin/sh -c ${q(cmd)} >`));
     assert.ok(!commandShell(cmd, 3).cmd.includes("git "), "nothing marks new files");
   }
@@ -473,7 +473,9 @@ test("AC-13, NEG-3: a command that fails, or whose document has any error, undec
   const valid = docOut(good).stdout;
   const cases: [ShellOutput, string][] = [
     [out(valid, 125), `command scan: stdout over ${READ_CAP} bytes`],
+    [out(valid, 124), "command scan: timed out after 120 s"],
     [out(valid, 1), "command scan: exited 1"],
+    [out(valid, 137), "command scan: exited 137"],
     [out(valid, 126), "command scan: exited 126"],
     [out(valid, 127), "command scan: exited 127"],
     [out(valid, null), "command scan: exited by signal"],
