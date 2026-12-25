@@ -335,7 +335,9 @@ the approved suite check, otherwise its items go to the backlog. Rulings routed
 to you are bundled in `proposals/adjust.md` behind one checkpoint,
 `sdlc-adjust`; No stops the run (partial branch of the accepted slices, as
 above). The slice then runs like any other, on the same ladder; if it exhausts
-the ladder the run stops with the partial branch. The backlog (every `backlog`
+the ladder the run stops with the partial branch. Questions that come up inside
+it get a consult of their own: `proposals/adjust-assess.md`, behind
+`sdlc-adjust-assess`. The backlog (every `backlog`
 and unassessed item) is listed in the ledger and the report.
 
 ## The ledger and the report

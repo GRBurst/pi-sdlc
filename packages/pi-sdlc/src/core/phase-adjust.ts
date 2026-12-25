@@ -8,8 +8,8 @@
 //
 // Any owner-routed ruling of the batches that ruled (S3 whatever its disposition, an escalation, an S1/S2 that `humanAt`
 // routes) → one proposal (`proposals/adjust.md`; the assess-only stage's `proposals/adjust-assess.md`) in the launch dir and
-// one checkpoint `sdlc-adjust`, both outside every scope: Yes → the owner's items take their dispositions, decided by the
-// owner, the ledger written; No → the owner's items `rejected`, the items disposed `adjustment` to the backlog (no adjustment
+// one checkpoint named after it (`sdlc-adjust`, `sdlc-adjust-assess`), both outside every scope: Yes → the owner's items take
+// their dispositions, decided by the owner, the ledger written; No → the owner's items `rejected`, the items disposed `adjustment` to the backlog (no adjustment
 // slice runs), the ledger written, then the run ends `human_stop` with the partial branch of the accepted slices (the slices
 // phase's `partialBranch`) and `run.proposal`.
 //
@@ -36,7 +36,7 @@ import { ledgerWrite } from "./ledger.ts";
 import { openEffect, openedWorktree, readHead } from "./open-slice.ts";
 import { afterPartial, partialBranch, startAt } from "./phase-slices.ts";
 import { validatePlan } from "./plan.ts";
-import { adjustCheckpoint, adjustProposal } from "./proposal.ts";
+import { adjustCheckpoint, adjustName, adjustProposal } from "./proposal.ts";
 import type { AdjustItem } from "./proposal.ts";
 import { adjustmentPlanPrompt, adjustmentReviewPrompt, findingLine } from "./prompts.ts";
 import type { AdjustmentFacts } from "./prompts.ts";
@@ -47,7 +47,7 @@ import type { Adjustment, DispositionKind, EffectResult, LedgerEntry, Slice, Tdd
 
 /** The proposal's name in the launch dir (spec §5.6 (3)); the assess-only stage's has its own, so that both are kept (§5.6 (8)). */
 const proposalName = (run: RunFacts): string => (run.adjust === "assess" ? "proposals/adjust-assess.md" : "proposals/adjust.md");
-const CHECKPOINT = "adjust checkpoint sdlc-adjust";
+const checkpointOf = (run: RunFacts): string => `adjust checkpoint ${adjustName(proposalName(run))}`;
 /** The evidence of the adjustment slice's plan (spec §5.6 (5)). */
 const EVIDENCE = "plan:adjust";
 
@@ -193,16 +193,16 @@ function proposed(state: RunState<Sub>, sub: Extract<Sub, { step: "proposal" }>,
     return proceed(at(run, next), { kind: "checkpoint", ...adjustCheckpoint(sub.owner.length, path, sub.text) });
   } catch (e) {
     if (!(e instanceof RangeError)) throw e;
-    return finish(at(run, next), "failed", `${CHECKPOINT}: ${clip(e.message)}`);
+    return finish(at(run, next), "failed", `${checkpointOf(run)}: ${clip(e.message)}`);
   }
 }
 
 /** The owner's answer (spec §5.6 (3), Owner channel): Yes → the owner's items take their dispositions; No → they are `rejected`,
  * the adjustment's items go to the backlog, the ledger written, then the stop naming the proposal (`run.proposal`). */
 function decided(state: RunState<Sub>, cfg: SdlcConfig, sub: Extract<Sub, { step: "checkpoint" }>, r: EffectResult): PhaseAdvance {
-  if (!r.ok) return failedEffect(state, CHECKPOINT, r);
+  if (!r.ok) return failedEffect(state, checkpointOf(state.run), r);
   const d = checkpointValue(r.value);
-  if (d === null) return finish(state, "failed", `${CHECKPOINT}: unexpected result (an approval)`);
+  if (d === null) return finish(state, "failed", `${checkpointOf(state.run)}: unexpected result (an approval)`);
   const run: RunFacts = d.viewWarning === null ? state.run : { ...state.run, warnings: [...state.run.warnings, clip(d.viewWarning)] };
   const mine = new Map(sub.owner.map((o) => [o.qid, o.disposition] as const));
   const byOwner = (decision: (e: LedgerEntry, disposition: DispositionKind) => LedgerEntry["decision"]): LedgerEntry[] =>

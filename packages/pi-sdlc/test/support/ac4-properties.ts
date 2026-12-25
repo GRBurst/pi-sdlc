@@ -226,16 +226,15 @@ export const usageEndsTheRun: Check = ({ effects }) => {
 };
 
 /** Every `checkpoint` is before the first `openWorktree`, except `sdlc-shift-q<n>` and `sdlc-adjust` (spec §16 AC4, rev 6.1);
- * `sdlc-adjust` only after `phase adjust`. */
+ * `sdlc-adjust` (of the assess-only stage `sdlc-adjust-assess`) only after `phase adjust`. */
 export const checkpointsBeforeOpen: Check = ({ effects }) => {
   const first = indexWhere(effects, (e) => e.kind === "openWorktree");
   return effects.flatMap((e, i) => {
     if (e.kind !== "checkpoint") return [];
     const adjusted = effects.slice(0, i).some((x) => x.kind === "phase" && x.name === "adjust");
-    if (e.name === "sdlc-adjust" && !adjusted) return [`${at(i, e)}: sdlc-adjust before phase adjust`];
+    if (isAdjustCheckpoint(e.name) && !adjusted) return [`${at(i, e)}: ${e.name} before phase adjust`];
     if (first === -1 || i < first) return [];
-    if (/^sdlc-shift-q[0-9]+$/.test(e.name)) return [];
-    if (e.name === "sdlc-adjust") return [];
+    if (isOwnerCheckpoint(e.name)) return [];
     return [`${at(i, e)}: after the first openWorktree (#${first})`];
   });
 };
@@ -587,7 +586,8 @@ const isConsultFile = (k: string): boolean => k.startsWith("proposals/") || k ==
 /** The ids a queue or assess-only batch sends (`queuePrompt`: `… one ruling for each of q1, q2, exactly once each …`). */
 export const batchIds = (prompt: string): string[] => /one ruling for each of (q[0-9]+(?:, q[0-9]+)*), exactly once each/.exec(prompt)?.[1].split(", ") ?? [];
 const qNum = (qid: string): number => Number(qid.slice(1));
-const isOwnerCheckpoint = (name: string): boolean => /^sdlc-shift-q[0-9]+$/.test(name) || name === "sdlc-adjust";
+const isAdjustCheckpoint = (name: string): boolean => name === "sdlc-adjust" || name === "sdlc-adjust-assess";
+const isOwnerCheckpoint = (name: string): boolean => /^sdlc-shift-q[0-9]+$/.test(name) || isAdjustCheckpoint(name);
 
 /** No guardian effect inside a scope (AC15): every guardian send, and every launch write of a consult's files (a proposal, the
  * ledger), names no worktree (`worktree: null`, outside every scope, spec §9). */
@@ -665,17 +665,17 @@ export const ledgerAfterGuardian: Check = ({ effects }) =>
  * (`view`) is in no slice's worktree. */
 export const ownerCheckpointsOutside: Check = (t) => [...ownerCheckpointsNoScope(t), ...ownerCheckpointsInConsult(t)];
 /** An owner checkpoint stands in a consult's interleave (outside every scope): directly after the launch write of its own
- * proposal alone (`proposals/q<n>.md` for `sdlc-shift-q<n>`, `proposals/adjust.md` or `proposals/adjust-assess.md` for `sdlc-adjust`),
+ * proposal alone (`proposals/q<n>.md` for `sdlc-shift-q<n>`, `proposals/adjust.md` for `sdlc-adjust`, `proposals/adjust-assess.md` for `sdlc-adjust-assess`),
  * and between it and the guardian send before it (a blocking one's, schema ruling; a queue or assess-only batch's, schema
  * queueRuling) only the consult's own effects. */
 export const ownerCheckpointsInConsult: Check = ({ effects }) =>
   effects.flatMap((e, i) => {
     if (e.kind !== "checkpoint" || !isOwnerCheckpoint(e.name)) return [];
     const shift = /^sdlc-shift-(q[0-9]+)$/.exec(e.name);
-    const names = shift !== null ? [`proposals/${shift[1]}.md`] : ["proposals/adjust.md", "proposals/adjust-assess.md"];
+    const proposal = `proposals/${shift?.[1] ?? e.name.slice("sdlc-".length)}.md`;
     const prev = effects[i - 1];
     const keys = prev?.kind === "writeFiles" && prev.target === "launch" && prev.worktree === null ? Object.keys(prev.files) : [];
-    if (keys.length !== 1 || !names.includes(keys[0])) return [`${at(i, e)}: not directly after the launch write of its proposal`];
+    if (keys.length !== 1 || keys[0] !== proposal) return [`${at(i, e)}: not directly after the launch write of its proposal`];
     let j = i - 1;
     while (j >= 0 && !isGuardianSend(effects[j]) && inConsult(effects[j])) j--;
     const send = effects[j];
@@ -809,7 +809,7 @@ export const queueConservation: Check = ({ effects, run, info, steps }) => {
     } else if (finalized && B.flat().join() !== Q.join()) out.push(`${c.kind}: the batches sent ${B.flat().join(", ") || "nothing"}, the queue held ${Q.join(", ")}`);
   }
   // an entry ends `adjustment` only if an adjustment slice ran; the owner's No and a slice not run send them to the backlog
-  const ownerNo = steps.some((s, i) => (open === -1 || i < open) && s.effect.kind === "checkpoint" && s.effect.name === "sdlc-adjust" && s.result.ok && (s.result.value as { approved?: unknown }).approved === false);
+  const ownerNo = steps.some((s, i) => (open === -1 || i < open) && s.effect.kind === "checkpoint" && isAdjustCheckpoint(s.effect.name) && s.result.ok && (s.result.value as { approved?: unknown }).approved === false);
   const adjRan = adjId !== null && !run.warnings.some((w) => w.includes("adjustment slice not opened"));
   if (ownerNo || (finalized && !adjRan)) for (const e of run.ledger) if (e.decision === "adjustment") out.push(`${e.qid} ends adjustment and no adjustment slice ran`);
   return out;

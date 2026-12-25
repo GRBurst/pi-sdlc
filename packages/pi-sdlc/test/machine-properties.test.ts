@@ -538,6 +538,22 @@ function guideViolations(t: Trace): string[] {
   return out;
 }
 
+/** What a resume relies on (0.5, amendment A8): pew keeps an owner's answer by the checkpoint's name, so a name twice in a run could
+ * give the second question the first one's; and it keeps no turn that failed, so a session that went on after one could not be
+ * brought back. */
+function resumeViolations(t: Trace): string[] {
+  const out: string[] = [];
+  const names = new Set<string>();
+  const failed = new Set<string>();
+  t.steps.forEach(({ effect: e, result }, i) => {
+    if (e.kind === "checkpoint" && (names.has(e.name) || !names.add(e.name))) out.push(`#${i} the checkpoint ${e.name} is asked twice`);
+    if (e.kind !== "agent" || e.session === null) return;
+    if (failed.has(e.session)) out.push(`#${i} ${e.label} goes on in ${e.session} after a failed send`);
+    if (!result.ok) failed.add(e.session);
+  });
+  return out;
+}
+
 /** Every send on one session carries the metadata of its create (the adapter's rule, `handleFor`: label, model, step, retries,
  * guides and worktree are the create config, and another on a later send is `INVALID_METADATA`, which fails the run; spec §6,
  * rev 6.17 N3; M6.21b review M2). */
@@ -1035,7 +1051,7 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
 
   test("every agent effect carries the guides its step and the listing's languages give (spec §6, M6.19), and the generator covers them", () => {
     for (const { n, trace } of runs) assert.deepEqual(guideViolations(trace), [], report(trace, `run #${n}`));
-    for (const { n, trace } of runs) assert.deepEqual(sessionViolations(trace), [], report(trace, `run #${n}`));
+    for (const { n, trace } of runs) assert.deepEqual([...sessionViolations(trace), ...resumeViolations(trace)], [], report(trace, `run #${n}`));
     const agents = (step: string) => runs.flatMap((r) => r.trace.effects.flatMap((e) => (e.kind === "agent" && e.step === step ? [e] : [])));
     const count = (what: string, n: number, min: number): void => assert.ok(n >= min, `${what}: ${n} runs, expected at least ${min}`);
     const kinds = new Map(sim.LISTING_KINDS.map((k) => [k, runs.filter((r) => r.listed.kind === k).length]));
@@ -1197,7 +1213,7 @@ describe(`generated runs with waves (${WAVE_RUNS}, seeded: the same generator, s
   test("every property holds on every run, inside its branches too, and every run replays", () => {
     const bad = runs.flatMap(({ n, trace }) => {
       const each = flat(trace);
-      const v = [...violations(trace), ...tierViolations(trace), ...guideViolations(each), ...sessionViolations(each), ...consultViolations(each)];
+      const v = [...violations(trace), ...tierViolations(trace), ...guideViolations(each), ...sessionViolations(each), ...resumeViolations(each), ...consultViolations(each)];
       return v.length === 0 ? [] : [report(trace, `run #${n} (seed ${trace.info.input.seed}): ${v.join("; ")}`)];
     });
     assert.deepEqual(bad.slice(0, 3), []);
@@ -1580,7 +1596,7 @@ describe("M6.20a: the AC4 checkers amended for the v0.2.0 trace shapes (spec §1
       assert.deepEqual(SYNC_PROPERTIES[CP_BEFORE_OPEN](insertAt(rich(), "implement:alpha:0", [cp("sdlc-shift-q1"), cp("sdlc-shift-q12")])), []);
       assert.deepEqual(SYNC_PROPERTIES[CP_BEFORE_OPEN](withAdjust(rich())), []);
     });
-    for (const name of ["sdlc-adjust-x", "sdlc-shift", "sdlc-shift-q", "sdlc-shift-q1x", "sdlc-shift-1", "xsdlc-shift-q1", "sdlc-approve-design", "sdlc-raise-critical", "sdlc-whatever"]) {
+    for (const name of ["sdlc-adjust-x", "sdlc-adjust-assess-x", "sdlc-shift", "sdlc-shift-q", "sdlc-shift-q1x", "sdlc-shift-1", "xsdlc-shift-q1", "sdlc-approve-design", "sdlc-raise-critical", "sdlc-whatever"]) {
       test(`mutant: a checkpoint ${name} after the first openWorktree`, () => caught(CP_BEFORE_OPEN, insertAt(rich(), "implement:alpha:0", [cp(name)]), new RegExp(`checkpoint ${name}`)));
     }
     test("mutant: sdlc-adjust after the first openWorktree and before any phase adjust", () => {
@@ -1957,6 +1973,15 @@ describe("the fix turn's and the scope properties catch planted mutations (spec 
     assert.deepEqual(guides(t, "pre_review:alpha:0:1"), [["nix", "typescript"]]);
     assert.deepEqual(guideViolations(t), []);
     assert.deepEqual(sessionViolations(t), []);
+  });
+  test("mutants: a failed send in the middle of a session; a checkpoint asked again", () => {
+    const t = nixScoped();
+    assert.deepEqual(resumeViolations(t), []);
+    const red = t.steps.findIndex((s) => s.effect.kind === "agent" && s.effect.session !== null);
+    const failed = { ...t, steps: t.steps.map((s, i) => (i === red ? { ...s, result: err("AGENT_TIMEOUT", "late") } : s)) };
+    assert.ok(resumeViolations(failed).some((v) => /implement:alpha:0 goes on in alpha-a0/.test(v)), JSON.stringify(resumeViolations(failed)));
+    const twice = { ...t, steps: t.steps.flatMap((s) => (s.effect.kind === "checkpoint" ? [s, s] : [s])) };
+    assert.ok(resumeViolations(twice).some((v) => /sdlc-approve-design is asked twice/.test(v)), JSON.stringify(resumeViolations(twice)));
   });
   test("mutant: the green turn on the handle carries the extended slice's guides: a send on its session with other guides", () => {
     const t = nixScoped();

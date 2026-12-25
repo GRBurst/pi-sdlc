@@ -156,8 +156,12 @@ export function shiftCheckpoint(qid: string, shift: ShiftTier, sliceId: string, 
   return checkpoint(`sdlc-shift-${qid}`, `Approve shift proposal ${qid} (S${shift}, slice ${sliceId})? Proposal: ${path}`, path, markdown);
 }
 
-/** `sdlc-adjust` (§5.6): the owner's yes/no on the queue consult's proposal. */
+/** The checkpoint of an adjustment proposal (§5.6), named after its file: `sdlc-adjust`, the assess-only stage's
+ * `sdlc-adjust-assess`. pew keeps an answer by the name, so a run's second question must not have the first one's. */
+export const adjustName = (path: string): string => `sdlc-${path.slice(path.lastIndexOf("/") + 1).replace(/\.md$/, "")}`;
+
+/** The owner's yes/no on the queue consult's proposal. */
 export function adjustCheckpoint(ownerItems: number, path: string, markdown: string): C1Checkpoint {
   const n = `${ownerItems} owner-routed item${ownerItems === 1 ? "" : "s"}`;
-  return checkpoint("sdlc-adjust", `Approve adjustment proposal (${n})? Proposal: ${path}`, path, markdown);
+  return checkpoint(adjustName(path), `Approve adjustment proposal (${n})? Proposal: ${path}`, path, markdown);
 }

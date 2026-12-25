@@ -294,6 +294,7 @@ describe("checkpoints", () => {
     const p = "/work/launch/proposals/adjust.md";
     const c = adjustCheckpoint(1, p, md);
     assert.equal(c.name, "sdlc-adjust");
+    assert.equal(adjustCheckpoint(1, "/work/launch/proposals/adjust-assess.md", md).name, "sdlc-adjust-assess", "the second question of a run has a name of its own");
     assert.equal(c.prompt, "Approve adjustment proposal (1 owner-routed item)? Proposal: /work/launch/proposals/adjust.md");
     assert.equal(adjustCheckpoint(2, p, md).prompt, "Approve adjustment proposal (2 owner-routed items)? Proposal: /work/launch/proposals/adjust.md");
     assert.deepEqual(c.context, lines(md.slice(0, -1)));

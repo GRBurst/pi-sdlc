@@ -955,10 +955,10 @@ describe("inside and after the adjustment slice (spec §5.6 (7), (8), Consult co
     assert.ok(d.reachedFinalize);
   });
 
-  test("the assess-only consult's owner-routed ruling: proposals/adjust-assess.md and sdlc-adjust; Yes: decided by the owner, the ledger written, finalize", () => {
-    const d = drive(adjusting({ ...asks(aside), "checkpoint sdlc-adjust": ok({ approved: true, viewWarning: null }) }, answers({ q4: { disposition: "backlog", ruling: S3 } })),
+  test("the assess-only consult's owner-routed ruling: proposals/adjust-assess.md and sdlc-adjust-assess; Yes: decided by the owner, the ledger written, finalize", () => {
+    const d = drive(adjusting({ ...asks(aside), "checkpoint sdlc-adjust-assess": ok({ approved: true, viewWarning: null }) }, answers({ q4: { disposition: "backlog", ruling: S3 } })),
       defaultConfig(), withQueue(3));
-    assert.deepEqual(AFTER_GAMMA(d), ["agent guardian:-:1 @-", LEDGER, "evidence guardian:assess:1", "write launch proposals/adjust-assess.md", "checkpoint sdlc-adjust", LEDGER]);
+    assert.deepEqual(AFTER_GAMMA(d), ["agent guardian:-:1 @-", LEDGER, "evidence guardian:assess:1", "write launch proposals/adjust-assess.md", "checkpoint sdlc-adjust-assess", LEDGER]);
     assert.deepEqual([entry(d, "q4").route, entry(d, "q4").decision, entry(d, "q4").decidedBy], ["owner", "backlog", "owner"]);
     assert.deepEqual(d.run.proposals.map((p) => p.name), ["proposals/adjust-assess.md"]);
     const cp = d.effects.find((e) => e.kind === "checkpoint");
@@ -967,10 +967,10 @@ describe("inside and after the adjustment slice (spec §5.6 (7), (8), Consult co
   });
 
   test("the assess-only consult's owner says No: human_stop with the partial branch at the adjustment slice (accepted), naming the proposal", () => {
-    const d = drive(adjusting({ ...asks(aside), "checkpoint sdlc-adjust": ok({ approved: false, viewWarning: null }) }, answers({ q4: { disposition: "backlog", ruling: S3 } })),
+    const d = drive(adjusting({ ...asks(aside), "checkpoint sdlc-adjust-assess": ok({ approved: false, viewWarning: null }) }, answers({ q4: { disposition: "backlog", ruling: S3 } })),
       defaultConfig(), withQueue(3));
     assert.deepEqual(AFTER_GAMMA(d), [
-      "agent guardian:-:1 @-", LEDGER, "evidence guardian:assess:1", "write launch proposals/adjust-assess.md", "checkpoint sdlc-adjust", LEDGER, "shell partial:gamma:0 @-", "usage",
+      "agent guardian:-:1 @-", LEDGER, "evidence guardian:assess:1", "write launch proposals/adjust-assess.md", "checkpoint sdlc-adjust-assess", LEDGER, "shell partial:gamma:0 @-", "usage",
     ]);
     assert.equal(d.result.status, "human_stop");
     assert.equal(d.result.message, "adjustment proposal rejected (owner-routed: q4)");
@@ -1009,7 +1009,7 @@ describe("inside and after the adjustment slice (spec §5.6 (7), (8), Consult co
   });
 
   test("a cold resume (the state through JSON at every step) runs the adjustment and the assess-only consult the same", () => {
-    const script = (): Script => adjusting({ ...asks(aside), "checkpoint sdlc-adjust": ok({ approved: true, viewWarning: null }) }, answers({ q4: { disposition: "moot", ruling: S3 } }));
+    const script = (): Script => adjusting({ ...asks(aside), "checkpoint sdlc-adjust-assess": ok({ approved: true, viewWarning: null }) }, answers({ q4: { disposition: "moot", ruling: S3 } }));
     const plain = drive(script(), defaultConfig(), withQueue(3));
     const copied = drive(script(), defaultConfig(), withQueue(3), true);
     assert.ok(plain.trace.includes("evidence guardian:assess:1"));
