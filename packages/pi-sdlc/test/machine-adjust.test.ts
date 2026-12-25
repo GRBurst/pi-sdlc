@@ -24,6 +24,7 @@ import { ledgerJson, ledgerMarkdown } from "../src/core/ledger.ts";
 import { adjustCheckpoint, adjustProposal } from "../src/core/proposal.ts";
 import type { AdjustItem } from "../src/core/proposal.ts";
 import { QUESTION_LINE_BYTES } from "../src/core/prompts.ts";
+import { forwardCmd } from "../src/core/slice-wave.ts";
 import { PHASE_NAMES, finish, handOver, initialFacts, openedPlan } from "../src/core/state.ts";
 import type { Advance, Phase, RunFacts, RunState } from "../src/core/state.ts";
 import type {
@@ -600,7 +601,7 @@ describe("the adjustment slice: planned, reviewed, opened, run from |planned| (s
     assert.ok(beta.length > 8, beta.join("\n"));
     assert.deepEqual(after.slice(PLANNED.length + OPEN.length), beta.map((x) => x.replaceAll("beta", "gamma")));
     const merge = d.effects.find((e) => e.kind === "shell" && e.label === "merge:gamma:0");
-    assert.ok(merge?.kind === "shell" && merge.cmd.includes(`'${sim.branchOf("beta")}'`), JSON.stringify(merge));
+    assert.ok(merge?.kind === "shell" && merge.cmd === forwardCmd(sim.branchOf("gamma"), d.run.slices[1].commit).cmd, JSON.stringify(merge));
     assert.ok(d.reachedFinalize);
     assert.deepEqual(d.run.plan, MERGED);
     assert.deepEqual(d.run.worktrees.at(-1), { id: "gamma", name: "slice-gamma", path: "/runs/r1/slice-gamma", branch: sim.branchOf("gamma") });

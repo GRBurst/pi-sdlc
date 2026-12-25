@@ -16,6 +16,7 @@ import { PHASES, createMachine } from "../src/core/machine.ts";
 import { phasePlan } from "../src/core/phase-plan.ts";
 import { afterPartial, commitCmd, parseStatus, partialBranch, phaseSlices, startAt } from "../src/core/phase-slices.ts";
 import { phaseAdjust } from "../src/core/phase-adjust.ts";
+import { forwardCmd } from "../src/core/slice-wave.ts";
 import { implementPrompt, reviewPrompt } from "../src/core/prompts.ts";
 import type { PromptExtras } from "../src/core/prompts.ts";
 import { chunkDiff } from "../src/core/review-chunks.ts";
@@ -399,12 +400,13 @@ describe("the phase", () => {
 });
 
 describe("stacking (spec §9)", () => {
-  test("slice k > 1 starts with git merge --ff-only of slice k-1's branch, in its own scope, before any agent", () => {
+  test("slice k > 1 starts with its branch moved forward to slice k-1's commit, in its own scope, before any agent", () => {
     const { effects } = finalized();
-    assert.deepEqual(effects.find((e) => e.kind === "shell" && e.label === "merge:beta:0"), {
-      kind: "shell", label: "merge:beta:0", worktree: "slice-beta",
-      ...gitCmd("git merge --ff-only 'pi-extensible-workflows/r1/slice-alpha'"),
-    });
+    const merge = shellOf(effects, "merge:beta:0");
+    assert.deepEqual(merge, { kind: "shell", label: "merge:beta:0", worktree: "slice-beta", ...forwardCmd(branchOf("beta"), shaOf("alpha")) });
+    assert.equal(merge.timeoutMs, 120000);
+    assert.ok(merge.cmd.startsWith(`[ "$(git symbolic-ref -q HEAD)" = 'refs/heads/${branchOf("beta")}' ] || `), "only on its own branch");
+    assert.ok(merge.cmd.includes(`git merge-base --is-ancestor HEAD '${shaOf("alpha")}' || `), "only forward");
   });
 
   test("the first slice has no merge: its red turn follows the phase effect", () => {
@@ -413,17 +415,19 @@ describe("stacking (spec §9)", () => {
 
   test("the branch is quoted, never run as a shell fragment of ours", () => {
     const facts = opened();
-    const worktrees = facts.worktrees!.map((w) => (w.id === "alpha" ? { ...w, branch: "it's; rm -rf /" } : w));
-    const head: Answers["head"] = (id, base) => shell(0, headOut(`refs/heads/${id === "alpha" ? "it's; rm -rf /" : branchOf(id)}`, base));
+    const worktrees = facts.worktrees!.map((w) => (w.id === "beta" ? { ...w, branch: "it's; rm -rf /" } : w));
+    const head: Answers["head"] = (id, base) => shell(0, headOut(`refs/heads/${id === "beta" ? "it's; rm -rf /" : branchOf(id)}`, base));
     const { effects } = finalized({ ...happy(), head }, { facts: { worktrees } });
-    assert.equal(shellOf(effects, "merge:beta:0").cmd, "git merge --ff-only 'it'\\''s; rm -rf /'");
+    const { cmd } = shellOf(effects, "merge:beta:0");
+    assert.equal(cmd, forwardCmd("it's; rm -rf /", shaOf("alpha")).cmd);
+    assert.ok(cmd.startsWith("[ \"$(git symbolic-ref -q HEAD)\" = 'refs/heads/it'\\''s; rm -rf /' ] || { echo 'the checkout is not on it'\\''s; rm -rf /: nothing was changed' >&2;"), cmd);
   });
 
   test("three slices stack on the one before each", () => {
     const plan: TddPlan = { slices: [ALPHA, BETA, slice("gamma", { dependsOn: ["beta"] })], suiteCheck: null };
     const { effects } = finalized(happy(), { plan });
-    assert.equal(shellOf(effects, "merge:beta:0").cmd, `git merge --ff-only '${branchOf("alpha")}'`);
-    assert.equal(shellOf(effects, "merge:gamma:0").cmd, `git merge --ff-only '${branchOf("beta")}'`);
+    assert.equal(shellOf(effects, "merge:beta:0").cmd, forwardCmd(branchOf("beta"), shaOf("alpha")).cmd);
+    assert.equal(shellOf(effects, "merge:gamma:0").cmd, forwardCmd(branchOf("gamma"), shaOf("beta")).cmd);
   });
 
   test("a merge that exits non-zero fails the run, naming both slices and git's stderr: no implementer runs", () => {
@@ -431,6 +435,12 @@ describe("stacking (spec §9)", () => {
     assert.equal(result.status, "failed");
     assert.equal(result.message, "merge of slice alpha into slice beta exited 1: fatal: Not possible to fast-forward, aborting.");
     assert.equal(trace.at(-2), "shell merge:beta:0 @slice-beta");
+    assert.equal(trace.filter((t) => t.includes("implement:beta")).length, 0);
+  });
+
+  test("a start that the command refuses (exit 3) fails the run with the command's reason: no implementer runs", () => {
+    const { result, trace } = drive({ ...happy(), merge: () => shell(3, "", "the checkout is not on b: nothing was changed\n") });
+    assert.deepEqual([result.status, result.message], ["failed", "merge of slice alpha into slice beta: the checkout is not on b: nothing was changed"]);
     assert.equal(trace.filter((t) => t.includes("implement:beta")).length, 0);
   });
 
@@ -1479,9 +1489,9 @@ describe("a slice starts from the last accepted one, whichever the plan names be
   const outcome = (id: string) => ({ id, commit: shaOf(id), implLines: 3, audited: false, attempts: 1, finalModel: "local/fast:high", checks: [CHECKED] });
   const facts = (over: Partial<RunFacts>): RunFacts => ({ ...initialFacts(INPUT, true), ...opened(plan), ...over });
 
-  test("gamma was accepted after alpha: beta merges gamma's branch, and its base is gamma's commit", () => {
+  test("gamma was accepted after alpha: beta starts at gamma's commit, which is its base", () => {
     const merge = startAt(facts({ slices: [outcome("alpha"), outcome("gamma")] }), cfg, 1);
-    assert.deepEqual(merge.effect, { kind: "shell", label: "merge:beta:0", worktree: "slice-beta", ...gitCmd(`git merge --ff-only '${branchOf("gamma")}'`) });
+    assert.deepEqual(merge.effect, { kind: "shell", label: "merge:beta:0", worktree: "slice-beta", ...forwardCmd(branchOf("beta"), shaOf("gamma")) });
     assert.equal((merge.state.sub as { w: { base: string } }).w.base, shaOf("gamma"));
     const failed = phaseSlices.advance(merge.state as Parameters<typeof phaseSlices.advance>[0], shell(1, "", "fatal: no\n"), cfg);
     assert.equal(failed.result?.message, "merge of slice gamma into slice beta exited 1: fatal: no");

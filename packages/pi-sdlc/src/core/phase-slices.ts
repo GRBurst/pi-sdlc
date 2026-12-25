@@ -4,8 +4,8 @@
 // the schedule, the integration worktree, a slice built inline, and the end of the phase. It never reads usage and never seals
 // its end (the machine does both).
 //
-// Inline: every wave before the first one of several slices has one, which runs in its own scope and starts from the last accepted
-// slice with `git merge --ff-only` of its branch (the first from the launch HEAD). A plan without a wider wave is built so to its
+// Inline: every wave before the first one of several slices has one, which runs in its own scope and starts at the commit of the last
+// accepted slice (the first at the launch HEAD). A plan without a wider wave is built so to its
 // end, each branch on top of the one before it. Otherwise the integration worktree is opened before any slice work, while
 // the checkout still is as the run found it; an accepted inline slice is brought to it at once, so that its commit always
 // holds every accepted slice; and from the first wider wave on every wave is one of parallel branches (`slice-barrier.ts`).
@@ -32,7 +32,7 @@ import type { AskedTurn, AttemptCtx, AttemptState, AttemptStep, Raised, Where } 
 import { advanceWave, isWaveState, startWave } from "./slice-barrier.ts";
 import type { WaveEnd, WaveState, WaveStep } from "./slice-barrier.ts";
 import { applyScope, hear, kept, look } from "./slice-facts.ts";
-import { readMove, resetCmd } from "./slice-wave.ts";
+import { forwardCmd, readMove, resetCmd } from "./slice-wave.ts";
 import { INTEGRATION_WORKTREE_NAME, failedEffect, finish, handOver, openedPlan, proceed } from "./state.ts";
 import type { Finished, Phase, PhaseAdvance, RunFacts, RunState } from "./state.ts";
 import { oneLine } from "./text.ts";
@@ -99,6 +99,12 @@ function ask(state: RunState<Sub>, what: string, label: string, build: () => She
 /** The branch a `human_stop` leaves for the accepted slices (spec §9). */
 const partialName = (cfg: SdlcConfig, run: RunFacts): string => `${featureBranch(cfg.featureBranchPrefix, run.input.slug)}-partial`;
 
+/** After a `git branch <name> <start>`: its failure stands (git's words and code), unless the branch is at that commit already. pew
+ * runs a shell again that was cut. */
+export const orThere = (name: string, start: string): string =>
+  ` || { s=$?; a=$(git rev-parse -q --verify ${q(`refs/heads/${name}^{commit}`)}) && ` +
+  `[ "$a" = "$(git rev-parse -q --verify ${q(`${start}^{commit}`)})" ] || exit $s; }`;
+
 /** The partial branch of a `human_stop` (spec §9), for this phase and the adjust phase (M6.22): `none` when no slice was accepted
  * (the run stops without one), `lost` when the state has no worktree for the last accepted slice, else the command
  * `git branch <prefix><slug>-partial <start>`, run outside every scope, which also succeeds when that branch is at that commit
@@ -115,10 +121,7 @@ export function partialBranch(cfg: SdlcConfig, run: RunFacts): PartialBranch {
   const start = run.integration?.commit ?? run.worktrees.find((x) => x.id === last.id)?.branch;
   if (start === undefined) return { kind: "lost", fact: `worktree of slice ${last.id}` };
   const name = partialName(cfg, run);
-  const made = (): string =>
-    `git branch ${q(name)} ${q(start)} || { s=$?; a=$(git rev-parse -q --verify ${q(`refs/heads/${name}^{commit}`)}) && ` +
-    `[ "$a" = "$(git rev-parse -q --verify ${q(`${start}^{commit}`)})" ] || exit $s; }`;
-  return { kind: "branch", build: () => gitCmd(made()) };
+  return { kind: "branch", build: () => gitCmd(`git branch ${q(name)} ${q(start)}${orThere(name, start)}`) };
 }
 
 /** The run's end once the partial branch's `git branch` answered `out` (spec §9): `status` with `message` and the branch;
@@ -231,7 +234,7 @@ function taken(state: RunState<Sub>, cfg: SdlcConfig, w: Where, s: AttemptStep):
 /** How a failure names the merge that slice `id` starts with (spec §15). */
 const mergeWhat = (run: RunFacts, id: string): string => `merge of slice ${run.slices.at(-1)?.id ?? "before it"} into slice ${id}`;
 
-/** Slice `index`: its first attempt, from the launch HEAD, or after the merge of the last accepted slice's branch from its commit
+/** Slice `index`: its first attempt, from the launch HEAD, or once its branch is at the commit of the last accepted slice
  * (spec §9, stacking). */
 function startSlice(run: RunFacts, cfg: SdlcConfig, index: number): PhaseAdvance {
   const state = at(run, { step: "phase" });
@@ -240,10 +243,9 @@ function startSlice(run: RunFacts, cfg: SdlcConfig, index: number): PhaseAdvance
   const last = run.slices.at(-1);
   const w = firstWhere(cfg, c.ctx, { index, base: last?.commit ?? c.opened.launchHead, wave: null });
   if (last === undefined) return taken(state, cfg, w, redAttempt(cfg, c.ctx, w));
-  const previous = run.worktrees.find((x) => x.id === last.id);
-  if (previous === undefined) return lost(state, `worktree of slice ${last.id}`);
-  const { id } = c.ctx.slice;
-  return ask(at(run, { step: "merge", w }), mergeWhat(run, id), `merge:${id}:0`, () => gitCmd(`git merge --ff-only ${q(previous.branch)}`), c.ctx.name);
+  if (!run.worktrees.some((x) => x.id === last.id)) return lost(state, `worktree of slice ${last.id}`);
+  const { slice, branch, name } = c.ctx;
+  return ask(at(run, { step: "merge", w }), mergeWhat(run, slice.id), `merge:${slice.id}:0`, () => forwardCmd(branch, last.commit), name);
 }
 
 // ---- the waves ----
@@ -368,7 +370,9 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       if (!r.ok) return failedEffect(state, what, r);
       const out = shellValue(r.value);
       if (out === null) return finish(state, "failed", `${what}: unexpected result (a shell result)`);
-      return out.exitCode === 0 ? taken(state, cfg, sub.w, redAttempt(cfg, c.ctx, sub.w)) : finish(state, "failed", exitMessage(what, out));
+      const read = readMove(out);
+      if (read.kind !== "ok") return finish(state, "failed", read.kind === "refused" ? `${what}: ${read.why}` : exitMessage(what, out));
+      return taken(state, cfg, sub.w, redAttempt(cfg, c.ctx, sub.w));
     }
     case "partial": {
       const { status, message } = sub;

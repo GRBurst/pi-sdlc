@@ -13,7 +13,7 @@ import { ANSWER_LINE_BYTES, QUESTION_LINE_BYTES, resumeText } from "../src/core/
 import type { ToldQuestion } from "../src/core/prompts.ts";
 import { advanceAttempt, againFor, fixAttempt, redAttempt, resumeTurn } from "../src/core/slice-attempt.ts";
 import type { AskedTurn, AttemptCtx, AttemptFailure, Where } from "../src/core/slice-attempt.ts";
-import { applyCmd, beginAgain, carryCmd, chooseBatch, isBranchStart, isBranchState, metPaths, readMove, readWave, resetCmd, waveBranch } from "../src/core/slice-wave.ts";
+import { applyCmd, beginAgain, carryCmd, chooseBatch, forwardCmd, isBranchStart, isBranchState, metPaths, readMove, readWave, resetCmd, waveBranch } from "../src/core/slice-wave.ts";
 import type { BranchEnd, BranchStart } from "../src/core/slice-wave.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import type { Effect, EffectResult, Question, Slice, WaveBranchFinish } from "../src/core/types.ts";
@@ -297,6 +297,50 @@ describe("the slice's tree on the new tip, on real git (C5)", () => {
     });
   });
 
+  test("the start of an inline slice: the branch at the tip, also when it is there already, or when a run of the command was cut amid its files", async () => {
+    for (const signal of ["TERM", "KILL"]) {
+      // git asks a filter for the text of m.txt, after it wrote a.txt and before z.txt: there the command is cut
+      await withRepo({ ".gitattributes": "m.txt filter=slow\n", "a.txt": "a\n", "m.txt": "m\n", "z.txt": "z\n" }, async (r) => {
+        const armed = join(r.sb.base, "armed");
+        r.git("config", "filter.slow.clean", "cat");
+        r.git("config", "filter.slow.smudge", `if [ -e ${q(armed)} ]; then rm ${q(armed)}; kill -${signal} 0; sleep 60; fi; cat`);
+        const start = forwardCmd(BRANCH, r.tip);
+        writeFileSync(armed, "");
+        assert.equal((await r.run(start)).exitCode, null);
+        assert.deepEqual([existsSync(armed), r.git("rev-parse", "HEAD"), existsSync(join(r.dir, "a.txt")), existsSync(join(r.dir, "z.txt"))], [false, r.base, true, false], "half of the files, on the old commit");
+        const lock = r.git("rev-parse", "--path-format=absolute", "--git-path", "index.lock");
+        assert.equal(existsSync(lock), signal === "KILL");
+        if (signal === "KILL") {
+          // whose lock it is, only the owner can know: git names it
+          const locked = await r.run(start);
+          assert.deepEqual([readMove(locked).kind, /index\.lock': File exists/.test(locked.stderr)], ["failed", true]);
+          rmSync(lock);
+        }
+        for (const _ of [1, 2]) {
+          okOf(await r.run(start));
+          assertAt(r, r.tip);
+          assert.deepEqual(staged(r), []);
+        }
+      });
+    }
+  });
+
+  test("the start of an inline slice loses no commit: a branch that is not behind the tip is refused, as `git merge --ff-only` did; so is a tip git does not know", async () => {
+    await withRepo(LANDED, async (r) => {
+      r.git("commit", "-q", "--allow-empty", "-m", "somebody's");
+      const head = r.git("rev-parse", "HEAD");
+      assert.equal(r.sb.sh(`git merge --ff-only ${r.tip}`, r.dir).status, 128);
+      assert.deepEqual(readMove(await r.run(forwardCmd(BRANCH, r.tip))), { kind: "refused", why: `${BRANCH} has commits that ${r.tip} has not: nothing was changed` });
+      const unknown = await r.run(forwardCmd(BRANCH, "0".repeat(39) + "1"));
+      assert.deepEqual([readMove(unknown).kind, unknown.exitCode, /^fatal: Not a valid commit name/.test(unknown.stderr)], ["failed", 128, true]);
+      assert.equal(r.git("rev-parse", "HEAD"), head);
+      r.git("reset", "-q", "--hard", r.base);
+      r.git("checkout", "-q", "--detach");
+      assert.deepEqual(readMove(await r.run(forwardCmd(BRANCH, r.tip))), { kind: "refused", why: `the checkout is not on ${BRANCH}: nothing was changed` });
+      assert.equal(r.git("rev-parse", BRANCH), r.base);
+    });
+  });
+
   /** The whole move, `each` standing between a command and its run. */
   async function move(r: Repo, each: (c: ShellCommand) => Promise<ShellOutput>): Promise<void> {
     unfinished(r);
@@ -305,9 +349,11 @@ describe("the slice's tree on the new tip, on real git (C5)", () => {
     assertAt(r, r.tip);
     assert.deepEqual(staged(r).sort(), [...WORK].sort());
     assert.equal(readFileSync(join(r.dir, "shared.txt"), "utf8"), "one\n2\n3\n4\n5\n6\n7\n8\nnine\n");
-    okOf(await each(resetCmd(BRANCH, r.tip)));
-    assertAt(r, r.tip);
-    assert.deepEqual(staged(r), []);
+    for (const last of [resetCmd, forwardCmd]) {
+      okOf(await each(last(BRANCH, r.tip)));
+      assertAt(r, r.tip);
+      assert.deepEqual(staged(r), []);
+    }
   }
 
   test("every command run twice in a row, the second answer taken", async () => {

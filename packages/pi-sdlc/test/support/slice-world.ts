@@ -167,15 +167,11 @@ export function makeWorld(o: WorldOptions): World {
     entered.set(name, entry);
     return o.ref === undefined ? refs[name] : (o.ref(name, entry) ?? refs[name]);
   };
-  /** On a pew process's disk a branch is created once (`git branch` fails for one that exists) and a removed worktree is gone. */
+  /** On a pew process's disk a removed worktree is gone. (That the commands of finalize may run twice is told on a real git.) */
   const inRepository = (command: string, answered: unknown): unknown => {
     if (o.pew === undefined || (answered as { exitCode?: unknown }).exitCode !== 0) return answered;
-    const { branches, removed } = o.pew.disk.repository;
-    const created = /\bgit branch --no-track '([^']+)'/.exec(command)?.[1];
-    if (created !== undefined && branches.has(created)) return { exitCode: 128, stdout: "", stderr: `fatal: a branch named '${created}' already exists\n` };
-    if (created !== undefined) branches.add(created);
     const gone = /\bgit worktree remove --force '([^']+)'/.exec(command)?.[1];
-    if (gone !== undefined) removed.add(gone);
+    if (gone !== undefined) o.pew.disk.repository.removed.add(gone);
     return answered;
   };
   const enterWorktree = (name: string): WorktreeRef | undefined => {

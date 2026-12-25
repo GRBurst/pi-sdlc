@@ -14,7 +14,7 @@ import type { Machine } from "../src/core/machine.ts";
 import { executeWave } from "../src/adapter/wave-runner.ts";
 import { phaseAdjust } from "../src/core/phase-adjust.ts";
 import { phaseSlices } from "../src/core/phase-slices.ts";
-import { resetCmd } from "../src/core/slice-wave.ts";
+import { forwardCmd, resetCmd } from "../src/core/slice-wave.ts";
 import { RESULT_MAX_BYTES, WARNINGS_MAX_BYTES, finish, handOver } from "../src/core/state.ts";
 import { utf8Bytes } from "../src/core/text.ts";
 import type { Phase, RunFacts } from "../src/core/state.ts";
@@ -1061,13 +1061,13 @@ describe("slices.maxParallel = 1: independent slices are built one after the oth
     return e.cmd;
   };
 
-  test("each slice starts on the branch and the commit of the one before it, and has one check record", () => {
+  test("each slice starts at the commit of the one before it, and has one check record", () => {
     const d = one(THREE);
     assert.equal(d.finalized, true, d.result.message);
     assert.deepEqual(d.run.schedule, [["alpha"], ["beta"], ["gamma"]]);
     assert.deepEqual(d.run.slices.map((s) => [s.id, s.commit, s.attempts]), ["alpha", "beta", "gamma"].map((id) => [id, commitOf(id), 1]));
     for (const [before, id] of [["alpha", "beta"], ["beta", "gamma"]]) {
-      assert.equal(shellOf(d, `merge:${id}:0`), `git merge --ff-only '${branchOf(before)}'`);
+      assert.equal(shellOf(d, `merge:${id}:0`), forwardCmd(branchOf(id), commitOf(before)).cmd);
       assert.ok(shellOf(d, `head:${id}:0`).includes(`--is-ancestor '${commitOf(before)}'`));
     }
     // it is the run of the same slices as a chain, effect by effect
@@ -1108,7 +1108,7 @@ describe("slices.maxParallel = 1: independent slices are built one after the oth
     assert.equal(d.finalized, true, d.result.message);
     assert.equal(d.result.shifts?.adjustment, "omega");
     assert.deepEqual(idsOf(d.run.slices), ["alpha", "beta", "omega"]);
-    assert.equal(shellOf(d, "merge:omega:0"), `git merge --ff-only '${branchOf("beta")}'`);
+    assert.equal(shellOf(d, "merge:omega:0"), forwardCmd(branchOf("omega"), commitOf("beta")).cmd);
   });
 
   test("a slice at the end of its ladder: the partial branch is the last accepted slice's, the slices after it have not begun", () => {

@@ -365,6 +365,28 @@ describe("AC7: a whole run on a real repository", () => {
     });
   });
 
+  // pew runs a shell again whose answer it did not record before pi died (0.5 resume.md, I5)
+  test("every shell of a run runs twice, the second answer taken: the commits, the result and the caller are those of a run without a stop", async () => {
+    const run = async (shell?: GitCtxOptions["shell"]): Promise<object> => {
+      let left: object = {};
+      await e2e({
+        cfg: (c) => { c.artifacts.commit = true; },
+        agent: (c) => (c.step === "cleanup" ? (writeAt(c.cwd, ["src/alpha.txt", "alpha ok, cleaned\n"]), "Cleaned.") : undefined),
+        ...(shell === undefined ? {} : { shell }),
+      }, async (s) => {
+        const r = await s.run();
+        assert.equal(r.status, "completed", r.message);
+        assertCallerUnchanged(s);
+        assert.deepEqual([worktreePaths(s.git), heads(s.git)], [[s.repo], ["refs/heads/main", `refs/heads/${FEATURE}`]]);
+        left = { log: lines(s.git("log", "--format=%s %T", FEATURE)), result: JSON.parse(JSON.stringify(r).replaceAll(s.box.base, "")) as object };
+      });
+      return left;
+    };
+    const whole = await run();
+    assert.equal((whole as { log: string[] }).log.length, 5, "the launch, two slices, the cleanup, the artifacts");
+    assert.deepEqual(await run((call) => ({ command: `( ${call.command} ) >/dev/null 2>&1; ${call.command}` })), whole);
+  });
+
   test("a commit on the caller's branch after the slices opened: every slice still stacks, the feature branch excludes the commit, finalize (1) fails the run and keeps the worktrees", async () => {
     let owner = "";
     await e2e({

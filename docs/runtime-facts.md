@@ -192,8 +192,9 @@ worktree and launch writes; `session_shutdown` during a shell, then a new proces
   stores its result, a true one.
 - **A resume cannot repeat what the run did to the repository** (measured on pew's `RunStore` and its shell). A worktree
   that was removed is `WORKTREE_FAILED` (`ENOENT`) at its next entry: pew keeps its record and requires the directory
-  (`pew:store.ts:516`). A shell that was cancelled after its work was done is not journaled (`pew:execution.ts:521`), so a
-  `git branch` runs again and fails, exit 128. Hence the limit of a run stopped in finalize (README, "Recovery").
+  (`pew:store.ts:516`). Hence the limit of a run stopped in finalize (README, "Recovery"). A shell that was cancelled after its
+  work was done is not journaled (`pew:execution.ts:521`) and runs again on the state it left, where a plain `git branch` fails,
+  exit 128: a command of the machine must take that state for its own.
 
 ## Overview display (U15)
 

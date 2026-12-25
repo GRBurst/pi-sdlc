@@ -6,9 +6,10 @@
 // command wrappers of commands.ts (tested on their own) and cleanupPrompt serve only as wiring oracles.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { checkCmd, gitCmd, readCmd, userCheckCmd } from "../src/core/commands.ts";
+import { checkCmd, gitCmd, q, readCmd, userCheckCmd } from "../src/core/commands.ts";
+import type { ShellOutput } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { PHASES, createMachine } from "../src/core/machine.ts";
 import { PEW_BRANCH_ROOT, phaseFinalize } from "../src/core/phase-finalize.ts";
@@ -212,14 +213,19 @@ const HEAD_READ = (base: string) => gitCmd(
 const FOLD = (base: string) => gitCmd(`git reset -q --soft '${base}'`);
 const STATUS = readCmd("git status --porcelain -z --untracked-files=all");
 const STAGED = readCmd("git add -A && git diff --cached --name-only -z --no-renames");
-const CLEANUP_COMMIT = checkCmd("git -c commit.gpgsign=false commit -q -m 'sdlc(context-flag): cleanup'", CHECK_MS);
+/** A commit on `tip`, of `branch`: not made again when it is there, before git's own commit and after one that failed. */
+const COMMIT = (message: string, branch: string, tip: string): string =>
+  `made() { [ "$(git symbolic-ref -q HEAD)" = 'refs/heads/${branch}' ] && ` +
+    `[ "$(git for-each-ref --format='%(parent) %(tree) %(subject)' 'refs/heads/${branch}')" = '${tip} '"$(git write-tree 2>/dev/null)"' ${message}' ]; }; ` +
+    `made || git -c commit.gpgsign=false commit -q -m '${message}' || { s=$?; made || exit $s; }`;
+const CLEANUP_COMMIT = checkCmd(COMMIT("sdlc(context-flag): cleanup", branchOf("beta"), shaOf("beta")), CHECK_MS);
 const RESET = (branch: string, base: string) => gitCmd(
   `[ "$(git symbolic-ref -q HEAD)" = 'refs/heads/${branch}' ] || { echo 'the checkout is not on ${branch}: nothing was reset' >&2; exit 1; }; ` +
     `git reset -q --hard '${base}' && git clean -fdq`,
 );
 const ART = (dir: string) => [`${dir}/context-flag/overview.md`, `${dir}/context-flag/design.md`, `${dir}/context-flag/plan.md`];
-const ARTIFACTS_COMMIT = (dir = "docs/sdlc") => checkCmd(
-  `git add -- ${ART(dir).map((p) => `'${p}'`).join(" ")} && git -c commit.gpgsign=false commit -q -m 'sdlc(context-flag): overview, design and plan'`,
+const ARTIFACTS_COMMIT = (dir = "docs/sdlc", paths = ART(dir), what = "overview, design and plan") => checkCmd(
+  `git add -- ${paths.map((p) => `'${p}'`).join(" ")} && { ${COMMIT(`sdlc(context-flag): ${what}`, branchOf("beta"), CLEAN)}; }`,
   CHECK_MS,
 );
 const CALLER = readCmd("git rev-parse HEAD && git status --porcelain -z --untracked-files=normal");
@@ -230,18 +236,23 @@ const ANCESTRY = (id: string, into: string) => gitCmd(
 );
 /** That shell's answer when `ref` is no ancestor. */
 const lacks = (ref: string): EffectResult => shell(1, `${ref}\n`);
-/** The feature branch from `last`, once `tip`, the commit with the accepted work, is an ancestor of it; else `tip` is printed. */
+/** The feature branch from `last`, once `tip`, the commit with the accepted work, is an ancestor of it; else `tip` is printed. One
+ * that is there already must be at the commit of `last`. */
 const BRANCH = (name: string, last: string, tip = CLEAN) => gitCmd(
-  `git merge-base --is-ancestor '${tip}' '${last}' || { s=$?; [ $s -ne 1 ] || printf '%s\\n' '${tip}'; exit $s; }; git branch --no-track '${name}' '${last}'`,
+  `git merge-base --is-ancestor '${tip}' '${last}' || { s=$?; [ $s -ne 1 ] || printf '%s\\n' '${tip}'; exit $s; }; git branch --no-track '${name}' '${last}'` +
+    ` || { s=$?; a=$(git rev-parse -q --verify 'refs/heads/${name}^{commit}') && [ "$a" = "$(git rev-parse -q --verify '${last}^{commit}')" ] || exit $s; }`,
 );
-/** The worktree's removal behind its guard: the path must be the worktree of the branch (M1.14 review F1). The branch
- * is deleted by an effect of its own, only after this one succeeded (M2.11, M1.14 review F11). */
-const REMOVE = (path: string, branch: string) => gitCmd(
-  `[ "$(git -C '${path}' symbolic-ref -q HEAD 2>/dev/null)" = 'refs/heads/${branch}' ] || ` +
-    `{ echo 'the worktree ${path} is not on ${branch}: nothing was removed' >&2; exit 1; }; ` +
-    `git worktree remove --force '${path}'`,
-);
-const DELETE_BRANCH = (branch: string) => gitCmd(`git branch -D '${branch}'`);
+/** The worktree's removal behind its guard: the path must be the worktree of the branch (M1.14 review F1), or what a cut removal
+ * leaves of it. The branch is deleted by an effect of its own, only after this one succeeded (M2.11, M1.14 review F11). */
+const REMOVE = (path: string, branch: string) => gitCmd([
+  `p='${path}'`, `b='refs/heads/${branch}'`, `no() { echo 'the worktree ${path} is not on ${branch}: nothing was removed' >&2; exit 1; }`,
+  '[ "$(git -C "$p" symbolic-ref -q HEAD 2>/dev/null)" = "$b" ] || { r="$(cd "${p%/*}" 2>/dev/null && pwd -P)/${p##*/}"', "l=$(git worktree list --porcelain) || exit $?",
+  "e=$(printf '%s\\n\\n' \"$l\" | while IFS= read -r x; do [ \"$x\" != \"worktree $r\" ] || while IFS= read -r x && [ -n \"$x\" ]; do printf '%s;' \"$x\"; done; done)",
+  'case $e in *";branch $b;locked"*) ;; *";branch $b;"*) [ ! -e "$p/.git" ] || no', 'rm -rf "$p";;' +
+    ` '' | 'HEAD 000000000000'*';detached;'*) [ ! -e "$p" ] && [ ! -L "$p" ] && [ -z "$(git for-each-ref --format='%(worktreepath)' "$b")" ] || no`,
+  '[ -n "$e" ] || exit 0;; *) no;; esac', "}", `git worktree remove --force '${path}'`,
+].join("; "));
+const DELETE_BRANCH = (branch: string) => gitCmd(`git branch -D '${branch}' || { s=$?; [ -z "$(git for-each-ref 'refs/heads/${branch}' 2>&1)" ] || exit $s; }`);
 
 const CLEANUP_TRACE = [
   "agent cleanup:-:0 @slice-beta",
@@ -1541,8 +1552,8 @@ describe("finalize (4): removing the slice worktrees and branches (spec §9: iff
     assert.ok(trace.includes("shell remove:alpha:0 @-"));
     assert.ok(trace.includes("shell remove:beta:0 @-"));
     const cmd = shellOf(effects, "remove:alpha:0").cmd;
-    assert.ok(cmd.includes(`= 'refs/heads/${HEX.alpha}' ]`), "the guard compares the path's HEAD with the recorded branch");
-    assert.equal(shellOf(effects, "delete-branch:alpha:0").cmd, `git branch -D '${HEX.alpha}'`);
+    assert.equal(cmd, REMOVE(pathOf("alpha"), HEX.alpha).cmd, "the guard compares the path's HEAD with the recorded branch");
+    assert.equal(shellOf(effects, "delete-branch:alpha:0").cmd, DELETE_BRANCH(HEX.alpha).cmd);
     assert.equal(result.status, "completed");
     assert.deepEqual(result.worktrees, []);
   });
@@ -1903,9 +1914,12 @@ interface RealOptions {
   after?: (e: Effect) => void;
 }
 
-/** The whole phase against the real repository: each shell effect runs as the adapter would run it, in the directory
- * of its scope; the agent and the file writes are done by hand. */
-function driveReal(r: RealRepo, cfg: SdlcConfig, o: RealOptions = {}): { result: SdlcResult; effects: Effect[] } {
+interface RealEnd { result: SdlcResult; effects: Effect[] }
+type ShellEffect = Extract<Effect, { kind: "shell" }>;
+
+/** The whole phase against the real repository, each shell effect handed out with the directory of its scope and answered by the
+ * driver; the agent and the file writes are done by hand. */
+function* walkReal(r: RealRepo, cfg: SdlcConfig, o: RealOptions): Generator<{ e: ShellEffect; cwd: string }, RealEnd, ShellOutput> {
   const m = machineFor({ facts: { ...r.facts, ...o.facts }, plan: r.plan });
   const cwdOf = (w: string | null) => (w === null ? r.repo : join(r.top, "runs", w));
   const effects: Effect[] = [];
@@ -1920,11 +1934,9 @@ function driveReal(r: RealRepo, cfg: SdlcConfig, o: RealOptions = {}): { result:
         (o.agent ?? ((cwd) => writeFileSync(join(cwd, "src/alpha.ts"), "export const a = 1;\n")))(cwdOf(e.worktree));
         answer = ok("Removed a debug line.");
         break;
-      case "shell": {
-        const x = r.box.sh(e.cmd, cwdOf(e.worktree));
-        answer = shell(x.status, x.stdout, x.stderr);
+      case "shell":
+        answer = ok(yield { e, cwd: cwdOf(e.worktree) });
         break;
-      }
       case "writeFiles": {
         const dir = cwdOf(e.worktree);
         for (const [k, v] of Object.entries(e.files)) {
@@ -1941,6 +1953,17 @@ function driveReal(r: RealRepo, cfg: SdlcConfig, o: RealOptions = {}): { result:
     adv = m.advance(adv.state, answer, cfg);
   }
   return { result: adv.result, effects };
+}
+
+/** The phase against the real repository, each shell effect run as the adapter would run it. */
+function driveReal(r: RealRepo, cfg: SdlcConfig, o: RealOptions = {}): RealEnd {
+  const walk = walkReal(r, cfg, o);
+  let at = walk.next();
+  while (at.done !== true) {
+    const x = r.box.sh(at.value.e.cmd, at.value.cwd);
+    at = walk.next({ exitCode: x.status, stdout: x.stdout, stderr: x.stderr });
+  }
+  return at.value;
 }
 
 const branches = (r: RealRepo, pattern: string): string[] =>
@@ -2138,6 +2161,7 @@ const PROPOSALS = [
 /** A run that kept two questions, the ledger written to the launch dir. */
 const WITH_LEDGER: Partial<RunFacts> = { ledger: QLEDGER, ledgerEvents: QEVENTS, ledgerFile: LEDGER_PATH };
 const ART_DIR = "docs/sdlc/context-flag";
+const FOUR = [...ART("docs/sdlc"), `${ART_DIR}/ledger.md`];
 
 describe("M6.25 artifacts.commit with a ledger (spec §9: ledger.md joins the write iff the ledger is non-empty)", () => {
   test("a non-empty ledger: exactly four files, ledger.md the ledger of the state as ledger.md renders it", () => {
@@ -2155,10 +2179,8 @@ describe("M6.25 artifacts.commit with a ledger (spec §9: ledger.md joins the wr
 
   test("the commit adds the four paths, ledger last, with the subject `sdlc(<slug>): overview, design, plan and ledger`", () => {
     const { effects } = drive({}, { cfg: ARTIFACTS(), facts: WITH_LEDGER });
-    const four = ["overview.md", "design.md", "plan.md", "ledger.md"].map((n) => `'${ART_DIR}/${n}'`).join(" ");
     assert.deepEqual(shellOf(effects, "artifacts-commit:-:0"), {
-      kind: "shell", label: "artifacts-commit:-:0", worktree: "slice-beta",
-      ...checkCmd(`git add -- ${four} && git -c commit.gpgsign=false commit -q -m 'sdlc(context-flag): overview, design, plan and ledger'`, CHECK_MS),
+      kind: "shell", label: "artifacts-commit:-:0", worktree: "slice-beta", ...ARTIFACTS_COMMIT("docs/sdlc", FOUR, "overview, design, plan and ledger"),
     });
   });
 
@@ -3100,6 +3122,438 @@ describe("the integration worktree against a real repository: siblings merged, n
   });
 });
 
+// ---- a finalize that was stopped: pew runs the command again that it has no answer of (0.5 resume.md, D2 and I5) ----
+
+/** What finalize leaves: the result, the feature branch's commits by subject and tree (their ids hold the time), every ref, the
+ * worktrees, and the caller's status. */
+const leftBy = (r: RealRepo, result: SdlcResult): object => ({
+  result, log: r.git("log", "--first-parent", "--format=%s %T", "sdlc/context-flag").split("\n"), refs: r.git("for-each-ref", "--format=%(refname)").split("\n"),
+  worktrees: listed(r), status: r.git("status", "--porcelain", "--branch"),
+});
+/** The paths of the worktrees git knows of. */
+const listed = (r: RealRepo): string[] => r.git("worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).map((l) => l.slice(9));
+
+/** The command of the effect `label` of a run on `r`'s facts. */
+const commandOf = (r: RealRepo, label: string, facts: Partial<RunFacts> = r.facts): string =>
+  shellOf(drive({ "caller:-:0": shell(0, `${r.launch}\n`) }, { facts, plan: r.plan, cfg: NO_CLEANUP() }).effects, label).cmd;
+
+async function inRepo(name: string, body: (r: RealRepo) => Promise<void> | void, make: (box: GitSandbox, name: string) => RealRepo = realRepo): Promise<void> {
+  const box = gitSandbox("sdlc-finalize-again-");
+  try {
+    await body(make(box, name));
+  } finally {
+    box.remove();
+  }
+}
+
+/** A directory name that a command must quote. */
+const ODD = "it's a \"dir\" with $HOME and `cmd`";
+
+describe("a finalize that was stopped: every command may run again on the state it left", () => {
+  for (const [name, make] of [["stacked slices", realRepo], ["an integration worktree", integratedRepo]] as const) {
+    test(`${name}: every command run twice, the second answer taken: the end is that of a run nobody stopped`, async () => {
+      const end = async (times: number): Promise<object> => {
+        let left: object = {};
+        await inRepo("again", (r) => {
+          const walk = walkReal(r, ARTIFACTS(), {});
+          let at = walk.next();
+          while (at.done !== true) {
+            const { e, cwd } = at.value;
+            for (let i = 1; i < times; i++) r.box.sh(e.cmd, cwd);
+            const x = r.box.sh(e.cmd, cwd);
+            at = walk.next({ exitCode: x.status, stdout: x.stdout, stderr: x.stderr });
+          }
+          assert.equal(at.value.result.status, "completed", at.value.result.message);
+          left = leftBy(r, at.value.result);
+          left = JSON.parse(JSON.stringify(left).replaceAll(r.box.base, ""));
+        }, make);
+        return left;
+      };
+      assert.deepEqual(await end(2), await end(1));
+    });
+  }
+
+  test("every command killed after each git process it starts, then run again: the same end", { timeout: 600_000 }, async () => {
+    let whole: object | null = null;
+    let at = 1;
+    for (let cuts = 1; cuts > 0; at++) {
+      cuts = 0;
+      await inRepo("cut", async (r) => {
+        const { box } = r;
+        // a git that counts, and after its run number `at` KILLs its process group, as a machine that loses its power does
+        const real = box.sh("command -v git").stdout.trim();
+        const [bin, count] = [join(box.base, "bin"), join(box.base, "count")];
+        mkdirSync(bin);
+        writeFileSync(join(bin, "git"),
+          `#!/bin/sh\nn=$(( $(cat ${q(count)}) + 1 )); echo $n >${q(count)}\n${q(real)} "$@"\ns=$?\n[ $n -ne ${at} ] || kill -KILL 0\nexit $s\n`, { mode: 0o755 });
+        const walk = walkReal(r, ARTIFACTS(), {});
+        let next = walk.next();
+        while (next.done !== true) {
+          const { e, cwd } = next.value;
+          writeFileSync(count, "0\n");
+          await box.exec(e.cmd, { cwd, timeoutMs: e.timeoutMs, env: { PATH: `${bin}:${process.env.PATH ?? ""}`, TMPDIR: box.base } });
+          if (Number(readFileSync(count, "utf8")) >= at) cuts++;
+          next = walk.next(await box.exec(e.cmd, { cwd, timeoutMs: e.timeoutMs }));
+        }
+        const { result } = next.value;
+        assert.equal(result.status, "completed", `after git process ${at}: ${result.message}`);
+        const left: object = JSON.parse(JSON.stringify(leftBy(r, result)).replaceAll(box.base, ""));
+        whole ??= left;
+        assert.deepEqual(left, whole, `after git process ${at}`);
+      }, integratedRepo);
+    }
+    assert.equal(at - 2, 5, "the artifacts' commit is the longest: add, symbolic-ref, for-each-ref, write-tree, commit");
+  });
+});
+
+describe("the two commits, run again after a cut", () => {
+  const MESSAGE = { cleanup: "sdlc(context-flag): cleanup", artifacts: "sdlc(context-flag): overview, design and plan" };
+  type Kind = keyof typeof MESSAGE;
+  interface Ready {
+    readonly r: RealRepo;
+    readonly git: ReturnType<GitSandbox["git"]>;
+    readonly cwd: string;
+    /** The effect's command, and git's own part of it: what ran before 0.5. */
+    readonly cmd: string;
+    readonly bare: string;
+    /** Runs a text in the last worktree; `hooks`: with the repository's own. */
+    run(cmd: string, hooks?: boolean): Promise<ShellOutput>;
+    head(): string;
+  }
+  /** The last worktree as each commit finds it: the cleanup staged, or the artifacts written. */
+  async function ready(kind: Kind, body: (x: Ready) => Promise<void>): Promise<void> {
+    await inRepo("commit", async (r) => {
+      const cfg = kind === "cleanup" ? defaultConfig() : cfgWith((c) => { c.artifacts.commit = true; c.workflows.hybrid.finalizeCleanup = false; });
+      const { effects } = drive({}, { facts: r.facts, plan: r.plan, cfg });
+      const cwd = r.wt("beta");
+      const git = r.box.git(cwd);
+      if (kind === "cleanup") {
+        writeFileSync(join(cwd, "src/alpha.ts"), "export const a = 1;\n");
+        git("add", "-A");
+      } else {
+        for (const [path, text] of Object.entries(writeOf(effects, "worktree").files)) {
+          mkdirSync(dirname(join(cwd, path)), { recursive: true });
+          writeFileSync(join(cwd, path), text);
+        }
+      }
+      const { cmd } = shellOf(effects, kind === "cleanup" ? "cleanup-commit:-:0" : "artifacts-commit:-:0");
+      const bare = `git add -A && git -c commit.gpgsign=false commit -q -m ${q(MESSAGE[kind])}`;
+      await body({ r, git, cwd, cmd, bare, run: (c, hooks = false) => r.box.exec(c, { cwd, ...(hooks ? { env: { GIT_CONFIG_COUNT: "0" } } : {}) }), head: () => git("rev-parse", "HEAD") });
+    });
+  }
+  /** A pre-commit hook of the repository's, which first notes that it ran in `<base>/hooks`. */
+  const hook = ({ r }: Ready, body: string): (() => number) => {
+    const ran = join(r.box.base, "hooks");
+    writeFileSync(ran, "");
+    mkdirSync(join(r.repo, ".git/hooks"), { recursive: true });
+    writeFileSync(join(r.repo, ".git/hooks/pre-commit"), `#!/bin/sh\necho ran >>${q(ran)}\n${body}\n`, { mode: 0o755 });
+    return () => readFileSync(ran, "utf8").split("\n").length - 1;
+  };
+  const passed = (out: ShellOutput): void => assert.equal(out.exitCode, 0, JSON.stringify(out));
+
+  for (const kind of ["cleanup", "artifacts"] as const) {
+    test(`${kind}: its own commit is taken as it is: one commit on the tip, and the hooks do not run again`, async () => {
+      await ready(kind, async (x) => {
+        const runs = hook(x, "exit 0");
+        passed(await x.run(x.cmd, true));
+        const made = x.head();
+        assert.deepEqual([x.git("log", "-1", "--format=%P %s"), runs()], [`${x.r.beta} ${MESSAGE[kind]}`, 1]);
+        passed(await x.run(x.cmd, true));
+        assert.deepEqual([x.head(), runs(), x.git("status", "--porcelain")], [made, 1, ""]);
+      });
+    });
+
+    test(`${kind}: its own commit with what a hook added to it is taken too`, async () => {
+      await ready(kind, async (x) => {
+        const runs = hook(x, "echo hooked >hooked.txt && git add hooked.txt");
+        passed(await x.run(x.cmd, true));
+        const made = x.head();
+        assert.equal(x.git("show", "HEAD:hooked.txt"), "hooked");
+        passed(await x.run(x.cmd, true));
+        assert.deepEqual([x.head(), runs()], [made, 1]);
+      });
+    });
+
+    test(`${kind}: a hook that refuses, refuses again, with its words; nothing is committed`, async () => {
+      await ready(kind, async (x) => {
+        const runs = hook(x, "echo 'lint failed' >&2; exit 1");
+        for (const _ of [1, 2]) {
+          const out = await x.run(x.cmd, true);
+          assert.deepEqual([out.exitCode, out.stdout, x.head()], [1, "lint failed\n", x.r.beta]);
+        }
+        assert.equal(runs(), 2);
+      });
+    });
+
+    // pew's shells are process groups of their own: one of a pi that was killed goes on, and a resume within seconds meets it.
+    test(`${kind}: the first run is still in a hook when the second one starts, and commits before it: one commit, both succeed`, { timeout: 120_000 }, async () => {
+      await ready(kind, async (x) => {
+        const second = q(join(x.r.box.base, "second"));
+        const wait = (until: string): string => `i=0; until ${until}; do i=$((i + 1)); [ $i -lt 1000 ] || exit 9; sleep 0.05; done`;
+        hook(x, `if mkdir ${q(join(x.r.box.base, "first"))} 2>/dev/null; then ${wait(`[ -e ${second} ]`)}; else : >${second}; ${wait(`[ "$(git rev-parse HEAD)" != ${x.r.beta} ]`)}; fi`);
+        const first = x.run(x.cmd, true);
+        while (!existsSync(join(x.r.box.base, "first"))) await new Promise((done) => setTimeout(done, 20));
+        const again = await x.run(x.cmd, true);
+        passed(await first);
+        passed(again);
+        assert.deepEqual([x.git("log", "-1", "--format=%P %s"), x.git("status", "--porcelain")], [`${x.r.beta} ${MESSAGE[kind]}`, ""]);
+      });
+    });
+
+    test(`${kind}: nothing to commit, and a commit that is not the run's own, stay what git says of them`, async () => {
+      const commit = (x: Ready, message: string): void => void x.git("commit", "-q", "-m", message);
+      const states: [string, (x: Ready) => void][] = [
+        ...(kind === "cleanup" ? [["nothing staged", (x: Ready) => void x.git("reset", "-q", "--hard")] as [string, (x: Ready) => void]] : []),
+        ["another message on the tip", (x) => commit(x, "somebody's cleanup")],
+        ["the run's message, but not on the tip", (x) => { x.git("commit", "-q", "--allow-empty", "-m", "between"); x.git("commit", "-q", "--allow-empty", "-m", MESSAGE[kind]); }],
+        ["the run's message, on a root", (x) => { x.git("commit", "-q", "-m", "x"); x.git("reset", "-q", "--soft", x.git("commit-tree", "HEAD^{tree}", "-m", MESSAGE[kind])); }],
+        ["the run's message, on a merge", (x) => { commit(x, "x"); x.git("reset", "-q", "--soft", x.git("commit-tree", "HEAD^{tree}", "-p", x.r.beta, "-p", x.r.launch, "-m", MESSAGE[kind])); }],
+        ["its own commit, the checkout detached", (x) => { commit(x, MESSAGE[kind]); x.git("checkout", "-q", "--detach"); }],
+        ["its own commit, another branch checked out", (x) => { commit(x, MESSAGE[kind]); x.git("checkout", "-q", "-b", "mine"); }],
+      ];
+      for (const [name, make] of states) {
+        await ready(kind, async (x) => {
+          x.git("add", "-A");
+          make(x);
+          const before = [x.head(), x.git("for-each-ref"), x.git("status", "--porcelain", "--branch")];
+          const wanted = await x.run(x.bare);
+          assert.equal(wanted.exitCode, 1, name);
+          const out = await x.run(x.cmd);
+          assert.deepEqual([out.exitCode, out.stdout], [1, wanted.stdout], name);
+          assert.deepEqual([x.head(), x.git("for-each-ref"), x.git("status", "--porcelain", "--branch")], before, name);
+        });
+      }
+    });
+
+    test(`${kind}: what is staged beside its own commit is committed, as before 0.5, and not passed over`, async () => {
+      await ready(kind, async (x) => {
+        passed(await x.run(x.cmd));
+        const made = x.head();
+        writeFileSync(join(x.cwd, "src/beta.ts"), "export const b = 3;\n");
+        x.git("add", "-A");
+        passed(await x.run(x.cmd));
+        assert.deepEqual([x.git("rev-parse", "HEAD^"), x.git("show", "HEAD:src/beta.ts")], [made, "export const b = 3;"]);
+      });
+    });
+
+    test(`${kind}: the lock of a git that was killed is git's to refuse, by name; without it the command goes on`, async () => {
+      for (const lock of ["index.lock", "HEAD.lock"]) {
+        await ready(kind, async (x) => {
+          const path = x.git("rev-parse", "--path-format=absolute", "--git-path", lock);
+          writeFileSync(path, "");
+          const out = await x.run(x.cmd);
+          assert.equal(out.exitCode, 128);
+          assert.equal(out.stdout.match(new RegExp(`Unable to create '[^\n]*${lock}': File exists`, "g"))?.length, 1, out.stdout);
+          assert.deepEqual([x.head(), existsSync(path)], [x.r.beta, true]);
+          rmSync(path);
+          passed(await x.run(x.cmd));
+          assert.equal(x.git("rev-parse", "HEAD^"), x.r.beta);
+        });
+      }
+    });
+  }
+});
+
+describe("the feature branch, made again after a cut", () => {
+  const NAME = "sdlc/context-flag";
+  const command = (r: RealRepo): string => commandOf(r, "branch:-:0");
+
+  test("the branch at the commit of the last worktree's branch is taken", async () => {
+    await inRepo(ODD, (r) => {
+      for (const _ of [1, 2]) assert.equal(r.box.sh(command(r), r.repo).status, 0);
+      assert.equal(r.git("rev-parse", `refs/heads/${NAME}`), r.beta);
+    });
+  });
+
+  test("at any other commit it is refused with git's words and code, and stays: an old branch, one that somebody moved, a last branch that went on", async () => {
+    const elsewhere: [string, (r: RealRepo) => void][] = [
+      ["an old one", (r) => r.git("branch", NAME, r.launch)],
+      ["moved since", (r) => { r.box.sh(command(r), r.repo); r.git("branch", "-f", NAME, `${r.beta}^`); }],
+      ["the last branch went on", (r) => { r.box.sh(command(r), r.repo); r.box.git(r.wt("beta"))("commit", "-q", "--allow-empty", "-m", "late"); }],
+    ];
+    for (const [name, make] of elsewhere) {
+      await inRepo("other", (r) => {
+        make(r);
+        const at = r.git("rev-parse", NAME);
+        const out = r.box.sh(command(r), r.repo);
+        assert.deepEqual([out.status, out.stdout, out.stderr], [128, "", `fatal: a branch named '${NAME}' already exists\n`], name);
+        assert.equal(r.git("rev-parse", NAME), at, name);
+      });
+    }
+  });
+
+  test("a branch that is there does not hide that the accepted work is not on the last branch", async () => {
+    await inRepo("lost", (r) => {
+      r.box.git(r.wt("beta"))("reset", "-q", "--hard", "HEAD^");
+      r.git("branch", NAME, branchOf("beta"));
+      const out = r.box.sh(command(r), r.repo);
+      assert.deepEqual([out.status, out.stdout], [1, `${r.beta}\n`]);
+    });
+  });
+
+  test("a name git cannot make, and the lock of a git that was killed, are refused with git's words", async () => {
+    await inRepo("refused", (r) => {
+      r.git("branch", "sdlc", r.launch);
+      const beside = r.box.sh(command(r), r.repo);
+      assert.equal(beside.status, 128);
+      assert.match(beside.stderr, /^fatal: cannot lock ref 'refs\/heads\/sdlc\/context-flag': 'refs\/heads\/sdlc' exists/);
+      r.git("branch", "-D", "sdlc");
+      const lock = join(r.repo, ".git/refs/heads/sdlc/context-flag.lock");
+      mkdirSync(dirname(lock), { recursive: true });
+      writeFileSync(lock, "");
+      const locked = r.box.sh(command(r), r.repo);
+      assert.equal(locked.status, 128);
+      assert.match(locked.stderr, /context-flag\.lock': File exists/);
+    });
+  });
+});
+
+describe("the removal of a worktree, run again after a cut (AC-13)", () => {
+  const B = branchOf("beta");
+  const LABEL = "remove:beta:0";
+  /** What git keeps of beta's worktree beside the worktree itself. */
+  const record = (r: RealRepo): string => join(r.repo, ".git/worktrees/slice-beta");
+  const gone = (path: string): void => rmSync(path, { recursive: true, force: true });
+
+  const cuts: [string, (r: RealRepo) => void][] = [
+    ["nothing removed yet", () => undefined],
+    ["some files gone", (r) => gone(join(r.wt("beta"), "src"))],
+    ["the link to the repository gone, files left", (r) => gone(join(r.wt("beta"), ".git"))],
+    ["an empty directory left", (r) => { gone(r.wt("beta")); mkdirSync(r.wt("beta")); }],
+    ["the directory gone, git's record whole", (r) => gone(r.wt("beta"))],
+    ["git's record without its HEAD", (r) => { gone(r.wt("beta")); gone(join(record(r), "HEAD")); }],
+    ["git's record without its path", (r) => { gone(r.wt("beta")); gone(join(record(r), "gitdir")); }],
+    ["all of it gone", (r) => r.git("worktree", "remove", "--force", r.wt("beta"))],
+    ["its branch gone too", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); r.git("branch", "-D", B); }],
+  ];
+  for (const [name, cut] of cuts) {
+    test(`${name}: it succeeds; the worktree is gone, git lists it no more, its branch and the others are as they were`, async () => {
+      await inRepo(ODD, (r) => {
+        const cmd = commandOf(r, LABEL);
+        cut(r);
+        const kept = branches(r, "*");
+        const out = r.box.sh(cmd, r.repo);
+        assert.deepEqual([out.status, out.stdout, out.stderr], [0, "", ""]);
+        assert.deepEqual([existsSync(r.wt("beta")), listed(r)], [false, [r.repo, r.wt("alpha")]]);
+        assert.deepEqual([branches(r, "*"), existsSync(join(r.wt("alpha"), "src/alpha.ts"))], [kept, true]);
+      });
+    });
+  }
+
+  test("half removed, its path in the state leading through a link: git's own spelling of the path decides", async () => {
+    await inRepo("linked", (r) => {
+      const link = join(r.top, "link");
+      symlinkSync(join(r.top, "runs"), link);
+      const path = join(link, "slice-beta");
+      const worktrees = (r.facts.worktrees ?? []).map((w) => (w.id === "beta" ? { ...w, path } : w));
+      const cmd = commandOf(r, LABEL, { ...r.facts, worktrees });
+      gone(join(r.wt("beta"), ".git"));
+      const out = r.box.sh(cmd, r.repo);
+      assert.deepEqual([out.status, out.stderr, listed(r)], [0, "", [r.repo, r.wt("alpha")]]);
+      assert.deepEqual([existsSync(r.wt("beta")), existsSync(link)], [false, true]);
+    });
+  });
+
+  /** Every file of the repository and of the run's worktrees, and git's records of them. */
+  const world = (r: RealRepo): string[] => [
+    ...readdirSync(r.top, { recursive: true, encoding: "utf8" }).filter((p) => !p.startsWith("repo/.git/objects")).sort(),
+    r.git("worktree", "list", "--porcelain"), r.git("for-each-ref"),
+  ];
+  const inB = (r: RealRepo) => r.box.git(r.wt("beta"));
+  const NOT_OURS: [string, (r: RealRepo) => void][] = [
+    ["on another branch", (r) => inB(r)("switch", "-q", "-c", "other")],
+    ["detached", (r) => inB(r)("switch", "-q", "--detach")],
+    ["on another branch, the link gone", (r) => { inB(r)("switch", "-q", "-c", "other"); gone(join(r.wt("beta"), ".git")); }],
+    ["on another branch, the directory gone", (r) => { inB(r)("switch", "-q", "-c", "other"); gone(r.wt("beta")); }],
+    ["detached, the directory gone", (r) => { inB(r)("switch", "-q", "--detach"); gone(r.wt("beta")); }],
+    ["on another branch without a commit, the directory gone", (r) => { inB(r)("switch", "-q", "--orphan", "other"); gone(r.wt("beta")); }],
+    ["a directory git does not know", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); mkdirSync(r.wt("beta")); writeFileSync(join(r.wt("beta"), "work.txt"), "mine\n"); }],
+    ["a file git does not know", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); writeFileSync(r.wt("beta"), "mine\n"); }],
+    ["a link that leads nowhere", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); symlinkSync(join(r.top, "nowhere"), r.wt("beta")); }],
+    ["somebody's own repository in its place", (r) => {
+      gone(r.wt("beta"));
+      mkdirSync(r.wt("beta"));
+      inB(r)("init", "-q", "-b", "mine");
+      writeFileSync(join(r.wt("beta"), "work.txt"), "mine\n");
+    }],
+    ["moved: its branch is checked out in another directory", (r) => { r.git("worktree", "move", r.wt("beta"), join(r.top, "moved")); }],
+    ["moved by hand, git's record at the old path taken by a directory", (r) => {
+      r.git("worktree", "move", r.wt("beta"), join(r.top, "moved"));
+      mkdirSync(r.wt("beta"));
+      writeFileSync(join(r.wt("beta"), "work.txt"), "mine\n");
+    }],
+  ];
+  for (const [name, make] of NOT_OURS) {
+    test(`${name}: refused with today's words, and nothing is touched`, async () => {
+      await inRepo("not-ours", (r) => {
+        const cmd = commandOf(r, LABEL);
+        make(r);
+        const before = world(r);
+        const out = r.box.sh(cmd, r.repo);
+        assert.deepEqual([out.status, out.stdout, out.stderr], [1, "", `the worktree ${r.wt("beta")} is not on ${B}: nothing was removed\n`]);
+        assert.deepEqual(world(r), before);
+      });
+    });
+  }
+
+  test("no repository to ask: git's own error, and not a worktree that is gone", async () => {
+    await inRepo("nowhere", (r) => {
+      const cmd = commandOf(r, LABEL);
+      r.git("worktree", "remove", "--force", r.wt("beta"));
+      const out = r.box.sh(cmd, r.box.home);
+      assert.deepEqual([out.status, out.stderr.startsWith("fatal: not a git repository")], [128, true], out.stderr);
+    });
+  });
+
+  test("a locked worktree is git's to refuse, whole or without its link: its files stay", async () => {
+    for (const half of [false, true]) {
+      await inRepo("locked", (r) => {
+        r.git("worktree", "lock", r.wt("beta"));
+        if (half) gone(join(r.wt("beta"), ".git"));
+        const before = world(r);
+        const out = r.box.sh(commandOf(r, LABEL), r.repo);
+        assert.equal(out.status, 128);
+        assert.match(out.stderr, /^fatal: cannot remove a locked working tree/);
+        assert.deepEqual(world(r), before);
+      });
+    }
+  });
+});
+
+describe("the deletion of a slice's branch, run again after a cut", () => {
+  const B = branchOf("beta");
+  const command = (r: RealRepo): string => commandOf(r, "delete-branch:beta:0");
+  const ref = (r: RealRepo): string => join(r.repo, ".git/refs/heads", B);
+
+  test("a branch that is gone is what the command wants; its neighbours stay", async () => {
+    await inRepo("gone", (r) => {
+      r.git("worktree", "remove", "--force", r.wt("beta"));
+      r.git("branch", `${B}x`, r.launch);
+      for (const _ of [1, 2]) assert.equal(r.box.sh(command(r), r.repo).status, 0);
+      assert.deepEqual(branches(r, "*"), ["main", branchOf("alpha"), `${B}x`]);
+    });
+  });
+
+  test("a branch that is still there after git refused: git's code and words", async () => {
+    const refused: [string, (r: RealRepo) => void, RegExp][] = [
+      ["checked out somewhere", () => undefined, /^error: cannot delete branch '[^']*slice-beta' used by worktree at '/],
+      ["locked", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); writeFileSync(`${ref(r)}.lock`, ""); }, /slice-beta\.lock': File exists/],
+      ["packed and locked", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); r.git("pack-refs", "--all"); writeFileSync(join(r.repo, ".git/packed-refs.lock"), ""); }, /packed-refs\.lock': File exists/],
+      ["unreadable", (r) => { r.git("worktree", "remove", "--force", r.wt("beta")); writeFileSync(ref(r), ""); }, /slice-beta' not found/],
+    ];
+    for (const [name, make, why] of refused) {
+      await inRepo("refused", (r) => {
+        make(r);
+        const out = r.box.sh(command(r), r.repo);
+        assert.equal(out.status, 1, name);
+        assert.match(out.stderr, why, name);
+        assert.equal(existsSync(ref(r)) || readFileSync(join(r.repo, ".git/packed-refs"), "utf8").includes(B), true, name);
+      });
+    }
+  });
+});
+
+
 describe("the real slices phase into finalize", () => {
   test("the slices' last commit hands over: phase finalize follows the commit id, and the run completes", () => {
     const facts: Partial<RunFacts> = { ...accepted(), slices: [], warnings: [], evidence: [] };
@@ -3341,9 +3795,7 @@ describe("M6.25 review ready tests", () => {
 
   test("R01: a ledger with entries but no answered write (ledgerFile null) commits four paths under the ledger subject", () => {
     const { effects } = drive({}, { cfg: ARTIFACTS(), facts: { ...WITH_LEDGER, ledgerFile: null } });
-    const four = ["overview.md", "design.md", "plan.md", "ledger.md"].map((n) => `'${ART_DIR}/${n}'`).join(" ");
-    assert.equal(shellOf(effects, "artifacts-commit:-:0").cmd,
-      checkCmd(`git add -- ${four} && git -c commit.gpgsign=false commit -q -m 'sdlc(context-flag): overview, design, plan and ledger'`, CHECK_MS).cmd);
+    assert.equal(shellOf(effects, "artifacts-commit:-:0").cmd, ARTIFACTS_COMMIT("docs/sdlc", FOUR, "overview, design, plan and ledger").cmd);
   });
 
   test("R02: the end flush failed (ledgerFile stays null): the archive still holds ledger.json and ledger.md (the entries decide)", () => {

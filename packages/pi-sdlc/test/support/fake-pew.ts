@@ -30,11 +30,11 @@ export interface PewDisk {
   readonly shells: Map<string, unknown>;
   /** The function's own journal entry: the result it returned, once it has. */
   readonly completed: { result?: unknown };
-  /** What the run's shells did to the repository: the branches created, the paths of the worktrees removed. Kept by the world (slice-world.ts). */
-  readonly repository: { readonly branches: Set<string>; readonly removed: Set<string> };
+  /** What the run's shells did to the repository: the paths of the worktrees removed. Kept by the world (slice-world.ts). */
+  readonly repository: { readonly removed: Set<string> };
 }
 export const pewDisk = (): PewDisk => ({
-  record: new Map(), journal: new Map(), prepared: new Map(), shells: new Map(), completed: {}, repository: { branches: new Set(), removed: new Set() },
+  record: new Map(), journal: new Map(), prepared: new Map(), shells: new Map(), completed: {}, repository: { removed: new Set() },
 });
 
 /** pew's `invokeFunction` (`host-runtime.ts:324,428-430`, `registry.ts:181-195`): a stored result is answered and the function does not run;

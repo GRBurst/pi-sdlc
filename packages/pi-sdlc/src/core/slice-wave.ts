@@ -101,6 +101,14 @@ const toTip = (tip: string): string => `${GIT} reset -q --hard ${q(tip)} && ${CL
 /** The guarded reset: `branch`, which must be checked out, and its tree at `tip`; what git ignores stays. */
 export const resetCmd = (branch: string, tip: string): ShellCommand => gitCmd(onBranch(branch) + toTip(tip));
 
+/** The guarded reset of a branch that only goes forward, for the start of an inline slice: like `git merge --ff-only` it refuses to
+ * leave a commit behind. Unlike it, it goes over the half-written tree of a run of itself that was cut. */
+export const forwardCmd = (branch: string, tip: string): ShellCommand =>
+  gitCmd(
+    `${onBranch(branch)}git merge-base --is-ancestor HEAD ${q(tip)} || { s=$?; [ $s -ne 1 ] || ${refuse(`${branch} has commits that ${tip} has not`)}exit $s; }; ` +
+      toTip(tip),
+  );
+
 /** The slice's whole work since `base`, committed or not, as one commit on `base`, whose id it prints. The checkout must be on
  * `branch` and descend from `base`; it stays as it is, but for the index. */
 export const carryCmd = (branch: string, base: string): ShellCommand =>

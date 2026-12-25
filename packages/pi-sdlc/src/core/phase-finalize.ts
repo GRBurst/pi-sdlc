@@ -22,6 +22,9 @@
 // behind a guard that refuses any checkout not on its branch, and a worktree is removed (and then its branch) only when
 // its branch is the one pew made for this worktree and the worktree at the stored path is checked out on it (tested in
 // the removal's own command, so a wrong path in the state removes nothing, and no branch is deleted for it).
+//
+// A command that was cut runs again on the state it left (pew records an answer, not the work): the commits, the feature branch, the
+// removals and the deletions take their own work for done, and nothing else.
 // Pure: no node, pi or pew imports.
 import { READ_CAP, checkCmd, classifyCheck, classifyRead, gitCmd, q, readCmd, userCheckCmd } from "./commands.ts";
 import type { CheckVerdict, ShellCommand, ShellOutput } from "./commands.ts";
@@ -30,7 +33,7 @@ import { COMMIT_ID, clip, isObj, shellValue, textValue, usageRead, writeValue } 
 import { guidesFor, pathLanguages } from "./languages.ts";
 import { ledgerJson, ledgerMarkdown } from "./ledger.ts";
 import { featureBranch, quotePath } from "./plan.ts";
-import { STATUS_CMD, headCmd, parseHead, parseStatus } from "./phase-slices.ts";
+import { STATUS_CMD, headCmd, orThere, parseHead, parseStatus } from "./phase-slices.ts";
 import { cleanupPrompt, indentRest, requirementLine } from "./prompts.ts";
 import { isUsageReport, renderReport, reportFacts } from "./report.ts";
 import { checkTail } from "./signature.ts";
@@ -333,6 +336,19 @@ function resetCmd(branch: string, base: string): ShellCommand {
   );
 }
 
+/** Commits what is staged, in a check's shell, unless that is done: pew runs a shell again that was cut, and its first run may still be
+ * going on (a shell outlives a killed pi), so a commit that fails looks once more. Done means `message` on `tip` alone, on `branch`,
+ * which is checked out, with the very tree of the index, whatever a commit hook put into both. In any other state git commits or
+ * refuses as it does for the first run: a foreign commit is not taken for the run's, and nothing that is staged is passed over. */
+function commitOnce(branch: string, tip: string, message: string): string {
+  const ref = q(`refs/heads/${branch}`);
+  return (
+    `made() { [ "$(git symbolic-ref -q HEAD)" = ${ref} ] && [ "$(git for-each-ref --format='%(parent) %(tree) %(subject)' ${ref})" = ` +
+    `${q(`${tip} `)}"$(git write-tree 2>/dev/null)"${q(` ${message}`)} ]; }; ` +
+    `made || git -c commit.gpgsign=false commit -q -m ${q(message)} || { s=$?; made || exit $s; }`
+  );
+}
+
 const CALLER_CMD = "git rev-parse HEAD && git status --porcelain -z --untracked-files=normal";
 const STAGED_CMD = "git add -A && git diff --cached --name-only -z --no-renames";
 
@@ -445,7 +461,7 @@ function askArtifactsCommit(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): P
   const message = `sdlc(${run.input.slug}): ${!hasLedger(run) ? "overview, design and plan" : "overview, design, plan and ledger"}`;
   return inLast(
     run, { step: "artifacts_commit", fin }, c, cfg, "artifacts-commit:-:0",
-    () => checkCmd(`git add -- ${paths} && git -c commit.gpgsign=false commit -q -m ${q(message)}`, cfg.timeouts.checkMs),
+    () => checkCmd(`git add -- ${paths} && { ${commitOnce(c.last.branch, fin.tip, message)}; }`, cfg.timeouts.checkMs),
   );
 }
 
@@ -490,11 +506,11 @@ const heldCmd = (h: Held, into: string): ShellCommand =>
   );
 
 /** The feature branch `name` from `last`, but only when `last` holds `tip`. Exit 1 with `tip` on stdout when it does not: no
- * branch is made, so nothing is removed after it either. */
+ * branch is made, so nothing is removed after it either. A branch that is at the commit of `last` already is the run's own. */
 const branchCmd = (name: string, last: string, tip: string): ShellCommand =>
   gitCmd(
     `git merge-base --is-ancestor ${q(tip)} ${q(last)} || { s=$?; [ $s -ne 1 ] || printf '%s\\n' ${q(tip)}; exit $s; }; ` +
-      `git branch --no-track ${q(name)} ${q(last)}`,
+      `git branch --no-track ${q(name)} ${q(last)}${orThere(name, last)}`,
   );
 
 /** What `heldCmd` printed as missing, as the failure names it. */
@@ -547,18 +563,37 @@ function notRemoved(w: SliceWorktree, index: number, all: readonly SliceWorktree
 }
 
 /** Removes the worktree, but only one that is checked out on that branch: the stored path is not trusted, and
- * `worktree remove --force` would delete any linked worktree, uncommitted work included. */
-const removeCmd = (w: SliceWorktree): ShellCommand =>
-  gitCmd(
-    `[ "$(git -C ${q(w.path)} symbolic-ref -q HEAD 2>/dev/null)" = ${q(`refs/heads/${w.branch}`)} ] || ` +
-      `{ echo ${q(`the worktree ${w.path} is not on ${w.branch}: nothing was removed`)} >&2; exit 1; }; ` +
+ * `worktree remove --force` would delete any linked worktree, uncommitted work included.
+ *
+ * It also takes what a removal that was cut leaves. git deletes the files first, the link `.git` among them at any time, and then its
+ * own record, so for a path that is no checkout the record decides (`$e`: its lines, each with a `;`):
+ * - It names the branch, and there is no `.git`: the rest of this worktree. git refuses to remove one without a link, so its files go
+ *   first; a locked one is left to git's refusal.
+ * - It has lost its HEAD, or there is none, and neither is there anything at the path nor is the branch checked out elsewhere: the
+ *   worktree is gone, but for that record.
+ * Whatever else is there is not this worktree. */
+function removeCmd(w: SliceWorktree): ShellCommand {
+  return gitCmd(
+    `p=${q(w.path)}; b=${q(`refs/heads/${w.branch}`)}; no() { echo ${q(`the worktree ${w.path} is not on ${w.branch}: nothing was removed`)} >&2; exit 1; }; ` +
+      `[ "$(git -C "$p" symbolic-ref -q HEAD 2>/dev/null)" = "$b" ] || { ` +
+      // the record has the path without links
+      `r="$(cd "\${p%/*}" 2>/dev/null && pwd -P)/\${p##*/}"; l=$(git worktree list --porcelain) || exit $?; ` +
+      `e=$(printf '%s\\n\\n' "$l" | while IFS= read -r x; do [ "$x" != "worktree $r" ] || while IFS= read -r x && [ -n "$x" ]; do printf '%s;' "$x"; done; done); ` +
+      `case $e in ` +
+      `*";branch $b;locked"*) ;; ` +
+      `*";branch $b;"*) [ ! -e "$p/.git" ] || no; rm -rf "$p";; ` +
+      `'' | 'HEAD 000000000000'*';detached;'*) [ ! -e "$p" ] && [ ! -L "$p" ] && [ -z "$(git for-each-ref --format='%(worktreepath)' "$b")" ] || no; [ -n "$e" ] || exit 0;; ` +
+      `*) no;; esac; }; ` +
       `git worktree remove --force ${q(w.path)}`,
   );
+}
 
 /** Deletes the branch of a worktree that `removeCmd` has just removed (an effect of its own: M1.14 review F11, so that
  * a failure names the half that failed). The branch's shape was checked by `notRemoved`, and the guard of `removeCmd`
- * has shown that the worktree was on exactly this branch. */
-const deleteBranchCmd = (w: SliceWorktree): ShellCommand => gitCmd(`git branch -D ${q(w.branch)}`);
+ * has shown that the worktree was on exactly this branch. A branch that is gone is a success, for a run that was cut; one that git
+ * cannot read is not gone (git warns of it). */
+const deleteBranchCmd = (w: SliceWorktree): ShellCommand =>
+  gitCmd(`git branch -D ${q(w.branch)} || { s=$?; [ -z "$(git for-each-ref ${q(`refs/heads/${w.branch}`)} 2>&1)" ] || exit $s; }`);
 
 /** Step (4) from the run's worktree `index` on (`runWorktrees`: the slices' in plan order, then the moved-HEAD worktree of an
  * adjustment slice that was not opened, spec §5.6 (6), then the integration's): each worktree is removed, then its branch
@@ -751,7 +786,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const message = `sdlc(${run.input.slug}): cleanup`;
       return inLast(
         run, { step: "cleanup_commit", fin }, c, cfg, "cleanup-commit:-:0",
-        () => checkCmd(`git -c commit.gpgsign=false commit -q -m ${q(message)}`, cfg.timeouts.checkMs),
+        () => checkCmd(commitOnce(c.last.branch, fin.tip, message), cfg.timeouts.checkMs),
       );
     }
     case "cleanup_commit": {

@@ -462,10 +462,9 @@ proposal's path, and counts questions by shift and those the owner decided.
   "Upgrading from 0.3").
 - **Known limit: a run stopped in finalize** (by a crash too) may not resume.
   Finalize creates the feature branch, then removes the slices' worktrees. Once
-  the first worktree is removed, or if the stop hits just as the branch is
-  created, the resumed run ends `failed` (`WORKTREE_FAILED`, or the branch
-  "already exists"), although the feature branch holds all accepted slices. Check
-  that branch and use it instead of relaunching.
+  the first worktree is removed, the resumed run ends `failed`
+  (`WORKTREE_FAILED`), although the feature branch holds all accepted slices.
+  Check that branch and use it instead of relaunching.
 - **A killed process (SIGKILL)** can leave pew's worker (`pi-wf-*/child.cjs`)
   running and `pi-wf-*` directories in the runtime temporary directory. Kill the
   worker and remove those directories before relaunching.
@@ -762,8 +761,8 @@ process's `PATH`.
   committed on their own branches and none of them reached a feature branch).
   Follow up: what a resume replays versus re-executes, how to tell a resumed run
   from a fresh one, and how to keep the slices a dead run already committed.
-- Make finalize resumable: a run stopped after its first worktree was removed, or
-  while the feature branch was created, ends `failed` on a resume ("Recovery").
+- Make finalize resumable: a run stopped after its first worktree was removed ends
+  `failed` on a resume ("Recovery").
 - Open: phases as data, local-only and cloud-only workflows, a plan checkpoint
   for tier `critical`, pruning of launch directories.
 

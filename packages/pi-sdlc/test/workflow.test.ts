@@ -814,7 +814,7 @@ describe("a whole run on the real machine (spec §9, §15)", () => {
       const remove = effects.find((e) => e.kind === "shell" && e.label === `remove:${id}:0`);
       const del = effects.find((e) => e.kind === "shell" && e.label === `delete-branch:${id}:0`);
       assert.ok(remove?.kind === "shell" && remove.worktree === null && remove.cmd.includes(`git worktree remove --force '${REFS[name].path}'`), `slice ${id}'s worktree is removed`);
-      assert.ok(del?.kind === "shell" && del.worktree === null && del.cmd === `git branch -D '${REFS[name].branch}'`, `slice ${id}'s branch is deleted`);
+      assert.ok(del?.kind === "shell" && del.worktree === null && del.cmd.startsWith(`git branch -D '${REFS[name].branch}' || `), `slice ${id}'s branch is deleted`);
       assert.ok(labels.indexOf(`remove:${id}:0`) < labels.indexOf(`delete-branch:${id}:0`), `slice ${id}: the branch after its worktree`);
     }
     assert.ok(s.ctx.trace.filter((t) => t === "withWorktree slice-alpha @-").length >= 2, "slice alpha's scope is entered again");
@@ -1205,6 +1205,7 @@ describe("an orderly shutdown of pi during a run, then a resume (pew stores a re
     ["shell check:alpha:0", 0, `shell check:alpha:0 @${A}`],
     ["evidence review:pre_review:alpha:0", 0, "evidence review:pre_review:alpha:0 @-"],
     ["shell caller:-:0", 0, "shell caller:-:0 @-"],
+    ["shell branch:-:0", 0, "shell branch:-:0 @-"],
     ["shell remove:alpha:0", 0, "shell remove:alpha:0 @-"],
     ["usage", 0, "usage @-"],
   ] as const) {
@@ -1235,9 +1236,10 @@ describe("an orderly shutdown of pi during a run, then a resume (pew stores a re
     });
   });
 
-  // A command of finalize that cannot run on the state it left, and pew journals a shell only after its work.
+  // Finalize removes the worktrees that a second run of the function enters again.
   for (const [at, why] of [
-    ["shell branch:-:0", /^the feature branch sdlc\/context-flag was not created: git branch .*already exists/],
+    ["shell remove:alpha:0", /^openWorktree slice-alpha: WORKTREE_FAILED: ENOENT/],
+    ["usage", /^openWorktree slice-alpha: WORKTREE_FAILED: ENOENT/],
   ] as const) {
     test(`known limit, a stop in finalize: interrupted during ${at}, whose work was done, the run rejects and stores no result, but the resume ends failed`, async () => {
       await scratch(async (tmp) => {
