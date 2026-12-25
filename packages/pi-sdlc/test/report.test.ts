@@ -17,6 +17,7 @@ import type { SdlcResult, UsageReport, UsageRow, UsageTotals } from "../src/core
 import { defaultConfig } from "./support/config-fixture.ts";
 import { USAGE } from "./support/usage-fixture.ts";
 import { schemaErrors } from "./support/schema-validate.ts";
+import { unescaped } from "./support/markdown.ts";
 
 const cfg = defaultConfig(); // localProviders: ["local"]
 const LOCAL = "local/small:high";
@@ -896,7 +897,14 @@ describe("AC-14: the `## Tier` section directly after `## Message`", () => {
   });
   test("F3, AC-16: a command's witness names the rule, the command and its detail, on one line", () => {
     const lines = section(tierFacts(score({ witnesses: [wit(1, { rule: "command", detail: "tokens: reads\na token" })] })));
-    assert.equal(lines.at(-1), "- `high_fan_in` 2 at `src/f1.ts`: command tokens: reads a token");
+    assert.equal(unescaped(lines.at(-1) ?? ""), "- `high_fan_in` 2 at `src/f1.ts`: command tokens: reads a token");
+  });
+  test("F3: what a command says, its detail or the unknown key of its document, is text and no markup: no image, link, tag, code or emphasis", () => {
+    const said = "![x](http://evil.example/t.png) <img src=x> [ok](http://evil.example) `code` **now**";
+    const lines = section(tierFacts(score({ undecided: `command scan: ${said}: unknown key`, witnesses: [wit(1, { rule: "command", detail: `scan: ${said}` })] })));
+    const [undecided, witness] = [lines.find((l) => l.startsWith("- undecided: ")) ?? "", (lines.at(-1) ?? "").replace("- `high_fan_in` 2 at `src/f1.ts`: ", "")];
+    assert.deepEqual([undecided, witness].map(unescaped), [`- undecided: command scan: ${said}: unknown key`, `command scan: ${said}`]);
+    for (const line of [undecided, witness]) assert.doesNotMatch(line.replace(/\\./g, ""), /[\]<`*]/, "each of these begins or ends markup unless escaped");
   });
   test("a witness's detail is one line; at most 50 witnesses, then the count of the rest", () => {
     const many = score({ witnesses: Array.from({ length: 51 }, (_, i) => wit(i, i === 0 ? { detail: "a\nb" } : {})) });

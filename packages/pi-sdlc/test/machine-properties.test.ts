@@ -28,6 +28,7 @@ import { defaultConfig } from "./support/config-fixture.ts";
 import * as sim from "./support/sim.ts";
 import type { ListingKind, RunInfo, Script, Trace } from "./support/sim.ts";
 import { Rng, SENTINEL, branchSteps, chaosPolicy, err, fileDiff, ok, shell, slice } from "./support/sim.ts";
+import { unescaped } from "./support/markdown.ts";
 
 const PLAN: TddPlan = { slices: [slice("alpha"), slice("beta", { dependsOn: ["alpha"] })], suiteCheck: "npm test" };
 const MOVED = "fedcba9876543210fedcba9876543210fedcba98";
@@ -2292,7 +2293,7 @@ describe("F3: configured witness commands, end to end on the simulator", () => {
     });
     assert.deepEqual([t.result.status, t.result.tier], ["completed", "critical"]);
     const report = t.effects.flatMap((e) => (e.kind === "writeFiles" && e.files["report.md"] !== undefined ? [e.files["report.md"]] : [])).at(-1) ?? "";
-    assert.ok(report.includes("- `auth_security_trust` 2 at `src/alpha.ts`: command tokens: reads a token"), report);
+    assert.ok(unescaped(report).includes("- `auth_security_trust` 2 at `src/alpha.ts`: command tokens: reads a token"), report);
     assert.ok(report.includes("- question: recommended critical (raise from standard): approved"));
   });
 
@@ -2316,7 +2317,7 @@ describe("F3: configured witness commands, end to end on the simulator", () => {
       assert.equal(asked.length, 1);
       assert.ok(asked[0].prompt.includes(`could not decide: ${prefix}kkk`) && Buffer.byteLength(JSON.stringify(asked[0])) < 4096, prefix);
       const report = t.effects.flatMap((e) => (e.kind === "writeFiles" && e.files["report.md"] !== undefined ? [e.files["report.md"]] : [])).at(-1) ?? "";
-      assert.ok(report.split("\n").includes(`- undecided: ${reason}`), prefix);
+      assert.ok(unescaped(report).split("\n").includes(`- undecided: ${reason}`), prefix);
     }
   });
 });

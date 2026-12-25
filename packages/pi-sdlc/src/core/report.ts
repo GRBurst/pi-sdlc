@@ -277,13 +277,13 @@ function tierLines(t: TierFacts): string[] {
   const levels = RISK_SIGNAL_KINDS.filter((k) => s.levels[k] !== 0)
     .map((k) => `${code(k)} ${s.levels[k]} (+${t.points?.[k] ?? 0})`);
   const q = t.question;
-  const shown = s.witnesses.slice(0, 50).map((w) => `- ${code(w.kind)} ${w.level} at ${code(w.path)}: ${w.rule} ${oneLine(w.detail)}`);
+  const shown = s.witnesses.slice(0, 50).map((w) => `- ${code(w.kind)} ${w.level} at ${code(w.path)}: ${w.rule} ${inline(w.detail)}`);
   return [
     `- proposed by the design: ${t.proposed ?? "-"}`,
     `- owner floor: ${t.floor ?? "none"}`,
     `- scored: ${s.tier} (score ${s.score}; standard from ${t.thresholds.standard}, critical from ${t.thresholds.critical})`,
     `- vetoes: ${s.vetoes.length === 0 ? "none" : s.vetoes.map(code).join(", ")}`,
-    `- undecided: ${s.undecided === null ? "no" : oneLine(s.undecided)}`,
+    `- undecided: ${s.undecided === null ? "no" : inline(s.undecided)}`,
     q === null ? "- question: none" : `- question: recommended ${q.recommended} (${q.direction} from ${q.previous}): ${q.approved ? "approved" : "rejected"}`,
     `- levels: ${levels.length === 0 ? "none" : levels.join(", ")}`,
     "### Witnesses",

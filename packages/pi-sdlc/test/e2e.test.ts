@@ -30,6 +30,7 @@ import type { GitSandbox } from "./support/git.ts";
 import { jsonValue, validateCheckpoint } from "./support/pew-validation.ts";
 import { schemaErrors } from "./support/schema-validate.ts";
 import { Rng, askedIds, designOf, s1Ruling, slice } from "./support/sim.ts";
+import { unescaped } from "./support/markdown.ts";
 
 // --- the world: a toy repository, a two-slice plan whose checks are real shell scripts ---
 
@@ -2292,7 +2293,7 @@ printf ']}\\n'
   /** The commands the run made in the launch checkout, outside every worktree, by a part of their text. */
   const ran = (s: Scenario, part: string): (string | null)[] => s.g.log.flatMap((l) => (l.op === "shell" && l.command.includes(part) ? [l.scope] : []));
   const tierOf = (r: SdlcResult): string[] => {
-    const report = lines(readFileSync(join(r.archive ?? "", "report.md"), "utf8"));
+    const report = lines(unescaped(readFileSync(join(r.archive ?? "", "report.md"), "utf8")));
     return report.slice(report.indexOf("## Tier") + 2, report.findIndex((l, i) => i > report.indexOf("## Tier") && l.startsWith("## ")));
   };
 
