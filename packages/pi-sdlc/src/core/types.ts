@@ -426,7 +426,14 @@ export type Effect =
     guides: string[]; // language names for the hook (spec §6): `guidesFor(step, languages)`, the slice's languages for the slices' agents
     readonly priority?: number; // the local lane runs the smallest first (absent: last); the cloud lane ignores it
   }
-  | { kind: "shell"; label: string; cmd: string; worktree: string | null; timeoutMs: number }
+  | {
+    kind: "shell";
+    label: string;
+    cmd: string; // what the shell runs
+    bare: string; // the command without the wrapper that bounds it: a resumed run knows the step by it, whatever the timeouts
+    worktree: string | null;
+    timeoutMs: number;
+  }
   | {
     kind: "checkpoint";
     name: string;

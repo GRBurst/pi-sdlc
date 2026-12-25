@@ -1165,7 +1165,7 @@ describe("the simulated branches run as the wave runner runs them", () => {
 
   test("the firewall refuses the same effects", async () => {
     const agent = (over: object): Effect => ({ kind: "agent", label: "implement:a:0", step: "implement", model: "m", prompt: "p", schema: null, worktree: "slice-a", session: null, retries: 0, guides: [], ...over }) as Effect;
-    const run = (label: string, worktree: string | null): Effect => ({ kind: "shell", label, cmd: "true", worktree, timeoutMs: 1000 });
+    const run = (label: string, worktree: string | null): Effect => ({ kind: "shell", label, cmd: "true", bare: "true", worktree, timeoutMs: 1000 });
     const branch = (id: string, ...effects: Effect[]) => {
       const step = (n: number): ReturnType<Wave["branches"][number]["start"]> =>
         n < effects.length ? { done: false, state: n, effect: effects[n] as never } : { done: true, outcome: { status: "completed", payload: n } };

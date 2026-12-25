@@ -253,7 +253,7 @@ describe("the slice's tree on the new tip, on real git (C5)", () => {
         writeFileSync(join(hooks, name), `#!/bin/sh\necho ${name} >>${q(ran)}\n`, { mode: 0o755 });
       }
       const withHooks = { GIT_CONFIG_COUNT: "0" }; // the sandbox turns them off
-      await r.run({ cmd: "git reset -q --hard", timeoutMs: 10000 }, withHooks);
+      await r.run({ cmd: "git reset -q --hard", bare: "git reset -q --hard", timeoutMs: 10000 }, withHooks);
       assert.ok(existsSync(ran), "the hooks are found");
       rmSync(ran);
       unfinished(r);

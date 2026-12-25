@@ -171,6 +171,7 @@ export function gateCmd(commitOid: string, check: ShellCommand): ShellCommand {
   const checkout = detachCheckoutCmd(commitOid);
   return {
     cmd: `{ ${checkout.cmd}; } || exit 125; ${check.cmd}`,
+    bare: `{ ${checkout.bare}; } || exit 125; ${check.bare}`,
     timeoutMs: Math.min(checkout.timeoutMs + check.timeoutMs, MAX_TIMER_MS),
   };
 }

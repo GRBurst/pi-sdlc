@@ -205,7 +205,7 @@ test("shell: ctx.shell(cmd, {timeoutMs}); {exitCode, stdout, stderr} passes thro
     { exitCode: null, stdout: "", stderr: "" },
   ]) {
     const { ctx, interpret } = setup({ respond: () => value });
-    const r = await interpret({ kind: "shell", label: "check:s1:0", cmd: "make test", worktree: "slice-s1", timeoutMs: 90_000 });
+    const r = await interpret({ kind: "shell", label: "check:s1:0", cmd: "make test", bare: "make test", worktree: "slice-s1", timeoutMs: 90_000 });
     assert.deepEqual(r, { ok: true, value });
     assert.deepEqual(ctx.calls, [{ op: "shell", command: "make test", options: { timeoutMs: 90_000 } }]);
   }
@@ -245,7 +245,7 @@ const PEW_CODES = [
   "SHELL_FAILED", "RPC_LIMIT_EXCEEDED", "CANCELLED", "AGENT_FAILED", "AGENT_TIMEOUT", "WORKTREE_FAILED",
   "INVALID_METADATA", "BUDGET_EXHAUSTED", "INTERNAL_ERROR",
 ];
-const SHELL: Effect = { kind: "shell", label: "head:-:0", cmd: "git rev-parse HEAD", worktree: null, timeoutMs: 120_000 };
+const SHELL: Effect = { kind: "shell", label: "head:-:0", cmd: "git rev-parse HEAD", bare: "git rev-parse HEAD", worktree: null, timeoutMs: 120_000 };
 
 test("a pew error of any primitive becomes {ok: false, code, message}", async () => {
   const effects: Effect[] = [

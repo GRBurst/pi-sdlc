@@ -135,6 +135,9 @@ describe("the checkouts: detachCheckoutCmd, gateCmd, checkoutBranchCmd", () => {
 
   test("a gate's timer stays a valid timer", () => {
     assert.equal(gateCmd(OID40, userCheckCmd("true", MAX_TIMER_MS - CHECK_GRACE_MS)).timeoutMs, MAX_TIMER_MS);
+    const bares = [1, 900_000].map((ms) => gateCmd(OID40, userCheckCmd("npm test", ms)).bare);
+    assert.equal(bares[0], bares[1], "the bound of the check is not part of it");
+    assert.ok(bares[0].includes(detachCheckoutCmd(OID40).bare) && bares[0].endsWith("npm test"), bares[0]);
   });
 
   test("the re-attach forces the branch, prints the branch, HEAD and its parents, and cleans", () => {

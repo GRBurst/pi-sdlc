@@ -9,7 +9,7 @@ import type { Effect } from "./types.ts";
 export { CHECK_GRACE_MS };
 
 /** What a shell effect carries besides its label and worktree. */
-export type ShellCommand = Pick<Extract<Effect, { kind: "shell" }>, "cmd" | "timeoutMs">;
+export type ShellCommand = Pick<Extract<Effect, { kind: "shell" }>, "cmd" | "bare" | "timeoutMs">;
 
 /** What pew resolves for a shell effect; `exitCode` is null when a signal ended the shell. */
 export interface ShellOutput {
@@ -93,6 +93,7 @@ const underTimeout = (cmd: string, n: number): string => `timeout -k ${CHECK_KIL
 function boundedCheck(cmd: string, ms: number, mark: string): ShellCommand {
   const n = checkMillis(ms);
   return {
+    bare: cmd,
     cmd: `f=; trap '${onTerm('"$f"')}' TERM; f=${MKTEMP} || exit 125; ` +
       `${mark}${underTimeout(cmd, n)} >"$f" 2>&1 & wait $!; c=$?; trap '${onTermEnded('"$f"')}' TERM; ` +
       `tail -c ${CHECK_OUTPUT_BYTES} "$f"; rm -f "$f"; exit $c`,
@@ -132,6 +133,7 @@ const PRINT_READ = `[ $c -eq 125 ] && c=1; ` +
  * it was being forked and missed it (rare; the KILL ends it either way). */
 export function readCmd(cmd: string): ShellCommand {
   return {
+    bare: cmd,
     cmd: `f= e=; trap 'rm -f ${READ_FILES}; exit 143' TERM; ${MAKE_READ_FILES}/bin/sh -c ${q(cmd)} >"$f" 2>"$e"; c=$?; ${PRINT_READ}`,
     timeoutMs: READ_TIMEOUT_MS,
   };
@@ -143,6 +145,7 @@ export function readCmd(cmd: string): ShellCommand {
 export function boundedReadCmd(cmd: string, ms: number): ShellCommand {
   const n = checkMillis(ms);
   return {
+    bare: cmd,
     cmd: `f= e=; trap '${onTerm(READ_FILES)}' TERM; ${MAKE_READ_FILES}` +
       `${underTimeout(cmd, n)} >"$f" 2>"$e" & wait $!; c=$?; trap '${onTermEnded(READ_FILES)}' TERM; ${PRINT_READ}`,
     timeoutMs: n + CHECK_GRACE_MS,
@@ -151,7 +154,7 @@ export function boundedReadCmd(cmd: string, ms: number): ShellCommand {
 
 /** Git plumbing: the command as it is, bounded by pew's timer only. */
 export function gitCmd(cmd: string): ShellCommand {
-  return { cmd, timeoutMs: GIT_TIMEOUT_MS };
+  return { cmd, bare: cmd, timeoutMs: GIT_TIMEOUT_MS };
 }
 
 /** A check's result, `ms` being the bound its checkCmd was built with (RangeError as there): 0 → pass;

@@ -159,7 +159,7 @@ type AgentEffect = Extract<Effect, { kind: "agent" }>;
 const agent = (worktree: string | null, label: string, over: Partial<AgentEffect> = {}): AgentEffect => ({
   kind: "agent", label, step: "implement", model: CLOUD, prompt: label, schema: null, worktree, session: null, retries: 0, guides: [], ...over,
 });
-const shell = (worktree: string | null, cmd = "true"): Effect => ({ kind: "shell", label: cmd, cmd, worktree, timeoutMs: 1_000 });
+const shell = (worktree: string | null, cmd = "true"): Effect => ({ kind: "shell", label: cmd, cmd, bare: cmd, worktree, timeoutMs: 1_000 });
 const open = (worktree: string): Effect => ({ kind: "openWorktree", worktree });
 const evidence = (label: string): Effect => ({ kind: "evidence", label, content: "c" });
 const write = (worktree: string | null, over: Partial<Extract<Effect, { kind: "writeFiles" }>> = {}): Effect => ({

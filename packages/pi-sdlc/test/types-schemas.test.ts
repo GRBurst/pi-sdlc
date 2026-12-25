@@ -360,7 +360,7 @@ test("effectKind covers every Effect kind (checkpoint view/context, writeFiles l
       kind: "agent", label: "design:-:0", step: "design", model: "cloud-top", prompt: "p",
       schema: "design", worktree: null, session: null, retries: 0, guides: [],
     },
-    { kind: "shell", label: "check", cmd: "true", worktree: null, timeoutMs: 1000 },
+    { kind: "shell", label: "check", cmd: "true", bare: "true", worktree: null, timeoutMs: 1000 },
     { kind: "checkpoint", name: "C1", prompt: "approve?", context: ["line"], view: "/abs/overview.md" },
     { kind: "evidence", label: "design", content: "{}" },
     { kind: "writeFiles", target: "launch", worktree: null, files: { "overview.md": "# x" } },

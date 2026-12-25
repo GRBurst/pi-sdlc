@@ -97,8 +97,8 @@ describe("the queue as a machine", () => {
   test("the gates are the plan's commands as the slices phase runs them, each on a clean checkout of the merge; no suite check without one", () => {
     const ctx = plan([slice("a")], "npm test");
     const { effects } = script(ctx, {});
-    assert.deepEqual({ cmd: effects[2].cmd, timeoutMs: effects[2].timeoutMs }, gateCmd(MERGE, userCheckCmd(slice("a").check, 20000)));
-    assert.deepEqual({ cmd: effects[3].cmd, timeoutMs: effects[3].timeoutMs }, gateCmd(MERGE, userCheckCmd("npm test", 20000)));
+    assert.deepEqual({ cmd: effects[2].cmd, bare: effects[2].bare, timeoutMs: effects[2].timeoutMs }, gateCmd(MERGE, userCheckCmd(slice("a").check, 20000)));
+    assert.deepEqual({ cmd: effects[3].cmd, bare: effects[3].bare, timeoutMs: effects[3].timeoutMs }, gateCmd(MERGE, userCheckCmd("npm test", 20000)));
     assert.equal(script(plan([slice("a")]), {}).labels.includes("merge-suite:a:0"), false);
   });
 

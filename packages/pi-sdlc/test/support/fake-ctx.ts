@@ -11,6 +11,10 @@
 // A throw of this fake on those two calls says nothing about pew. Keep the rest equal to pew's text when the pin moves.
 // The scope is async-local as pew's (`inheritedHostWorktreeOwner`, `inheritedHostAgentPath`), so the tasks of a `parallel`
 // (`host-runtime.ts:226-248`) each have their own worktree and structural path; `identities` numbers the calls as pew does.
+// `invoke` is pew's (`host-runtime.ts:341-355,428-430`): the result of a registered function is an entry of the journal, by the
+// path of the calling function, the structural path and an occurrence number; an entry is answered without the function, a throw makes
+// none. The function gets a context of its own: its agents and shells are numbered from 1, its handles end with it.
+// `checks/pew-record` compares this with pew itself.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { PewValidationError, jsonValue, validateCheckpoint } from "./pew-validation.ts";
 
@@ -81,9 +85,20 @@ export interface FakeCtx {
    * in order: what pew's journal replays it by (`host-runtime.ts:360-364,404-409`; agents are counted per path, shells per path
    * and worktree). */
   readonly identities: string[];
+  /** Runs a function of `functions` as an entry of the journal; `label` is only shown. */
+  invoke(name: string, input: Record<string, unknown>, label?: string): Promise<unknown>;
+  /** The registered functions `invoke` knows. */
+  readonly functions: Record<string, FakeFunction>;
+  /** Every `invoke`, in order. */
+  readonly invoked: { readonly path: string; readonly label: string | undefined; readonly replayed: boolean }[];
   /** The function invocation ends (pew: `closed = true` when the function returns, `host-runtime.ts:428`): every send on a handle
    * this ctx made is refused from now on. A new invocation has a new ctx, and its handles are made again by name. */
   close(): void;
+}
+
+export interface FakeFunction {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  run(input: any, ctx: any): Promise<unknown>;
 }
 
 /** What pew throws for a failed operation: a `WorkflowError` with a code from its `ERROR_CODES`. */
@@ -140,6 +155,8 @@ export interface FakeCtxOptions {
   run?: Partial<FakeRun>;
   /** Where `withWorktree` places its worktrees (default `/runs/<runId>/worktrees`). */
   worktreeRoot?: string;
+  /** The entries of `invoke`, when they outlive this context. */
+  journal?: Map<string, unknown>;
 }
 
 /** Where a call runs: pew's inherited structural path (not empty in a `parallel` task) and worktree. */
@@ -152,6 +169,9 @@ export function makeFakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
   const calls: FakeCall[] = [];
   const trace: string[] = [];
   const handles = new Set<string>();
+  const journal = opts.journal ?? new Map<string, unknown>();
+  const functions: Record<string, FakeFunction> = {};
+  const invoked: FakeCtx["invoked"] = [];
   const handleTrace: string[] = [];
   let closed = false;
   const refs = new Map<string, WorktreeRef>();
@@ -162,65 +182,95 @@ export function makeFakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
   const scopeName = (): string => place().worktree ?? "-";
   const identities: string[] = [];
   const occurrences = new Map<string, number>();
-  const identify = (op: "agent" | "shell"): void => {
-    const path = place().path.join("/");
+  /** `fn`: the path of the function that calls, "" for the workflow function; the path of an invoked one holds the structural path. */
+  const identify = (op: "agent" | "shell", fn: string): void => {
+    const path = fn === "" ? place().path.join("/") : fn;
     const counted = op === "agent" ? `agent ${path}` : `shell ${path} @${scopeName()}`;
     const n = (occurrences.get(counted) ?? 0) + 1;
     occurrences.set(counted, n);
     identities.push(`${counted} #${n}`);
   };
-  const record = (call: FakeCall): void => {
+  const record = (call: FakeCall, fn = ""): void => {
     calls.push(call);
     const name = call.op === "phase" || call.op === "withWorktree" ? ` ${call.name}` : "";
     trace.push(`${call.op}${name} @${scopeName()}`);
-    if (call.op === "agent" || call.op === "shell") identify(call.op);
+    if (call.op === "agent" || call.op === "shell") identify(call.op, fn);
   };
-  const answer = async (call: FakeCall): Promise<unknown> => {
-    record(call);
+  const answer = async (call: FakeCall, fn = ""): Promise<unknown> => {
+    record(call, fn);
     return opts.respond === undefined ? DEFAULTS[call.op] : await opts.respond(call);
   };
 
-  const create = (created: unknown): FakeHandle => {
-    if (!isObject(created)) return fail("INVALID_METADATA", "agent.create requires one options object");
-    const { name, ...rest } = created;
-    if (typeof name !== "string" || !name.trim()) return fail("INVALID_METADATA", "agent.create requires a stable explicit name");
-    const config = structuredClone(checkAgentOptions(rest));
-    const owner = JSON.stringify(place());
-    const key = JSON.stringify([owner, name]);
-    if (handles.has(key)) return fail("INVALID_METADATA", `Duplicate agent handle name: ${name}`);
-    handles.add(key);
-    record({ op: "create", options: structuredClone(created) });
-    handleTrace.push(`create ${name} @${scopeName()}`);
+  /** The calls that pew knows by the function that makes them; `isClosed`: it has returned. */
+  const callsOf = (fn: string, isClosed: () => boolean): Pick<FakeCtx, "agent" | "shell" | "invoke"> => {
+    const create = (created: unknown): FakeHandle => {
+      if (!isObject(created)) return fail("INVALID_METADATA", "agent.create requires one options object");
+      const { name, ...rest } = created;
+      if (typeof name !== "string" || !name.trim()) return fail("INVALID_METADATA", "agent.create requires a stable explicit name");
+      const config = structuredClone(checkAgentOptions(rest));
+      const owner = JSON.stringify(place());
+      const key = JSON.stringify([fn, owner, name]);
+      if (handles.has(key)) return fail("INVALID_METADATA", `Duplicate agent handle name: ${name}`);
+      handles.add(key);
+      record({ op: "create", options: structuredClone(created) });
+      handleTrace.push(`create ${name} @${scopeName()}`);
+      return {
+        name,
+        async send(prompt, options) {
+          if (isClosed()) fail("INVALID_METADATA", `Agent handle outlived the function invocation that created it: ${name}`); // pew checks it first (:384)
+          if (JSON.stringify(place()) !== owner) fail("INVALID_METADATA", `Agent handle sends must run in the scope that created the handle: ${name}`); // :389
+          const sendOptions = options === undefined ? {} : options;
+          if (!isObject(sendOptions) || Object.keys(sendOptions).some((k) => k !== "outputSchema" && k !== "timeoutMs")) {
+            fail("INVALID_METADATA", "send options must contain only outputSchema and timeoutMs");
+          }
+          const merged = structuredClone(checkAgentOptions({ ...config, ...sendOptions }));
+          handleTrace.push(`send ${name} @${scopeName()}`); // only a send that passed the checks reached pew
+          return answer({ op: "send", handle: name, prompt, options: structuredClone(sendOptions), merged });
+        },
+      };
+    };
+
+    const agent = Object.assign(
+      async (prompt: string, options?: Record<string, unknown>) => {
+        const checked = checkAgentOptions(options === undefined ? {} : options);
+        return answer({ op: "agent", prompt, options: structuredClone(checked) }, fn);
+      },
+      { create },
+    );
     return {
-      name,
-      async send(prompt, options) {
-        if (closed) fail("INVALID_METADATA", `Agent handle outlived the function invocation that created it: ${name}`); // pew checks it first (:384)
-        if (JSON.stringify(place()) !== owner) fail("INVALID_METADATA", `Agent handle sends must run in the scope that created the handle: ${name}`); // :389
-        const sendOptions = options === undefined ? {} : options;
-        if (!isObject(sendOptions) || Object.keys(sendOptions).some((k) => k !== "outputSchema" && k !== "timeoutMs")) {
-          fail("INVALID_METADATA", "send options must contain only outputSchema and timeoutMs");
+      agent,
+      async shell(command, options) {
+        const checked = checkShellOptions(options);
+        return answer({ op: "shell", command, options: structuredClone(checked) }, fn);
+      },
+      async invoke(name, input, label) {
+        const counted = [...(fn === "" ? [] : [fn]), ...place().path, name].join("/");
+        const n = (occurrences.get(counted) ?? 0) + 1;
+        occurrences.set(counted, n);
+        const path = `${counted}:${n}`;
+        const replayed = journal.has(path);
+        invoked.push({ path, label, replayed });
+        if (!isObject(input) || !jsonValue(input)) fail("RESULT_INVALID", `Invalid input for ${name}`);
+        if (replayed) return structuredClone(journal.get(path));
+        const target = functions[name] ?? fail("INVALID_METADATA", `Unknown workflow function: ${name}`);
+        let ended = false;
+        const inner = { ...callsOf(path, () => ended), run, phase: ctx.phase, evidence: ctx.evidence, checkpoint: ctx.checkpoint, withWorktree: ctx.withWorktree, parallel: ctx.parallel };
+        try {
+          const value = await target.run(structuredClone(input), inner);
+          if (!jsonValue(value)) fail("RESULT_INVALID", `Invalid output from ${name}`);
+          journal.set(path, structuredClone(value));
+          return structuredClone(value);
+        } finally {
+          ended = true;
         }
-        const merged = structuredClone(checkAgentOptions({ ...config, ...sendOptions }));
-        handleTrace.push(`send ${name} @${scopeName()}`); // only a send that passed the checks reached pew
-        return answer({ op: "send", handle: name, prompt, options: structuredClone(sendOptions), merged });
       },
     };
   };
 
-  const agent = Object.assign(
-    async (prompt: string, options?: Record<string, unknown>) => {
-      const checked = checkAgentOptions(options === undefined ? {} : options);
-      return answer({ op: "agent", prompt, options: structuredClone(checked) });
-    },
-    { create },
-  );
-
   const ctx: FakeCtx = {
-    agent,
-    async shell(command, options) {
-      const checked = checkShellOptions(options);
-      return answer({ op: "shell", command, options: structuredClone(checked) });
-    },
+    ...callsOf("", () => closed),
+    functions,
+    invoked,
     phase(name) {
       const call: FakeCall = { op: "phase", name };
       record(call);

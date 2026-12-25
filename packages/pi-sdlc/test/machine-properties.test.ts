@@ -1350,11 +1350,11 @@ const MUTATIONS: Mutation[] = [
   { name: "slice alpha's diff read runs outside every scope", property: CONTIGUOUS, base: rich, mutate: (t) => withEffects(t, (es) => at(es, find(es, key("diff:alpha:0")), (e) => inScope(e, null))) },
   { name: "the archive write names a slice, after the usage", property: AFTER_USAGE, base: rich, mutate: (t) => withEffects(t, (es) => at(es, find(es, key("write archive")), (e) => inScope(e, "slice-beta"))) },
   { name: "the usage is read before slice beta's commit", property: AFTER_USAGE, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("usage")), find(es, key("commit:beta:0")), "before")) },
-  { name: "a shell effect in a slice scope after the usage of a stopped run", property: USAGE_ENDS, base: stopped, mutate: (t) => withEffects(t, (es) => [...es, { kind: "shell", label: "late:alpha:0", cmd: "true", worktree: "slice-alpha", timeoutMs: 1000 }]) },
+  { name: "a shell effect in a slice scope after the usage of a stopped run", property: USAGE_ENDS, base: stopped, mutate: (t) => withEffects(t, (es) => [...es, { kind: "shell", label: "late:alpha:0", cmd: "true", bare: "true", worktree: "slice-alpha", timeoutMs: 1000 }]) },
   { name: "the usage is never read", property: USAGE_ENDS, base: stopped, mutate: (t) => withEffects(t, (es) => es.filter((e) => e.kind !== "usage")) },
   { name: "the archive write follows the usage of a stopped run (the usage is no longer its last effect)", property: USAGE_ENDS, base: stopped, mutate: (t) => withEffects(t, (es) => [...es, { kind: "writeFiles", target: "archive", worktree: null, files: {} }]) },
   { name: "the usage is read twice", property: USAGE_ENDS, base: rich, mutate: (t) => withEffects(t, (es) => [...es, { kind: "usage" }]) },
-  { name: "a cleanup effect follows the usage", property: USAGE_ENDS, base: rich, mutate: (t) => withEffects(t, (es) => [...es, { kind: "shell", label: "late:-:0", cmd: "true", worktree: null, timeoutMs: 1000 }]) },
+  { name: "a cleanup effect follows the usage", property: USAGE_ENDS, base: rich, mutate: (t) => withEffects(t, (es) => [...es, { kind: "shell", label: "late:-:0", cmd: "true", bare: "true", worktree: null, timeoutMs: 1000 }]) },
   { name: "the run ends inside slice beta's scope (usage dropped, last effect in the slice)", property: USAGE_ENDS, base: rich, mutate: (t) => withEffects(t, (es) => es.filter((e) => e.kind !== "usage" && !(e.kind === "writeFiles" && e.target === "archive")).slice(0, find(es, key("remove:alpha:0")))) },
   { name: "C2 asked after the first openWorktree", property: CP_BEFORE_OPEN, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("checkpoint sdlc-raise-critical")), find(es, key("open slice-alpha")), "after")) },
   { name: "the check after the brief is dropped", property: OVERVIEW_GATE, base: rich, mutate: (t) => withEffects(t, (es) => es.filter((e) => !key("evidence overview-gate:0")(e))) },
@@ -1391,7 +1391,7 @@ const MUTATIONS: Mutation[] = [
   { name: "a gate agent in a run that has no tier", property: GATES, base: rich, mutate: (t) => ({ ...t, result: { ...t.result, tier: null } }) },
   { name: "no gate agent at all (every gate agent removed from a committed run)", property: GATES, base: rich, mutate: (t) => withEffects(t, (es) => es.filter((e) => !(e.kind === "agent" && (GATE_STEPS as readonly string[]).includes(e.step)))) },
   { name: "the partial branch in the middle of beta's work (before its status)", property: CONTIGUOUS, base: exhausted, mutate: (t) => withEffects(t, (es) => move(es, find(es, isPartial, "beta's partial branch"), find(es, key("status:beta:0"), "beta's status"), "before")) },
-  { name: "slice work after the partial branch of beta", property: CONTIGUOUS, base: exhausted, mutate: (t) => withEffects(t, (es) => { es.splice(find(es, isPartial, "beta's partial branch") + 1, 0, { kind: "shell", label: "slice-work:beta:4", cmd: "true", worktree: "slice-beta", timeoutMs: 1000 }); return es; }) },
+  { name: "slice work after the partial branch of beta", property: CONTIGUOUS, base: exhausted, mutate: (t) => withEffects(t, (es) => { es.splice(find(es, isPartial, "beta's partial branch") + 1, 0, { kind: "shell", label: "slice-work:beta:4", cmd: "true", bare: "true", worktree: "slice-beta", timeoutMs: 1000 }); return es; }) },
   {
     name: "a sample-0.5 gate ran on a seed whose sampling says no",
     property: GATES,
@@ -1479,7 +1479,7 @@ const ledgerWrite = (): WriteE => launchWrite({ "ledger.json": "{}\n", "ledger.m
 const cp = (name: string): Effect => ({ kind: "checkpoint", name, prompt: "Approve?", context: [], view: null });
 const ev = (label: string): Effect => ({ kind: "evidence", label, content: "x" });
 const phaseE = (name: string): Effect => ({ kind: "phase", name });
-const sh = (label: string, worktree: string | null): Effect => ({ kind: "shell", label, cmd: "true", worktree, timeoutMs: 1000 });
+const sh = (label: string, worktree: string | null): Effect => ({ kind: "shell", label, cmd: "true", bare: "true", worktree, timeoutMs: 1000 });
 const ag = (step: AgentE["step"], label: string, worktree: string | null): Effect => ({ ...guardian(), step, label, worktree, session: null, schema: null });
 const openAdj: Effect = { kind: "openWorktree", worktree: "slice-adj1" };
 /** Inserts `add` right after the first effect with key `k` (before it: `where: "before"`). */
@@ -2326,7 +2326,7 @@ describe("F3: configured witness commands, end to end on the simulator", () => {
 // A branch is a pair of functions, which JSON drops: the replay checks compare a wave by its traced branches instead.
 
 const WAVE_SLICE = "slice-alpha";
-const shellIn = (label: string, cmd = "true"): Effect => ({ kind: "shell", label, cmd, worktree: WAVE_SLICE, timeoutMs: 1000 });
+const shellIn = (label: string, cmd = "true"): Effect => ({ kind: "shell", label, cmd, bare: cmd, worktree: WAVE_SLICE, timeoutMs: 1000 });
 const agentIn = (label: string, prompt: string): Effect => ({
   kind: "agent", label, step: "implement", model: "sdlc-hybrid-implement", prompt, schema: null, worktree: WAVE_SLICE, session: null, retries: 0, guides: [],
 });

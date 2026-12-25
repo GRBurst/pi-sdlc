@@ -278,7 +278,7 @@ describe("G2: the launch is checked before any agent (spec §7, §15)", () => {
 
 const A = "slice-alpha";
 const B = "slice-beta";
-const sh = (label: string, worktree: string | null): Effect => ({ kind: "shell", label, cmd: `echo ${label}`, worktree, timeoutMs: 1000 });
+const sh = (label: string, worktree: string | null): Effect => ({ kind: "shell", label, cmd: `echo ${label}`, bare: `echo ${label}`, worktree, timeoutMs: 1000 });
 const refOf = (n: number, runId = "r1"): WorktreeRef => {
   const hex = n.toString(16).padStart(16, "0");
   return { path: `/runs/${runId}/worktrees/${hex}`, branch: `pi-extensible-workflows/${runId}/${hex}` };
