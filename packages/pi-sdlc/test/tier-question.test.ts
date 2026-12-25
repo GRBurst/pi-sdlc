@@ -254,14 +254,33 @@ const BLIND: RiskSignalKind[] = [
   "public_or_wire_contract", "auth_security_trust", "schema_serialization_migration", "concurrency_unsafe_ffi", "destructive_irreversible",
 ];
 const NOT_MEASURED = `- not measured: ${BLIND.join(", ")} (no .pi-sdlc/surfaces.json at the launch HEAD, no witness command)`;
+/** The same said in the prompt: pew's foreground dialog shows the prompt alone. */
+const CLAUSE = `; not measured, as there is no surfaces manifest and no witness command: ${BLIND.join(", ")}`;
 
-test("F4b AC-8: kinds nothing measured are the context's first line; the prompt and the rest are unchanged", () => {
+test("F4b AC-8: kinds nothing measured end the prompt and are the context's first line; the rest is unchanged", () => {
   const witnesses: Witness[] = [{ kind: "high_fan_in", level: 1, path: "src/a.ts", rule: "fan_in", detail: "5 referencing files" }];
   for (const seen of [mkScore(lv({ high_fan_in: 1 }), witnesses), mkScore(zero())]) {
     const before = tierCheckpoint(raise, seen, DEFAULT);
     const blind = tierCheckpoint(raise, { ...seen, unmeasured: BLIND }, DEFAULT);
-    assert.deepEqual(blind, { ...before, context: [NOT_MEASURED, ...before.context] });
+    assert.ok(before.prompt.endsWith(": accept?"));
+    const prompt = `${before.prompt.slice(0, -": accept?".length)}${CLAUSE}: accept?`;
+    assert.deepEqual(blind, { ...before, prompt, context: [NOT_MEASURED, ...before.context] });
   }
+});
+
+test("F4b: the prompt's cap cuts the reason, never the not-measured clause", () => {
+  const score: TierScore = { ...mkScore(zero(), [], "é€".repeat(2000)), unmeasured: BLIND };
+  const { prompt } = tierCheckpoint(raise, score, DEFAULT);
+  assert.ok(bytes(prompt) <= 1024 && bytes(prompt) > 1024 - 4, `${bytes(prompt)} bytes`);
+  assert.ok(prompt.startsWith("Recommended tier critical (raise from standard) because the scoring could not decide: é€"), prompt);
+  assert.ok(prompt.endsWith(`…${CLAUSE}: accept?`), prompt);
+});
+
+test("F4b: a tree that was not read claims neither a manifest nor its absence, in prompt and context", () => {
+  const undecided = mkScore(zero(), [], "git ls-tree: exited 128");
+  const cp = tierCheckpoint(raise, { ...undecided, unmeasured: null }, DEFAULT);
+  assert.equal(cp.prompt, "Recommended tier critical (raise from standard) because the scoring could not decide: git ls-tree: exited 128: accept?");
+  assert.deepEqual(cp.context, ["no witnesses"]);
 });
 
 test("F4b AC-8: the cap on the context never cuts the not-measured line", () => {

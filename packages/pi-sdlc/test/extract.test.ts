@@ -656,3 +656,17 @@ test("F4b AC-7: unmeasured changes no score, veto or tier, and is not in the sco
   assert.deepEqual({ ...blind, unmeasured: [] }, seen);
   assert.equal(scoreEvidence(blind, SCORING), scoreEvidence(seen, SCORING));
 });
+
+test("F4b: while the tree is not read nobody knows what was measured: unmeasured is null, commands configured or not", () => {
+  const start = scoreStart(plan([{ files: ["src/a.ts"], tests: [] }]), SCORING, MARKERS);
+  const unread: [string, ScoreState][] = [
+    ["git ls-tree exited", applyTree(start, out("", 128), MARKERS)],
+    ["the effect failed", markUndecided(start, "git ls-tree", "SHELL_FAILED: spawn error")],
+  ];
+  for (const [name, state] of unread) {
+    for (const scoring of [SCORING, { ...SCORING, commands: [{ name: "scan", cmd: "true" }] }]) {
+      const score = scoreOf(state, scoring);
+      assert.deepEqual([score.tier, score.unmeasured], ["critical", null], name);
+    }
+  }
+});

@@ -100,7 +100,7 @@ export interface ScoreState {
   remaining: string[];
   witnesses: Witness[];
   undecided: string | null;
-  manifestTracked: boolean;
+  manifestTracked: boolean | null; // null: the tree was not read
 }
 
 export function scoreStart(plan: TddPlan, scoring: ScoringConfig, markers: readonly string[]): ScoreState {
@@ -110,7 +110,7 @@ export function scoreStart(plan: TddPlan, scoring: ScoringConfig, markers: reado
   const docs = planned.filter((p) => isDocPath(p, scoring.docExtensions));
   return {
     planned, tests, docs, subjects: [], basenames: [], remaining: [],
-    witnesses: [], undecided: null, manifestTracked: false,
+    witnesses: [], undecided: null, manifestTracked: null,
   };
 }
 
@@ -260,11 +260,12 @@ export function scoreOf(state: ScoreState, scoring: ScoringConfig): TierScore {
     RISK_SIGNAL_KINDS.map((k) => [k, witnesses.reduce<number>((m, w) => (w.kind === k && w.level > m ? w.level : m), 0)]),
   ) as Record<RiskSignalKind, Level>;
   const r = scoreTier(levels, scoring);
-  const declared = state.manifestTracked || (scoring.commands?.length ?? 0) > 0;
+  // no command runs after a tree that was not read, so then nothing is known either
+  const declared = state.manifestTracked === true || (scoring.commands?.length ?? 0) > 0;
   return {
     levels, witnesses, score: r.score, vetoes: r.vetoes,
     tier: state.undecided !== null ? "critical" : r.tier, undecided: state.undecided,
-    unmeasured: declared ? [] : [...DECLARED_KINDS],
+    unmeasured: state.manifestTracked === null ? null : declared ? [] : [...DECLARED_KINDS],
   };
 }
 

@@ -234,10 +234,12 @@ that could not be decided (a read or a witness command failed) is `critical`.
 The built-in extractors find only high fan-in and thin or missing tests. The
 other five kinds come from the surfaces manifest or a witness command. Without
 `.pi-sdlc/surfaces.json` at the launch HEAD and without `scoring.commands`
-nothing measured them: C3 then starts with a `not measured:` line that names
-them, and the report's `## Tier` section lists them, so that a `low` or
-`standard` score is not read as "no security risk". The score, the tier and
-whether you are asked stay the same.
+nothing measured them: C3's question names them at its end (and the first line
+of its context too), and the report's `## Tier` section lists them, so that a
+`low` or `standard` score is not read as "no security risk". The score, the tier
+and whether you are asked stay the same. When `git ls-tree` fails (the score is
+then undecided), nobody knows whether there is a manifest: C3 says nothing about
+it and the report says `unknown`.
 
 The scored tier is never below `--tier`. When it and the design's tier fall on
 different sides of the standard/critical line, the owner gets one question,
@@ -293,7 +295,8 @@ launch directory once its tier is settled, before the first worktree opens:
 ```
 
 `tier` is the tier the run went on with, `design` the design's, `floor` your
-`--tier` (or `null`), `score` the plan-time score. `askable` is false when no
+`--tier` (or `null`), `score` the plan-time score (`unmeasured` is `null` when the
+tree could not be read). `askable` is false when no
 score could have led to the question (`--tier critical`, or an approved C2).
 `question` is `null` when you were not asked. The file holds these words,
 numbers and booleans only: no path and no text.

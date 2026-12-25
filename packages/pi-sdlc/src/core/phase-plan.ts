@@ -117,7 +117,7 @@ const isWitness = (v: unknown): boolean =>
 function isScoreState(v: unknown): v is ScoreState {
   return isObj(v) && isStrings(v.planned) && isStrings(v.tests) && isStrings(v.docs) && isStrings(v.basenames) && isStrings(v.remaining) &&
     Array.isArray(v.subjects) && v.subjects.every(isSubject) && Array.isArray(v.witnesses) && v.witnesses.every(isWitness) &&
-    (v.undecided === null || typeof v.undecided === "string") && isBool(v.manifestTracked);
+    (v.undecided === null || typeof v.undecided === "string") && (v.manifestTracked === null || isBool(v.manifestTracked));
 }
 
 /** A sub-state of this phase, as far as `advance` reads it. */

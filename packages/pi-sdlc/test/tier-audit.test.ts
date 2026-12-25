@@ -95,6 +95,7 @@ const RECORDS: [string, TierRecord][] = [
   ["answered", recorded()],
   ["rejected", recorded({ question: { ...lowered, approved: false }, tier: "critical" })],
   ["kept with a floor", recorded({ previous: "standard", tier: "standard", designTier: "low", floor: "standard", question: null, score: score({ unmeasured: [] }) })],
+  ["the tree not read", recorded({ score: score({ unmeasured: null, undecided: "x" }) })],
   ["undecided, raised", recorded({ previous: "low", tier: "critical", designTier: "low", score: score({ tier: "critical", undecided: "x" }), question: { recommended: "critical", previous: "low", direction: "raise", approved: true } })],
 ];
 
@@ -195,6 +196,14 @@ test("AC-11: only the newest 20 askable runs count, runs that could not ask are 
   assert.equal(tierAudit([...runs(4, 20), ...older]), null, "what is older than the 20 does not count");
   const mixed = runs(3, 10).flatMap((r) => [unaskable(), r, unaskable()]);
   assert.match(tierAudit(mixed) ?? "", /asked in 3 of the last 10 runs that could ask/);
+});
+
+test("F4b: a question after a tree that was not read says nothing about a manifest", () => {
+  const records = [
+    ...Array.from({ length: 3 }, () => recorded({ score: score({ unmeasured: null, undecided: "x" }) })),
+    ...Array.from({ length: 7 }, quiet),
+  ];
+  assert.match(tierAudit(records) ?? "", /In 0 of the 3 the repository had no surfaces manifest\./);
 });
 
 test("AC-11: the notice names the kept old tiers and the questions of partly blind rules, and nothing else", () => {

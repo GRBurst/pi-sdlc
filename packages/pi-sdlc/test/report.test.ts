@@ -914,6 +914,10 @@ describe("AC-14: the `## Tier` section directly after `## Message`", () => {
     const lines = section(tierFacts(score({ unmeasured: ["auth_security_trust", "destructive_irreversible"] })));
     assert.ok(lines.includes("- not measured: `auth_security_trust`, `destructive_irreversible`"), lines.join("\n"));
   });
+  test("F4b: after a tree that was not read it is unknown what was measured", () => {
+    const lines = section(tierFacts(score({ unmeasured: null, undecided: "git ls-tree: exited 128", tier: "critical" })));
+    assert.ok(lines.includes("- not measured: unknown"), lines.join("\n"));
+  });
   test("all levels zero: `- levels: none`", () => {
     const zero = score({ levels: Object.fromEntries(Object.keys(LEVELS).map((k) => [k, 0])) as TierScore["levels"], score: 0, tier: "low" });
     assert.ok(section(tierFacts(zero)).includes("- levels: none"));

@@ -2251,7 +2251,9 @@ describe("AC-10: the plan-time tier question, end to end on the simulator", () =
     assert.equal(asked.length, 1);
     const q = asked[0];
     assert.equal(q.kind === "checkpoint" && q.prompt,
-      "Recommended tier low (lower from critical) because the score 0 is below the critical threshold 5 with no veto (no signal): accept?");
+      "Recommended tier low (lower from critical) because the score 0 is below the critical threshold 5 with no veto (no signal); " +
+        "not measured, as there is no surfaces manifest and no witness command: public_or_wire_contract, auth_security_trust, " +
+        "schema_serialization_migration, concurrency_unsafe_ffi, destructive_irreversible: accept?");
     const first = t.effects.findIndex((e) => e.kind === "openWorktree");
     assert.ok(t.effects.findIndex((e) => e === q) < first, "the question comes before the first worktree");
     assert.equal(t.result.tier, "low");
@@ -2302,7 +2304,7 @@ describe("F3: configured witness commands, end to end on the simulator", () => {
     if (typeof x === "string") {
       // the effects are compared as one JSON text, and tier.json is a text inside it
       if (/^(\{|\[\{)/.test(x) && x.includes("unmeasured")) return asMeasured(JSON.parse(x));
-      return x.replace(/^- not measured: .*$/gm, "- not measured: none");
+      return x.replace(/^- not measured: .*$/gm, "- not measured: none").replace(/; not measured, as [^:]+: [a-z_, ]+(?=: accept\?)/g, "");
     }
     if (Array.isArray(x)) return x.filter((v) => !(typeof v === "string" && /^- not measured: .*no witness command\)$/.test(v))).map(asMeasured);
     if (typeof x !== "object" || x === null) return x;
@@ -2318,7 +2320,9 @@ describe("F3: configured witness commands, end to end on the simulator", () => {
         assert.deepEqual(rest(generated(graph, n, [])), rest(none), `run #${n}`);
         const both = generated(graph, n, COMMANDS);
         assert.deepEqual(asMeasured(rest(both)), asMeasured(rest(none)), `run #${n}`);
-        assert.deepEqual([both.run.score?.unmeasured.length ?? 0, none.run.score?.unmeasured.length ?? 5], [0, 5], `run #${n}`);
+        const kinds = (t: Trace): number | null => t.run.score?.unmeasured?.length ?? null;
+        assert.equal(kinds(both), kinds(none) === null ? null : 0, `run #${n}`);
+        assert.ok([null, 5].includes(kinds(none)), `run #${n}`);
         const at = both.effects.flatMap((e, i) => (isCommand(e) ? [i] : []));
         const decided = both.effects.some((e) => e.kind === "evidence" && e.label === "score") && both.run.score?.undecided === null;
         assert.deepEqual(at.map((i) => both.effects[i].kind === "shell" && both.effects[i].worktree), decided ? [null, null] : [], `run #${n}`);

@@ -32,7 +32,7 @@ export function tierRecord(i: {
       points: score.score,
       undecided: score.undecided !== null,
       levels: Object.fromEntries(RISK_SIGNAL_KINDS.map((k) => [k, score.levels[k]])) as Record<RiskSignalKind, Level>,
-      unmeasured: [...score.unmeasured],
+      unmeasured: score.unmeasured === null ? null : [...score.unmeasured],
     },
     askable,
     question: question === null ? null
@@ -62,7 +62,7 @@ const isRecord = exactly({
     points: isPoints,
     undecided: isBool,
     levels: exactly(Object.fromEntries(RISK_SIGNAL_KINDS.map((k) => [k, oneOf([0, 1, 2])]))),
-    unmeasured: (v) => Array.isArray(v) && v.every(isKind),
+    unmeasured: (v) => v === null || (Array.isArray(v) && v.every(isKind)),
   }),
   askable: isBool,
   question: (v) => v === null || isQuestion(v),
@@ -83,7 +83,7 @@ export function parseTierRecord(text: string): TierRecord | null {
  * too few runs could ask. Numbers only: nothing of a record is quoted. */
 export function tierAudit(records: readonly TierRecord[]): string | null {
   const counted = records.filter((r) => r.askable).slice(0, AUDIT_WINDOW);
-  const asked = counted.flatMap((r) => (r.question === null ? [] : [{ approved: r.question.approved, blind: r.score.unmeasured.length > 0 }]));
+  const asked = counted.flatMap((r) => (r.question === null ? [] : [{ approved: r.question.approved, blind: (r.score.unmeasured?.length ?? 0) > 0 }]));
   if (counted.length < MIN_RUNS || asked.length * 100 <= counted.length * TARGET_PERCENT) return null;
   const percent = Math.round((asked.length * 100) / counted.length);
   const kept = asked.filter((a) => !a.approved).length;

@@ -55,12 +55,12 @@ function reasonOf(ask: TierAsk, score: TierScore, scoring: ScoringConfig): strin
     : `the score ${score.score} is below the critical threshold ${scoring.thresholds.critical} with no veto (${shown})`;
 }
 
-/** CT-2's prompt: the fixed head and tail around the reason, at most `C1_PROMPT_MAX` bytes. When
+/** CT-2's prompt: the fixed head and tail around the reason, at most `C1_PROMPT_MAX` bytes; `clause` belongs to the tail. When
  * it would be longer, only the reason is cut, at a code point boundary, ending in `…`: the longest
  * prompt that fits. */
-function promptOf(ask: TierAsk, reason: string): string {
+function promptOf(ask: TierAsk, reason: string, clause: string): string {
   const head = `Recommended tier ${ask.recommended} (${ask.direction} from ${ask.previous}) because `;
-  const tail = ": accept?";
+  const tail = `${clause}: accept?`;
   if (utf8Bytes(head) + utf8Bytes(reason) + utf8Bytes(tail) <= C1_PROMPT_MAX) return `${head}${reason}${tail}`;
   const room = C1_PROMPT_MAX - utf8Bytes(head) - utf8Bytes(tail) - utf8Bytes(ELLIPSIS);
   let shown = "";
@@ -76,20 +76,22 @@ function promptOf(ask: TierAsk, reason: string): string {
 
 /** CT-2: the `sdlc-confirm-tier` checkpoint. One context line per witness in score order, or the
  * single line `no witnesses`, capped like C1's context with a truncation line naming the evidence.
- * The kinds nothing measured come first, so that the cap never cuts them (F4b). */
+ * The kinds nothing measured (F4b) come first in the context, so that its cap never cuts them, and end the prompt: pew's
+ * foreground dialog shows the prompt alone. */
 export function tierCheckpoint(ask: TierAsk, score: TierScore, scoring: ScoringConfig): TierCheckpoint {
   const lines = score.witnesses.length === 0
     ? ["no witnesses"]
     : score.witnesses.map(
         (w) => `- ${w.kind} ${w.level} at ${quotePath(w.path)}: ${w.rule} ${oneLine(w.detail)}`,
       );
-  const blind = score.unmeasured.length === 0
-    ? []
-    : [`- not measured: ${score.unmeasured.join(", ")} (no .pi-sdlc/surfaces.json at the launch HEAD, no witness command)`];
+  // nothing to say when every kind had a source, or when the tree was not read and nobody knows
+  const blind = score.unmeasured?.length ? score.unmeasured.join(", ") : null;
+  const clause = blind === null ? "" : `; not measured, as there is no surfaces manifest and no witness command: ${blind}`;
+  const first = blind === null ? [] : [`- not measured: ${blind} (no .pi-sdlc/surfaces.json at the launch HEAD, no witness command)`];
   return {
     name: "sdlc-confirm-tier",
-    prompt: promptOf(ask, reasonOf(ask, score, scoring)),
-    context: cappedContext([...blind, ...lines].join("\n"), "… (truncated, see the score evidence)"),
+    prompt: promptOf(ask, reasonOf(ask, score, scoring), clause),
+    context: cappedContext([...first, ...lines].join("\n"), "… (truncated, see the score evidence)"),
     view: null,
   };
 }

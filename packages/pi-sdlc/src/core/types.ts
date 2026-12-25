@@ -626,7 +626,7 @@ export interface TierScore {
   vetoes: RiskSignalKind[];
   tier: Tier;
   undecided: string | null; // why the extraction could not decide (tier is then critical)
-  unmeasured: RiskSignalKind[]; // the kinds no extractor could see (F4b)
+  unmeasured: RiskSignalKind[] | null; // the kinds no extractor could see (F4b); null: the tree was not read, so nobody knows
 }
 
 /** The owner's answer to the one tier question. */
@@ -643,7 +643,7 @@ export interface TierRecord {
   tier: Tier; // the one the run goes on with
   design: Tier;
   floor: Tier | null;
-  score: { tier: Tier; points: number; undecided: boolean; levels: Record<RiskSignalKind, Level>; unmeasured: RiskSignalKind[] };
+  score: { tier: Tier; points: number; undecided: boolean; levels: Record<RiskSignalKind, Level>; unmeasured: RiskSignalKind[] | null };
   askable: boolean; // whether some score could have led to the question
   question: TierQuestion | null;
 }

@@ -1374,6 +1374,15 @@ describe("the tier record (F4 AC-3..AC-6)", () => {
     }
   });
 
+  test("F4b: a tree that was not read: the question claims nothing about a manifest, the record holds null", () => {
+    const { effects } = scored(approved("standard"), undefined, happy(), (label) => (label === "score-tree:-:0" ? shell(128, "", "fatal\n") : undefined));
+    const asked = effects.flatMap((e) => (e.kind === "checkpoint" ? [e] : []));
+    assert.equal(asked.length, 1);
+    assert.equal(asked[0].prompt, "Recommended tier critical (raise from standard) because the scoring could not decide: git ls-tree: exited 128: accept?");
+    assert.ok(!asked[0].context.some((l) => l.includes("not measured")), asked[0].context.join("\n"));
+    assert.equal(recordOf(effects)?.score.unmeasured, null);
+  });
+
   test("AC-6: the same run writes the same record: advancing from the same state twice emits the same effect", () => {
     const [first, second] = [scored(critical()), scored(critical())].map((r) => writes(r.effects));
     assert.equal(first.length, 1);

@@ -298,7 +298,7 @@ function tierLines(t: TierFacts): string[] {
     `- undecided: ${s.undecided === null ? "no" : inline(s.undecided)}`,
     q === null ? "- question: none" : `- question: recommended ${q.recommended} (${q.direction} from ${q.previous}): ${q.approved ? "approved" : "rejected"}`,
     `- levels: ${levels.length === 0 ? "none" : levels.join(", ")}`,
-    `- not measured: ${s.unmeasured.length === 0 ? "none" : s.unmeasured.map(code).join(", ")}`,
+    `- not measured: ${s.unmeasured === null ? "unknown" : s.unmeasured.length === 0 ? "none" : s.unmeasured.map(code).join(", ")}`,
     "### Witnesses",
     ...(s.witnesses.length === 0 ? ["none"] : shown),
     ...(s.witnesses.length > 50 ? [`- … ${s.witnesses.length - 50} more in the score evidence`] : []),
