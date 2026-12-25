@@ -43,6 +43,8 @@ export interface WorldOptions {
   agentDir?: string;
   /** removeLaunchDir fails with this message. */
   removeFails?: string;
+  /** The tier audit's answer (`tierNotice`): a notice, none (absent), or a function that may throw. */
+  tierNotice?: string | (() => Promise<string | null>);
 }
 
 export const SEED_BYTES = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04];
@@ -81,6 +83,8 @@ export function makeWorld(o: WorldOptions = {}) {
     reads: [] as string[],
     launchDirs: [] as { agentDir: string; nonce: string; paths: string[] }[],
     records: [] as LaunchCall[],
+    /** `tierNotice()` calls. */
+    tierNotices: 0,
     random: [] as string[],
     /** The order of the visible steps: `notify:<type>`, `launchDir`, `record`, `entry`, `send`. */
     events: [] as string[],
@@ -156,6 +160,11 @@ export function makeWorld(o: WorldOptions = {}) {
       if (o.launchDirFails !== undefined) return { ok: false as const, reason: o.launchDirFails };
       const dir = `${agentDir}/pi-sdlc/launch/${nonce}`;
       return { ok: true as const, dir, startContext: paths.map((p, i) => ({ path: `${dir}/context/${i + 1}-${p.split("/").pop()}`, bytes: 10 * (i + 1) })) };
+    },
+    tierNotice: (): Promise<string | null> => {
+      log.tierNotices++;
+      const n = o.tierNotice;
+      return typeof n === "function" ? n() : Promise.resolve(n ?? null);
     },
     removeLaunchDir: async (path: string) => {
       log.events.push("removeLaunchDir");

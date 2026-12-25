@@ -321,3 +321,39 @@ test("v0.2.2: H2 still holds with the entry: no await between the last idle chec
   await makeCommand(w.deps).handler("fix the bug", w.ctx);
   assert.deepEqual(same, ["entry:true", "send:true"]);
 });
+
+// --- F4: the notice about the tier question's rate ---
+
+const NOTICE = "tier question: asked in 3 of the last 10 runs that could ask (30 %, target at most 20 %). …";
+
+test("F4 AC-13: after passed prechecks the tier notice is shown once, as a warning, and the launch goes on", async () => {
+  const w = await launch("fix the bug", { tierNotice: NOTICE });
+  assert.equal(w.log.tierNotices, 1);
+  assert.deepEqual(w.log.notes, [{ message: START_NOTICE, type: "info" }, { message: NOTICE, type: "warning" }]);
+  assert.deepEqual(w.log.events, ["notify:info", "notify:warning", "launchDir", "record", "entry", "send"]);
+});
+
+test("F4 AC-13: no notice, no warning", async () => {
+  const w = await launch("fix the bug");
+  assert.equal(w.log.tierNotices, 1);
+  assert.deepEqual(w.log.notes, [{ message: START_NOTICE, type: "info" }]);
+});
+
+test("F4 AC-13: a refused launch reads and shows none", async () => {
+  for (const [text, o] of [["", {}], ["fix the bug", { idle: false }], ["fix the bug", { git: {} }]] as [string, WorldOptions][]) {
+    const w = await launch(text, { ...o, tierNotice: NOTICE });
+    assert.equal(w.log.tierNotices, 0, JSON.stringify(o));
+    assert.deepEqual(w.log.notes.map((n) => n.type), ["error"]);
+  }
+});
+
+test("F4 AC-13: an audit that throws or rejects changes nothing about the launch", async () => {
+  const plain = await launch("fix the bug");
+  const throwing = [() => Promise.reject(new Error("EACCES")), (): Promise<string | null> => { throw new TypeError("a bug"); }];
+  for (const tierNotice of throwing) {
+    const w = await launch("fix the bug", { tierNotice });
+    assert.deepEqual(w.log.events, plain.log.events);
+    assert.deepEqual(w.log.notes, plain.log.notes);
+    assert.deepEqual(w.log.sent, plain.log.sent);
+  }
+});

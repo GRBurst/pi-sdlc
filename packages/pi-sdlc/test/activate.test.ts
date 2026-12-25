@@ -14,6 +14,7 @@ import type { ActivateDeps, ActivateFactories, ExecFileFn } from "../src/adapter
 import { COMMAND_NAME, makeCommand } from "../src/adapter/command.ts";
 import type { CommandDeps } from "../src/adapter/command.ts";
 import { agentDir } from "../src/adapter/config-io.ts";
+import { RISK_SIGNAL_KINDS } from "../src/core/types.ts";
 import { makeContextTokenEntries } from "../src/adapter/context-tokens.ts";
 import { makeToolCallGuard, RETRY_REASON } from "../src/adapter/guards.ts";
 import type { GuardDeps } from "../src/adapter/guards.ts";
@@ -349,6 +350,27 @@ describe("activate: production I/O made from injectable defaults", () => {
     assert.equal(d.createLaunchDir, createLaunchDir);
     assert.equal(d.random.bytes(4).length, 4);
     assert.match(d.random.uuid(), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+
+  test("tierNotice (F4): the audit of the tier records under the launch store's agent dir", async () => {
+    const base = await mkdtemp(join(tmpdir(), "sdlc-act-tier-"));
+    try {
+      const d = world({ env: { PI_CODING_AGENT_DIR: base }, home: base }).one("makeCommand").args[0] as CommandDeps;
+      assert.equal(await d.tierNotice(), null, "no launch directory yet");
+      const levels = Object.fromEntries(RISK_SIGNAL_KINDS.map((k) => [k, 0]));
+      const record = {
+        version: 1, tier: "standard", design: "critical", floor: null,
+        score: { tier: "standard", points: 0, undecided: false, levels, unmeasured: [] },
+        askable: true, question: { recommended: "low", previous: "critical", direction: "lower", approved: true },
+      };
+      for (let i = 0; i < 10; i++) {
+        await mkdir(join(base, "pi-sdlc", "launch", `n-${i}`), { recursive: true });
+        await writeFile(join(base, "pi-sdlc", "launch", `n-${i}`, "tier.json"), JSON.stringify(record));
+      }
+      assert.match((await d.tierNotice()) ?? "", /^tier question: asked in 10 of the last 10 runs that could ask/);
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
   });
 
   test("removeLaunchDir: rm, recursive and forced (a missing dir is no error)", async () => {

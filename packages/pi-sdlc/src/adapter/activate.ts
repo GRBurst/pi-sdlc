@@ -33,6 +33,7 @@ import { createLaunchStore } from "./launch-store.ts";
 import { makeLaunchRenderer } from "./launch-view.ts";
 import { OVERVIEW_ENTRY, makeOverviewRenderer } from "./overview-view.ts";
 import type { TuiConstructors } from "./overview-view.ts";
+import { readTierNotice } from "./tier-records.ts";
 import { makeBudgetMarks, makeTurnBudgetHook } from "./turn-budget.ts";
 import type { TurnBudgetHook } from "./turn-budget.ts";
 import type { RunStoreClass } from "./usage.ts";
@@ -228,6 +229,7 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
       createLaunchDir,
       removeLaunchDir: (dir) => sys.rm(dir, { recursive: true, force: true }),
       launches,
+      tierNotice: () => readTierNotice(launches.agentDir),
       random: sys.random,
     }),
   );

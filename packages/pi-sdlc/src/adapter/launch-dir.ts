@@ -28,11 +28,14 @@ const FILE_MODE = 0o600;
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
+/** `<agentDir>/pi-sdlc/launch` (absolute): the directory of every launch's own directory. */
+export const launchRoot = (agentDir: string): string => join(resolve(agentDir), "pi-sdlc", "launch");
+
 /** `<agentDir>/pi-sdlc/launch/<nonce>` (absolute); throws a RangeError for a nonce that is not one safe
  * path segment (`[A-Za-z0-9_-]{1,64}`). */
 export function launchDirPath(agentDir: string, nonce: string): string {
   if (!NONCE_RE.test(nonce)) throw new RangeError(`launch nonce must match ${NONCE_RE}, got ${JSON.stringify(nonce)}`);
-  return join(resolve(agentDir), "pi-sdlc", "launch", nonce);
+  return join(launchRoot(agentDir), nonce);
 }
 
 /** A `--context` argument as a path: absolute as typed, a relative one against `cwd` (`ctx.cwd`). */

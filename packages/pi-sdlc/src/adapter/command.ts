@@ -1,14 +1,14 @@
 // The `/sdlc-hybrid` command (spec §7, §15): the handler activates the read tools (P11), gathers the
 // facts of P0–P13 with host code and judges them with the pure `evaluatePrechecks`; any failure is one
 // error notification and nothing else (no message, no model turn, no launch dir). On success: (0)
-// START_NOTICE, (1) seed and nonce, (1b) the launch dir with the starting context, (2) the call,
+// START_NOTICE and, at times, the tier audit's notice, (1) seed and nonce, (1b) the launch dir with the starting context, (2) the call,
 // (3) recorded as pending (call.json), (4) one TUI-only launch line (an entry) and one launch message, both only while the session is still idle.
 // A failing step after (0) is one error notification and no message; after (1b) it also removes the launch
 // dir this call created and discards the nonce if it was recorded (M2.7 review H2, M1).
 // Every git fact fails closed: an exit code other than the expected ones, a signal, a timeout or a spawn
 // error fails its check, naming git's stderr (M2.7 review H1, L5).
 // Adapter: no pew or typebox import; every I/O is injected (`exec` for git, `fetch`, `realpath`, the
-// config read, `contextFacts`, `createLaunchDir`, `removeLaunchDir`, the launch store, `random`). `CommandPi`/`CommandContext` are the structural parts of pi's
+// config read, `contextFacts`, `createLaunchDir`, `removeLaunchDir`, the launch store, `tierNotice`, `random`). `CommandPi`/`CommandContext` are the structural parts of pi's
 // `ExtensionAPI` and `ExtensionCommandContext` it touches (pi 1.10.0, docs/extensions.md).
 import { resolve } from "node:path";
 import { batchWidth, launchConcurrency } from "../core/config.ts";
@@ -93,6 +93,8 @@ export interface LaunchDeps {
   /** Step (3) (M2.3's store, the same instance as G1's and G2's); `discard` drops this call's pending nonce;
    * `agentDir` is the one source of the launch dir (step 1b). */
   launches: Pick<LaunchStore, "record" | "discard" | "agentDir">;
+  /** F4: the notice about the tier question's rate over earlier runs, or null (`readTierNotice`). */
+  tierNotice(): Promise<string | null>;
   /** `bytes(4)` → the seed (8 hex chars), `uuid()` → the nonce. */
   random: { bytes(n: number): Uint8Array; uuid(): string };
 }
@@ -265,6 +267,16 @@ async function removeLaunchDir(deps: LaunchDeps, dir: string): Promise<string> {
   }
 }
 
+/** F4: a hint about the rules, never a reason not to launch: a failing audit shows nothing. */
+async function showTierNotice(deps: LaunchDeps, ctx: CommandContext): Promise<void> {
+  try {
+    const notice = await deps.tierNotice();
+    if (notice !== null) ctx.ui.notify(notice, "warning");
+  } catch {
+    // nothing the launch needs
+  }
+}
+
 /** The command `{description, handler}` for `pi.registerCommand(COMMAND_NAME, …)`. */
 export function makeCommand(deps: CommandDeps) {
   async function launch(text: string, ctx: CommandContext): Promise<void> {
@@ -276,6 +288,7 @@ export function makeCommand(deps: CommandDeps) {
       return;
     }
     ctx.ui.notify(START_NOTICE, "info");
+    await showTierNotice(deps, ctx);
     const seed = hex(deps.random.bytes(SEED_BYTES));
     const nonce = deps.random.uuid();
     const paths = args.context.map((arg) => resolveContextPath(ctx.cwd, arg)); // as P12 stat'ed them
