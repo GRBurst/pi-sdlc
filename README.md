@@ -129,9 +129,10 @@ mid-conversation.
    resumed run starts it again. Wait for it to end, or stop it, first.
 
    Set the limit before you launch. A stopped run reads the configuration again
-   when it is resumed. One that is resumed with another `slices.maxParallel` or other
-   `scoring.commands` can end `failed`, build slices a second time or take the
-   answer of an old command for a new one's. After a change, launch anew.
+   when it is resumed. If it would now take other steps than it has taken (another
+   `slices.maxParallel`, other `scoring.commands`, another branch prefix), it ends
+   `failed` and names the step. Longer time limits are fine. After any other
+   change, launch anew.
 5. **Adjustment** (only if questions were queued and the guardian is on). The
    queued non-blocking questions get a disposition in a batched consult; at most
    one extra slice may result, none if the plan is full (see "Owner proposals
@@ -323,7 +324,6 @@ Limits:
 - Nothing is said below 10 askable runs. Runs with `--tier critical` do not count,
   nor do runs that ended before their plan was accepted or that an earlier
   version ran.
-- A run that is resumed writes its record again, and so counts as a newer one.
 - A launch waits about a second for it. With very many launch directories (they
   are never removed by pi-sdlc) it is then given up and nothing is said.
 - It reads, and that is all: it never changes a tier and never stops a launch.
@@ -454,19 +454,14 @@ proposal's path, and counts questions by shift and those the owner decided.
 - **A crash, or quitting pi while the run is in the background,** leaves the run
   interrupted: pi offers `Resume: sdlc-hybrid` at the next start and `/workflow`
   lists it as interrupted. Resume continues it under the same run id and replays
-  its finished agent work without new model requests; the step that was in
-  progress starts again. Only a person can resume, **in the TUI**: the model's
+  every step that had ended, a failed one too, without new model requests or
+  commands; the step that was in progress starts again. Only a person can resume, **in the TUI**: the model's
   `workflow_resume` is refused, and pi's RPC mode exits at startup when that
   prompt is raised. A run whose state cannot be replayed stops with an error
   that says to relaunch. Do not resume a run that an earlier pi-sdlc version
   started; relaunch it. Such a run may be refused (a 0.2.0 run on 0.2.1 fails at
   its first replayed staged diff read) or be taken on and fail later (see
   "Upgrading from 0.3").
-- **Known limit: a run stopped in finalize** (by a crash too) may not resume.
-  Finalize creates the feature branch, then removes the slices' worktrees. Once
-  the first worktree is removed, the resumed run ends `failed`
-  (`WORKTREE_FAILED`), although the feature branch holds all accepted slices.
-  Check that branch and use it instead of relaunching.
 - **A killed process (SIGKILL)** can leave pew's worker (`pi-wf-*/child.cjs`)
   running and `pi-wf-*` directories in the runtime temporary directory. Kill the
   worker and remove those directories before relaunching.
@@ -753,19 +748,8 @@ process's `PATH`.
   multi-line text is already fenced and readable; follow up on narrowing the
   set to what can start a block, a link or emphasis, or on a code span, without
   losing that guarantee.
-- Recovering a whole interrupted run is unverified. That a run in the background
-  goes on after an orderly shutdown was measured on pew's host alone, with a
-  scripted core and shell steps ("A stop and the function's result" in
-  `docs/runtime-facts.md`). A run that died with an owner checkpoint open and
-  was resumed after a machine restart re-ran the first slice's implementer
-  instead of continuing where it stopped, then ended `failed` on a
-  slice-checkout read (run
-  `e6b001a6-8776-4693-9e90-a0ceba6bd6d7`, 2026-12-21; five slices were already
-  committed on their own branches and none of them reached a feature branch).
-  Follow up: what a resume replays versus re-executes, how to tell a resumed run
-  from a fresh one, and how to keep the slices a dead run already committed.
-- Make finalize resumable: a run stopped after its first worktree was removed ends
-  `failed` on a resume ("Recovery").
+- Follow up: how to tell a resumed run from a fresh one, and how to keep the
+  slices a dead run already committed.
 - Open: phases as data, local-only and cloud-only workflows, a plan checkpoint
   for tier `critical`, pruning of launch directories.
 

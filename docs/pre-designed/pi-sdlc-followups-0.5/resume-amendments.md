@@ -10,10 +10,16 @@ and `resume.md` differ, this file holds.
   guides are not in it: changing them before a resume is allowed. `ShellCommand` gets a field with
   the unwrapped text, set by every wrapper in `core/commands.ts` (also `boundedReadCmd`).
   The host hashes, the core stays pure.
-- **A2 (H2) A killed shell.** If a shell answers `exitCode` null or 143, `sdlcEffect` asks it
-  once more in the same invocation. At a shutdown pew refuses the second call with `CANCELLED`
-  and nothing of ours is recorded; on a resume it is live. Every shell effect may run twice (I5).
-  A command that ends itself with 143 costs one more run, no more.
+- **A2 (H2) A killed shell.** (Changed while building: a repeat in the same invocation covers one
+  shutdown. At the second one in the same shell its answer was recorded as the command's own: 3 of
+  16 runs under the real pi paid for a fix turn that nobody needed.) If a shell answers `exitCode`
+  null or 143, its entry is marked `again` and the same effect is asked as the next entry, with the
+  same key, by this process or by the next one. Only when it is killed twice in one process, with no
+  stop in between, is that its own answer. On a replay the marks alone decide. At most two live runs
+  per process; a command that ends itself with 143 costs one more run. Every shell effect may run
+  twice (I5). Known limit: if pi dies in the milliseconds between pew's entry of a killed shell and
+  ours, the next process takes pew's answer for a kill of its own; if a shutdown then ends the shell
+  again before pew hears of it, that 143 is recorded, and the step counts as failed.
 - **A3 (H3) The context.** Shells, checkpoints, worktrees and agents without a session run
   through the context that `sdlcEffect` is given; sessions through the outer one. A test drives
   pew's real `withWorkflowFunctions` and `RunStore` for this, not the fakes alone.
@@ -27,8 +33,9 @@ and `resume.md` differ, this file holds.
   asks. It never reaches the core as a slice's failure.
 - **A7 (H1, H4, "CANCELLED")** No failure of any kind is recorded once the run's signal has aborted.
 - **A8 (M7) Two rules get property tests** in `machine-properties.test.ts`: checkpoint names are
-  unique in a run; a session gets no send after a failed one. The recorder refuses the second
-  loudly.
+  unique in a run; a session gets no send after a failed one. The recorder refuses both loudly.
+  (The first did not hold: `sdlc-adjust` was asked twice, and after a resume pew would have answered
+  the second question with the first Yes. The second one is `sdlc-adjust-assess` now.)
 - **A9 (D4 is cut.)** No `keep` effect, no branch that moves while a run works. Instead today's
   `<slug>-partial` is made at *every* end that is not `completed`, if a slice was accepted and the
   feature branch does not hold it. `partialBranch` names it only if this run made it or it is
@@ -40,7 +47,7 @@ and `resume.md` differ, this file holds.
 - **A10 (M1) D5** sets a run back only if its abort is less than 10 s old, notes a run only while it
   is running, pausing, paused or awaiting input, and waits for pew's `stopped` for a bounded time.
   It is built only if the owner agrees (question 1).
-- **A11 (M5) A stale `index.lock`** in a worktree of the run (never the owner's checkout) is removed before the
+- **A11 (M5) A stale `index.lock` or `HEAD.lock`** in a worktree of the run (never the owner's checkout) is removed before the
   first live effect that uses that worktree after a replay.
 - **A12 (M6) `remove`** half done: `rm -rf` of the registered path, then `git worktree remove --force`. Never
   `git worktree prune`.
