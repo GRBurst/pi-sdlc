@@ -282,16 +282,18 @@ const gateOf = (e: Effect | undefined, attempt: number): string[] | null => {
   const o = typeof v === "object" && v !== null ? (v as Record<string, unknown>) : {};
   return Array.isArray(o.problems) && o.attempt === attempt ? o.problems.map(String) : null;
 };
-const GATE_WARNING = "overview: not in the form asked for, after one correction: ";
+const GATE_WARNING = "overview: not in the form asked for, ";
 
 /** Over the effects: a brief that was answered is followed by its check, evidence `overview-gate:<n>` (n its attempt) that lists what is wrong with
  * the overview's form; a miss at n = 0 is followed by `brief:-:1` that names each problem, and `brief:-:1` comes after nothing else. Then comes
- * the launch write with overview.md and design.md; the run warns iff the last check was a miss. An overview that passed has every part and no
+ * the launch write with overview.md and design.md, also when `brief:-:1` failed and has no check; only a stop ends the run there. The run warns
+ * iff the last check was a miss, and names a problem of one of the checks. An overview that passed has every part and no
  * requirement id, and overview.md ends with the core's section, design.md has every requirement. */
 export const overviewGate: Check = ({ info, effects, result }) => {
   const out: string[] = [];
   const { requirements, assumptions, riskSignals } = info.design;
   let last: string[] = [];
+  const found: string[] = [];
   let written = false;
   effects.forEach((e, i) => {
     if (e.kind !== "agent" || e.step !== "brief") return;
@@ -302,10 +304,15 @@ export const overviewGate: Check = ({ info, effects, result }) => {
       for (const p of before) if (!e.prompt.includes(`\n- ${p}\n`)) out.push(`${at(i, e)}: its prompt does not name the problem ${p}`);
     }
     const next = effects[i + 1];
-    if (next === undefined || next.kind === "usage") return; // the brief agent failed: the run ends
-    const problems = gateOf(next, attempt);
+    if (next === undefined || next.kind === "usage") { // the brief agent failed: the run ends
+      if (attempt === 1 && !result.message.startsWith("brief: CANCELLED")) out.push(`${at(i, e)}: a correction that failed ends the run`);
+      return;
+    }
+    const failed = attempt === 1 && next.kind === "writeFiles";
+    const problems = failed ? gateOf(effects[i - 1], 0) : gateOf(next, attempt);
+    found.push(...(problems ?? []));
     if (problems === null) return void out.push(`${at(i, e)}: not followed by evidence overview-gate:${attempt} (${at(i + 1, next)})`);
-    const after = effects[i + 2];
+    const after = effects[i + (failed ? 1 : 2)];
     if (after === undefined || after.kind === "usage") return; // the evidence failed
     if (problems.length > 0 && attempt === 0) {
       if (after.kind !== "agent" || after.label !== "brief:-:1") out.push(`${at(i + 2, after)}: after a miss of check 0, no brief:-:1`);
@@ -328,7 +335,7 @@ export const overviewGate: Check = ({ info, effects, result }) => {
   });
   const warned = result.warnings.filter((w) => w.startsWith(GATE_WARNING));
   if (warned.length !== (written && last.length > 0 ? 1 : 0)) out.push(`${warned.length} warnings of the overview gate, whose last check has ${last.length} problems`);
-  if (warned.length === 1 && last.length > 0 && !warned[0].startsWith(GATE_WARNING + last[0].slice(0, 100))) out.push(`the warning does not name ${last[0]}`);
+  if (warned.length === 1 && last.length > 0 && !found.some((p) => warned[0].includes(`: ${p.slice(0, 100)}`))) out.push(`the warning names no problem of ${found.join("; ")}`);
   return out;
 };
 

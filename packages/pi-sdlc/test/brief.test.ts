@@ -7,7 +7,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  C1_CONTEXT_MAX, C1_PROMPT_MAX, TRUNCATION_LINE, appendOverviewSection, briefPrompt, c1Checkpoint, designMarkdown, overviewParts, overviewProblems, overviewSection, tidyBrief,
+  C1_CONTEXT_MAX, C1_PROMPT_MAX, TRUNCATION_LINE, appendOverviewSection, briefPrompt, c1Checkpoint, designMarkdown, isWorse, overviewParts, overviewProblems, overviewSection, tidyBrief,
 } from "../src/core/brief.ts";
 import { contextListing } from "../src/core/prompts.ts";
 import { oneLine } from "../src/core/text.ts";
@@ -733,6 +733,27 @@ describe("overviewProblems: what is wrong with the form of an overview", () => {
     assert.deepEqual(overviewProblems(" \n", design), ['it does not start with a title ("# " and the title)', ...PARTS.map((p) => `the part "## ${p}" is missing`)]);
     const frozen = Object.freeze({ ...design, requirements: Object.freeze(design.requirements.map((q) => Object.freeze({ ...q }))) as Design["requirements"] });
     assert.deepEqual(overviewProblems("AC-1", frozen), overviewProblems("AC-1", frozen));
+  });
+});
+
+describe("isWorse: whether a correction is worse than the overview it corrects", () => {
+  const design = designOf(["AC-1", "AC-2"]);
+  const checked = (over: Record<string, string | null>): { overview: string; problems: string[] } => {
+    const overview = overviewOf(over);
+    return { overview, problems: overviewProblems(overview, design) };
+  };
+  const ID = { "What must hold": "AC-1" };
+
+  test("a part it lost, or more problems; a part that was not there before is not lost", () => {
+    for (const part of ["title", "opening", ...PARTS]) {
+      for (const gone of part === "title" ? [null] : [null, " "]) {
+        assert.equal(isWorse(checked({ [part]: gone }), checked({ Architecture: "- AC-1\n- AC-2\n- AC-1" })), true, part);
+        assert.equal(isWorse(checked({ [part]: gone }), checked({ [part]: null })), false, part);
+      }
+    }
+    assert.equal(isWorse(checked({ Architecture: "AC-1\nAC-2" }), checked(ID)), true);
+    assert.equal(isWorse(checked(ID), checked({ Architecture: "AC-1" })), false, "as many");
+    assert.equal(isWorse(checked({}), checked(ID)), false);
   });
 });
 

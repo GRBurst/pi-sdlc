@@ -4,7 +4,8 @@
 // result fails it (§15), also an evidence or `phase` effect that fails. Every step is one effect and
 // one `advance`; the sub-state names the effect that is being awaited. The phase never reads usage
 // and never seals its end: the machine does both for every phase. Pure: no node, pi or pew imports.
-import { DESIGN_FILE, OVERVIEW_FILE, appendOverviewSection, briefPrompt, c1Checkpoint, designMarkdown, overviewProblems, tidyBrief } from "./brief.ts";
+import { DESIGN_FILE, OVERVIEW_FILE, appendOverviewSection, briefPrompt, c1Checkpoint, designMarkdown, isWorse, overviewProblems, tidyBrief } from "./brief.ts";
+import type { CheckedOverview } from "./brief.ts";
 import { READ_CAP, classifyRead, gitCmd, readCmd } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
 import { guidesFor, lsFiles, repoLanguages } from "./languages.ts";
@@ -31,9 +32,9 @@ type Attempt = 0 | 1;
 /** Which effect the phase awaits. `write` keeps the overview (the brief's text and the core's section) until its
  * path is known; `design_evidence` keeps the `content` it asked the host to keep (as the plan phase's evidence steps
  * do: kept = sent) and the risk-signal floor the design step computed, so the brief names what the run's tier was
- * decided on, whatever config this step is advanced with; `brief` carries that floor on and its `attempt`;
- * `overview_gate` keeps the brief's text, what the check found in it and the check's `content` that it asked the
- * host to keep; `approved` is the hand-over, after which the phase is never advanced. */
+ * decided on, whatever config this step is advanced with; `brief` keeps in `first` the overview it
+ * corrects, which stays the run's if the correction fails (null: the first brief); `overview_gate` keeps that too, the brief's
+ * text, what the check found in it and the check's `content` that it asked the host to keep; `approved` is the hand-over, after which the phase is never advanced. */
 type Sub =
   | { step: "head" }
   | { step: "languages" }
@@ -41,8 +42,8 @@ type Sub =
   | { step: "recon" }
   | { step: "design" }
   | { step: "design_evidence"; content: string }
-  | { step: "brief"; attempt: Attempt }
-  | { step: "overview_gate"; attempt: Attempt; overview: string; problems: string[]; content: string }
+  | { step: "brief"; first: CheckedOverview | null }
+  | ({ step: "overview_gate"; first: CheckedOverview | null; content: string } & CheckedOverview)
   | { step: "write"; overview: string }
   | { step: "overview_evidence" }
   | { step: "c1" }
@@ -66,6 +67,8 @@ const WHAT: Record<Sub["step"], string> = {
   approved: "design phase",
 };
 
+const attemptOf = (sub: { first: CheckedOverview | null }): Attempt => (sub.first === null ? 0 : 1);
+
 /** The label of the overview gate's evidence for brief `attempt` (spec §8: `overview-gate:<n>`). */
 const gateLabel = (attempt: Attempt): string => `overview-gate:${attempt}`;
 
@@ -82,7 +85,11 @@ const agent = (cfg: SdlcConfig, step: "recon" | "design" | "brief", tier: Tier, 
 /** The overview gate's check as the evidence keeps it (spec §8). */
 const gateEvidence = (attempt: Attempt, problems: readonly string[]): string => JSON.stringify({ attempt, problems }, null, 2);
 
-const isAttempt = (v: unknown): v is Attempt => v === 0 || v === 1;
+const isChecked = (x: object): x is CheckedOverview =>
+  "overview" in x && typeof x.overview === "string" && "problems" in x && isStrs(x.problems);
+
+/** The `first` of a brief or its check: null, or the overview that is corrected. */
+const saysFirst = (x: object): boolean => "first" in x && (x.first === null || (typeof x.first === "object" && isChecked(x.first)));
 
 /** The design as the evidence keeps it, with how its tier came about (spec §5.1): the proposal, the
  * owner's floor (null: none); the risk signals do not set the tier (AC-11). */
@@ -95,6 +102,8 @@ function decided(run: RunFacts): { design: Design; tier: Tier } | null {
   return run.design === null || run.tier === null ? null : { design: run.design, tier: run.tier };
 }
 
+const correctionFailed = (why: string): string => `and the correction failed (${clip(oneLine(why), 200)})`;
+
 const lost = (state: RunState<Sub>, what: string): Finished =>
   finish(state, "failed", `design phase: the state has no ${what} (at ${WHAT[state.sub.step]})`);
 
@@ -103,12 +112,8 @@ function isSub(x: unknown): x is Sub {
   if (typeof x !== "object" || x === null || !("step" in x) || typeof x.step !== "string") return false;
   if (!Object.hasOwn(WHAT, x.step)) return false;
   if (x.step === "design_evidence") return "content" in x && typeof x.content === "string";
-  if (x.step === "brief") return "attempt" in x && isAttempt(x.attempt);
-  if (x.step === "overview_gate") {
-    return "attempt" in x && isAttempt(x.attempt) &&
-      "overview" in x && typeof x.overview === "string" && "content" in x && typeof x.content === "string" &&
-      "problems" in x && isStrs(x.problems);
-  }
+  if (x.step === "brief") return saysFirst(x);
+  if (x.step === "overview_gate") return saysFirst(x) && isChecked(x) && "content" in x && typeof x.content === "string";
   return x.step !== "write" || ("overview" in x && typeof x.overview === "string");
 }
 
@@ -127,6 +132,16 @@ function withoutGuides(run: RunFacts, why: string): PhaseAdvance {
   return proceed(at(next, { step: "phase" }), { kind: "phase", name: "design" });
 }
 
+/** The overview and the whole design into the launch dir. What is still wrong with the overview is the owner's to judge: C1 shows it, and
+ * the run warns; `why` says how it came to stay so. */
+function writeOverview(run: RunFacts, design: Design, tier: Tier, { overview, problems }: CheckedOverview, why: string): PhaseAdvance {
+  const warning = problems.length === 0 ? null : `overview: not in the form asked for, ${why}: ${problems.map(oneLine).join("; ")}`;
+  const text = appendOverviewSection(overview, design);
+  return proceed(at(withWarning(run, warning), { step: "write", overview: text }), {
+    kind: "writeFiles", target: "launch", worktree: null, files: { [OVERVIEW_FILE]: text, [DESIGN_FILE]: designMarkdown(design, tier) },
+  });
+}
+
 function start(run: RunFacts): PhaseAdvance {
   const cmd = gitCmd("git rev-parse HEAD");
   return proceed(at(run, { step: "head" }), { kind: "shell", label: "launch-head", worktree: null, ...cmd });
@@ -140,6 +155,10 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
   if (!r.ok) {
     // A listing that failed to run is a warning, as a failing git is; a cancelled run still ends (spec §6, §15).
     if (sub.step === "languages" && r.code !== "CANCELLED") return withoutGuides(run, `${r.code}: ${r.message}`);
+    const known = decided(run);
+    if (sub.step === "brief" && sub.first !== null && known !== null && r.code !== "CANCELLED") {
+      return writeOverview(run, known.design, known.tier, sub.first, correctionFailed(`${r.code}: ${r.message}`));
+    }
     return failedEffect(state, WHAT[sub.step], r);
   }
   switch (sub.step) {
@@ -194,11 +213,11 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const next = withEvidence(run, "design", sub.content);
       try {
         const prompt = briefPrompt(next.input.task, design, tier, next.input.tierFloor, next.input.startContext);
-        return proceed(at(next, { step: "brief", attempt: 0 }), agent(cfg, "brief", tier, prompt, next.languages));
+        return proceed(at(next, { step: "brief", first: null }), agent(cfg, "brief", tier, prompt, next.languages));
       } catch (e) {
         // A state whose tier is not max(design tier, floor) (an adapter bug): a failed run, as for C1 below.
         if (!(e instanceof RangeError)) throw e;
-        return finish(at(next, { step: "brief", attempt: 0 }), "failed", clip(e.message));
+        return finish(at(next, { step: "brief", first: null }), "failed", clip(e.message));
       }
     }
     case "brief": {
@@ -208,33 +227,34 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       // The overview gate (spec §8, X11): every check is kept as evidence, before anything else is done with the overview.
       // It checks, and keeps, the tidied text: what the owner will see (M6.8 review M1).
       const overview = brief === null ? "" : tidyBrief(brief.overview);
-      if (oneLine(overview) === "") return unexpected(state, "a Brief of 1 to 32768 characters");
+      if (oneLine(overview) === "") {
+        return sub.first === null
+          ? unexpected(state, "a Brief of 1 to 32768 characters")
+          : writeOverview(run, known.design, known.tier, sub.first, correctionFailed("it has no text"));
+      }
       const problems = overviewProblems(overview, known.design);
-      const content = gateEvidence(sub.attempt, problems);
-      const gate = { step: "overview_gate" as const, attempt: sub.attempt, overview, problems, content };
-      return proceed(at(run, gate), { kind: "evidence", label: gateLabel(sub.attempt), content });
+      const content = gateEvidence(attemptOf(sub), problems);
+      const gate = { step: "overview_gate" as const, first: sub.first, overview, problems, content };
+      return proceed(at(run, gate), { kind: "evidence", label: gateLabel(attemptOf(sub)), content });
     }
     case "overview_gate": {
       const known = decided(run);
       if (known === null) return lost(state, "design");
       const { design, tier } = known;
-      const next = withEvidence(run, gateLabel(sub.attempt), sub.content);
-      const { overview, problems } = sub;
-      if (problems.length > 0 && sub.attempt === 0) {
+      const next = withEvidence(run, gateLabel(attemptOf(sub)), sub.content);
+      const checked = { overview: sub.overview, problems: sub.problems };
+      if (checked.problems.length > 0 && sub.first === null) {
         try {
-          const prompt = briefPrompt(next.input.task, design, tier, next.input.tierFloor, next.input.startContext, { overview, problems });
-          return proceed(at(next, { step: "brief", attempt: 1 }), agent(cfg, "brief", tier, prompt, next.languages, 1));
+          const prompt = briefPrompt(next.input.task, design, tier, next.input.tierFloor, next.input.startContext, checked);
+          return proceed(at(next, { step: "brief", first: checked }), agent(cfg, "brief", tier, prompt, next.languages, 1));
         } catch (e) {
           if (!(e instanceof RangeError)) throw e;
           return finish(at(next, sub), "failed", clip(e.message));
         }
       }
-      // An overview that is still not in the form is the owner's to judge: C1 shows it, and the run says so.
-      const left = problems.length === 0 ? null : `overview: not in the form asked for, after one correction: ${problems.map(oneLine).join("; ")}`;
-      const text = appendOverviewSection(overview, design);
-      return proceed(at(withWarning(next, left), { step: "write", overview: text }), {
-        kind: "writeFiles", target: "launch", worktree: null, files: { [OVERVIEW_FILE]: text, [DESIGN_FILE]: designMarkdown(design, tier) },
-      });
+      return sub.first !== null && isWorse(checked, sub.first)
+        ? writeOverview(next, design, tier, sub.first, "and the correction was worse")
+        : writeOverview(next, design, tier, checked, "after one correction");
     }
     case "write": {
       const written = writeValue(r.value);

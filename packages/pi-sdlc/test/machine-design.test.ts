@@ -874,8 +874,8 @@ describe("the overview gate: the form is checked, one correction, then a warning
   test("a second miss is a warning that names what is left: the owner still gets the overview and is asked, no third brief", () => {
     for (const [first, second, left] of [
       [NAMES_ID, NAMES_ID, ID_PROBLEM],
-      [NAMES_ID, NO_WHY, WHY_PROBLEM],
-      [NO_WHY, overviewOf({ "Why this way": null, "What must hold": "- AC-1: both files are copied." }), `${WHY_PROBLEM}; ${ID_PROBLEM}`],
+      [overviewOf({ "Why this way": null, "What must hold": "- AC-1: both files are copied." }), NO_WHY, WHY_PROBLEM],
+      [NO_WHY, overviewOf({ "Why this way": "" }), 'the part "## Why this way" is empty'],
     ]) {
       const { effects, run } = handedOver(INPUT, defaultConfig(), twoBriefs(first, second));
       assert.equal(briefsOf(effects).length, 2);
@@ -883,6 +883,43 @@ describe("the overview gate: the form is checked, one correction, then a warning
       assert.equal(run.overview?.text, `${second}\n${CORE_SECTION}`);
       assert.deepEqual(labelsOf(effects), ["design", "overview-gate:0", "overview-gate:1", "overview"]);
       assert.equal(checkpoints(effects)[0].name, "sdlc-approve-design");
+    }
+  });
+
+  test("a correction that fails costs nothing: the first overview goes to the owner, with one warning that says so and names its problems", () => {
+    const FAILED = `${"long ".repeat(100)}\n## x`;
+    const cases: [string, EffectResult, string][] = [
+      ["the agent fails after its retry", err("AGENT_FAILED", "twice"), "AGENT_FAILED: twice"],
+      ["the message is long", err("RESULT_INVALID", FAILED), `RESULT_INVALID: ${"long ".repeat(100)}`.slice(0, 197) + "…"],
+      ["no overview", ok({ text: "sorry" }), "it has no text"],
+      ["an empty one", ok({ overview: "" }), "it has no text"],
+      ["a blank one", ok({ overview: "\n \u001b\n" }), "it has no text"],
+    ];
+    for (const [name, brief1, why] of cases) {
+      const { effects, run } = handedOver(INPUT, defaultConfig(), { ...happy(), brief: ok({ overview: NO_WHY }), brief1 });
+      const text = `${NO_WHY}\n${CORE_SECTION}`;
+      assert.deepEqual(run.warnings, [`overview: not in the form asked for, and the correction failed (${why}): ${WHY_PROBLEM}`], name);
+      assert.deepEqual(effects.slice(9, 12), [
+        { kind: "writeFiles", target: "launch", worktree: null, files: filesOf(text) },
+        { kind: "evidence", label: "overview", content: text },
+        { kind: "checkpoint", ...c1Checkpoint(DESIGN, "standard", OVERVIEW_PATH, text) },
+      ], name);
+      assert.deepEqual(run.evidence.map((e) => e.label), ["design", "overview-gate:0", "overview"], name);
+    }
+  });
+
+  test("a correction that lost a part, or has more wrong with it, is not used; its check is kept", () => {
+    const TWO_IDS = overviewOf({ "What must hold": "- AC-1: both files are copied.\n- AC-2: nothing else." });
+    const cases: [string, string, string, string[], string][] = [
+      ["one part for another", NAMES_ID, NO_WHY, [WHY_PROBLEM], ID_PROBLEM],
+      ["fewer problems, but a part is gone", TWO_IDS, NO_WHY, [WHY_PROBLEM], `${ID_PROBLEM}; requirement ids (AC-2) in the line: "- AC-2: nothing else."`],
+      ["more problems", NAMES_ID, TWO_IDS, [ID_PROBLEM, 'requirement ids (AC-2) in the line: "- AC-2: nothing else."'], ID_PROBLEM],
+    ];
+    for (const [name, first, second, found, left] of cases) {
+      const { effects, run } = handedOver(INPUT, defaultConfig(), twoBriefs(first, second));
+      assert.equal(run.overview?.text, `${first}\n${CORE_SECTION}`, name);
+      assert.deepEqual(run.warnings, [`overview: not in the form asked for, and the correction was worse: ${left}`], name);
+      assert.deepEqual(effects.find((e) => e.kind === "evidence" && e.label === "overview-gate:1"), { kind: "evidence", label: "overview-gate:1", content: gateEvidence(1, found) }, name);
     }
   });
 
@@ -914,20 +951,19 @@ describe("the overview gate: the form is checked, one correction, then a warning
     assert.ok(adv.effect?.kind === "evidence");
     const content = gateEvidence(0, [WHY_PROBLEM]);
     assert.equal(adv.effect.content, content);
-    assert.deepEqual(adv.state.sub, { step: "overview_gate", attempt: 0, overview: NO_WHY, problems: [WHY_PROBLEM], content });
+    assert.deepEqual(adv.state.sub, { step: "overview_gate", first: null, overview: NO_WHY, problems: [WHY_PROBLEM], content });
     const next = m.advance(adv.state, ok(null), tieredConfig());
     assert.deepEqual(next.effect, secondBrief({ ...DESIGN, riskSignals: AUTH }, "critical", "critical", NO_WHY, [WHY_PROBLEM], "brief-crit"));
-    assert.deepEqual(next.state.sub, { step: "brief", attempt: 1 });
+    assert.deepEqual(next.state.sub, { step: "brief", first: { overview: NO_WHY, problems: [WHY_PROBLEM] } });
     assert.deepEqual(next.state.run.evidence.map((e) => e.label), ["design", "overview-gate:0"], "the check kept is the one that was sent");
     assert.equal(next.state.run.evidence[1].content, content);
   });
 
-  test("a brief without text, a failed second brief, or a check that is not kept ends the run with what was kept", () => {
+  test("a first brief without text, a stop, or a check that is not kept ends the run with what was kept", () => {
     const cases: [string, Partial<Answers>, RegExp, string[]][] = [
       ["the first brief is blank", { brief: ok({ overview: " \n\u001b\n" }) }, /^brief: unexpected result/, ["design"]],
-      ["the second brief fails after its retry", { brief: ok({ overview: NO_WHY }), brief1: err("AGENT_FAILED", "twice") }, /^brief: AGENT_FAILED: twice/, ["design", "overview-gate:0"]],
-      ["the second brief is empty", { brief: ok({ overview: NO_WHY }), brief1: ok({ overview: "" }) }, /^brief: unexpected result/, ["design", "overview-gate:0"]],
-      ["the second brief is blank", { brief: ok({ overview: NO_WHY }), brief1: ok({ overview: "\n \n" }) }, /^brief: unexpected result/, ["design", "overview-gate:0"]],
+      ["the first brief fails", { brief: err("AGENT_FAILED", "twice") }, /^brief: AGENT_FAILED: twice/, ["design"]],
+      ["the run is stopped during the correction", { brief: ok({ overview: NO_WHY }), brief1: err("CANCELLED", "Workflow cancelled") }, /^brief: CANCELLED: Workflow cancelled/, ["design", "overview-gate:0"]],
       ["the first check's evidence fails", { evidence: (l) => (l === "overview-gate:0" ? err("RESULT_INVALID", "bad") : ok(null)) }, /^evidence overview-gate: RESULT_INVALID/, ["design"]],
       [
         "the second check's evidence fails",
@@ -1348,7 +1384,7 @@ describe("a finished run stays finished (sealed)", () => {
 });
 
 describe("a malformed sub-state fails the run instead of throwing (the state is plain data an adapter may copy)", () => {
-  const GATE_SUB = { step: "overview_gate", attempt: 0, overview: "# T", problems: ["a problem"], content: "{}" };
+  const GATE_SUB = { step: "overview_gate", first: null, overview: "# T", problems: ["a problem"], content: "{}" };
   const cfg = defaultConfig();
   const m = createMachine(PHASES);
   const bad: [string, unknown][] = [
@@ -1362,14 +1398,14 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
     // the design_evidence step carries the evidence it sent
     ["a design_evidence step without its content", { step: "design_evidence" }],
     ["a design_evidence step whose content is no string", { step: "design_evidence", content: 3 }],
-    ["a brief step without its attempt", { step: "brief" }],
-    ["a brief step whose attempt is 2", { step: "brief", attempt: 2 }],
-    ["a brief step whose attempt is -1", { step: "brief", attempt: -1 }],
-    ["a brief step whose attempt is 0.5", { step: "brief", attempt: 0.5 }],
-    ["a brief step whose attempt is a string", { step: "brief", attempt: "0" }],
+    ["a brief step that does not say what it corrects", { step: "brief" }],
+    ["a brief step that corrects a string", { step: "brief", first: "# T" }],
+    ["a brief step that corrects an overview without problems", { step: "brief", first: { overview: "# T" } }],
+    ["a brief step that corrects an overview that is no string", { step: "brief", first: { overview: 3, problems: [] } }],
+    ["a brief step whose first problems hold a non-string", { step: "brief", first: { overview: "# T", problems: [2] } }],
     // the gate step carries the check it sent and what it found (M6.8)
-    ["an overview_gate step without its attempt", { ...GATE_SUB, attempt: undefined }],
-    ["an overview_gate step whose attempt is 2", { ...GATE_SUB, attempt: 2 }],
+    ["an overview_gate step that does not say what was corrected", { ...GATE_SUB, first: undefined }],
+    ["an overview_gate step whose first overview has no problems", { ...GATE_SUB, first: { overview: "# T" } }],
     ["an overview_gate step without its overview", { ...GATE_SUB, overview: undefined }],
     ["an overview_gate step whose overview is no string", { ...GATE_SUB, overview: 3 }],
     ["an overview_gate step without its problems", { ...GATE_SUB, problems: undefined }],
@@ -1390,7 +1426,7 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
   test("a step that needs the design, in a state without it, fails", () => {
     const subs: Record<string, unknown> = {
       design_evidence: { step: "design_evidence", content: "{}" },
-      brief: { step: "brief", attempt: 0 },
+      brief: { step: "brief", first: null },
       overview_gate: GATE_SUB,
       overview_evidence: { step: "overview_evidence" },
       c1: { step: "c1" },

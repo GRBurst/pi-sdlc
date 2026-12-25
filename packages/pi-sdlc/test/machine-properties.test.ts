@@ -168,6 +168,19 @@ const SCENARIOS: Scenario[] = [
     has: ["evidence overview-gate:1", "write launch", "checkpoint sdlc-approve-design"],
     then: (t) => assert.equal(t.result.warnings.filter((w) => w.startsWith("overview: not in the form")).length, 1),
   },
+  {
+    name: "the correction fails: a warning, and the owner is asked about the first overview",
+    status: "completed",
+    script: { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }), "brief:-:1": err("AGENT_FAILED", "no brief") },
+    has: ["brief:-:1", "write launch", "checkpoint sdlc-approve-design"], hasNot: ["evidence overview-gate:1"],
+    then: (t) => assert.equal(t.result.warnings.filter((w) => w.startsWith("overview: not in the form asked for, and the correction failed (AGENT_FAILED: no brief): ")).length, 1),
+  },
+  {
+    name: "the run is stopped during the correction",
+    status: "failed",
+    script: { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }), "brief:-:1": err("CANCELLED", "Workflow cancelled") },
+    hasNot: ["write launch", "checkpoint sdlc-approve-design"],
+  },
   { name: "the brief fails", status: "failed", script: { "brief:-:0": err("AGENT_FAILED", "no brief") }, hasNot: ["checkpoint sdlc-approve-design"] },
   { name: "C1 rejected", status: "rejected", script: { "checkpoint sdlc-approve-design": ok({ approved: false, viewWarning: null }) }, hasNot: ["phase plan"] },
   { name: "C2 raises to critical", status: "completed", cfg: twoFinals, script: { "checkpoint sdlc-raise-critical": ok({ approved: true, viewWarning: null }) }, has: ["final2:alpha:0:1"] },
@@ -1335,6 +1348,9 @@ const gated = (): Trace => sim.runScripted(infoOf({ name: "gated", status: "comp
 /** Both briefs are not in the form: the run goes on with a warning. */
 const missed = (): Trace =>
   sim.runScripted(infoOf({ name: "missed", status: "completed" }), { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }), "brief:-:1": ok({ overview: "# T\n\nstill words\n" }) });
+/** The correction fails: the run goes on with the first overview. */
+const uncorrected = (): Trace =>
+  sim.runScripted(infoOf({ name: "uncorrected", status: "completed" }), { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }), "brief:-:1": err("AGENT_FAILED", "no brief") });
 const isPartial = (e: Effect): boolean => e.kind === "shell" && e.label.startsWith("partial:");
 
 type Es = Effect[];
@@ -1434,6 +1450,8 @@ const MUTATIONS: Mutation[] = [
   { name: "a second brief that is not told a problem", property: OVERVIEW_GATE, base: gated, mutate: (t) => withEffects(t, (es) => at(es, find(es, key("brief:-:1")), (e) => ({ ...(e as Extract<Effect, { kind: "agent" }>), prompt: (e as Extract<Effect, { kind: "agent" }>).prompt.replace('\n- the part "## What must hold" is missing', "") }))) },
   { name: "no second brief after a miss", property: OVERVIEW_GATE, base: gated, mutate: (t) => withEffects(t, (es) => es.filter((e) => !key("brief:-:1")(e))) },
   { name: "a second miss without a warning", property: OVERVIEW_GATE, base: missed, mutate: (t) => ({ ...t, result: { ...t.result, warnings: [] } }) },
+  { name: "a failed correction ends the run", property: OVERVIEW_GATE, base: uncorrected, mutate: (t) => withEffects(t, (es) => [...es.slice(0, find(es, key("brief:-:1")) + 1), { kind: "usage" }]) },
+  { name: "a failed correction without a warning", property: OVERVIEW_GATE, base: uncorrected, mutate: (t) => ({ ...t, result: { ...t.result, warnings: [] } }) },
   { name: "a warning after a correction that passed", property: OVERVIEW_GATE, base: gated, mutate: (t) => ({ ...t, result: { ...t.result, warnings: missed().result.warnings } }) },
   { name: "a second miss, and the overview is not written", property: OVERVIEW_GATE, base: missed, mutate: (t) => withEffects(t, (es) => es.filter((e) => !key("write launch")(e))) },
   { name: "the language listing comes after recon", property: LANGUAGES_FIRST, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("languages:-:0")), find(es, key("recon:-:0")), "after")) },

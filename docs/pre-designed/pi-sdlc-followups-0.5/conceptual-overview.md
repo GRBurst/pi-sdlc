@@ -33,7 +33,8 @@ missing, and the core appends every assumption and every risk signal. A real des
   one of the whole text says so. The second brief is a correction, not a new text: its prompt is the first one plus the previous overview,
   as fenced data, and the problems, and asks to correct those passages, keep every other sentence and answer with the whole overview.
   A second miss no longer fails the run: a matter of style must not cost a finished design. The owner gets the text, and the run a
-  warning that names the problems. An empty text fails as today.
+  warning that names the problems. An empty first text fails as today. If the correction fails, or has more problems than the first text
+  or lost a part of it, the first text stays, with the same kind of warning; only a stopped run ends there.
   The gate is one function from text to a list of problems, the place where the owner's tool is added. Its interface is not known yet:
   nothing is built for it, no option is reserved.
 - **O4, model.** A fifth slot `cloudFast` in the Nix module, null by default. `models.brief` defaults to `cloudFast:off` when the slot is
