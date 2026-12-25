@@ -503,8 +503,9 @@ A resumed run reads the configuration again. What it has recorded stands, and th
 new values hold for the steps still to come. If a new value would have led to
 another step than the recorded one, or a recorded answer was given for something
 else than the run would show now (a review of other lines, say), the run is
-refused: it ends `failed` and names the step. Nothing passes unreviewed or
-unchecked because of a change.
+refused: it ends `failed` and names the step. So nothing passes unreviewed or
+unchecked because of a change (but for a gap of milliseconds that
+`docs/runtime-facts.md` names).
 
 | Settings | Changed between a stop and the resume |
 |---|---|

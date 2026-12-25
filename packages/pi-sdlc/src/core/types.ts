@@ -457,7 +457,7 @@ export type Effect =
     view: string | null; // absolute path shown before the dialog (§8)
   }
   | { kind: "evidence"; label: string; content: string }
-  | { kind: "writeFiles"; target: WriteTarget; worktree: string | null; files: Record<string, string>; readonly subject?: string } // as the agent's: what is decided on these files
+  | { kind: "writeFiles"; target: WriteTarget; worktree: string | null; files: Record<string, string>; readonly subject?: string } // what they stand for, where their names do not tell
   | { kind: "usage" }
   | RunWaveEffect;
 
