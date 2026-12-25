@@ -212,8 +212,13 @@ worktree and launch writes; `session_shutdown` during a shell, then a new proces
 - **What pi's Markdown view reads beyond GFM** (pi-tui 1.10.0 and 1.11.0, `dist/components/markdown.js` over marked 18): math,
   `$…$`, `$$…$$`, and also `\(…\)` and `\[…\]`, so a backslash before a bracket is no escape there: `f\(x\)` shows `fx`. Display
   math is looked for from a paragraph's second character on, so a paragraph that starts with `\\[` is cut in two and has no escaped
-  spelling. GitHub's parser takes `[^1\]:` for a footnote's text and links a mail address after its escapes are gone. `inline`
-  (`src/core/text.ts`) is written to this, and `checks/inline-render` measures it.
+  spelling; the same holds for one that starts with a code span of `$$` or `\[` behind a single backtick. The label and the title of a
+  link definition may go on over blank lines and headings: a paragraph that starts with `[a` hides all up to a later `]:`, also one in a
+  code span or a fence. A tab is three blanks, so a fence behind a tab is a fence. GitHub's parser takes `[^1\]:` for a footnote's text,
+  prints footnotes after everything else, links a mail address after its escapes are gone, and takes a backslash behind a bare address as
+  the address's own, so that `http://e.x\<b>` holds a tag. `inline`, `code` and `cutLine` (`src/core/text.ts`), for a text the core
+  prints in a line of its own, and `contained` (`src/core/contained.ts`), for markdown a model wrote that the core's text follows, are
+  written to this, and `checks/inline-render` measures them.
 - **Taller than a screen**: an in-process render of the 6087-byte overview gives 139 lines at width 100; the top stays
   in scrollback and the select sits under the tail. The decision footer (title, question/decision, `Full text: <path>`) sits
   under the tail, directly above the select, so what is being decided stays visible however long the text is. A real TUI

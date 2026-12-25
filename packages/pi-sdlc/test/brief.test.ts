@@ -975,7 +975,7 @@ describe("tidyBrief: what the owner sees is what the gate counts and what the co
     assert.equal(tidyBrief("# T\n\n```\ncode"), "# T\n\n```\ncode\n```");
     assert.equal(tidyBrief("# T\n\n```ts\ncode\n"), "# T\n\n```ts\ncode\n```");
     assert.equal(tidyBrief("~~~~\ncode"), "~~~~\ncode\n~~~~");
-    assert.equal(tidyBrief("   `````\ncode\n```\nmore"), "   `````\ncode\n```\nmore\n`````", "a shorter run does not close it");
+    assert.equal(tidyBrief("   `````\ncode\n```\nmore"), "   `````\n   code\n   ```\n   more\n   `````", "a shorter run does not close it; the indent, which is not shown, holds in a list item too");
     assert.equal(tidyBrief("~~~\ncode\n```\nmore"), "~~~\ncode\n```\nmore\n~~~", "another character does not close it");
     assert.equal(tidyBrief("```\na\n```\n\n```\nb"), "```\na\n```\n\n```\nb\n```", "the second fence is the open one");
   });

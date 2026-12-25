@@ -40,7 +40,8 @@ const MARKUP = new RegExp([
   /(?!(?<= )\* )\*/, // but not one between blanks
   /(?!(?<= )_ |(?<=[A-Za-z0-9])_[A-Za-z0-9])_/, // nor inside a word
   /(?<! )~|~$/, // the end of a strikethrough; a fence; GitHub looks past a "~" for the end of the caller's bold
-  /<(?! )/, // html, an address in angle brackets; marked looks for a tag's ">" across other markup
+  /<(?! )/, // html, an address in angle brackets; "<=" too: marked looks for a tag's ">" across other markup
+  /(?<=<)!/, // a comment, also in html that is open around the text, where an escape does not count
   /&(?=#?[A-Za-z0-9]+;)/, // an entity
   /:(?=\/\/)|(?<=www)\.|(?<=[\w.+-])@(?=[\w-]*\.)/, // a bare address: a URL, www, a mail address
   // at the start of the line
@@ -51,17 +52,19 @@ const MARKUP = new RegExp([
   /(?<![^ ])#(?=#*$)/, // the end of a heading, which is not shown
 ].map((r) => r.source).join("|"), "g");
 
-/** Free text as one line of prose that no renderer reads as markup, wherever it stands: `oneLine`, then a backslash before each
- * character that could begin or end some (`MARKUP`), and before no other, so that the text stays readable. The core's one escape for
- * model text it prints into markdown (the guardian's proposals, the overview's appended sections, the report, the artifacts).
- * checks/inline-render renders its results with pi and with GitHub's parser. */
+/** Free text as one line of prose that no renderer reads as markup, wherever it stands in a line: `oneLine`, then a backslash before
+ * each character that could begin or end some (`MARKUP`), and before no other, so that the text stays readable. A text that starts with
+ * `[` or `\[` must not start a paragraph (proposal.ts, `block`). The core's one escape for model text it prints into markdown (the
+ * guardian's proposals, the overview's appended sections, the report, the artifacts). checks/inline-render renders its results with
+ * pi and with GitHub's parser. */
 export const inline = (s: string): string => oneLine(s).replace(MARKUP, "\\$&");
 
-/** An inline code span: one line, fenced by a backtick run longer than any inside. */
+/** An inline code span: one line, fenced by a backtick run longer than any inside, and by two where pi would read display math: it looks for
+ * that from a paragraph's second character on, so behind one backtick. */
 export function code(s: string): string {
   const t = oneLine(s);
   const longest = Math.max(0, ...(t.match(/`+/g) ?? []).map((r) => r.length));
-  const fence = "`".repeat(longest + 1);
+  const fence = "`".repeat(Math.max(longest + 1, /^(?:\$\$|\\\[)/.test(t) ? 2 : 1));
   return t.startsWith("`") || t.endsWith("`") ? `${fence} ${t} ${fence}` : `${fence}${t}${fence}`;
 }
 
@@ -71,6 +74,30 @@ export const cell = (s: string): string => oneLine(s).replaceAll("\\", "\\\\").r
 
 /** A code span; an empty text is `-` (an empty span is no span). The core's one rendering of identifiers and paths. */
 export const span = (s: string): string => (oneLine(s) === "" ? "-" : code(s));
+
+/** An escape, a code span (its backticks, its text), backticks that open none, or a character. */
+const PIECE = /\\[!-/:-@[-`{-~]|(`+)(?!`)([^]*?[^`])\1(?!`)|`+|[^]/gu;
+
+/** A line of markdown cut to at most `max` characters, `…` the last of them, so that the cut opens nothing: an escape stays whole or
+ * goes, and a code span is closed again, or goes when there is no room for any of its text. */
+export function cutLine(line: string, max: number): string {
+  if (line.length <= max || Array.from(line).length <= max) return line;
+  let out = "";
+  let room = max - 1;
+  for (const [piece, ticks, text] of line.matchAll(PIECE)) {
+    const size = Array.from(piece).length;
+    if (size > room) {
+      if (ticks === undefined) break;
+      const pad = text.startsWith(" ") ? " " : ""; // `code` pads a text beside whose end a backtick would stand
+      const kept = Array.from(text).slice(0, room - 2 * ticks.length - pad.length).join("");
+      if (room - 2 * ticks.length - 2 * pad.length < 1) break;
+      return `${out}${ticks}${kept}…${pad}${ticks}`;
+    }
+    out += piece;
+    room -= size;
+  }
+  return `${out}…`;
+}
 
 /** The line ends of model text: CRLF, CR, LF, NEL, LS, PS. */
 export const LINE_END = /\r\n|[\r\n\u0085\u2028\u2029]/;

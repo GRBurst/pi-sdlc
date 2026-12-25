@@ -4,7 +4,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import { cell, code, inline, oneLine, span, utf8Bytes, utf8Encode } from "../src/core/text.ts";
+import { cell, code, cutLine, inline, oneLine, span, utf8Bytes, utf8Encode } from "../src/core/text.ts";
 import { hostileText, withoutEscapes } from "./support/hostile-text.ts";
 import { Rng } from "./support/sim.ts";
 
@@ -120,7 +120,9 @@ describe("inline: one line of prose, readable, that no renderer reads as markup"
     ["emphasis, with _ outside a word", "_a_ (_b_) é_é __c__", "\\_a\\_ (\\_b\\_) é\\_é \\_\\_c\\_\\_"],
     ["a strikethrough", "~~a~~ ~b~", "\\~\\~a\\~\\~ ~b\\~"],
     ["what GitHub looks past for the end of the caller's bold", "a ~", "a \\~"],
-    ["html", "<b>x</b> <!-- c --> a <= b", "\\<b>x\\</b> \\<!-- c --> a \\<= b"],
+    ["html", "<b>x</b>", "\\<b>x\\</b>"],
+    ["a comment, also where an escape does not count: in html the caller's text left open", "<!-- c -->", "\\<\\!-- c -->"],
+    ["what pi takes for html, up to the next >, when it looks for the end of the caller's bold", "a <= b", "a \\<= b"],
     ["an entity", "&amp; &#35; &#x23;", "\\&amp; \\&#35; \\&#x23;"],
     ["a bare address", "http://e.x www.e.x", "http\\://e.x www\\.e.x"],
     ["a mail address", "m.a+b@e.co p@1.2.3", "m.a+b\\@e.co p\\@1.2.3"],
@@ -134,6 +136,7 @@ describe("inline: one line of prose, readable, that no renderer reads as markup"
     ["an empty bullet", "+", "\\+"],
     ["a number", "1. a", "1\\. a"],
     ["a number with a bracket", "12) a", "12\\) a"],
+    ["a number of nine digits, the longest a list starts with", "123456789. a", "123456789\\. a"],
     ["an empty item", "1.", "1\\."],
     ["a rule, or the line that makes the one above it a heading", "---", "\\---"],
     ["a rule with blanks", "- - -", "\\- - -"],
@@ -172,6 +175,56 @@ describe("inline: one line of prose, readable, that no renderer reads as markup"
   });
 });
 
+/** What a reader sees of a line the core wrote: escapes and code spans read, anything else that is markup refused. */
+function read(line: string): string {
+  let shown = "";
+  for (let rest = line; rest !== "";) {
+    const m = /^\\([!-/:-@[-`{-~])|^(`+)(?!`)([^]*?[^`])\2(?!`)|^[^`]/u.exec(rest);
+    assert.ok(m !== null, `a code span is open in ${line}`);
+    shown += m[1] ?? (m[3] === undefined ? m[0] : /^ .* $/.test(m[3]) ? m[3].slice(1, -1) : m[3]);
+    rest = rest.slice(m[0].length);
+  }
+  return shown;
+}
+
+describe("cutLine: a line the core wrote, cut to a length without opening what an escape or a code span closed", () => {
+  test("a line within the length is returned as it is; a longer one ends in …", () => {
+    assert.equal(cutLine("abcd", 4), "abcd");
+    assert.equal(cutLine("abcde", 4), "abc…");
+    assert.equal(cutLine("a😀😀b", 3), "a😀…", "characters, not code units");
+  });
+  test("an escape is kept or left out, never cut in two", () => {
+    assert.equal(cutLine("a\\*b\\*", 4), "a\\*…");
+    assert.equal(cutLine("a\\*b\\*", 3), "a…");
+  });
+  test("a code span is closed where it is cut", () => {
+    assert.equal(cutLine("`abcdef` → `g`", 6), "`abc…`");
+    assert.equal(cutLine("``a`bcdef`` x", 9), "``a`bc…``");
+    assert.equal(cutLine("`` `abcdef ``", 9), "`` `a… ``", "the blanks beside a backtick stay a pair");
+  });
+  test("a code span with no room for one character of it is left out", () => {
+    assert.equal(cutLine("ab `cdefgh`", 6), "ab …");
+    assert.equal(cutLine(`a ${code("`".repeat(9))}`, 20), "a …");
+  });
+  test("property: a line of the core's, cut at any length, reads as the start of the whole line and …", () => {
+    const rng = new Rng(0xc07);
+    for (let i = 0; i < 3000; i++) {
+      const [a, b] = [hostileText(rng), hostileText(rng)];
+      for (const line of [`${span(a)} → ${span(b)}`, `- ${span(a)}: ${inline(b)}`, `# q3: ${inline(a)}`]) {
+        const whole = read(line);
+        const n = Array.from(line).length;
+        for (let max = 1; max < n; max++) {
+          const cut = cutLine(line, max);
+          assert.ok(Array.from(cut).length <= max, `${max} of ${line}: ${cut}`);
+          const shown = read(cut);
+          assert.ok(shown.endsWith("…") && whole.startsWith(shown.slice(0, -1)), `${max} of ${line}: ${cut}`);
+        }
+        assert.equal(cutLine(line, n), line);
+      }
+    }
+  });
+});
+
 describe("code and span (M6.8 review L4): the one inline code span of the core", () => {
   test("code: one line, fenced by a backtick run longer than any inside, padded when it starts or ends with a backtick", () => {
     assert.equal(code("src/auth.ts:10"), "`src/auth.ts:10`");
@@ -179,6 +232,12 @@ describe("code and span (M6.8 review L4): the one inline code span of the core",
     assert.equal(code("a`b"), "``a`b``");
     assert.equal(code("`a"), "`` `a ``");
     assert.equal(code("a``b`"), "``` a``b` ```");
+  });
+
+  test("code: two backticks before what pi reads as display math behind one, at the start of a paragraph", () => {
+    assert.equal(code("$$ a"), "``$$ a``");
+    assert.equal(code("\\[a\\]"), "``\\[a\\]``");
+    assert.equal(code("$a \\[b"), "`$a \\[b`");
   });
 
   test("span: code, and an empty (or blank) text is `-`: an empty span is no span", () => {

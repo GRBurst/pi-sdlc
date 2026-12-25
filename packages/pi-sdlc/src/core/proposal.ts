@@ -4,7 +4,8 @@
 //  - multi-line text is a fenced code block (a backtick fence one longer than the longest backtick run in it, at least
 //    three, no info string): inside it no inline markup, heading, list, table, link, image or HTML renders, and it cannot be closed early;
 //  - one-line text has a backslash before each character that could begin or end markup, and before no other (`inline`: links, images,
-//    HTML, entities, math, emphasis, bare-URL autolinks, heading/list/quote/table starts cannot form);
+//    HTML, entities, math, emphasis, bare-URL autolinks, heading/list/quote/table starts cannot form), and is a list item when it starts
+//    with a bracket (`block`);
 //  - identifiers and paths are code spans; the owner's view of control, bidi and line-end characters is `oneLine`'s.
 // Leading and trailing blank lines of model text are dropped. Not guaranteed: how a viewer other than pi's and GitHub's parser renders the
 // file (checks/inline-render); GitHub links a bare mail address, to itself, whatever is escaped.
@@ -28,13 +29,14 @@ const YES_NO = "Yes = the run continues with this decision; No = the run stops (
 const YES_NO_ADJUST = "Yes = the run continues with these dispositions; No = the run stops (human_stop), accepted slices stay on the partial branch.";
 
 
-/** Model text as a block: one line escaped, several lines a fenced code block, as is one line that starts with `\[`: at the start of a
- * paragraph pi reads that as math whatever is escaped. `prefix` indents it under a list item. */
+/** Model text as a block: one line escaped, several lines a fenced code block. One line that starts with `[` or `\[` is a list item: at the
+ * start of a paragraph pi reads `\[` as math whatever is escaped, and `[` as a definition when a later line, of any section, has `]:`; what an
+ * item holds ends with it. `prefix` indents it under a list item. */
 const block = (s: string, prefix = ""): string[] => {
   const l = textLines(s);
   if (l.length === 0) return [`${prefix}${EMPTY}`];
-  if (l.length === 1 && !l[0].startsWith("\\[")) return [`${prefix}${inline(l[0])}`];
-  return fenceLines(l, prefix);
+  if (l.length > 1) return fenceLines(l, prefix);
+  return [`${prefix}${/^\\?\[/.test(l[0]) ? "- " : ""}${inline(l[0])}`];
 };
 const section = (title: string, body: readonly string[]): string[] => [`## ${title}`, "", ...body, ""];
 const none = (lines: readonly string[]): string[] => (lines.length === 0 ? ["none"] : [...lines]);

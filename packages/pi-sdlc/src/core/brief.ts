@@ -4,6 +4,7 @@
 // ENCODED value of a checkpoint (prompt ≤ 1024 bytes, `JSON.stringify(context)` ≤ 4096 bytes,
 // `pew:validation.ts:16-17`), so every cap here is counted on the encoded bytes (`utf8Bytes`, the
 // core's one byte helper), with `JSON.stringify` as the measure of the context.
+import { contained } from "./contained.ts";
 import { contextSection, prompt as promptText, requirementsSection } from "./prompts.ts";
 import { quoteJson } from "./plan.ts";
 import { effectiveTier } from "./routing.ts";
@@ -142,28 +143,9 @@ export function overviewSections(design: Design): string {
   ].join("\n");
 }
 
-const COMMENT_OPENER = /<!--/g;
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-
 /** What the owner reads of a brief is what pi's markdown view renders (M6.8 review M1), so the brief is made safe for the text the core appends
- * and for the gate that scans it: every `<!--` becomes `&lt;!--` (an HTML comment would hide the rest of the file, and the ids in it, from the view;
- * now it shows as text), and a code fence the brief leaves open is closed on a line of its own, with the opening fence's character and length (the
- * sections would otherwise render as code). Fences are read as CommonMark does, up to three spaces of indent: a closing fence is the same character,
- * at least as long, nothing after it; a backtick fence's info string has no backtick. Idempotent. */
-export function tidyBrief(overview: string): string {
-  const text = overview.replace(COMMENT_OPENER, "&lt;!--");
-  let open: string | null = null;
-  for (const line of text.split("\n")) {
-    if (open === null) {
-      const m = FENCE_OPEN.exec(line);
-      if (m !== null && !(m[1][0] === "`" && m[2].includes("`"))) open = m[1];
-    } else {
-      const m = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
-      if (m !== null && m[1][0] === open[0] && m[1].length >= open.length) open = null;
-    }
-  }
-  return open === null ? text : `${text}${text.endsWith("\n") ? "" : "\n"}${open}`;
-}
+ * and for the gate that scans it: nothing it leaves open reaches that text, and no html comment hides a part of it (`contained`). */
+export const tidyBrief = (overview: string): string => contained(overview);
 
 /** `overview.md` (spec §8): the tidied brief (`tidyBrief`) without its trailing whitespace, a blank line, the core's two sections, one final newline. */
 export function appendOverviewSections(overview: string, design: Design): string {

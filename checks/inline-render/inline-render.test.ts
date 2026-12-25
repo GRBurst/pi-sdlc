@@ -1,18 +1,22 @@
-// `inline` against the renderers its text is read with: pi's own Markdown component (pi-tui at the version of checks/npm) and
-// cmark-gfm, GitHub's parser. For each hostile text in each place where the core prints one, the document must render exactly
-// as it does with a plain word there, the word replaced by `oneLine` of the text: no style, block, link or math appears, and
-// no character goes missing. TEXTS sets how many random texts are tried, SEED which.
+// What the core prints of a model's text, against the renderers it is read with: pi's own Markdown component (pi-tui at the version of
+// checks/npm) and cmark-gfm, GitHub's parser.
+//  - A text on one line (`inline`, `code`), in each place where the core prints one and in whole documents: the document must render
+//    exactly as it does with a plain word there, the word replaced by `oneLine` of the text: no style, block, link or math appears, and
+//    no character goes missing.
+//  - Such a line cut to a length (`cutLine`): it must render as the start of the whole line and "…".
+//  - The core's sections after a brief that may leave anything open (`contained`): they must render as they do alone.
+// TEXTS sets how many random texts are tried, SEED which.
 import { spawnSync } from "node:child_process";
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
-import { overviewSections } from "../../packages/pi-sdlc/src/core/brief.ts";
+import { appendOverviewSections, overviewSections } from "../../packages/pi-sdlc/src/core/brief.ts";
 import { overviewFooter } from "../../packages/pi-sdlc/src/core/overview-footer.ts";
 import { adjustProposal, proposalMarkdown } from "../../packages/pi-sdlc/src/core/proposal.ts";
-import { inline, oneLine } from "../../packages/pi-sdlc/src/core/text.ts";
-import type { Question, Ruling, Slice } from "../../packages/pi-sdlc/src/core/types.ts";
+import { cutLine, inline, oneLine, span } from "../../packages/pi-sdlc/src/core/text.ts";
+import type { Design, Question, Ruling, Slice } from "../../packages/pi-sdlc/src/core/types.ts";
 import { defaultConfig } from "../../packages/pi-sdlc/test/support/config-fixture.ts";
-import { DISPLAY_MATH, hostileText, POSITIONS, shortTexts } from "../../packages/pi-sdlc/test/support/hostile-text.ts";
+import { BRACKET, CORE_LINES, hostileMarkdown, hostileText, POSITIONS, shortTexts } from "../../packages/pi-sdlc/test/support/hostile-text.ts";
 import { designOf, Rng } from "../../packages/pi-sdlc/test/support/sim.ts";
 
 const { MODULES, CMARK_GFM } = process.env;
@@ -29,6 +33,7 @@ function pairs(): Pair[] {
   const rng = new Rng(SEED);
   const texts = [
     ...shortTexts(" a1*_~`[]()<>\\$#-=|:.!&@+", 2),
+    ...CORE_LINES,
     ...Array.from({ length: TEXTS }, () => hostileText(rng)),
   ].filter((t) => oneLine(t) !== "");
   return texts.map((t) => [t, rng.pick(texts)]);
@@ -36,6 +41,71 @@ function pairs(): Pair[] {
 
 /** The pairs in which neither text is one that the place never gets. */
 const without = (tried: readonly Pair[], never?: RegExp): readonly Pair[] => (never === undefined ? tried : tried.filter((p) => !p.some((t) => never.test(oneLine(t)))));
+
+/** The plain words for a pair in a whole document, where a text that starts with a bracket stands in a list item. */
+const wordsFor = (p: Pair): Pair => [0, 1].map((i) => (BRACKET.test(oneLine(p[i])) ? "[" : "") + WORDS[i]) as unknown as Pair;
+
+const onOneLine = ([a, b]: Pair): Pair => [oneLine(a), oneLine(b)];
+/** The pairs with a text that spells what the core writes. */
+const spelled = (tried: readonly Pair[]): Pair[] => tried.filter((p) => p.some((t) => CORE_LINES.includes(t))).map(onOneLine);
+
+/** A design with these two texts. */
+const designWith = (a: string, b: string): Design =>
+  ({ ...designOf("low"), assumptions: [a, b], riskSignals: [{ signal: "auth_security_trust", path: b, why: a }, { signal: "auth_security_trust", path: a, why: b }] });
+
+/** Every document the owner decides on, with the two texts in each field a model writes: on one line, as code and in a fence. */
+function documents([a, b]: Pair): string[] {
+  const question: Question = { id: "w1", blocking: true, kind: "gap", question: a, evidence: b, proposedDefault: `first\n${a}` };
+  const ruling: Ruling = {
+    id: "q3", shiftTier: 3, flags: { changesAcceptance: true, contradictsOverview: false, raisesRisk: false, changesDesign: false, needsScope: false },
+    addPaths: [{ path: a, role: "file" }], baseline: a, decision: b, answer: a, assessment: b, escalate: true, escalateReason: a, reversibility: "moderate",
+    impactedIds: [b], options: [{ title: a, consequence: b }, { title: b, consequence: `first\n${a}` }], wouldChange: `first\n${b}`,
+  };
+  const slice: Slice = { id: "s1", goal: b, files: ["a.ts"], tests: ["a.test.ts"], check: "npm test", estImplLines: 4, covers: ["R1"] };
+  const cfg = defaultConfig();
+  const shift = proposalMarkdown({ run: "r", slice, attempt: 1, turn: null, qid: "q3", question, ruling, shift: 3, tier: "low", cfg });
+  const adjust = (unassessed: string[]): string => adjustProposal({
+    run: "r", cfg, adjustment: { goal: a, rationale: b, ids: ["q3"] }, unassessed,
+    items: [{ qid: "q3", question, ruling, shift: 3, route: "owner", disposition: "adjustment", why: b, slice }],
+  });
+  const withFooter = (text: string, path: string): string[] => [text, overviewFooter(text, path).summary];
+  return [
+    ...withFooter(shift, "/p/q3.md"), ...withFooter(adjust([]), "/p/adjust.md"), ...withFooter(adjust([a, b]), "/p/adjust.md"),
+    overviewSections(designWith(a, b)),
+  ];
+}
+const DOCUMENTS = "the whole documents and their footers: proposals, adjustments, the overview's sections";
+
+/** `make` of the plain words for each pair, made once per shape. */
+function plainFor<T>(make: (words: Pair) => T): (p: Pair) => { words: Pair; plain: T } {
+  const known = new Map<string, T>();
+  return (p) => {
+    const words = wordsFor(p);
+    const key = words.join(" ");
+    const plain = known.get(key) ?? make(words);
+    known.set(key, plain);
+    return { words, plain };
+  };
+}
+
+/** The lines the core writes that the footer may cut, and the length of what comes before the texts. */
+const linesWith = ([a, b]: Pair): [string, number][] => [[`${span(a)} → ${span(b)}`, 0], [`- Goal: ${inline(a)}`, 8], [`# q3: ${inline(a)}`, 6]];
+/** Each of these lines, whole and cut at each length. */
+const cutsOf = (p: Pair): { whole: string; cuts: string[] }[] => linesWith(p).filter(([l]) => !BRACKET.test(l)).map(([whole, label]) => {
+  const n = Array.from(whole).length;
+  return { whole, cuts: Array.from({ length: Math.max(0, n - label - 2) }, (_, i) => cutLine(whole, label + 2 + i)) };
+});
+const CUTS = "a line of the core's, cut at each length";
+
+/** Briefs that may leave anything open, each with a design. */
+function briefs(): { brief: string; design: Design }[] {
+  const rng = new Rng(SEED + 1);
+  // what ends the title or the label of a definition, math, html and fences, or nothing
+  const ends = ["]:", "b]:", "]: b", "\"", "a\"", "\"a\"", "'", ")", "(a)", "$$", "\\]", "-->", "?>", "]]>", "</pre>", "```", "~~~", "<b>", "x", "x", ""];
+  const text = (): string => (rng.chance(0.7) ? rng.pick(ends) : hostileText(rng));
+  return Array.from({ length: TEXTS * 2 }, () => ({ brief: hostileMarkdown(rng), design: designWith(text(), text()) }));
+}
+const AFTER_A_BRIEF = "the overview's sections, after a brief that may leave anything open";
 
 /** Fails with the first few texts that render as something else. */
 function noneOf(wrong: readonly string[], tried: number): void {
@@ -50,6 +120,8 @@ const CLOSE = 0x10f100;
 /** A theme that writes each style as a pair of private characters no generated text has. */
 const theme = Object.fromEntries(STYLES.map((name, i) => [name, (s: string) => String.fromCodePoint(OPEN + i) + s + String.fromCodePoint(CLOSE + i)]));
 
+const linesByPi = (markdown: string): string[] => (new Markdown(markdown, 0, 0, theme).render(600) as string[]).map((l) => l.trimEnd());
+
 /** What pi shows: each character with the styles it has. */
 interface Shown { readonly text: string; readonly styles: string[] }
 function shownByPi(markdown: string): Shown {
@@ -57,8 +129,8 @@ function shownByPi(markdown: string): Shown {
   const styles: string[] = [];
   let text = "";
   let style = "";
-  for (const line of new Markdown(markdown, 0, 0, theme).render(600) as string[]) {
-    for (const c of `${line.trimEnd()}\n`) {
+  for (const line of linesByPi(markdown)) {
+    for (const c of `${line}\n`) {
       const cp = c.codePointAt(0) as number;
       if (cp >= OPEN) {
         depth[cp >= CLOSE ? cp - CLOSE : cp - OPEN] += cp >= CLOSE ? -1 : 1;
@@ -73,15 +145,15 @@ function shownByPi(markdown: string): Shown {
 }
 
 /** `plain` with the words replaced by the texts, each in its word's style. */
-function filled(plain: Shown, texts: Pair): Shown {
+function filled(plain: Shown, texts: Pair, words: Pair = WORDS): Shown {
   let text = "";
   const styles: string[] = [];
   for (let i = 0; i < plain.text.length;) {
-    const w = WORDS.findIndex((word) => plain.text.startsWith(word, i));
+    const w = words.findIndex((word) => plain.text.startsWith(word, i));
     const piece = w < 0 ? plain.text[i] : oneLine(texts[w]);
     text += piece;
     for (let k = 0; k < piece.length; k++) styles.push(plain.styles[i]);
-    i += w < 0 ? 1 : WORDS[w].length;
+    i += w < 0 ? 1 : words[w].length;
   }
   return { text, styles };
 }
@@ -107,32 +179,42 @@ describe("pi's Markdown component", () => {
     });
   }
 
-  test("the whole documents and their footers: proposals, adjustments, the overview's sections", () => {
-    const documents = (a: string, b: string): string[] => {
-      const question: Question = { id: "w1", blocking: true, kind: "gap", question: a, evidence: b, proposedDefault: a };
-      const ruling: Ruling = {
-        id: "q3", shiftTier: 3, flags: { changesAcceptance: true, contradictsOverview: false, raisesRisk: false, changesDesign: false, needsScope: false },
-        addPaths: [], baseline: "ms", decision: "s", answer: a, assessment: b, escalate: true, escalateReason: a, reversibility: "moderate",
-        impactedIds: ["R1"], options: [{ title: a, consequence: b }, { title: b, consequence: a }], wouldChange: a,
-      };
-      const slice: Slice = { id: "s1", goal: b, files: ["a.ts"], tests: ["a.test.ts"], check: "npm test", estImplLines: 4, covers: ["R1"] };
-      const cfg = defaultConfig();
-      const shift = proposalMarkdown({ run: "r", slice, attempt: 1, turn: null, qid: "q3", question, ruling, shift: 3, tier: "low", cfg });
-      const adjust = adjustProposal({
-        run: "r", cfg, adjustment: { goal: a, rationale: b, ids: ["q3"] },
-        items: [{ qid: "q3", question, ruling, shift: 3, route: "owner", disposition: "adjustment", why: b, slice }],
-      });
-      const design = { ...designOf("low"), assumptions: [a, b], riskSignals: [{ signal: "auth_security_trust" as const, path: "a.ts", why: a }] };
-      return [shift, overviewFooter(shift, "/p/q3.md").summary, adjust, overviewFooter(adjust, "/p/adjust.md").summary, overviewSections(design)];
-    };
-    const plain = documents(...WORDS).map(shownByPi);
-    const some = without(tried.slice(-Math.ceil(TEXTS / 10)), DISPLAY_MATH);
+  test(DOCUMENTS, () => {
+    const some = [...spelled(tried), ...tried.slice(-Math.ceil(TEXTS / 10)).map(onOneLine)];
+    const plainOf = plainFor((words) => documents(words).map(shownByPi));
     const wrong: string[] = [];
     for (const p of some) {
-      documents(oneLine(p[0]), oneLine(p[1])).forEach((d, i) => {
-        const why = differs(shownByPi(d), filled(plain[i], p));
+      const { words, plain } = plainOf(p);
+      documents(p).forEach((d, i) => {
+        const why = differs(shownByPi(d), filled(plain[i], p, words));
         if (why !== null) wrong.push(`${JSON.stringify(p)} document ${i} ${why}`);
       });
+    }
+    noneOf(wrong, some.length);
+  });
+
+  test(CUTS, () => {
+    const some = tried.slice(-Math.ceil(TEXTS / 20));
+    const wrong: string[] = [];
+    for (const { whole, cuts } of some.flatMap(cutsOf)) {
+      const all = shownByPi(whole);
+      for (const cut of cuts) {
+        const got = shownByPi(cut);
+        const end = got.text.lastIndexOf("…");
+        const why = differs({ text: got.text.slice(0, end), styles: got.styles.slice(0, end) }, { text: all.text.slice(0, end), styles: all.styles });
+        if (why !== null || got.text.slice(end) !== "…\n") wrong.push(`${JSON.stringify(cut)} ${why}`);
+      }
+    }
+    noneOf(wrong, some.length);
+  });
+
+  test(AFTER_A_BRIEF, () => {
+    const wrong: string[] = [];
+    const some = briefs();
+    for (const { brief, design } of some) {
+      const alone = linesByPi(overviewSections(design));
+      const got = linesByPi(appendOverviewSections(brief, design));
+      if (alone.some((l, i) => l !== got[got.length - alone.length + i])) wrong.push(`${JSON.stringify([brief, design.assumptions])} shows ${JSON.stringify(got)}`);
     }
     noneOf(wrong, some.length);
   });
@@ -147,11 +229,18 @@ const html = (s: string): string => s.replaceAll("&", "&amp;").replaceAll("<", "
 
 /** The documents as cmark-gfm's HTML, one process for all of them. */
 function shownByGitHub(docs: readonly string[]): string[] {
-  const args = ["--unsafe", "-t", "html", ...["footnotes", "table", "strikethrough", "autolink", "tasklist"].flatMap((e) => ["-e", e])];
-  const { stdout, status, error } = spawnSync(CMARK_GFM as string, args, { input: docs.join("\n\n<!--next-->\n\n"), encoding: "utf8", maxBuffer: 2 ** 30 });
-  if (status !== 0) throw error ?? new Error(`cmark-gfm exited with ${status}`);
-  return stdout.split("<!--next-->").map((s) => s.trim().replace(MAIL, "$1"));
+  return parsedByGitHub(["--unsafe"], docs.join("\n\n<!--next-->\n\n")).split("<!--next-->").map((s) => s.trim().replace(MAIL, "$1"));
 }
+
+function parsedByGitHub(options: readonly string[], input: string): string {
+  const args = [...options, "-t", "html", ...["footnotes", "table", "strikethrough", "autolink", "tasklist"].flatMap((e) => ["-e", e])];
+  const { stdout, status, error } = spawnSync(CMARK_GFM as string, args, { input, encoding: "utf8", maxBuffer: 2 ** 30 });
+  if (status !== 0) throw error ?? new Error(`cmark-gfm exited with ${status}`);
+  return stdout;
+}
+
+/** What cmark-gfm writes for any html of the text, without --unsafe. */
+const HTML = "<!-- raw HTML omitted -->";
 
 describe("cmark-gfm, GitHub's parser", () => {
   const tried = pairs();
@@ -167,4 +256,57 @@ describe("cmark-gfm, GitHub's parser", () => {
       noneOf(wrong, tried.length);
     });
   }
+
+  test(DOCUMENTS, () => {
+    const some = [...spelled(tried), ...tried.slice(-Math.ceil(TEXTS / 2)).map(onOneLine)];
+    const plainOf = plainFor((words) => shownByGitHub(documents(words)));
+    const got = shownByGitHub(some.flatMap(documents));
+    const wrong: string[] = [];
+    let at = 0;
+    for (const p of some) {
+      const { words, plain } = plainOf(p);
+      plain.forEach((d, i) => {
+        const want = d.replace(/\[?Zqaqz|\[?Zwbwz/g, (w) => html(oneLine(p[words.indexOf(w)])));
+        if (got[at] !== want) wrong.push(`${JSON.stringify(p)} document ${i} shows ${got[at]}\nnot ${want}`);
+        at++;
+      });
+    }
+    noneOf(wrong, some.length);
+  });
+
+  test(CUTS, () => {
+    const lines = tried.slice(-Math.ceil(TEXTS / 4)).flatMap(cutsOf);
+    const got = shownByGitHub(lines.flatMap(({ whole, cuts }) => [whole, ...cuts]));
+    const wrong: string[] = [];
+    let at = 0;
+    for (const { cuts } of lines) {
+      const all = got[at++];
+      for (const cut of cuts) {
+        const shown = got[at++];
+        const end = shown.lastIndexOf("…");
+        if (!all.startsWith(shown.slice(0, end)) || !/^…(<\/\w+>|\n)+$/.test(shown.slice(end))) wrong.push(`${JSON.stringify(cut)} shows ${shown}\nof ${all}`);
+      }
+    }
+    noneOf(wrong, lines.length);
+  });
+
+  test(AFTER_A_BRIEF, () => {
+    const some = briefs();
+    const wrong: string[] = [];
+    // html of the brief's own is as wrong as a section that renders otherwise: a browser may leave its element open
+    const right = (d: { brief: string; design: Design }, shown: string, alone: string): boolean => shown.endsWith(alone) && !shown.includes(HTML);
+    const parsed = (docs: readonly string[]): string[] => parsedByGitHub([], docs.join("\n\n<!--next-->\n\n")).split(HTML).map((s) => s.trim());
+    for (let i = 0; i < some.length; i += 500) {
+      const part = some.slice(i, i + 500);
+      const alone = parsed(part.map((d) => overviewSections(d.design)));
+      const docs = part.map((d) => appendOverviewSections(d.brief, d.design));
+      const together = parsed(docs);
+      if (together.length === part.length && part.every((d, k) => right(d, together[k], alone[k]))) continue;
+      part.forEach((d, k) => { // one at a time: a brief that leaves something open takes the next document too
+        const shown = parsedByGitHub([], docs[k]).trim();
+        if (!right(d, shown, alone[k])) wrong.push(`${JSON.stringify([d.brief, d.design.assumptions])} shows ${shown}`);
+      });
+    }
+    noneOf(wrong, some.length);
+  });
 });

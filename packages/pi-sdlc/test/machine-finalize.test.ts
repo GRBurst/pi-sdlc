@@ -2249,6 +2249,13 @@ describe("M6.25 design.md lists the requirements, the assumptions, the alternati
     assert.deepEqual(heads, ["# A --context flag", "## Design", "## Requirements", "## Assumptions", "## Alternatives", "## Risk signals", "## Tier"]);
     assert.ok(text.includes("- x # Not a heading - not an item\n"));
   });
+
+  test("what the design's own markdown leaves open ends before the core's next section", () => {
+    const text = designOf({
+      ...RICH, title: "A <details>", summary: "Uses:\n\n```\ncode", design: "<pre>\nx", requirements: [{ id: "AC-1", kind: "ac", text: "see <!-- this" }],
+    });
+    assert.ok(text.startsWith("# A \\<details>\n\nUses:\n\n```\ncode\n```\n\n## Design\n\n\\<pre>\nx\n\n## Requirements\n\n- AC-1 (ac): see &lt;!-- this\n\n## Assumptions\n"), text);
+  });
 });
 
 describe("M6.25 plan.md lists each slice's covers and marks the adjustment slice", () => {

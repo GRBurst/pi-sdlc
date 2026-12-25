@@ -4,11 +4,12 @@
 // `overviewFooter` is pure and derives everything at render time from the entry's stored text and path, so nothing persisted
 // changes and old entries get the footer when they are rendered again. The kind (shift, adjustment or lead) comes from
 // `basename(path)`, which the core sets and the model cannot control; the text's first line never decides it. Scanning is
-// fence-aware (tidyBrief's CommonMark rules), so fenced model text cannot forge a piece or turn following content into code:
+// fence-aware (CommonMark's rules), so fenced model text cannot forge a piece or turn following content into code:
 // every piece ends outside any fence. A block keeps at most FOOTER_BLOCK_MAX lines (then a `…` line), a line at most
-// FOOTER_LINE_MAX code points (then 239 + `…`, cut at a code-point boundary), and the summary is at most 26 lines, each a
-// line of the text or a fixed line.
-import { LINE_END, oneLine } from "./text.ts";
+// FOOTER_LINE_MAX code points (a fence is as long as it is; `cutLine` closes a code span it cuts), and the summary is at most 26
+// lines, each a line of the text or a fixed line. What the footer looks for in a proposal is found by the core's own lines: a heading,
+// which no model text on one line can be (`inline`), and a line above the first of them.
+import { cutLine, LINE_END, oneLine } from "./text.ts";
 
 /** The most lines a footer block keeps before its `…` line. */
 export const FOOTER_BLOCK_MAX = 4;
@@ -34,18 +35,17 @@ function kindOf(path: string): Kind {
   return name === "adjust.md" || name === "adjust-assess.md" ? "adjust" : "lead";
 }
 
-/** A line longer than `FOOTER_LINE_MAX` code points, cut to its first `FOOTER_LINE_MAX - 1` code points plus `…`, at a
- * code-point boundary and never inside a surrogate pair. */
-function cutLine(line: string): string {
-  if (line.length <= FOOTER_LINE_MAX) return line;
-  const cps = Array.from(line);
-  return cps.length <= FOOTER_LINE_MAX ? line : `${cps.slice(0, FOOTER_LINE_MAX - 1).join("")}${ELLIPSIS}`;
+/** A line of a code block, or a fence's info string, cut to `max` code points: nothing in it is markup. */
+function cutCode(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const cps = Array.from(text);
+  return cps.length <= max ? text : `${cps.slice(0, max - 1).join("")}${ELLIPSIS}`;
 }
 
 const isBlank = (line: string): boolean => oneLine(line) === "";
 
 interface Scanned {
-  /** The cut lines of the text. */
+  /** The lines of the text, each cut to `FOOTER_LINE_MAX` code points, but no fence: a shorter one is another one. */
   lines: string[];
   /** Per line: true when the line is neither inside a fence nor a fence delimiter. */
   outside: boolean[];
@@ -53,27 +53,32 @@ interface Scanned {
   open: (string | null)[];
 }
 
-/** The cut lines with a fence scan over them, by tidyBrief's CommonMark rules: an opener is a run of at least three
+/** The lines with a fence scan over them, by CommonMark's rules: an opener is a run of at least three
  * backticks or tildes with up to three spaces of indent (a backtick opener's info string has no backtick); a closer is the
  * same character, at least as long, followed only by whitespace. */
 function scan(text: string): Scanned {
-  const lines = text.split(LINE_END).map(cutLine);
+  const lines: string[] = [];
   const outside: boolean[] = [];
   const open: (string | null)[] = [];
   let fence: string | null = null;
-  for (const line of lines) {
+  for (const line of text.split(LINE_END)) {
     if (fence === null) {
       const m = FENCE_OPEN.exec(line);
       if (m !== null && !(m[1][0] === "`" && m[2].includes("`"))) {
         outside.push(false); // a fence delimiter is not outside
         fence = m[1];
+        const run = line.slice(0, line.length - m[2].length);
+        lines.push(`${run}${cutCode(m[2], Math.max(1, FOOTER_LINE_MAX - run.length))}`);
       } else {
         outside.push(true);
+        lines.push(cutLine(line, FOOTER_LINE_MAX));
       }
     } else {
       outside.push(false); // inside the fence, delimiter or not
       const m = FENCE_CLOSE.exec(line);
-      if (m !== null && m[1][0] === fence[0] && m[1].length >= fence.length) fence = null;
+      const closes = m !== null && m[1][0] === fence[0] && m[1].length >= fence.length;
+      lines.push(closes ? line.trimEnd() : cutCode(line, FOOTER_LINE_MAX));
+      if (closes) fence = null;
     }
     open.push(fence);
   }
@@ -165,8 +170,9 @@ function piecesOf(s: Scanned, kind: Kind): string[][] {
     if (baseline !== null) pieces.push(["**Proposed decision**", ...capped(s, baseline)]);
   }
   if (kind === "adjust") {
-    const unassessed = s.lines.findIndex((l, i) => s.outside[i] && l.startsWith(NOT_ASSESSED));
-    if (unassessed >= 0) pieces.push(single(s, unassessed));
+    // only above the first section: below it stands what a model wrote, which may spell this line
+    const found = s.lines.findIndex((l, i) => s.outside[i] && (l.startsWith("## ") || l.startsWith(NOT_ASSESSED)));
+    if (found >= 0 && s.lines[found].startsWith(NOT_ASSESSED)) pieces.push(single(s, found));
     const adjustment = sectionBody(s, "Adjustment");
     if (adjustment !== null) pieces.push(["**Adjustment**", ...capped(s, adjustment)]);
   }

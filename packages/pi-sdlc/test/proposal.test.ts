@@ -74,7 +74,7 @@ describe("proposalMarkdown", () => {
     const l = lines(proposalMarkdown(input()));
     for (const want of [
       "Which unit?", "Second line", "Evidence:", "docs say ms", "The worker's default:", "seconds", "`ms` → `seconds`", "use seconds",
-      "[verified: code\\] fine", "moderate", "- `R1`", "- `R2`", "a new overview",
+      "- [verified: code\\] fine", "moderate", "- `R1`", "- `R2`", "a new overview",
       "Yes = the run continues with this decision; No = the run stops (human_stop), accepted slices stay on the partial branch.",
     ]) assert.ok(l.includes(want), want);
   });
@@ -151,7 +151,7 @@ describe("proposalMarkdown", () => {
   test("one-line model text: what could be markup is escaped, the rest is as the model wrote it", () => {
     const answer = (t: string): string => { const l = lines(proposalMarkdown(input({ ruling: ruling({ answer: t }) }))); return l[l.indexOf("## Answer") + 2] ?? ""; };
     assert.equal(answer("[click](http://evil.example) ![i](u) <b>x</b> &amp; ~~s~~ www.evil.example"),
-      "[click\\](http\\://evil.example) ![i\\](u) \\<b>x\\</b> \\&amp; ~\\~s\\~\\~ www\\.evil.example");
+      "- [click\\](http\\://evil.example) ![i\\](u) \\<b>x\\</b> \\&amp; ~\\~s\\~\\~ www\\.evil.example");
     assert.equal(answer("# h"), "\\# h");
     assert.equal(answer("- l"), "\\- l");
     assert.equal(answer("+ l"), "\\+ l");
@@ -160,10 +160,13 @@ describe("proposalMarkdown", () => {
     assert.equal(answer("a\\b {x} _y_ *z* `c`"), "a\\b {x} \\_y\\_ \\*z\\* \\`c\\`");
     assert.equal(answer("(int 0..20 / int 1..100), a-b, v1.2.3, f(x) in src/core/text.ts:37"), "(int 0..20 / int 1..100), a-b, v1.2.3, f(x) in src/core/text.ts:37");
   });
-  test("one line that starts as pi's display math is a fenced block: pi reads its start as math whatever is escaped", () => {
+  test("one line that starts with a bracket is a list item: at the start of a paragraph pi reads math, or a definition up to a later `]:`", () => {
     const l = lines(proposalMarkdown(input({ ruling: ruling({ answer: "\\[x^2\\]", options: [{ title: "\\[t", consequence: "\\[c" }] }) })));
-    assert.deepEqual(l.slice(l.indexOf("## Answer") + 2, l.indexOf("## Assessment") - 1), ["```", "\\[x^2\\]", "```"]);
-    assert.deepEqual(l.slice(l.indexOf("## Options") + 2, l.indexOf("## What would change the decision") - 1), ["1. **\\\\[t**", "   ```", "   \\[c", "   ```"]);
+    assert.deepEqual(l.slice(l.indexOf("## Answer") + 2, l.indexOf("## Assessment") - 1), ["- \\\\[x^2\\\\\\]"]);
+    assert.deepEqual(l.slice(l.indexOf("## Options") + 2, l.indexOf("## What would change the decision") - 1), ["1. **\\\\[t**", "   - \\\\[c"]);
+    const m = lines(proposalMarkdown(input({ ruling: ruling({ answer: "[a stays", addPaths: [P("src/b]:")] }) })));
+    assert.equal(m[m.indexOf("## Answer") + 2], "- [a stays");
+    assert.equal(l[l.indexOf("## Assessment") + 2], "- [verified: code\\] fine");
   });
   test("a backslash before punctuation is escaped; an empty id or path is -; whitespace-only evidence is none; a title skips leading blank lines", () => {
     assert.equal(lines(proposalMarkdown(input({ question: question({ question: "a\\*b\\c" }) })))[0], "# Shift proposal q3: a\\\\\\*b\\c");
@@ -263,7 +266,8 @@ describe("adjustProposal", () => {
 });
 
 // Structure: every fence opened is closed; a line with model text (marked ZQ) outside a fence, once our template prefix is
-// removed, is as `inline` escapes it (test/text.test.ts), so it cannot open a heading, list, quote, table, link, image or HTML.
+// removed, is as `inline` escapes it (test/text.test.ts), so it cannot open a heading, list, quote, table, link, image or HTML. A
+// paragraph does not start with a bracket, which is where `inline` does not hold: such a text is a list item.
 const TEMPLATE = /^(# Shift proposal q3: |### q\d+: |- Slice: `s1`: |- Goal: |- Rationale: |- Why: |- Escalated by the guardian: |Escalated by the guardian: |\d+\. \*\*|   )/;
 function assertStructure(md: string, where: string): void {
   let fence = 0;
@@ -275,7 +279,12 @@ function assertStructure(md: string, where: string): void {
     }
     if (f !== null && f[1].length >= 3) { fence = f[1].length; continue; }
     if (!raw.includes("ZQ")) continue;
-    let rest = raw.replace(TEMPLATE, "");
+    const label = TEMPLATE.exec(raw)?.[0] ?? "";
+    let rest = raw.slice(label.length);
+    if (label.trim() === "") {
+      assert.ok(!/^\\*\[/.test(rest), `${where}: a paragraph starts with a bracket: ${JSON.stringify(raw)}`);
+      rest = rest.replace(/^- (?=\\*\[)/, "");
+    }
     if (/^\d+\. \*\*/.test(raw)) rest = rest.replace(/\*\*$/, "");
     assert.equal(rest, inline(withoutEscapes(rest)), `${where}: ${JSON.stringify(raw)}`);
   }

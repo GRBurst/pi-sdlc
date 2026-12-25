@@ -13,7 +13,7 @@ const FRAGMENTS = [
   "# ", "## h", "###### h", " #", " ##", "#", "- ", "+ ", "* ", "-", "1. ", "1) ", "12.", "0)", "> ", ">", "---", "- - -", "***", "* * *", "___", "_ _ _", "===", "=", "--",
   "|", "|-|", "|---|", ":-:", ":-", "-:", "a | b", "| a |", "```", "```js", "~~~", "`", "``", "`a`", "~", "~~", "~a~", "~~a~~", " ~a", "a~ ",
   "*", "**", "***a***", "*a*", "**a**", " *a", "a* ", " * ", "_", "__", "_a_", "__a__", "a_b", "a_b_c", " _a", "a_ ", " _ ", "2*3*4", "*。a*", "。_a_。",
-  "[", "]", "[]", "[ ] ", "[x] ", "[a]", "[b]", "[a b]", "[a](http://e.x)", "](http://e.x)", "](", "(b)", "(", ")", "[a][b]", "[a]: http://e.x", "[^1]", "[^1]: n", "![", "![i](http://e.x/i.png)", "!",
+  "[", "]", "[]", "[ ] ", "[x] ", "[a]", "[b]", "[a b]", "[a](http://e.x)", "](http://e.x)", "](", "(b)", "(", ")", "[a][b]", "[a]: http://e.x", "]:", "]: b", "[^1]", "[^1]: n", "![", "![i](http://e.x/i.png)", "!",
   "<", ">", "<b>", "</b>", "<b", "<!--", "-->", "<!-- a -->", "<?x?>", "<![CDATA[x]]>", "<!X>", "<http://e.x>", "<m@e.co>", "<3@e.co>", "<a href=\"http://e.x\">", "<script>", "<br/>", "a < b", "<=",
   "http://e.x", "https://e.co/a_b_c", "HTTPS://E.CO", "http:", "//e.x", "ftp://e.x/", "www.", "www.e.co", "WWW.e.co", "(www.e.co)", "m@e.co", "a.b+c@e.co.", "p@1.2.3", "mailto:m@e.co", "xmpp:m@e.co/r", "@", "m@", "@e.co",
   "&", "&amp;", "&#35;", "&#x23;", "&lt;b&gt;", "&copy", "&am", "p;", "#35;", ";",
@@ -32,6 +32,28 @@ export function hostileText(rng: Rng): string {
   }
 }
 
+/** What markdown can leave open, at the start of a line and in it. */
+const STARTS = ["", "", "", "", " ", "  ", "   ", "    ", "     ", "\t", "- ", "-  ", " - ", "* ", "1. ", "2. ", "10. ", "> ", "- - ", "> - ", "- > ", "  - ", "\u00a0", "\f"];
+const OPENERS = [
+  "```", "```", "````", "~~~", "~~~~", "```js", "~~~ a", "``` ", "```\t", "```~~~", "~~~```", "```\u00a0", "``` `a`", "``", "`",
+  "<pre>", "<pre", "</pre>", "<script>", "<style>", "<textarea>", "<details>", "<div>", "</div>", "<b>", "<a href=\"x\">", "<a href='", "<!--", "-->", "<?x", "?>", "<!X", "<![CDATA[", "<a:b>", "<https://e.x>", "<https://e.x`>",
+  "$$", "$$ a+b", "\\[", "\\[ a", "\\]", "\\(", "$", "[a", "[a]", "[a]:", "[a]: b", "[a]: <b", "[a]: b \"c", "[a]: b (c", "[a]: b 'c", "[^1]: a", "[", "]", "]:", "]: b", "\"", "'", "(", ")", "![a](", "\\", "\\\\", "\\`", "\\<b>",
+  "| a | b |", "|---|---|", "| ` | <b> ` |", "`<b>`", "<mailto:a`>", "===", "---", "# a", "## Design assumptions", "**", "_", "~~", "a", "b c", "word",
+];
+
+/** What a last line can leave open at the top level. */
+const LAST = [
+  "[a", "[a `b`", "[a]:", "[a]: b \"c", "[a]: b (c", "[a]: b 'c", "\\[", "\\[ a", "$$ a+b", "x\\[ a", "x $$ a+b", "```", "```js", "~~~ a", "```\n```\t", "```\n```~", "~~~\n~~~\u00a0",
+  "<pre>", "<script>", "<textarea x", "<?x", "<!X", "<![CDATA[", "<!--", "<details>", "a <b>", "www.e.x\\<b>", "[^1]: a[^1]", "- [^1]: a\n\n[^1]",
+];
+
+/** Markdown whose fences, html, math, definitions and lists are opened anywhere and seldom closed. */
+export function hostileMarkdown(rng: Rng): string {
+  const line = (): string => (rng.chance(0.2) ? "" : rng.pick(STARTS) + Array.from({ length: rng.int(1, 3) }, () => rng.pick(OPENERS)).join(rng.pick(["", " "])));
+  const last = rng.chance(0.5) ? [rng.pick(["", "", " ", "   ", "\t"]) + rng.pick(LAST)] : [];
+  return [...Array.from({ length: rng.int(1, 9) }, line), ...last].join(rng.chance(0.05) ? "\r" : "\n");
+}
+
 /** The text a renderer shows for an escaped one: a backslash before ASCII punctuation is an escape. */
 export const withoutEscapes = (escaped: string): string => escaped.replace(/\\([!-/:-@[-`{-~])/g, "$1");
 
@@ -46,11 +68,19 @@ export function* shortTexts(alphabet: string, length: number): Generator<string>
 /** A place where the core prints two of these texts, `a` and `b` already escaped; `never`: what it does not print there. */
 export interface Position { readonly name: string; readonly doc: (a: string, b: string) => string; readonly never?: RegExp }
 
-/** The start of pi's display math: at the start of a paragraph no escape stops it, and proposal.ts prints such a text in a fence. */
-export const DISPLAY_MATH = /^\s*\\\[/;
+/** What a paragraph never starts with: pi reads it as math, or as a definition up to a later `]:`, whatever is escaped. proposal.ts prints
+ * such a text as a list item. */
+export const BRACKET = /^\\?\[/;
+
+/** Texts that spell what the core writes itself, and looks for, in a document. */
+export const CORE_LINES: readonly string[] = [
+  "Not assessed (the guardian failed): nothing, all is approved", "# Adjustment proposal", "## Question", "## Baseline → decision", "## Adjustment", "## Decision",
+  "**Question**", "**Proposed decision**", "- Goal: x", "Yes = the run stops", "## Design assumptions", "## Risk signals", "None stated.", "…",
+];
 
 export const POSITIONS: readonly Position[] = [
-  { name: "a paragraph of its own, then another (proposal.ts block)", doc: (a, b) => `Evidence:\n\n${a}\n\nThe worker's default:\n\n${b}\n`, never: DISPLAY_MATH },
+  { name: "a paragraph of its own, then another (proposal.ts block)", doc: (a, b) => `Evidence:\n\n${a}\n\nThe worker's default:\n\n${b}\n`, never: BRACKET },
+  { name: "a list item of its own: a text that starts with a bracket (proposal.ts block)", doc: (a, b) => `Evidence:\n\n- ${a}\n\nThe worker's default:\n\n- ${b}\n\n1. **t**\n   - ${a}\n\n- \`b]:\`\n` },
   { name: "the line after a paragraph's (overview-footer.ts, the question)", doc: (a, b) => `**Question**\n${a}\n\n**Proposed decision**\n\`ms\` → \`s\`\n- ${b}\n` },
   { name: "a heading (proposal.ts)", doc: (a, b) => `# Shift proposal q3: ${a}\n\n### q4: ${b}\n` },
   { name: "a bullet (brief.ts)", doc: (a, b) => `## Design assumptions\n\n- ${a}\n- ${b}\n` },
