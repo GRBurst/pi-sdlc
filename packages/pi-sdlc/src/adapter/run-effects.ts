@@ -4,7 +4,7 @@
 // worktree enters it for itself, only when an `openWorktree` of this run was answered for it (pew would make any other), and only at
 // the path of that answer.
 // Adapter: no pew import; `EffectContext` is the structural part of pew's function context it touches (6.4.0).
-import { readFile, rm } from "node:fs/promises";
+import { readFile, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { PEW_BRANCH_ROOT } from "../core/phase-finalize.ts";
 import type { EffectResult } from "../core/types.ts";
@@ -19,15 +19,52 @@ import type { WorktreeRef } from "./workflow.ts";
 export type Perform = (e: RecordedEffect, ready?: () => Promise<void>) => Promise<EffectResult>;
 
 const worktreeFailed = (message: string): EffectResult => ({ ok: false, code: "WORKTREE_FAILED", message });
+const CANCELLED: EffectResult = { ok: false, code: "CANCELLED", message: "Workflow cancelled" };
 
-/** A git that was killed leaves its index.lock or HEAD.lock, and every later git in that worktree refuses to work. Only the locks of the
- * worktree itself go: its git directory, which the file `.git` names, is nobody else's. In the owner's checkout `.git` is a directory,
- * and a lock in the common one may be the owner's own git at work; that, and what cannot be removed, is left to the next git, which says so. */
-export async function removeLocks(worktree: string): Promise<void> {
+export interface Clock {
+  now(): number;
+  sleep(ms: number): Promise<void>;
+}
+
+/** A lock that has not changed for so long is a dead git's. */
+const STALE_MS = 30_000;
+const LOOK_MS = 500;
+
+/** The sleep, or less when the run is stopped. */
+async function sleepUnlessStopped({ sleep }: Clock, signal: AbortSignal | undefined): Promise<void> {
+  let wake = (): void => undefined;
+  const stopped = new Promise<void>((done) => void (wake = done));
+  signal?.addEventListener("abort", wake, { once: true });
+  await Promise.race([sleep(LOOK_MS), stopped]).finally(() => signal?.removeEventListener("abort", wake));
+}
+
+/** A git that was killed leaves its index.lock or HEAD.lock, and every later git in that worktree refuses to work. But a git may outlive
+ * the pi that was killed, and is then still at work under its lock: a younger one is waited for until it is gone or old enough, or the
+ * run is stopped. Only the locks of the worktree itself go: its git directory, which the file `.git` names, is nobody else's. In the
+ * owner's checkout `.git` is a directory, and a lock in the common one may be the owner's own git at work; that, and what cannot be
+ * removed, is left to the next git, which says so. */
+export async function removeLocks(worktree: string, clock: Clock, signal?: AbortSignal): Promise<void> {
   const pointer = await readFile(join(worktree, ".git"), "utf8").catch(() => "");
   const gitDir = /^gitdir: (.+)$/m.exec(pointer)?.[1];
   if (gitDir === undefined) return;
-  for (const lock of ["index.lock", "HEAD.lock"]) await rm(join(resolve(worktree, gitDir), lock), { force: true }).catch(() => undefined);
+  const seen = new Map<string, { readonly changed: number; readonly at: number }>(); // a time of change in the future tells no age
+
+  async function young(lock: string): Promise<boolean> {
+    const path = join(resolve(worktree, String(gitDir)), lock);
+    const changed = await stat(path).then((s) => s.mtimeMs, () => null);
+    if (changed === null) return false;
+    const first = seen.get(lock);
+    const { at } = first?.changed === changed ? first : { at: clock.now() };
+    seen.set(lock, { changed, at });
+    if (clock.now() - Math.min(changed, at) < STALE_MS) return true;
+    await rm(path, { force: true }).catch(() => undefined);
+    return false;
+  }
+  while (signal?.aborted !== true) {
+    const locks = [await young("index.lock"), await young("HEAD.lock")];
+    if (!locks.includes(true)) return;
+    await sleepUnlessStopped(clock, signal);
+  }
 }
 
 export interface RunEffects {
@@ -35,15 +72,17 @@ export interface RunEffects {
   readonly interpreter: Interpreter;
   /** The run's worktrees by name, as their `openWorktree` was answered; filled here. */
   readonly opened: Map<string, WorktreeRef>;
+  readonly clock: Clock;
 }
 
 /** One per run. */
-export function makePerform(ctx: Invoker & { log(message: string): void }, { record, interpreter, opened }: RunEffects): Perform {
+export function makePerform(ctx: Invoker & Pick<EffectContext, "run"> & { log(message: string): void }, { record, interpreter, opened, clock }: RunEffects): Perform {
   const left = new Set<string>(); // the worktrees of an earlier life of the run that this one has not used yet
   const failedSend = new Map<string, string>(); // session → the send on it that failed
   const checkpoints = new Set<string>(); // the names asked so far
   let taken = 0; // the outcomes the record gave before the first new step
   let isLive = false;
+  const stopped = (): boolean => ctx.run.signal?.aborted === true;
 
   /** A run that goes on from its record says so, once, when it comes to its first new step. */
   function begin(e: RecordedEffect): void {
@@ -68,11 +107,11 @@ export function makePerform(ctx: Invoker & { log(message: string): void }, { rec
     if (known === undefined && e.kind !== "openWorktree") return worktreeFailed(`the worktree ${name} was not opened by this run: no openWorktree answered it`);
 
     async function inside(ref: WorktreeRef): Promise<EffectResult> {
-      if (ctx.run.signal?.aborted === true) return { ok: false, code: "CANCELLED", message: "Workflow cancelled" }; // entering took time
+      if (stopped()) return CANCELLED; // entering took time
       if (known !== undefined && known.path !== ref.path) return worktreeFailed(`the worktree ${String(name)} is at ${ref.path}, it was opened at ${known.path}`);
       if (e.kind === "openWorktree") return openAnswer(e.worktree, ref);
-      if (left.delete(String(name))) await removeLocks(ref.path);
-      return interpreter.run(e, inner);
+      if (left.delete(String(name))) await removeLocks(ref.path, clock, ctx.run.signal);
+      return stopped() ? CANCELLED : interpreter.run(e, inner);
     }
     let outcome: Promise<EffectResult> | undefined;
     try {

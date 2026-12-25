@@ -83,6 +83,8 @@ export interface SdlcHybridDeps {
   /** pew's RunStore class: the usage read and the overview's delivery probe (runtime-facts "RunStore"). */
   RunStore: RunStoreClass;
   sleep(ms: number): Promise<void>;
+  /** Absent: the machine's clock. */
+  now?(): number;
   /** The overview display (M2.2a, U15) without its probe; absent → a checkpoint's `view` is ignored. */
   overview?: Omit<ShowOverviewDeps, "delivery">;
   /** Test seams. */
@@ -168,7 +170,7 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
       },
     });
 
-    const perform = makePerform(ctx, { record: deps.record, interpreter, opened });
+    const perform = makePerform(ctx, { record: deps.record, interpreter, opened, clock: { now: deps.now ?? Date.now, sleep: deps.sleep } });
 
     async function wave(e: RunWaveEffect): Promise<EffectResult> {
       await perform(e); // before a branch starts: other slices than the recorded ones would leave some of their entries unread, and pay for them again

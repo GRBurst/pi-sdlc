@@ -289,6 +289,7 @@ export function makeWorld(o: WorldOptions): World {
       return o.killRecorded?.(e, asked.length, answer.replayed) === true ? die(e) : answer;
     },
   };
+  let slept = 0;
   const configPath = join(o.tmp, ".pi/agent/pi-sdlc/config.json");
   const deps: SdlcHybridDeps = {
     io: { env: {}, home: o.tmp, readFile: async (p) => (p === configPath && o.configText !== null ? o.configText ?? JSON.stringify(cfg) : Promise.reject(new Error(`ENOENT: ${p}`))) },
@@ -304,7 +305,8 @@ export function makeWorld(o: WorldOptions): World {
         return structuredClone(ATTACHED);
       }
     },
-    sleep: async () => {},
+    sleep: async (ms) => void (slept += ms),
+    now: () => Date.now() + slept,
     ...(o.machine === undefined ? {} : { machine: o.machine }),
     makeInterpreter: (c, d) => {
       const real = makeInterpreter(c, d);
