@@ -58,7 +58,8 @@ whatever a brief may leave open still leaked and put backslashes into its code.
 - **T2. Control characters go** where the text enters, before the overview's gate:
   a terminal obeys them across components. Bidi controls go too; the zero-width
   characters stay, as emoji need them.
-- **T3. Three rules are left** (`tidyBrief`): a comment opener shows as text, an
+- **T3. Three rules are left** (`tidyBrief`): a comment opener outside a fence
+  shows as text, an
   open fence is closed, and a link definition with a requirement id for its label
   shows as text, as the gate counts the id.
 - **Known limit.** On GitHub `overview.md` and `design.md` are one text: an html

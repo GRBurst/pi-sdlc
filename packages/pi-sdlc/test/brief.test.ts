@@ -967,7 +967,13 @@ describe("the first brief prompt states the gate's whole-word rule (M6.8 review 
 });
 
 describe("tidyBrief: what the owner sees is what the gate counts and what the core's sections follow (M6.8 review M1)", () => {
-  test("every HTML comment opener becomes visible text: `&lt;!--`, wherever it is", () => {
+  test("an HTML comment in a code fence stays as it is: it is code there, and shows", () => {
+    for (const text of ["```html\n<!-- nav -->\n```", "- a\n\n  ~~~\n  <!-- x\n  ~~~", "```\n<!-- x\n```\n\nb"]) assert.equal(tidyBrief(text), text);
+    assert.equal(tidyBrief("```\n<!-- a\n```\n<!-- b"), "```\n<!-- a\n```\n&lt;!-- b", "after the fence it is none");
+    assert.equal(tidyBrief("```\n<!-- a"), "```\n<!-- a\n```", "in one left open too");
+  });
+
+  test("every HTML comment opener outside a fence becomes visible text: `&lt;!--`", () => {
     assert.equal(tidyBrief("<!-- a -->"), "&lt;!-- a -->");
     assert.equal(tidyBrief("x <!-- y\n<!--z"), "x &lt;!-- y\n&lt;!--z");
     assert.equal(tidyBrief("<!--<!---->"), "&lt;!--&lt;!---->");

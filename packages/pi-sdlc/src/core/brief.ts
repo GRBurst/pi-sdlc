@@ -162,13 +162,13 @@ const columns = (start: string): number => start.replace(/[^\t]{0,3}\t/g, "    "
 /** Markdown a model wrote (the brief's overview; the design's texts in design.md), made safe for the text the core writes after it and for
  * the gate that scans it (M6.8 review M1). It stays the author's but for this:
  *  - characters that steer a terminal go (`UNSEEN`): they would reach what other components of the view show;
- *  - `<!--` becomes `&lt;!--`: a comment would hide what follows, and the ids in it;
+ *  - `<!--` becomes `&lt;!--`, but not in a fence: a comment would hide what follows, and the ids in it;
  *  - `[AC-1]: text` becomes `[AC-1]\: text`: it is a link definition, which no renderer shows, and the gate counts its id;
  *  - a code fence left open is closed on a line of its own, as far in as it began, so that this ends it in a list item too.
  * Html, math and definitions left open end with their component in pi's view (`overviewParts`); in the file they may take what follows.
  * Idempotent. */
 export function tidyBrief(overview: string): string {
-  const lines = overview.replace(/\r\n?/g, "\n").replace(UNSEEN, "").replaceAll("<!--", "&lt;!--").split("\n");
+  const lines = overview.replace(/\r\n?/g, "\n").replace(UNSEEN, "").split("\n");
   let open: { run: string; width: number; inItem: boolean } | null = null;
   for (const [i, line] of lines.entries()) {
     const indent = columns(/^[ \t]*/.exec(line)?.[0] ?? "");
@@ -180,7 +180,7 @@ export function tidyBrief(overview: string): string {
     }
     const m = FENCE_OPEN.exec(line);
     if (m !== null && !(m[2][0] === "`" && m[3].includes("`"))) open = { run: m[2], width: columns(m[1]), inItem: m[1].trim() !== "" };
-    else lines[i] = line.replace(ID_LABEL, "$&\\");
+    else lines[i] = line.replaceAll("<!--", "&lt;!--").replace(ID_LABEL, "$&\\");
   }
   if (open !== null) {
     if (lines.at(-1) === "") lines.pop();
