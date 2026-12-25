@@ -57,7 +57,13 @@ function keyErrors(v: Record<string, unknown>, rules: Readonly<Record<string, Ru
 const entryErrors = (v: unknown, i: number): string[] =>
   isRecord(v) ? keyErrors(v, ENTRY_RULES, `witnesses.${i}.`) : [`witnesses.${i}: must be an object`];
 
-/** The document `text` holds, or every error: the document's own first, then each entry's in array order. */
+/** How many keys the objects of a JSON text have, repeated ones included, however they are spelt: outside of its strings, a colon
+ * only follows a key. */
+const keysIn = (json: string): number => json.replace(/\\./g, "").replace(/"[^"]*"/g, "").split(":").length - 1;
+const keysOf = (rules: object): number => Object.keys(rules).length;
+
+/** The document `text` holds, or every error: the document's own first, then each entry's in array order. A document without any
+ * other error is refused for a repeated key: JSON.parse drops what the first one held, which may be a finding. */
 export function parseWitnessDoc(text: string): ParseWitnessDocResult {
   let doc: unknown;
   try {
@@ -69,7 +75,8 @@ export function parseWitnessDoc(text: string): ParseWitnessDocResult {
   const entries: readonly unknown[] = DOC_RULES.witnesses(doc.witnesses) === null ? (doc.witnesses as unknown[]) : [];
   const errors = [...keyErrors(doc, DOC_RULES, ""), ...entries.flatMap(entryErrors)];
   if (errors.length > 0) return { ok: false, errors };
-  // no error: every entry has passed ENTRY_RULES
+  // no error: every object has each key of its rules and no other
+  if (keysIn(text) !== keysOf(DOC_RULES) + entries.length * keysOf(ENTRY_RULES)) return { ok: false, errors: [`${ROOT}: a key occurs twice in one object`] };
   const witnesses = (entries as CommandWitness[]).map(({ kind, level, path, detail }) => ({ kind, level, path, detail }));
   return { ok: true, witnesses };
 }

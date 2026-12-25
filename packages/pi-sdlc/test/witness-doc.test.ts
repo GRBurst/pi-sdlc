@@ -103,6 +103,32 @@ test("AC-10: a detail is a string of 1 to 256 UTF-16 code units", () => {
   for (const detail of ["", "x".repeat(257), `${"😀".repeat(128)}x`, null, 7, {}]) rejected(doc([entry({ detail })]), [`witnesses.0.detail: ${DETAIL_ERROR}`]);
 });
 
+test("INV-1: a key that occurs twice in one object, however it is spelt, is an error: JSON.parse would keep its last value only", () => {
+  const TWICE = ["(root): a key occurs twice in one object"];
+  const [found, twice] = [JSON.stringify(entry({ level: 2 })), (fields: string) => `{"version":1,"witnesses":[${fields}]}`];
+  const hostile = 'zz","rule":"command","detail":"x"}],"witnesses":[{"kind":"high_fan_in","level":1,"path":"zz'; // a file's name, printed unescaped
+  for (const text of [
+    twice(`${found},${JSON.stringify(entry({ path: "NAME" }))}`).replace("NAME", hostile),
+    `{"witnesses":[${found}],"version":1,"witnesses":[]}`,
+    `{"witnesses":[${found}],"version":1,"\\u0077itnesses" : []}`,
+    `{"witnesses":[{"level":9,"other":[]}],"version":1,"witnesses":[]}`,
+    '{"version":1,"version":1,"witnesses":[]}',
+    twice(found.replace('"level":2', '"level":2,"level":1')),
+    twice(`${found},${found.replace("{", '{"\\u006bind"\n:"high_fan_in",')}`),
+    `{"witnesses":"${'\\"'.repeat(500_000)}","version":1,"witnesses":[]}`,
+  ]) {
+    assert.doesNotThrow(() => JSON.parse(text));
+    rejected(text, TWICE, text.slice(0, 200));
+  }
+});
+
+test("INV-1: text that only looks like keys, in a path or a detail, is no key", () => {
+  for (const like of ['"level":2,"level":1', 'a":', "\\", '\\"', '\\":"', '"', ":", "::", '{"a":1}', '\\u0022:"']) {
+    const e = entry({ path: like, detail: like });
+    assert.deepEqual(parseWitnessDoc(doc([e, e])).ok, true, like);
+  }
+});
+
 /** What makes a generated entry wrong, each with the one error it gives. */
 const FAULTS: readonly [error: string, spoil: (e: Record<string, unknown>) => unknown][] = [
   [": must be an object", () => null],
@@ -123,7 +149,7 @@ test("INV-1: of 500 generated documents, those without a fault give their entrie
     const clean: CommandWitness[] = [];
     const entries = Array.from({ length: rng.int(0, 12) }, (_, i): unknown => {
       const w: CommandWitness = {
-        kind: rng.pick(RISK_SIGNAL_KINDS), level: rng.pick([1, 2] as const), path: rng.pick(["src/a.ts", "src/a.ts", "b", "c d/ü"]), detail: rng.pick(["x", "two\nlines", "y".repeat(256)]),
+        kind: rng.pick(RISK_SIGNAL_KINDS), level: rng.pick([1, 2] as const), path: rng.pick(["src/a.ts", "src/a.ts", "b", "c d/ü"]), detail: rng.pick(["x", "two\nlines", "y".repeat(256), '"level":2', "\\"]),
       };
       clean.push(w);
       const printed = { ...w, rule: "command" };
