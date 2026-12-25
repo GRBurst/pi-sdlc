@@ -17,7 +17,8 @@ import { batchWidth } from "./config.ts";
 import type { SdlcConfig } from "./config.ts";
 import { beginConsult, blocksTurn, declinedPaths, enterAsked, isConsultState, isSource, stepConsult } from "./consult.ts";
 import type { AskedQuestion, ConsultState, ConsultStep } from "./consult.ts";
-import { clip, isObj, isStr, isStrs, questionValue } from "./decode.ts";
+import { CLIP_BYTES, clip, isObj, isStr, isStrs, questionValue } from "./decode.ts";
+import { againReason } from "./prompts.ts";
 import type { ToldQuestion } from "./prompts.ts";
 import { againFor, firstWhere, isAskedTurn, isWhere, nextAttempt } from "./slice-attempt.ts";
 import type { AskedTurn, AttemptCtx, AttemptFailure, Where } from "./slice-attempt.ts";
@@ -27,8 +28,8 @@ import type { MergeQueueAdvance, MergeQueueContext, MergeQueueResult, MergeQueue
 import { beginAgain, chooseBatch, isBranchStart, metPaths, readWave, waveBranch, whereOf } from "./slice-wave.ts";
 import type { BranchEnd, BranchStart } from "./slice-wave.ts";
 import type { RunFacts, SliceOutcome } from "./state.ts";
-import { oneLine } from "./text.ts";
-import type { Effect, EffectResult, LedgerEntry, LedgerSource, TddPlan } from "./types.ts";
+import { oneLine, span, utf8Bytes } from "./text.ts";
+import type { Effect, EffectResult, LedgerEntry, LedgerSource, Restart, TddPlan } from "./types.ts";
 
 /** Why the run ends after this wave. `at`: the slice that ends it and the number of its attempt; null when no single one does. */
 export interface WaveEnd {
@@ -152,8 +153,18 @@ function enter(run: RunFacts, cfg: SdlcConfig, start: BranchStart, end: BranchEn
     } else next = enterAsked(heard.run, heard.asked, source);
   });
   const { restart } = end.news;
-  if (restart !== undefined) next = { ...next, restarts: [...(next.restarts ?? []), restart] };
+  if (restart !== undefined) next = { ...next, restarts: [...(next.restarts ?? []), restart], warnings: [...next.warnings, restartWarning(restart)] };
   return { run: kept(next, end.news), waiting };
+}
+
+/** A restart as the result tells it, however the run ends. It names as many of the files as one warning holds, so that no
+ * code span is cut. */
+function restartWarning(r: Restart): string {
+  for (let named = r.files.length; ; named--) {
+    const reason = againReason({ ...r, files: r.files.slice(0, named), more: r.more + r.files.length - named }, span);
+    const text = `slice ${r.sliceId}: attempt ${r.attempt} began again: ${reason}`;
+    if (named === 0 || utf8Bytes(text) <= CLIP_BYTES) return clip(text);
+  }
 }
 
 /** What the attempt that asks has asked before: what its session of this wave was told, if it is the same attempt, and what its workers

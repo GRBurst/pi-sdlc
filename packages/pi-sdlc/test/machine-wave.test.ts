@@ -15,7 +15,8 @@ import { executeWave } from "../src/adapter/wave-runner.ts";
 import { phaseAdjust } from "../src/core/phase-adjust.ts";
 import { phaseSlices } from "../src/core/phase-slices.ts";
 import { resetCmd } from "../src/core/slice-wave.ts";
-import { finish, handOver } from "../src/core/state.ts";
+import { RESULT_MAX_BYTES, WARNINGS_MAX_BYTES, finish, handOver } from "../src/core/state.ts";
+import { utf8Bytes } from "../src/core/text.ts";
 import type { Phase, RunFacts } from "../src/core/state.ts";
 import type { Effect, EffectResult, Question, Ruling, SdlcResult, Slice, TddPlan } from "../src/core/types.ts";
 import { CONSULT_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, describe as told } from "./support/ac4-properties.ts";
@@ -716,6 +717,7 @@ describe("a ruling extends the scope of a slice (C4, C9)", () => {
     assert.deepEqual(d.run.slices.map((s) => [s.id, s.attempts]), [["alpha", 1], ["beta", 2]]);
     assert.equal(d.trace.filter((x) => x.startsWith("merge-tree:")).join(), "merge-tree:alpha:0 @integration,merge-tree:beta:1 @integration");
     assert.deepEqual(d.run.restarts, [{ sliceId: "beta", attempt: 1, why: "ruling", files: ["src/beta.ts"], more: 0 }]);
+    assert.ok(d.result.warnings.includes("slice beta: attempt 1 began again: a ruling gave another slice a path that an earlier attempt had built on (`src/beta.ts`)"), d.result.warnings.join("\n"));
     const again = innerOf(d, 2, "beta").find((e) => e.kind === "agent");
     assert.ok(again?.kind === "agent" && again.prompt.includes('a ruling gave another slice a path that an earlier attempt had built on ("src/beta.ts")'), again?.kind === "agent" ? again.prompt : "none");
   });
@@ -760,6 +762,8 @@ describe("a ruling extends the scope of a slice (C4, C9)", () => {
 
 // ---- what the merge queue sends back ----
 
+const BEGAN_AGAIN = "slice beta: attempt 1 began again: the work of an earlier attempt did not merge with the accepted slices (conflicts in `src/shared.ts`)";
+
 const CONFLICT = shell(1, `${"3e9e".repeat(10)}\u0000src/shared.ts\u0000\u0000`);
 
 describe("a slice that does not land (C5, C6)", () => {
@@ -776,6 +780,32 @@ describe("a slice that does not land (C5, C6)", () => {
     assert.deepEqual(d.run.restarts, [{ sliceId: "beta", attempt: 1, why: "conflict", files: ["src/shared.ts"], more: 0 }]);
     assert.ok(again.prompt.includes('This slice began again: the work of an earlier attempt did not merge with the accepted slices (conflicts in "src/shared.ts"). '), again.prompt);
     assert.equal(first.prompt.includes("began again"), false);
+    assert.deepEqual(d.result.warnings, [BEGAN_AGAIN]);
+  });
+
+  test("a run that does not complete carries the warning too", () => {
+    for (const [status, script, cfg] of [
+      ["human_stop", { "check:beta:1": FAIL }, oneRung()],
+      ["failed", { "merge-commit:beta:1": shell(128, "", "fatal: no space\n") }, defaultConfig()],
+    ] as const) {
+      const d = drive(TWO, { "merge-tree:beta:0": CONFLICT, ...script }, { cfg });
+      assert.equal(d.result.status, status, d.result.message);
+      assert.ok(d.result.warnings.includes(BEGAN_AGAIN), d.result.warnings.join("\n"));
+    }
+  });
+
+  test("many restarts: the result stays within its budget, and no file name's code span is cut", () => {
+    const files = Array.from({ length: 12 }, (_, i) => `src/${"n".repeat(180)}${i}.ts`);
+    const conflict = shell(1, `${"3e9e".repeat(10)}\u0000${files.join("\u0000")}\u0000\u0000`);
+    const plan = planOf(Array.from({ length: 12 }, (_, i) => slice(`s${i}`)));
+    const d = drive(plan, {}, { policy: (_e, key) => (/^merge-tree:s\d+:[01]$/.test(key) ? conflict : undefined) });
+    assert.equal(d.result.status, "completed", d.result.message);
+    assert.equal(d.run.restarts?.length, 24);
+    assert.ok(utf8Bytes(JSON.stringify(d.result.warnings)) <= WARNINGS_MAX_BYTES);
+    assert.ok(utf8Bytes(JSON.stringify(d.result)) <= RESULT_MAX_BYTES);
+    assert.match(d.result.warnings.at(-1) ?? "", /^… \d+ more warnings not shown$/);
+    const shown = d.result.warnings.slice(0, -1);
+    assert.ok(shown.length > 0 && shown.every((w) => / \d+ more\)$/.test(w) && (w.match(/`/g)?.length ?? 0) % 2 === 0), shown[0]);
   });
 
   test("the merged tree fails its check: the work is carried to the tip and fixed on the next rung, with what the gate said", () => {
