@@ -257,6 +257,11 @@ describe("while the run works the branch follows the accepted slices (A14)", () 
     assert.deepEqual(t.effects.filter(isKeep).map(sim.keyOf), ["keep:alpha:0", "keep:beta:0", "keep:gamma:1"], report(t));
   });
 
+  test("a wave that ends the run asks once, for the end", () => {
+    const t = run(ENDS.find((e) => e.name === "a wave: one slice exhausts the ladder, its sibling lands") as End);
+    assert.deepEqual(t.effects.filter((e) => isKeep(e) || isPartial(e)).map(sim.keyOf), ["keep:alpha:0", "partial:beta:4"], report(t));
+  });
+
   test("the adjustment slice counts", () => {
     for (const plan of [PLAN, WIDE]) {
       const t = run({ plan, ...adjusting({}, plansAdj()) });
