@@ -82,7 +82,7 @@
   w = level1: level2: {inherit level1 level2;};
   # a scoring block valid under every rule: each weight 0..20 (the two largest level-1 points sum
   # to 0, below critical), cap 0 below critical, standard 1 below critical 100, fanIn 1 ≤ 10000,
-  # one doc extension, no veto
+  # one doc extension, no veto, no witness command
   scoringBounds = {
     weights = lib.genAttrs kinds (k: w 0 20);
     veto = [];
@@ -93,7 +93,19 @@
     thinTestsCap = 0;
     fanIn = w 1 10000;
     docExtensions = [".md"];
+    commands = [];
   };
+  # n witness commands, the last one's name at 32 characters
+  commands = n:
+    lib.genList (i: {
+      name = lib.fixedWidthString (
+        if i == n - 1
+        then 32
+        else 2
+      ) "c" (toString i);
+      cmd = "scan --part ${toString i} | jq '{version: 1, witnesses: .}'";
+    })
+    n;
   sc = s: on // {workflows.hybrid.scoring = s;};
   guides = gs: on // {languages.guides = gs;};
   markers = n: lib.genList (i: "m${toString i}") n;
@@ -230,7 +242,7 @@
             cloud = 1;
           };
           startAtCloud = true;
-          scoring = scoringBounds;
+          scoring = scoringBounds // {commands = commands 8;};
           guardian = {
             enable = false;
             humanAt = {
@@ -296,6 +308,13 @@
     }))
     (reject "a veto kind twice" "${hybridAt}.scoring.veto: kind auth_security_trust occurs more than once" "workflows.hybrid.scoring.veto" (sc {veto = ["auth_security_trust" "auth_security_trust"];}))
     (reject "33 doc extensions" "${hybridAt}.scoring.docExtensions: 33 extensions, at most 32" "workflows.hybrid.scoring.docExtensions" (sc {docExtensions = lib.genList (i: ".e${toString i}") 33;}))
+    (reject "nine commands" "${hybridAt}.scoring.commands: 9 commands, at most 8" "workflows.hybrid.scoring.commands" (sc {commands = commands 9;}))
+    (reject "a duplicate command name" "${hybridAt}.scoring.commands: command name " "workflows.hybrid.scoring.commands.1.name" (sc {
+      commands = map (cmd: {
+        name = "scan";
+        inherit cmd;
+      }) ["a" "b"];
+    }))
     (reject "65 hygiene markers" "programs.piSdlc.review.hygieneMarkers: 65 markers, at most 64" "review.hygieneMarkers" (on // {review.hygieneMarkers = markers 65;}))
     (reject "65 skip markers" "programs.piSdlc.review.skipMarkers: 65 markers, at most 64" "review.skipMarkers" (on // {review.skipMarkers = markers 65;}))
     (reject "both lanes together at 17" "${hybridAt}.concurrency: local 10 + cloud 7 = 17 agents, at most 16" "workflows.hybrid.concurrency" (on

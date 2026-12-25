@@ -217,7 +217,7 @@ in {
       module-eval-render-provider-research = optionMutant "render-provider-research" [(edit "!(builtins.elem name cfg.childExtensions.base))" "!(builtins.elem name (cfg.childExtensions.base ++ cfg.childExtensions.research)))")];
       module-eval-render-gate-role-unasserted = optionMutant "render-gate-role-unasserted" [(edit "lib.optional (!(hybrid.models ? \${g.role}))" "lib.optional false")];
       module-eval-render-gate-count-nine = optionMutant "render-gate-count-nine" [(edit "lib.optional (count > maxGates)" "lib.optional (count > 9)")];
-      # `repeatedIn` is a helper shared by the gates, the guides and the veto list: this plant breaks all three
+      # `repeatedIn` is a helper shared by the gates, the guides, the veto list and the commands: this plant breaks all four
       module-eval-render-gate-repeat-twice = optionMutant "render-gate-repeat-twice" [(edit "(y: y == x) xs) > 1)" "(y: y == x) xs) > 2)")];
       module-eval-render-gate-other-step-off = optionMutant "render-gate-other-step-off" [(edit "g.name != g.step)" "g.name != g.step && false)")];
       module-eval-render-local-providers-unasserted = optionMutant "render-local-providers-unasserted" [(edit "lib.optional (cfg.localProviders == [])" "lib.optional false")];
@@ -238,6 +238,8 @@ in {
       module-eval-render-v3-scoring-pair-off = optionMutant "render-v3-scoring-pair-off" [(edit "lib.optional (a.p + b.p >= crit)" "lib.optional false")];
       module-eval-render-v3-scoring-veto-dup-off = optionMutant "render-v3-scoring-veto-dup-off" [(edit "(repeatedIn sc.veto)" "[]")];
       module-eval-render-v3-scoring-doc-count-off = optionMutant "render-v3-scoring-doc-count-off" [(edit "lib.optional (nExt > maxDocExtensions)" "lib.optional false")];
+      module-eval-render-v4-commands-count-off = optionMutant "render-v4-commands-count-off" [(edit "lib.optional (nCommands > maxCommands)" "lib.optional false")];
+      module-eval-render-v4-commands-dup-off = optionMutant "render-v4-commands-dup-off" [(edit "(repeatedIn (map (c: c.name) sc.commands))" "[]")];
       module-eval-render-v2-markers-hygiene-only = optionMutant "render-v2-markers-hygiene-only" [(edit "[\"hygieneMarkers\" \"skipMarkers\"];" "[\"hygieneMarkers\"];")];
       module-eval-render-v2-markers-65 = optionMutant "render-v2-markers-65" [(edit "lib.optional (count > maxMarkers)" "lib.optional (count > 65)")];
       module-eval-render-v2-guide-unique-off = optionMutant "render-v2-guide-unique-off" [(edit "(repeatedIn (map (g: g.name) cfg.languages.guides))" "[]")];
@@ -276,6 +278,8 @@ in {
       config-parse-v3-scoring-pair-off = parseMutant "v3-scoring-pair-off" [(edit "lib.optional (a.p + b.p >= crit)" "lib.optional false")];
       config-parse-v3-scoring-veto-dup-off = parseMutant "v3-scoring-veto-dup-off" [(edit "(repeatedIn sc.veto)" "[]")];
       config-parse-v3-scoring-doc-count-off = parseMutant "v3-scoring-doc-count-off" [(edit "lib.optional (nExt > maxDocExtensions)" "lib.optional false")];
+      config-parse-v4-commands-count-off = parseMutant "v4-commands-count-off" [(edit "lib.optional (nCommands > maxCommands)" "lib.optional false")];
+      config-parse-v4-commands-dup-off = parseMutant "v4-commands-dup-off" [(edit "(repeatedIn (map (c: c.name) sc.commands))" "[]")];
       config-parse-v2-agree-manifest = parseMutant "v2-agree-manifest" [(edit "types.listOf (types.strMatching \"[^/]+\")" "types.listOf (types.strMatching \"[^/]*\")")];
       config-parse-v2-agree-extension = parseMutant "v2-agree-extension" [(edit "types.strMatching \"\\\\.[^./]+\"" "types.strMatching \"\\\\.[^/]+\"")];
       config-parse-v2-agree-in-force = parseMutant "v2-agree-in-force" [(edit "guardianInt 0 32768 8192" "guardianInt 0 32769 8192")];

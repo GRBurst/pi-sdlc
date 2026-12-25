@@ -177,7 +177,18 @@
     thinTestsCap = 2;
     fanIn = w 5 10;
     docExtensions = [".md" ".markdown" ".txt" ".rst" ".adoc"];
+    commands = [];
   };
+  commandsSet = [
+    {
+      name = "tokens";
+      cmd = "scan --tokens 'src' \"$HOME\"";
+    }
+    {
+      name = "schema";
+      cmd = "scan --schema";
+    }
+  ];
   scoringSet = {
     weights.high_fan_in = w 2 6;
     veto = ["auth_security_trust"];
@@ -188,6 +199,7 @@
     thinTestsCap = 1;
     fanIn = w 6 12;
     docExtensions = [".md"];
+    commands = commandsSet;
   };
   scoringSetRendered =
     scoringDefault
@@ -201,6 +213,7 @@
       thinTestsCap = 1;
       fanIn = w 6 12;
       docExtensions = [".md"];
+      commands = commandsSet;
     };
   guardianDefault = {
     enable = true;
@@ -896,6 +909,10 @@ in {
   "render: assertions: scoring rules (AC-13)" = let
     p = "${at}.scoring";
     sc = v: failedOf (on // {workflows.hybrid.scoring = v;});
+    named = map (name: {
+      inherit name;
+      cmd = "scan";
+    });
   in {
     expected = {
       thresholds = ["${p}.thresholds: critical 6 is not above standard 6"];
@@ -905,6 +922,8 @@ in {
       cap = ["${p}: thinTestsCap 6 is not below thresholds.critical 6"];
       pair = ["${p}.weights: two level-1 signals reach the critical threshold: auth_security_trust (2) + schema_serialization_migration (2) ≥ 4"];
       docs = ["${p}.docExtensions: 33 extensions, at most 32"];
+      commands = ["${p}.commands: 9 commands, at most 8"];
+      commandNames = ["${p}.commands: command name a occurs more than once (names are unique)"];
     };
     actual = {
       thresholds = sc {
@@ -940,6 +959,8 @@ in {
         };
       };
       docs = sc {docExtensions = lib.genList (i: ".e${toString i}") 33;};
+      commands = sc {commands = named (lib.genList (i: "c${toString i}") 9);};
+      commandNames = sc {commands = named ["a" "b" "a" "a"];};
     };
   };
   "render: assertions: concurrency, both lanes together at most 16" = let

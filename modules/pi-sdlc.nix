@@ -270,9 +270,10 @@
   concurrencyProblems =
     lib.optional (agents > maxConcurrency)
     "${hybridPath}.concurrency: local ${toString hybrid.concurrency.local} + cloud ${toString hybrid.concurrency.cloud} = ${toString agents} agents, at most ${toString maxConcurrency}";
-  # AC-13: the build-time mirrors of parseConfig's scoringRule, plus the veto and docExtensions
-  # list rules no option type holds; the paths are parseConfig's
+  # AC-13: the build-time mirrors of parseConfig's scoringRule, plus the veto, docExtensions and commands
+  # list rules no option type holds, and its commandRule; the paths are parseConfig's
   maxDocExtensions = 32;
+  maxCommands = 8;
   scoringProblems = let
     sc = hybrid.scoring;
     p = "${hybridPath}.scoring";
@@ -291,6 +292,7 @@
     a = builtins.elemAt top 0;
     b = builtins.elemAt top 1;
     nExt = builtins.length sc.docExtensions;
+    nCommands = builtins.length sc.commands;
   in
     lib.concatMap (k: let
       w = sc.weights.${k};
@@ -302,7 +304,9 @@
     ++ lib.optional (cap >= crit) "${p}: thinTestsCap ${toString cap} is not below thresholds.critical ${toString crit}"
     ++ lib.optional (a.p + b.p >= crit) "${p}.weights: two level-1 signals reach the critical threshold: ${a.k} (${toString a.p}) + ${b.k} (${toString b.p}) ≥ ${toString crit}"
     ++ map (k: "${p}.veto: kind ${k} occurs more than once") (repeatedIn sc.veto)
-    ++ lib.optional (nExt > maxDocExtensions) "${p}.docExtensions: ${toString nExt} extensions, at most ${toString maxDocExtensions}";
+    ++ lib.optional (nExt > maxDocExtensions) "${p}.docExtensions: ${toString nExt} extensions, at most ${toString maxDocExtensions}"
+    ++ lib.optional (nCommands > maxCommands) "${p}.commands: ${toString nCommands} commands, at most ${toString maxCommands}"
+    ++ map (n: "${p}.commands: command name ${n} occurs more than once (names are unique)") (repeatedIn (map (c: c.name) sc.commands));
   # v0.2.0, spec §14.1: 0..64 markers of each kind
   maxMarkers = 64;
   markerProblems =
@@ -513,6 +517,22 @@ in {
           type = types.listOf (types.strMatching "\\.[^./]+");
           default = [".md" ".markdown" ".txt" ".rst" ".adoc"];
           description = "File extensions counted as documentation, at most 32.";
+        };
+        commands = mkOption {
+          type = types.listOf (types.submodule {
+            options = {
+              name = mkOption {
+                type = types.strMatching "[a-z][a-z0-9-]{0,31}";
+                description = "The name the command's findings and failures are shown under; unique.";
+              };
+              cmd = mkOption {
+                type = types.nonEmptyStr;
+                description = "Shell text, run by /bin/sh -c in the checkout the run was launched from, as your user and without a sandbox, for at most 120 seconds.";
+              };
+            };
+          });
+          default = [];
+          description = "Commands that report risks to the tier scoring, at most 8, run in this order once the plan is approved. Each prints one JSON document {\"version\": 1, \"witnesses\": [{\"kind\", \"level\", \"path\", \"rule\": \"command\", \"detail\"}]} on stdout, at most 1 MiB; a witness counts when its path is a planned file. A command that fails or prints anything else makes the scored tier critical.";
         };
       };
       guardian = {

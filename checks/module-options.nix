@@ -65,6 +65,7 @@
     thinTestsCap = 2;
     fanIn = w 5 10;
     docExtensions = [".md" ".markdown" ".txt" ".rst" ".adoc"];
+    commands = [];
   };
   hygieneDefault = ["@ts-ignore" "@ts-expect-error" "eslint-disable" "#[allow(" ".unwrap()" "dbg!(" "console.log(" "TODO" "FIXME" "XXX" "noqa" "nolint" "builtins.trace"];
   skipDefault = [".skip(" ".only(" "xit(" "xdescribe(" "#[ignore]" "@Disabled" "mark.skip" "t.Skip(" "skip: true"];
@@ -872,6 +873,13 @@ in {
     ];
   "options: scoring list elements are CT-4's" = let
     sc = k: v: accepts ["workflows" "hybrid" "scoring" k] {workflows.hybrid.scoring.${k} = v;};
+    named = name:
+      sc "commands" [
+        {
+          inherit name;
+          cmd = "scan";
+        }
+      ];
   in {
     expected = {
       vetoKind = true;
@@ -883,6 +891,13 @@ in {
       docEmpty = false;
       docTwoDots = false;
       docSlash = false;
+      command = true;
+      commandLongName = true;
+      commandLongerName = false;
+      commandNames = [false false false false];
+      commandEmpty = false;
+      commandNoCmd = false;
+      commandExtraKey = false;
     };
     actual = {
       vetoKind = sc "veto" ["auth_security_trust"];
@@ -894,6 +909,24 @@ in {
       docEmpty = sc "docExtensions" [""];
       docTwoDots = sc "docExtensions" [".a.b"];
       docSlash = sc "docExtensions" [".a/b"];
+      command = named "a-1";
+      commandLongName = named (lib.fixedWidthString 32 "a" "");
+      commandLongerName = named (lib.fixedWidthString 33 "a" "");
+      commandNames = map named ["" "Lint" "1a" "a_b"];
+      commandEmpty = sc "commands" [
+        {
+          name = "a";
+          cmd = "";
+        }
+      ];
+      commandNoCmd = sc "commands" [{name = "a";}];
+      commandExtraKey = sc "commands" [
+        {
+          name = "a";
+          cmd = "b";
+          timeoutMs = 1;
+        }
+      ];
     };
   };
   # stricter than parseConfig on purpose (it takes a whitespace-only marker): a build-time rejection, recorded here as a decision
