@@ -1542,6 +1542,7 @@ describe("the real plan phase into the slices phase (PHASES)", () => {
           if (e.step === "plan_review") return ok({ verdict: "pass", findings: [] });
           return respond(answers, e, turns);
         case "evidence": return ok(null);
+        case "writeFiles": return ok({ dir: LAUNCH_DIR, files: Object.keys(e.files).map((f) => `${LAUNCH_DIR}/${f}`) }); // the tier record
         case "openWorktree": return ok({ path: `/runs/r1/${e.worktree}`, branch: `pi-extensible-workflows/r1/${e.worktree}` });
         case "shell":
           if (e.label.startsWith("slice-head:")) return shell(0, `${HEAD}\n`);

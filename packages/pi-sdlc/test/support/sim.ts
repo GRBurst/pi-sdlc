@@ -66,6 +66,9 @@ export type Script = Record<string, Answer>;
 /** A policy asked before the happy answer: a result, or undefined to leave the effect to the happy world. */
 export type Policy = (e: Effect, key: string, nth: number) => EffectResult | undefined;
 
+/** The write of the tier record (F4): a `write launch` like the overview's. */
+export const isTierRecord = (e: Effect): boolean => e.kind === "writeFiles" && "tier.json" in e.files;
+
 export function keyOf(e: Effect): string {
   switch (e.kind) {
     case "agent":
@@ -349,8 +352,8 @@ export function chaosPolicy(rng: Rng, rate = 1): Policy {
   const p = (x: number): number => Math.min(1, x * rate);
   return (e, _key, _nth) => {
     if (e.kind === "usage") return rng.chance(p(0.05)) ? err("USAGE", "the meter is unreadable") : undefined;
-    // The plan-time score reads and evidence are exempt and draw nothing, so the generated runs' random stream stays what it was.
-    if ((e.kind === "shell" && e.label.startsWith("score-")) || (e.kind === "evidence" && e.label === "score")) return undefined;
+    // The plan-time score reads, evidence and tier record are exempt and draw nothing, so the generated runs' random stream stays what it was.
+    if ((e.kind === "shell" && e.label.startsWith("score-")) || (e.kind === "evidence" && e.label === "score") || isTierRecord(e)) return undefined;
     if (rng.chance(p(0.012))) return err("EFFECT_FAILED", `random failure of ${keyOf(e)}`);
     switch (e.kind) {
       case "checkpoint":

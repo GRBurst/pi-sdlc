@@ -171,6 +171,16 @@ const SCENARIOS: Scenario[] = [
   { name: "the launch write fails", status: "failed", script: { "write launch": err("WRITE_FAILED", "disk full") }, hasNot: ["checkpoint sdlc-approve-design"] },
   { name: "the launch HEAD cannot be read", status: "failed", script: { "launch-head": shell(128, "", "fatal: not a git repository\n") }, hasNot: ["agent recon:-:0"] },
   { name: "the design agent fails", status: "failed", script: { "design:-:0": err("AGENT_FAILED", "no design") }, hasNot: ["brief:-:0"] },
+  {
+    name: "the tier record write fails: one warning, the run goes on (F4 AC-4)", status: "completed",
+    policy: (e) => (sim.isTierRecord(e) ? err("INTERNAL_ERROR", "writeFiles: disk full") : undefined),
+    has: ["open slice-alpha"],
+    then: (t) => assert.deepEqual(t.result.warnings.filter((w) => w.startsWith("tier record:")), ["tier record: INTERNAL_ERROR: writeFiles: disk full"]),
+  },
+  {
+    name: "a cancelled tier record ends the run", status: "failed",
+    policy: (e) => (sim.isTierRecord(e) ? err("CANCELLED", "stopped") : undefined), hasNot: ["open slice-alpha"],
+  },
   // plan rounds
   { name: "one plan review blocks, the second round passes", status: "completed", script: { "plan_review:-:0": blocker("the slices overlap", "docs/plan.md") }, has: ["plan:-:1"] },
   { name: "the plan is rejected in every round", status: "plan_rejected", policy: (e) => (e.kind === "agent" && e.step === "plan_review" ? blocker("no") : undefined), hasNot: ["openWorktree slice-alpha"] },
@@ -2286,6 +2296,18 @@ describe("F3: configured witness commands, end to end on the simulator", () => {
   };
   /** What a run did, but for the commands themselves: every effect in its order, those of the branches too, and what it ended with. */
   const rest = (t: Trace): unknown => ({ effects: normalised(sim.allEffects(t).filter((e) => !isCommand(e))), run: t.run, result: t.result });
+  /** `x` without what says which kinds nothing measured: a configured command counts as measured (F4b AC-7), so this is all
+   * that may differ between a run with commands that find nothing and one without. */
+  const asMeasured = (x: unknown): unknown => {
+    if (typeof x === "string") {
+      // the effects are compared as one JSON text, and tier.json is a text inside it
+      if (/^(\{|\[\{)/.test(x) && x.includes("unmeasured")) return asMeasured(JSON.parse(x));
+      return x.replace(/^- not measured: .*$/gm, "- not measured: none");
+    }
+    if (Array.isArray(x)) return x.filter((v) => !(typeof v === "string" && /^- not measured: .*no witness command\)$/.test(v))).map(asMeasured);
+    if (typeof x !== "object" || x === null) return x;
+    return Object.fromEntries(Object.entries(x).map(([k, v]) => [k, k === "unmeasured" ? [] : asMeasured(v)]));
+  };
 
   for (const graph of ["chain", "any"] as const) {
     test(`AC-11: an empty list gives the run of no list, and commands that find nothing add their own reads only (generated runs, ${graph === "chain" ? "serial" : "with waves"})`, () => {
@@ -2295,7 +2317,8 @@ describe("F3: configured witness commands, end to end on the simulator", () => {
         assert.ok(!sim.allEffects(none).some(isCommand), `run #${n}`);
         assert.deepEqual(rest(generated(graph, n, [])), rest(none), `run #${n}`);
         const both = generated(graph, n, COMMANDS);
-        assert.deepEqual(rest(both), rest(none), `run #${n}`);
+        assert.deepEqual(asMeasured(rest(both)), asMeasured(rest(none)), `run #${n}`);
+        assert.deepEqual([both.run.score?.unmeasured.length ?? 0, none.run.score?.unmeasured.length ?? 5], [0, 5], `run #${n}`);
         const at = both.effects.flatMap((e, i) => (isCommand(e) ? [i] : []));
         const decided = both.effects.some((e) => e.kind === "evidence" && e.label === "score") && both.run.score?.undecided === null;
         assert.deepEqual(at.map((i) => both.effects[i].kind === "shell" && both.effects[i].worktree), decided ? [null, null] : [], `run #${n}`);

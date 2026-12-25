@@ -19,6 +19,7 @@ import { SCHEMAS } from "../src/core/schemas.ts";
 import { finish, handOver, initialFacts, openedPlan, proceed } from "../src/core/state.ts";
 import type { Advance, Phase, RunFacts, RunState } from "../src/core/state.ts";
 import { utf8Bytes } from "../src/core/text.ts";
+import { parseTierRecord } from "../src/core/tier-audit.ts";
 import type { Design, Effect, EffectResult, Finding, Review, RunInput, SdlcResult, Slice, TddPlan, Tier } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { USAGE } from "./support/usage-fixture.ts";
@@ -67,6 +68,8 @@ interface Answers {
   open: (name: string) => EffectResult;
   head: (name: string) => EffectResult;
   baseline: EffectResult;
+  /** The write of the tier record. */
+  record: EffectResult;
   usage: EffectResult;
 }
 
@@ -78,6 +81,7 @@ const happy = (): Answers => ({
   open: worktree,
   head: () => shell(0, `${HEAD}\n`),
   baseline: shell(0, "ok\n"),
+  record: ok({ dir: LAUNCH_DIR, files: [`${LAUNCH_DIR}/tier.json`] }),
   usage: ok({ usage: USAGE, usageError: null }),
 });
 
@@ -96,6 +100,7 @@ function respond(a: Answers, e: Effect): EffectResult {
       if (e.label.startsWith("score-")) return shell(0, "");
       return e.cmd === "git rev-parse HEAD" ? a.head(e.worktree ?? "-") : a.baseline;
     case "usage": return a.usage;
+    case "writeFiles": return a.record;
     default: throw new Error(`the plan phase emitted a ${e.kind} effect`);
   }
 }
@@ -109,9 +114,14 @@ function tag(e: Effect): string {
     case "openWorktree": return `open ${e.worktree}`;
     case "shell": return `shell ${e.label} @${e.worktree ?? "-"}`;
     case "usage": return "usage";
+    case "writeFiles": return `write ${e.target} ${Object.keys(e.files).join(",")}`;
     default: return e.kind;
   }
 }
+
+const RECORD = "write launch tier.json";
+/** The effect lines as 0.4.0 emitted them, the tier record's write taken out: what `trace` holds (F4 AC-6). */
+const traceOf = (effects: readonly Effect[]): string[] => effects.map(tag).filter((t) => t !== RECORD);
 
 /** What the stand-in design phase hands over: an approved design, at `tier`. */
 const approved = (tier: Tier = "standard"): Partial<RunFacts> => ({
@@ -157,7 +167,7 @@ function drive(a: Answers, cfg: SdlcConfig = defaultConfig(), input: RunInput = 
     effects.push(adv.effect);
     adv = m.advance(adv.state, respond(a, adv.effect), cfg);
   }
-  return { effects, trace: effects.map(tag), result: adv.result, last: adv };
+  return { effects, trace: traceOf(effects), result: adv.result, last: adv };
 }
 
 /** Runs to the hand-over and returns what the slices phase was started with. */
@@ -985,7 +995,7 @@ describe("the real design phase into the plan phase (PHASES)", () => {
       assert.ok(effects.length < 60);
     }
     assert.equal(adv.result.message, "slices stub");
-    const trace = effects.map(tag);
+    const trace = traceOf(effects);
     assert.equal(trace.indexOf("phase plan") > trace.findIndex((t) => t.startsWith("checkpoint")), true);
     assert.deepEqual(trace.slice(trace.indexOf("phase plan")), HAPPY_TRACE);
     assert.equal(seen[0].launchHead, HEAD);
@@ -1225,7 +1235,7 @@ function scored(
     const r = e.kind === "checkpoint" ? tierAnswer : (e.kind === "shell" ? reads(e.label) : undefined) ?? respond(a, e);
     adv = m.advance(adv.state, r, cfg);
   }
-  return { effects, result: adv.result, run: seen[0], trace: effects.map(tag) };
+  return { effects, result: adv.result, run: seen[0], trace: traceOf(effects) };
 }
 
 describe("plan-time tier scoring (AC-1, AC-2, AC-5..AC-9)", () => {
@@ -1282,6 +1292,92 @@ describe("plan-time tier scoring (AC-1, AC-2, AC-5..AC-9)", () => {
     const state = { phase: "plan", run: { ...initialFacts(INPUT, true), ...approved() }, sub: { step: "score_refs", index: -1, score: {} } } as unknown as RunState<unknown>;
     const adv = phasePlan.advance(state as never, shell(0, ""), cfg);
     assert.equal(adv.result?.message, "plan phase: unknown sub-state");
+  });
+});
+
+describe("the tier record (F4 AC-3..AC-6)", () => {
+  type Write = Extract<Effect, { kind: "writeFiles" }>;
+  const writes = (effects: readonly Effect[]): Write[] => effects.filter((e) => e.kind === "writeFiles");
+  const recordOf = (effects: readonly Effect[]) => parseTierRecord(writes(effects)[0]?.files["tier.json"] ?? "");
+  const critical = (): Partial<RunFacts> => ({ ...approved("critical"), design: { ...DESIGN, tier: "critical" } });
+  const rejected = ok({ approved: false, viewWarning: null });
+
+  test("AC-3: a kept tier: one write of tier.json alone, after the score evidence and before the first worktree", () => {
+    const { effects } = scored(approved("standard"));
+    const tags = effects.map(tag);
+    assert.deepEqual(tags.slice(tags.indexOf("evidence score"), tags.indexOf("evidence score") + 3), ["evidence score", RECORD, "open slice-alpha"]);
+    assert.equal(writes(effects).length, 1);
+    const [write] = writes(effects);
+    assert.deepEqual([write.target, write.worktree, Object.keys(write.files)], ["launch", null, ["tier.json"]]);
+    const record = recordOf(effects);
+    assert.deepEqual(record && [record.tier, record.design, record.floor, record.askable, record.question], ["standard", "standard", null, true, null]);
+  });
+
+  test("AC-3: an answered question: the write follows the answer and holds it, approved or rejected", () => {
+    for (const [answer, tier] of [[undefined, "low"], [rejected, "critical"]] as const) {
+      const { effects } = scored(critical(), answer);
+      const tags = effects.map(tag);
+      assert.deepEqual(tags.slice(tags.indexOf("checkpoint"), tags.indexOf("checkpoint") + 3), ["checkpoint", RECORD, "open slice-alpha"]);
+      assert.equal(writes(effects).length, 1);
+      const record = recordOf(effects);
+      assert.deepEqual(record && [record.tier, record.design, record.askable, record.question],
+        [tier, "critical", true, { recommended: "low", previous: "critical", direction: "lower", approved: answer === undefined }]);
+    }
+  });
+
+  test("AC-3: the owner's floor is recorded, and a critical one makes the run unaskable", () => {
+    const { effects } = scored(critical(), undefined, happy(), () => undefined, defaultConfig(), { ...INPUT, tierFloor: "critical" });
+    const record = recordOf(effects);
+    assert.deepEqual(record && [record.tier, record.floor, record.askable, record.question], ["critical", "critical", false, null]);
+  });
+
+  test("AC-3: a rejected plan writes no record", () => {
+    const { effects, result } = drive({ ...happy(), review: () => ok(structuredClone(FAIL)) });
+    assert.equal(result.status, "plan_rejected");
+    assert.deepEqual(writes(effects), []);
+  });
+
+  test("AC-4: a failed or unexpected write is one warning; the tier and every effect are the same", () => {
+    const clean = handedOver(happy());
+    assert.deepEqual(clean.run.warnings, []);
+    const bad: [string, EffectResult, string][] = [
+      ["a failed write", err("INTERNAL_ERROR", "writeFiles: ENOSPC"), "tier record: INTERNAL_ERROR: writeFiles: ENOSPC"],
+      ["a failed effect of any code", err("EFFECT_FAILED", "boom"), "tier record: EFFECT_FAILED: boom"],
+      ["no write result", ok(null), "tier record: INVALID_RESULT: not a writeFiles result"],
+      ["a relative dir", ok({ dir: "x", files: [] }), "tier record: INVALID_RESULT: not a writeFiles result"],
+    ];
+    for (const [name, record, warning] of bad) {
+      const failed = handedOver({ ...happy(), record });
+      assert.deepEqual(failed.effects, clean.effects, name);
+      assert.deepEqual(failed.run.warnings, [warning], name);
+      assert.equal(failed.run.tier, clean.run.tier, name);
+    }
+  });
+
+  test("AC-4: the warning is clipped", () => {
+    const { run } = handedOver({ ...happy(), record: err("INTERNAL_ERROR", "x".repeat(10_000)) });
+    assert.equal(run.warnings[0], clip(`tier record: INTERNAL_ERROR: ${"x".repeat(10_000)}`));
+  });
+
+  test("AC-4: a cancellation still ends the run", () => {
+    const { result, trace } = drive({ ...happy(), record: err("CANCELLED", "stopped by the owner") });
+    assert.equal(result.status, "failed");
+    assert.match(result.message, /^tier record: .*stopped by the owner/);
+    assert.ok(!trace.some((t) => t.startsWith("open ")), "no worktree");
+  });
+
+  test("AC-5: a malformed record sub-state is an unknown sub-state", () => {
+    const run = { ...initialFacts(INPUT, true), ...approved() };
+    for (const sub of [{ step: "tier_record" }, { step: "tier_record", content: 5 }]) {
+      const adv = phasePlan.advance({ phase: "plan", run, sub } as never, ok({ dir: LAUNCH_DIR, files: [] }), defaultConfig());
+      assert.equal(adv.result?.message, "plan phase: unknown sub-state", JSON.stringify(sub));
+    }
+  });
+
+  test("AC-6: the same run writes the same record: advancing from the same state twice emits the same effect", () => {
+    const [first, second] = [scored(critical()), scored(critical())].map((r) => writes(r.effects));
+    assert.equal(first.length, 1);
+    assert.deepEqual(first, second);
   });
 });
 

@@ -1,6 +1,7 @@
 // The plan phase (spec §3 phases 3 and 4, §5.3, §9, R2): the plan, its review, up to `planReviewRounds`
 // rounds of both, then — only once a plan is approved — every slice's worktree opened in plan order
-// with its HEAD checked against the launch HEAD, and the suite baseline in that of the slice built first. It ends by handing over to
+// with its HEAD checked against the launch HEAD, and the suite baseline in that of the slice built first. Between the plan and the
+// first worktree it scores the planned files, settles the tier and writes the decision's record (F4). It ends by handing over to
 // the slices phase, or ends the run: `plan_rejected` when the rounds are spent (an invalid plan counts
 // as a failed round and is never reviewed), `failed` for a failed effect, a malformed result, a moved
 // checkout or a red baseline (§15). Every step is one effect and one `advance`; the sub-state names the
@@ -9,7 +10,7 @@
 import { classifyCheck, userCheckCmd } from "./commands.ts";
 import type { CheckVerdict } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
-import { CLIP_BYTES, checkpointValue, clip, findingValue, isObj, planValue, reviewValue, shellValue } from "./decode.ts";
+import { CLIP_BYTES, checkpointValue, clip, findingValue, isObj, planValue, reviewValue, shellValue, writeValue } from "./decode.ts";
 import { applyCommand, applyRefs, applySurfaces, applyTree, commandShell, markUndecided, refsShell, scoreEvidence, scoreOf, scoreStart, surfacesShell, treeShell } from "./extract.ts";
 import type { ScoreState } from "./extract.ts";
 import { NO_FINDINGS, reviewBlocks, worstFirst } from "./gates.ts";
@@ -21,6 +22,7 @@ import { findingLine, planPrompt, planReviewPrompt } from "./prompts.ts";
 import { approvedDesign, failedEffect, finish, freshAgent, handOver, proceed, sliceWorktreeName, withEvidence } from "./state.ts";
 import type { Finished, Phase, PhaseAdvance, RunFacts, RunState, SliceWorktree } from "./state.ts";
 import { checkTail } from "./signature.ts";
+import { TIER_FILE, tierRecord } from "./tier-audit.ts";
 import { decideTier, tierCheckpoint } from "./tier-question.ts";
 import type { TierAsk } from "./tier-question.ts";
 import { RISK_SIGNAL_KINDS } from "./types.ts";
@@ -50,6 +52,7 @@ type Sub =
   | { step: "score_refs"; index: number; score: ScoreState }
   | { step: "score_evidence"; score: ScoreState; content: string }
   | { step: "tier_question"; recommended: Tier; previous: Tier; direction: "raise" | "lower" }
+  | { step: "tier_record"; content: string }
   | { step: "open"; index: number }
   | { step: "head"; index: number }
   | { step: "baseline" }
@@ -80,6 +83,7 @@ function what(run: RunFacts, sub: Sub): string {
     case "score_refs": return `score refs ${sub.index}`;
     case "score_evidence": return "evidence score";
     case "tier_question": return "C3";
+    case "tier_record": return "tier record";
     case "open": return `openWorktree ${sliceName(run, sub.index)}`;
     case "head": return `HEAD of ${sliceName(run, sub.index)}`;
     case "baseline": return "suiteCheck baseline";
@@ -133,6 +137,7 @@ function isSub(x: unknown): x is Sub {
     case "review_evidence":
       return isCount(x.round) && isPlan(x.plan) && isStrings(x.warnings) && typeof x.blocked === "boolean" && isFindings(x.findings) && typeof x.content === "string";
     case "plan_evidence":
+    case "tier_record":
       return typeof x.content === "string";
     case "score_tree":
     case "score_surfaces":
@@ -269,6 +274,29 @@ function askTier(run: RunFacts, ask: TierAsk, cfg: SdlcConfig): PhaseAdvance {
   return proceed(state, { kind: "checkpoint", ...tierCheckpoint(ask, run.score, cfg.workflows.hybrid.scoring) });
 }
 
+/** F4: the record of the tier decision, `previous` the tier before it, written to the launch dir before the first worktree
+ * opens; the next launch's audit reads it. */
+function recordTier(run: RunFacts, previous: Tier): PhaseAdvance {
+  const state = at(run, { step: "phase" });
+  const approved = approvedDesign(run);
+  if (approved === null) return lost(state, "approved design");
+  if (run.tier === null) return lost(state, "tier");
+  if (run.score === null) return lost(state, "score");
+  const record = tierRecord({
+    previous, floor: run.input.tierFloor, designTier: approved.design.tier, tier: run.tier, score: run.score, question: run.tierQuestion,
+  });
+  const content = JSON.stringify(record, null, 2);
+  return proceed(at(run, { step: "tier_record", content }), { kind: "writeFiles", target: "launch", worktree: null, files: { [TIER_FILE]: content } });
+}
+
+/** Whatever the record's write answers, the run goes on with its tier, a failure one warning; only a cancellation ends it. */
+function afterRecord(state: RunState<Sub>, r: EffectResult): PhaseAdvance {
+  if (!r.ok && r.code === "CANCELLED") return failedEffect(state, what(state.run, state.sub), r);
+  const problem = !r.ok ? `${r.code}: ${r.message}` : writeValue(r.value) === null ? "INVALID_RESULT: not a writeFiles result" : null;
+  const run = problem === null ? state.run : { ...state.run, warnings: [...state.run.warnings, clip(`tier record: ${problem}`)] };
+  return openSlice(run, 0);
+}
+
 /** The worktree of the slice that is built first, whatever the plan's order: the suite may write into the tree it runs in, and a slice
  * built later starts with a merge into its own. Of a plan without a schedule, at which the slices phase stops, the first one listed. */
 function firstBuilt(run: RunFacts, cfg: SdlcConfig): SliceWorktree | undefined {
@@ -310,6 +338,8 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
     const read = scoreRead(state, sub, r, cfg, approved.launchHead);
     if (read !== null) return read;
   }
+  // ahead of the exit for a failed effect: the record never ends a run
+  if (sub.step === "tier_record") return afterRecord(state, r);
   if (!r.ok) return failedEffect(state, what(run, sub), r);
   switch (sub.step) {
     case "phase":
@@ -372,7 +402,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const score = scoreOf(sub.score, cfg.workflows.hybrid.scoring);
       const scored: RunFacts = { ...withEvidence(run, "score", sub.content), score };
       const decision = decideTier({ previous: run.tier, scored: score.tier, floor: run.input.tierFloor, designTier: approved.design.tier });
-      if (decision.kind === "keep") return openSlice({ ...scored, tier: decision.tier }, 0);
+      if (decision.kind === "keep") return recordTier({ ...scored, tier: decision.tier }, run.tier);
       return askTier(scored, decision, cfg);
     }
     case "tier_question": {
@@ -386,7 +416,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
         ledgerEvents: [...run.ledgerEvents, { event: "tier_question", ...question }],
         warnings: answer.viewWarning === null ? run.warnings : [...run.warnings, clip(answer.viewWarning)],
       };
-      return openSlice(next, 0);
+      return recordTier(next, sub.previous);
     }
     case "open": {
       const slice = run.plan?.slices[sub.index];

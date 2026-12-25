@@ -1197,7 +1197,7 @@ describe("an orderly shutdown of pi during a run, then a resume (pew stores a re
   // [what is in flight, how many of its like came before, the last effect that may have been asked for]
   for (const [at, nth, last] of [
     ["checkpoint sdlc-approve-design", 0, "checkpoint sdlc-approve-design @-"],
-    [`withWorktree ${A}`, 0, "evidence score @-"],
+    [`withWorktree ${A}`, 0, "writeFiles launch tier.json @-"], // no pew call: it still runs
     ["agent guardian:-:1", 0, "agent guardian:-:1 @-"],
     ["writeFiles launch ledger.json,ledger.md", 0, "writeFiles launch ledger.json,ledger.md @-"],
     [`withWorktree ${A}`, 4, "evidence guardian:1 @-"],
