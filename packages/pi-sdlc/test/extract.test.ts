@@ -395,6 +395,24 @@ test("AC-8: once undecided, the remaining reads are skipped (applying one change
   assert.ok(st.undecided !== null);
 });
 
+test("AC-8: the undecided reason has at most 1024 bytes, whichever read gives it; one that fits is kept byte for byte", () => {
+  const start = (file = "src/a.ts"): ScoreState => applyTree(scoreStart(plan([{ files: [file], tests: [] }]), SCORING, MARKERS), treeOut(file, MANIFEST_PATH), MARKERS);
+  const byManifest = (key: string): string | null => applySurfaces(start(), out(JSON.stringify({ version: 1, surfaces: [], [key]: 1 }))).undecided;
+  const byCommand = (key: string): string | null => applyCommand(start(), out(JSON.stringify({ version: 1, witnesses: [], [key]: 1 })), "scan").undecided;
+  const long = `${"d".repeat(3000)}.ts`;
+  const cases: [string | null, prefix: string, fill: string][] = [
+    [byManifest("k".repeat(1_000_000)), `${MANIFEST_PATH}: ${MANIFEST_PATH}: `, "k"],
+    [byCommand("k".repeat(1_000_000)), "command scan: ", "k"],
+    [markUndecided(start(), "git ls-tree", "m".repeat(5000)).undecided, "git ls-tree: ", "m"],
+    [applyRefs(start(`src/${long}`), out("", 2), HEAD, SCORING, MARKERS).undecided, "git grep ", "d"],
+  ];
+  for (const [reason, prefix, fill] of cases) assert.equal(reason, `${prefix}${fill.repeat(1024 - 3 - prefix.length)}…`, prefix);
+  const fits = 1024 - "command scan: : unknown key".length; // in bytes: an é has two
+  assert.equal(byCommand("é".repeat(Math.floor(fits / 2))), `command scan: ${"é".repeat(Math.floor(fits / 2))}: unknown key`);
+  assert.equal(byCommand("k".repeat(fits)), `command scan: ${"k".repeat(fits)}: unknown key`);
+  assert.equal(byCommand("k".repeat(fits + 1)), `${`command scan: ${"k".repeat(fits + 1)}: unknown key`.slice(0, 1024 - 3)}…`);
+});
+
 test("AC-8: an undecided score's levels and points come from the witnesses gathered so far", () => {
   const p = plan([{ files: ["src/a.ts"], tests: [] }]);
   let st = scoreStart(p, SCORING, MARKERS);

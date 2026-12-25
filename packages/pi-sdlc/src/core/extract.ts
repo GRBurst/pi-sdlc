@@ -4,6 +4,7 @@
 import { READ_CAP, classifyRead, q, readCmd } from "./commands.ts";
 import type { ShellOutput } from "./commands.ts";
 import type { ScoringConfig } from "./config.ts";
+import { clip } from "./decode.ts";
 import { isTestPath, normPath } from "./plan.ts";
 import { scoreTier } from "./scoring.ts";
 import { SURFACES_PATH, globMatch, parseSurfaces } from "./surfaces.ts";
@@ -117,8 +118,9 @@ export function scoreStart(plan: TddPlan, scoring: ScoringConfig, markers: reado
 const CONTROL = /[\u0000-\u001f\u007f]/;
 const failed = (read: string, out: ShellOutput): string =>
   `${read}: exited ${out.exitCode === null ? "by signal" : out.exitCode}`;
+/** The first reason stays, clipped: a manifest or a command's document can put up to 1 MiB of its own text into one. */
 const undecide = (state: ScoreState, reason: string): ScoreState =>
-  state.undecided !== null ? state : { ...state, undecided: reason, remaining: [] };
+  state.undecided !== null ? state : { ...state, undecided: clip(reason), remaining: [] };
 
 export function applyTree(state: ScoreState, out: ShellOutput, markers: readonly string[]): ScoreState {
   if (state.undecided !== null) return state;

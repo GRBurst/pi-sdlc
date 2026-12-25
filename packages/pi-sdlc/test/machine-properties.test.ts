@@ -2295,6 +2295,30 @@ describe("F3: configured witness commands, end to end on the simulator", () => {
     assert.ok(report.includes("- `auth_security_trust` 2 at `src/alpha.ts`: command tokens: reads a token"), report);
     assert.ok(report.includes("- question: recommended critical (raise from standard): approved"));
   });
+
+  test("a document or a manifest with a key of nearly 1 MiB: the reason is short in the score, its evidence, the tier question and the report", () => {
+    const huge = "k".repeat(1_000_000);
+    const tree = shell(0, "src/alpha.ts\0.pi-sdlc/surfaces.json\0");
+    const cases: [string, Script][] = [
+      ["command tokens: ", { "score-command:-:0": shell(0, JSON.stringify({ version: 1, witnesses: [], [huge]: 1 })) }],
+      [".pi-sdlc/surfaces.json: .pi-sdlc/surfaces.json: ", { "score-tree:-:0": tree, "score-surfaces:-:0": shell(0, JSON.stringify({ version: 1, surfaces: [], [huge]: 1 })) }],
+    ];
+    for (const [prefix, script] of cases) {
+      const cfg = defaultConfig();
+      cfg.artifacts.archiveDir = "/archive";
+      cfg.workflows.hybrid.scoring.commands = COMMANDS;
+      const t = sim.runScripted({ input: sim.baseInput(), cfg, design: sim.designOf("standard"), plan: PLAN }, script);
+      const reason = `${prefix}${"k".repeat(1024 - 3 - prefix.length)}…`;
+      assert.deepEqual([t.result.status, t.run.score?.undecided], ["completed", reason]);
+      const evidence = t.effects.flatMap((e) => (e.kind === "evidence" && e.label === "score" ? [e.content] : []));
+      assert.deepEqual(evidence.map((c) => JSON.parse(c).undecided), [reason]);
+      const asked = t.effects.flatMap((e) => (e.kind === "checkpoint" && e.name === "sdlc-confirm-tier" ? [e] : []));
+      assert.equal(asked.length, 1);
+      assert.ok(asked[0].prompt.includes(`could not decide: ${prefix}kkk`) && Buffer.byteLength(JSON.stringify(asked[0])) < 4096, prefix);
+      const report = t.effects.flatMap((e) => (e.kind === "writeFiles" && e.files["report.md"] !== undefined ? [e.files["report.md"]] : [])).at(-1) ?? "";
+      assert.ok(report.split("\n").includes(`- undecided: ${reason}`), prefix);
+    }
+  });
 });
 
 // ---------------------------------------------------------------- the branches of a runWave (M3.T2, spec §3.3)
