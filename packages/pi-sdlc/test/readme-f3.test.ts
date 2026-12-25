@@ -23,3 +23,8 @@ test("AC-18: the section names the option and the bounds the code has; the scori
   assert.ok(scoring.includes("`scoring.commands`"));
   assert.ok(!/F3:|\(F3\)/.test(readme()));
 });
+
+test("AC-18: the warning not to change the configuration of a stopped run names the commands beside the limit of parallel slices", { skip }, () => {
+  const warning = readme().split("\n\n").find((p) => p.includes("A stopped run reads the configuration again")) ?? "";
+  for (const key of ["`slices.maxParallel`", "`scoring.commands`"]) assert.ok(warning.includes(key), key);
+});

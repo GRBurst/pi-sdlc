@@ -127,8 +127,9 @@ mid-conversation.
    resumed run starts it again. Wait for it to end, or stop it, first.
 
    Set the limit before you launch. A stopped run reads the configuration again
-   when it is resumed, and one that is resumed with another `slices.maxParallel` can
-   end `failed` or build slices a second time. After a change, launch anew.
+   when it is resumed. One that is resumed with another `slices.maxParallel` or other
+   `scoring.commands` can end `failed`, build slices a second time or take the
+   answer of an old command for a new one's. After a change, launch anew.
 5. **Adjustment** (only if questions were queued and the guardian is on). The
    queued non-blocking questions get a disposition in a batched consult; at most
    one extra slice may result, none if the plan is full (see "Owner proposals
@@ -597,17 +598,24 @@ on stdout:
 ]}
 ```
 
-- A document holds at most 256 witnesses, each with exactly these keys. `rule` is
-  always `command`, `path` is relative to the top of the repository, without `.`
-  and `..`, and `detail` has 1 to 256 characters.
+- A document holds at most 256 witnesses, each with exactly these keys, none of
+  them twice. `rule` is always `command`, `path` is relative to the top of the
+  repository, without `.` and `..`, and `detail` has 1 to 256 characters.
+- Build the document with a JSON tool, for example `jq`, not with `printf`: a file
+  name with a quote in it can change what the document says. `sh` does not notice a
+  scan that fails in `scan | jq …`: check its exit code yourself.
 - A command is told nothing about the plan and reports on the whole repository.
-  Witnesses on files outside the plan are dropped without a trace; of several on
-  one file and kind the highest level counts. What counts adds points and vetoes
-  like the built-in witnesses and is shown as `command <name>: <detail>` in the
-  tier question and the report. A command can raise a level, never lower one.
-- A command has 120 s and may print 1 MiB. If it fails, takes longer or prints
-  anything but the document, none of its witnesses counts and the score is
-  undecided, so `critical`; the run goes on.
+  Witnesses on files outside the plan are dropped without a trace, and so is one
+  whose `path` is not spelt exactly as `git ls-files -z` prints it (another case, a
+  trailing blank). Of several on one file and kind the highest level counts.
+- What counts adds points and vetoes like the built-in witnesses. A command can
+  raise a level, never lower one. If the tier question follows from it, its dialog
+  shows the kinds of risk or, for an undecided score, the command and its error,
+  but neither files nor details. Those are in the run's `score` evidence and, as
+  `command <name>: <detail>`, in the report's `## Tier` section.
+- A command may print 1 MiB and has 120 s, then it is ended. If it fails, takes
+  longer or prints anything but the document, none of its witnesses counts and the
+  score is undecided, so `critical`; the run goes on.
 - Commands run as you, without a sandbox and with an empty stdin. They must leave
   the checkout clean: pew opens no worktree beside uncommitted or new files, and
   the run would fail.
