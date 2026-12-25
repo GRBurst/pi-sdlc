@@ -82,6 +82,13 @@ describe("the batch of a wave (C4)", () => {
     assert.deepEqual(againFor("conflict", []), { why: "conflict", files: [], more: 0 });
   });
 
+  test("a branch's news may tell a restart; without one, as 0.4.0 made it, is taken, another shape is not", () => {
+    const state = (restart: unknown): unknown => ({ news: { raised: [], evidence: [], flags: [], restart }, at: { step: "start", start: { kind: "fresh", w: where(0) } } });
+    const good = { sliceId: "alpha", attempt: 1, ...againFor("conflict", []) };
+    assert.deepEqual([undefined, good].map((x) => isBranchState(state(x))), [true, true]);
+    assert.deepEqual(["x", { ...good, sliceId: 1 }, { ...good, attempt: -1 }, { ...good, why: "x" }].map((x) => isBranchState(state(x))), [false, false, false, false]);
+  });
+
   test("a start keeps why its slice began again; one without it, as 0.4.0 made it, is taken, another shape is not", () => {
     const at = (again: unknown): unknown => ({ kind: "fresh", w: { ...where(0), again } });
     const good = againFor("ruling", ["a"]);
