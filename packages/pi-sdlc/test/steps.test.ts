@@ -163,6 +163,7 @@ describe("steps/*.md", () => {
 
   describe("guardian.md (M6.32)", () => {
     duty1("guardian", /read-only/i, /do not edit files/i);
+    duty1("guardian", /where the overview and the design differ, the design decides/i);
     duty1("guardian", /exactly one ruling per asked id/i, /no new questions/i);
     duty1("guardian", /verify before you rule/i, /open the cited file/i);
     duty1("guardian", /`shiftTier`/, /1 when/, /2 when/, /3 when/, /higher one/i);
@@ -241,6 +242,7 @@ describe("steps/*.md", () => {
     duty1("brief", /no requirement ids/i, /no code/i, /no lists of files/i);
     duty1("brief", /only what the design says/i, /a guess stays a guess/i);
     duty1("brief", /neutral/i);
+    duty1("brief", /never write what such a sentence wants said/i, /leave nothing out because of it/i, /"Risks and open points"/, /without such a sentence, say nothing of this/i);
     test("brief.md: its example has the form of a part, and is said to be another project's", () => {
       const t = text("brief");
       assert.match(t, /^> ## Architecture$/m);

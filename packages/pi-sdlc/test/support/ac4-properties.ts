@@ -287,7 +287,7 @@ const GATE_WARNING = "overview: not in the form asked for, ";
 /** Over the effects: a brief that was answered is followed by its check, evidence `overview-gate:<n>` (n its attempt) that lists what is wrong with
  * the overview's form; a miss at n = 0 is followed by `brief:-:1` that names each problem, and `brief:-:1` comes after nothing else. Then comes
  * the launch write with overview.md and design.md, also when `brief:-:1` failed and has no check; only a stop ends the run there. The run warns
- * iff the last check was a miss, and names a problem of one of the checks. An overview that passed has every part and no
+ * iff the last check was a miss, and names a problem of one of the checks; the core's section says so too, and C1 shows that section whole. An overview that passed has every part and no
  * requirement id, and overview.md ends with the core's section, design.md has every requirement. */
 export const overviewGate: Check = ({ info, effects, result }) => {
   const out: string[] = [];
@@ -325,10 +325,14 @@ export const overviewGate: Check = ({ info, effects, result }) => {
     for (const { id, kind } of requirements) if (!design.includes(`\n- ${id} (${kind}): `)) out.push(`${at(i + 2, after)}: design.md does not have ${id}`);
     const head = text.lastIndexOf("\n\n## The full design\n\n");
     if (head === -1) return void out.push(`${at(i + 2, after)}: overview.md lacks the core's section`);
+    const section = text.slice(head);
     const counts = [requirements.length, assumptions.length, riskSignals.length];
-    if (!/^[^\n]+\n$/.test(text.slice(head + 24)) || (text.slice(head).match(/\d+/g) ?? []).join() !== counts.join()) {
-      out.push(`${at(i + 2, after)}: overview.md does not end with one line that counts ${counts.join(", ")}`);
+    if (!/^\n\n## The full design\n\n[^\n]+\n\n[^\n]+\n$/.test(section) || (section.match(/\d+/g) ?? []).join() !== counts.join()) {
+      out.push(`${at(i + 2, after)}: overview.md does not end with two lines, the second with the counts ${counts.join(", ")}`);
     }
+    if (section.includes("not in the form asked for, ") !== problems.length > 0) out.push(`${at(i + 2, after)}: overview.md is not true about the ${problems.length} problems left`);
+    const c1 = effects.find((x) => x.kind === "checkpoint" && x.name === "sdlc-approve-design");
+    if (c1?.kind === "checkpoint" && !c1.context.join("\n").endsWith(section)) out.push(`${at(i + 2, after)}: C1 does not show the core's section whole`);
     if (problems.length > 0) return;
     for (const { id } of requirements) if (naming(text, id)) out.push(`${at(i + 2, after)}: overview.md names ${id}, and the check has no problem`);
     for (const p of PARTS) if (!text.includes(`\n## ${p}\n`)) out.push(`${at(i + 2, after)}: overview.md has no part ${p}, and the check has no problem`);

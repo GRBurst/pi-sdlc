@@ -7,7 +7,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { c1Checkpoint, briefPrompt, designMarkdown } from "../src/core/brief.ts";
+import { askedDesign, c1Checkpoint, briefPrompt } from "../src/core/brief.ts";
 import { GIT_TIMEOUT_MS, readCmd } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { PHASES, advance, createMachine, start } from "../src/core/machine.ts";
@@ -48,11 +48,13 @@ const DESIGN_EVIDENCE = JSON.stringify({ design: DESIGN, proposed: "standard", f
 /** What the brief agent writes: an overview in the form the overview gate asks for. */
 const OVERVIEW = overviewOf();
 /** The section the core appends for DESIGN (no assumption, no signal) and what `overview.md` then holds. */
-const CORE_SECTION = "## The full design\n\n`design.md`, next to this file, has all of it: " +
+const coreSection = (note = ""): string => `## The full design\n\nA model wrote the text above, and nothing compared it with the design.${note}\n\n` +
+  "The whole design is in `design.md`, next to this file: " +
   "2 requirements, 0 assumptions and 0 risk signals. After the plan, the tier is scored again from the files it touches.\n";
+const CORE_SECTION = coreSection();
 const WRITTEN = `${OVERVIEW}\n${CORE_SECTION}`;
 /** The launch write's files, with `overview` as the text of overview.md. */
-const filesOf = (overview: string): Record<string, string> => ({ "overview.md": overview, "design.md": designMarkdown(DESIGN, "standard") });
+const filesOf = (overview: string): Record<string, string> => ({ "overview.md": overview, "design.md": askedDesign(DESIGN, "standard") });
 /** The overview gate's evidence: the check's number and what it found. */
 const gateEvidence = (attempt: number, problems: string[]): string => JSON.stringify({ attempt, problems }, null, 2);
 const GATE0 = gateEvidence(0, []);
@@ -847,7 +849,7 @@ describe("the overview gate: the form is checked, one correction, then a warning
     assert.equal(briefsOf(effects).length, 1);
     assert.deepEqual(labelsOf(effects), ["design", "overview-gate:0", "overview"]);
     assert.deepEqual(effects.filter((e) => e.kind === "writeFiles"), [
-      { kind: "writeFiles", target: "launch", worktree: null, files: { "overview.md": WRITTEN, "design.md": designMarkdown(DESIGN, "standard") } },
+      { kind: "writeFiles", target: "launch", worktree: null, files: filesOf(WRITTEN) },
     ]);
     assert.equal(run.overview?.text, WRITTEN);
     assert.deepEqual(run.warnings, []);
@@ -872,15 +874,17 @@ describe("the overview gate: the form is checked, one correction, then a warning
   });
 
   test("a second miss is a warning that names what is left: the owner still gets the overview and is asked, no third brief", () => {
-    for (const [first, second, left] of [
-      [NAMES_ID, NAMES_ID, ID_PROBLEM],
-      [overviewOf({ "Why this way": null, "What must hold": "- AC-1: both files are copied." }), NO_WHY, WHY_PROBLEM],
-      [NO_WHY, overviewOf({ "Why this way": "" }), 'the part "## Why this way" is empty'],
+    for (const [first, second, left, note] of [
+      [NAMES_ID, NAMES_ID, ID_PROBLEM, "it names requirement ids"],
+      [overviewOf({ "Why this way": null, "What must hold": "- AC-1: both files are copied." }), NO_WHY, WHY_PROBLEM, 'it lacks "Why this way"'],
+      [NO_WHY, overviewOf({ "Why this way": "" }), 'the part "## Why this way" is empty', 'it lacks "Why this way"'],
     ]) {
       const { effects, run } = handedOver(INPUT, defaultConfig(), twoBriefs(first, second));
       assert.equal(briefsOf(effects).length, 2);
       assert.deepEqual(run.warnings, [`overview: not in the form asked for, after one correction: ${left}`]);
-      assert.equal(run.overview?.text, `${second}\n${CORE_SECTION}`);
+      const text = `${second}\n${coreSection(` It is not in the form asked for, after one correction: ${note}.`)}`;
+      assert.equal(run.overview?.text, text);
+      assert.equal(checkpoints(effects)[0].context.join("\n"), text, "the owner reads it where he decides");
       assert.deepEqual(labelsOf(effects), ["design", "overview-gate:0", "overview-gate:1", "overview"]);
       assert.equal(checkpoints(effects)[0].name, "sdlc-approve-design");
     }
@@ -897,7 +901,7 @@ describe("the overview gate: the form is checked, one correction, then a warning
     ];
     for (const [name, brief1, why] of cases) {
       const { effects, run } = handedOver(INPUT, defaultConfig(), { ...happy(), brief: ok({ overview: NO_WHY }), brief1 });
-      const text = `${NO_WHY}\n${CORE_SECTION}`;
+      const text = `${NO_WHY}\n${coreSection(' It is not in the form asked for, and the correction failed: it lacks "Why this way".')}`;
       assert.deepEqual(run.warnings, [`overview: not in the form asked for, and the correction failed (${why}): ${WHY_PROBLEM}`], name);
       assert.deepEqual(effects.slice(9, 12), [
         { kind: "writeFiles", target: "launch", worktree: null, files: filesOf(text) },
@@ -917,7 +921,7 @@ describe("the overview gate: the form is checked, one correction, then a warning
     ];
     for (const [name, first, second, found, left] of cases) {
       const { effects, run } = handedOver(INPUT, defaultConfig(), twoBriefs(first, second));
-      assert.equal(run.overview?.text, `${first}\n${CORE_SECTION}`, name);
+      assert.equal(run.overview?.text, `${first}\n${coreSection(" It is not in the form asked for, and the correction was worse: it names requirement ids.")}`, name);
       assert.deepEqual(run.warnings, [`overview: not in the form asked for, and the correction was worse: ${left}`], name);
       assert.deepEqual(effects.find((e) => e.kind === "evidence" && e.label === "overview-gate:1"), { kind: "evidence", label: "overview-gate:1", content: gateEvidence(1, found) }, name);
     }
@@ -986,7 +990,7 @@ describe("the overview gate: the form is checked, one correction, then a warning
     const { effects, run } = handedOver({ ...INPUT, tierFloor: "critical" }, defaultConfig(), { ...happy(), design: ok(design) });
     const w = effects.find((e) => e.kind === "writeFiles");
     assert.ok(w?.kind === "writeFiles");
-    assert.equal(w.files["design.md"], designMarkdown(design, "critical"));
+    assert.equal(w.files["design.md"], askedDesign(design, "critical"));
     for (const x of ["- AC-2 (ac): ", "- Node 22 \\*is\\* installed\n", "- `auth_security_trust` at `src/auth.ts:10`: touches the token check\n", "\ncritical (proposed standard): "]) {
       assert.ok(w.files["design.md"].includes(x), x);
     }
@@ -1001,11 +1005,12 @@ describe("the overview gate: the form is checked, one correction, then a warning
     assert.ok(long.length <= max && full.length === max);
     for (const text of [long, full]) {
       const { effects, run } = handedOver(INPUT, defaultConfig(), twoBriefs(text, text));
-      const written = `${text}\n${CORE_SECTION}`;
+      const section = coreSection(" It is not in the form asked for, after one correction: it is too long.");
+      const written = `${text}\n${section}`;
       assert.equal(run.overview?.text, written);
       const [c1] = checkpoints(effects);
       assert.deepEqual(c1, { kind: "checkpoint", ...c1Checkpoint(DESIGN, "standard", OVERVIEW_PATH, written) });
-      assert.equal(c1.context.at(-1), "… (truncated, see overview.md)");
+      assert.ok(c1.context.join("\n").endsWith(`\n… (truncated, see overview.md)\n\n${section}`));
       validateCheckpoint(pewInput(c1));
       assert.match(run.warnings[0], /the whole text is too long/);
     }
@@ -1021,7 +1026,7 @@ describe("the overview gate: the form is checked, one correction, then a warning
     test("a comment left open is visible text, a code fence left open is closed, and the core's section follows", () => {
       assert.equal(written(`${overviewOf()}\n<!-- a note that never ends`).text, `${overviewOf()}\n&lt;!-- a note that never ends\n\n${CORE_SECTION}`);
       assert.equal(written(overviewOf(), "unused").text, WRITTEN);
-      assert.equal(written(`${overviewOf()}\n~~~~\ncode`).text, `${overviewOf()}\n~~~~\ncode\n~~~~\n\n${CORE_SECTION}`);
+      assert.equal(written(`${overviewOf()}\n~~~~\ncode`).text, `${overviewOf()}\n~~~~\ncode\n~~~~\n\n${coreSection(" It is not in the form asked for, after one correction: it has a code block.")}`);
     });
 
     test("an id in a comment is one the owner reads: the gate finds it", () => {
@@ -1032,7 +1037,7 @@ describe("the overview gate: the form is checked, one correction, then a warning
 
     test("terminal control characters are in no text: not in what the gate checks, the correction's prompt, the file or C1", () => {
       const { text, effects } = written(`${NO_WHY.replace("command", "com\u001bmand")}\u001b[1;3r\u009b\u202e`);
-      assert.equal(text, `${NO_WHY}[1;3r\n\n${CORE_SECTION}`);
+      assert.equal(text, `${NO_WHY}[1;3r\n\n${coreSection(' It is not in the form asked for, after one correction: it lacks "Why this way".')}`);
       assert.ok(!/(?![\t\n])\p{Cc}|\u202e|\\u00|\\u202e/u.test(JSON.stringify([checkpoints(effects), briefsOf(effects)]) + text));
     });
   });
@@ -1190,7 +1195,8 @@ describe("a brief's length is not checked from above (pew counts graphemes and h
   const MAX = SCHEMAS.brief.properties.overview.maxLength;
   /** The run's overview when both briefs are `brief`: too long, and still taken. */
   const kept = (brief: string): string | undefined => handedOver(INPUT, defaultConfig(), { ...happy(), brief: ok({ overview: brief }), brief1: ok({ overview: brief }) }).run.overview?.text;
-  const whole = (brief: string): string => `${brief}\n\n${CORE_SECTION}`;
+  const LACKS = 'it lacks a title, "Architecture", "Why this way", "What must hold", "What changes for you" and "Risks and open points"';
+  const whole = (brief: string): string => `${brief}\n\n${coreSection(` It is not in the form asked for, after one correction: ${LACKS}; it is too long.`)}`;
 
   test("an NFD overview of MAX graphemes-ish (more than MAX code points) is accepted", () => {
     const text = "e\u0301".repeat(Math.ceil(MAX * 0.6));

@@ -73,12 +73,14 @@ mid-conversation.
    chat or a handover file and relaunch. C2 optionally asks to raise the run to
    `critical` (`askRaiseToCritical`, default on). The form of the overview is
    checked (every part there, short enough to be shown whole, no requirement ids,
-   no code block): what is wrong goes back once for correction, and what is still
-   wrong then is a warning of the run. A correction that fails, or comes back
-   worse, leaves you the first text with such a warning. No code checks whether
-   the overview is true to the design: when a decision hangs on a detail, read
-   `design.md`. C1, C2 and C3 are the fixed human checkpoints; there is no plan
-   approval. Only a guardian proposal (below) can add a checkpoint.
+   no code block, no headings of its own): what is wrong goes back once for
+   correction, and what is still wrong then is named in the overview's last
+   section, and is a warning of the run. A correction that fails, or comes back
+   worse, leaves you the first text, named and warned of in the same way. A model
+   writes the overview, and nothing checks whether it is true to the design, as
+   its last section says: when a decision hangs on a detail, read `design.md`.
+   C1, C2 and C3 are the fixed human checkpoints; there is no plan approval. Only
+   a guardian proposal (below) can add a checkpoint.
 3. **Plan and plan review.** Slices, each with files, a test, a check command and
    a size estimate, reviewed by a fresh agent (two rounds at most by default).
    The check commands run unseen by you; the review records and the report list

@@ -226,6 +226,9 @@ describe("seed: six sections in spec order", () => {
     assert.ok(c.includes('`escalateReason` is "" if and only if `escalate` is false'), c);
     assert.ok(c.includes("read-only") || c.includes("never write"), c);
   });
+  test("the role contract ranks the design above the overview, which a model wrote from it", () => {
+    assert.match(sections(text)[0], /where the overview and the design differ, the design decides/i);
+  });
   test("the design section: title, summary, every requirement as `<id> (<kind>): <one-lined text>`, assumptions, signals, tier, then the prose last", () => {
     const d = sections(text)[1];
     const at = (s: string): number => {

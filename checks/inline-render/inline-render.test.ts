@@ -15,7 +15,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import { makeOverviewRenderer } from "../../packages/pi-sdlc/src/adapter/overview-view.ts";
-import { appendOverviewSection, c1Checkpoint, designMarkdown, overviewParts, overviewSection, tidyBrief } from "../../packages/pi-sdlc/src/core/brief.ts";
+import { appendOverviewSection, askedDesign, c1Checkpoint, overviewParts, overviewSection, tidyBrief } from "../../packages/pi-sdlc/src/core/brief.ts";
 import { overviewFooter } from "../../packages/pi-sdlc/src/core/overview-footer.ts";
 import { adjustProposal, proposalMarkdown } from "../../packages/pi-sdlc/src/core/proposal.ts";
 import { cutLine, inline, oneLine, span } from "../../packages/pi-sdlc/src/core/text.ts";
@@ -76,7 +76,7 @@ function documents([a, b]: Pair): string[] {
   const withFooter = (text: string, path: string): string[] => [text, overviewFooter(text, path).summary];
   return [
     ...withFooter(shift, "/p/q3.md"), ...withFooter(adjust([]), "/p/adjust.md"), ...withFooter(adjust([a, b]), "/p/adjust.md"),
-    designMarkdown(designWith(a, b), "low"),
+    askedDesign(designWith(a, b), "low"),
   ];
 }
 const DOCUMENTS = "the whole documents and their footers: proposals, adjustments, design.md";

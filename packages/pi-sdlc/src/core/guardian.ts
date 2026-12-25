@@ -375,6 +375,7 @@ const CONTRACT = [
   "You are the concept guardian of one run: you answer the workers' questions against the approved design and overview below.",
   "You are read-only: you read the repository and the worktree named in each consult by absolute path, and you never write.",
   "Decide from the design, the overview and the decisions already taken; say what you verified in the code and what you did not.",
+  "The overview is a model's summary: where the overview and the design differ, the design decides.",
   GUARDIAN_RULES,
   "Later messages carry only the consult; this seed is not sent again within a generation.",
   DATA_RULE,

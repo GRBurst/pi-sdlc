@@ -4,7 +4,7 @@
 // result fails it (§15), also an evidence or `phase` effect that fails. Every step is one effect and
 // one `advance`; the sub-state names the effect that is being awaited. The phase never reads usage
 // and never seals its end: the machine does both for every phase. Pure: no node, pi or pew imports.
-import { DESIGN_FILE, OVERVIEW_FILE, appendOverviewSection, briefPrompt, c1Checkpoint, designMarkdown, isWorse, overviewProblems, tidyBrief } from "./brief.ts";
+import { DESIGN_FILE, OVERVIEW_FILE, appendOverviewSection, askedDesign, briefPrompt, c1Checkpoint, formNote, isWorse, overviewProblems, tidyBrief } from "./brief.ts";
 import type { CheckedOverview } from "./brief.ts";
 import { READ_CAP, classifyRead, gitCmd, readCmd } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
@@ -102,8 +102,6 @@ function decided(run: RunFacts): { design: Design; tier: Tier } | null {
   return run.design === null || run.tier === null ? null : { design: run.design, tier: run.tier };
 }
 
-const correctionFailed = (why: string): string => `and the correction failed (${clip(oneLine(why), 200)})`;
-
 const lost = (state: RunState<Sub>, what: string): Finished =>
   finish(state, "failed", `design phase: the state has no ${what} (at ${WHAT[state.sub.step]})`);
 
@@ -132,13 +130,16 @@ function withoutGuides(run: RunFacts, why: string): PhaseAdvance {
   return proceed(at(next, { step: "phase" }), { kind: "phase", name: "design" });
 }
 
+const CORRECTION_FAILED = "and the correction failed";
+
 /** The overview and the whole design into the launch dir. What is still wrong with the overview is the owner's to judge: C1 shows it, and
- * the run warns; `why` says how it came to stay so. */
-function writeOverview(run: RunFacts, design: Design, tier: Tier, { overview, problems }: CheckedOverview, why: string): PhaseAdvance {
-  const warning = problems.length === 0 ? null : `overview: not in the form asked for, ${why}: ${problems.map(oneLine).join("; ")}`;
-  const text = appendOverviewSection(overview, design);
+ * the run warns; `why` says how it came to stay so, and `failure` how the correction failed (the warning's alone: it is not the core's text). */
+function writeOverview(run: RunFacts, design: Design, tier: Tier, { overview, problems }: CheckedOverview, why: string, failure = ""): PhaseAdvance {
+  const cause = failure === "" ? why : `${why} (${clip(oneLine(failure), 200)})`;
+  const warning = problems.length === 0 ? null : `overview: not in the form asked for, ${cause}: ${problems.map(oneLine).join("; ")}`;
+  const text = appendOverviewSection(overview, design, formNote(overview, design, why));
   return proceed(at(withWarning(run, warning), { step: "write", overview: text }), {
-    kind: "writeFiles", target: "launch", worktree: null, files: { [OVERVIEW_FILE]: text, [DESIGN_FILE]: designMarkdown(design, tier) },
+    kind: "writeFiles", target: "launch", worktree: null, files: { [OVERVIEW_FILE]: text, [DESIGN_FILE]: askedDesign(design, tier) },
   });
 }
 
@@ -157,7 +158,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
     if (sub.step === "languages" && r.code !== "CANCELLED") return withoutGuides(run, `${r.code}: ${r.message}`);
     const known = decided(run);
     if (sub.step === "brief" && sub.first !== null && known !== null && r.code !== "CANCELLED") {
-      return writeOverview(run, known.design, known.tier, sub.first, correctionFailed(`${r.code}: ${r.message}`));
+      return writeOverview(run, known.design, known.tier, sub.first, CORRECTION_FAILED, `${r.code}: ${r.message}`);
     }
     return failedEffect(state, WHAT[sub.step], r);
   }
@@ -230,7 +231,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       if (oneLine(overview) === "") {
         return sub.first === null
           ? unexpected(state, "a Brief of 1 to 32768 characters")
-          : writeOverview(run, known.design, known.tier, sub.first, correctionFailed("it has no text"));
+          : writeOverview(run, known.design, known.tier, sub.first, CORRECTION_FAILED, "it has no text");
       }
       const problems = overviewProblems(overview, known.design);
       const content = gateEvidence(attemptOf(sub), problems);

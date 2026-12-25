@@ -16,7 +16,7 @@ import { makeSdlcHybrid } from "../src/adapter/workflow.ts";
 import type { SdlcHybridDeps } from "../src/adapter/workflow.ts";
 import { CHECK_GRACE_MS, CHECK_OUTPUT_BYTES, READ_CAP, READ_STDERR_BYTES, READ_TIMEOUT_MS, boundedReadCmd, checkCmd, classifyCheck, q, readCmd, userCheckCmd } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
-import { designMarkdown, overviewSection } from "../src/core/brief.ts";
+import { askedDesign, overviewSection } from "../src/core/brief.ts";
 import { buildLaunchCall } from "../src/core/launch.ts";
 import { STATUS_CMD, commitCmd, parseStatus } from "../src/core/phase-slices.ts";
 import { contextListing } from "../src/core/prompts.ts";
@@ -42,8 +42,7 @@ const TASK = "Add a context flag";
 const SUITE = 'for t in test/*.sh; do [ -e "$t" ] || continue; sh "$t" || exit 1; done';
 const OVERVIEW = overviewOf({ title: "# A context flag", opening: "Start a run from notes: \"quoted\" and 'single'." });
 /** What the core writes under the brief for the sim's design (no assumption, no risk signal): overview.md is the brief and this. */
-const SECTION = overviewSection(designOf("standard")) + "\n";
-const written = (brief: string): string => `${brief.trimEnd()}\n\n${SECTION}`;
+const written = (brief: string, note = ""): string => `${brief.trimEnd()}\n\n${overviewSection(designOf("standard"), note)}\n`;
 const DESIGN: Design = {
   ...designOf("standard"),
   summary: "Copy each file into the launch dir and name it in the call.",
@@ -354,7 +353,7 @@ describe("AC7: a whole run on a real repository", () => {
       const overview = join(s.agentDir, "pi-sdlc", "launch", "n-1", "overview.md");
       assert.equal(r.overview, overview);
       assert.equal(readFileSync(overview, "utf8"), written(OVERVIEW));
-      assert.equal(readFileSync(join(dirname(overview), "design.md"), "utf8"), designMarkdown(DESIGN, "standard"));
+      assert.equal(readFileSync(join(dirname(overview), "design.md"), "utf8"), askedDesign(DESIGN, "standard"));
       const [c1, c2] = s.g.log.flatMap((l) => (l.op === "checkpoint" ? [l] : []));
       assert.equal(c1.name, "sdlc-approve-design");
       assert.ok(c1.prompt.includes(overview), c1.prompt);
@@ -650,7 +649,8 @@ describe("AC7 [r5, 5.1]: the launch dir, the context listing, a large overview",
       // the overview: byte for byte, also after a correction that left it too long, and C1 as pew's validateCheckpoint takes it
       assert.equal(s.calls.filter((c) => c.step === "brief").length, 2);
       assert.ok(r.warnings.some((w) => /^overview: not in the form .*the whole text is too long/.test(w)), r.warnings.join("\n"));
-      assert.equal(readFileSync(join(s.agentDir, "pi-sdlc", "launch", "n-1", "overview.md"), "utf8"), written(BIG));
+      assert.equal(readFileSync(join(s.agentDir, "pi-sdlc", "launch", "n-1", "overview.md"), "utf8"), written(BIG, "It is not in the form asked for, after one correction: " +
+        'it lacks "Architecture", "Why this way", "What must hold", "What changes for you" and "Risks and open points"; it is too long; it names requirement ids.'));
       const c1 = s.g.log.find((l) => l.op === "checkpoint" && l.name === "sdlc-approve-design");
       assert.ok(c1?.op === "checkpoint");
       const input = { name: c1.name, prompt: c1.prompt, context: c1.context };
