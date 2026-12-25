@@ -62,3 +62,10 @@ approved on 2026-12-21, and the reviewed plan. They were written against 0.3. Ch
 - **W4. A dropped witness is counted** in the plan evidence's log line if one exists;
   otherwise as designed (silently). No new state for it.
 - All other requirements stand.
+
+## S: scoring and audit
+
+`scoring-and-audit.md` is accepted as written, with its recommendations for Q1 to Q4
+(orchestrator's decision; the owner may overrule Q1 to Q4). Built in 0.5: F4 and F4b,
+slices S1 to S5, after streams W and G are merged. F1, F2 and F6 wait for the
+triggers named there; F5 is dropped.
