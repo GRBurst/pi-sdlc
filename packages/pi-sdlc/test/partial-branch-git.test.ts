@@ -10,7 +10,7 @@ import type { RunFacts } from "../src/core/state.ts";
 import type { EffectResult } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
-import type { GitSandbox, ShellResult } from "./support/git.ts";
+import type { GitSandbox } from "./support/git.ts";
 import * as sim from "./support/sim.ts";
 
 const NAME = "sdlc/context-flag-partial";
@@ -18,6 +18,9 @@ const FEATURE = "sdlc/context-flag";
 const REF = `refs/heads/${NAME}`;
 const boxes: GitSandbox[] = [];
 after(() => boxes.forEach((b) => b.remove()));
+
+/** A shell that has ended. */
+type Done = ReturnType<GitSandbox["sh"]>;
 
 /** A run that accepts one slice after the other in a repository whose caller stays on `main`. */
 class Live {
@@ -48,12 +51,12 @@ class Live {
     return partialCommand(this.cfg, this.run)?.cmd ?? assert.fail("no command");
   }
   /** The effect: the command, and what the run learns from its answer. */
-  keep(answer: (r: ShellResult) => EffectResult = known): ShellResult {
+  keep(answer: (r: Done) => EffectResult = known): Done {
     const r = this.box.sh(this.command);
     this.run = broughtTo(this.cfg, this.run, answer(r));
     return r;
   }
-  delete(answer: (r: ShellResult) => EffectResult = known): ShellResult {
+  delete(answer: (r: Done) => EffectResult = known): Done {
     const command = deletePartial(this.cfg, this.run) ?? assert.fail("nothing to delete");
     const r = this.box.sh(command.cmd);
     this.run = partialDeleted(this.cfg, this.run, FEATURE, answer(r));
@@ -71,7 +74,7 @@ class Live {
     return [this.git("symbolic-ref", "HEAD"), this.git("rev-parse", "HEAD"), this.git("status", "--porcelain"), this.git("for-each-ref")];
   }
 }
-const known = (r: ShellResult): EffectResult => sim.shell(r.status, r.stdout, r.stderr);
+const known = (r: Done): EffectResult => sim.shell(r.status, r.stdout, r.stderr);
 const SIGNAL = (): EffectResult => sim.shell(null);
 
 describe("the partial branch follows the accepted slices", () => {

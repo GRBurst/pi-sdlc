@@ -22,9 +22,10 @@ import { GATE_STEPS, TIERS } from "../src/core/types.ts";
 import { packWaves } from "../src/core/waves.ts";
 import type { Effect, EffectResult, LedgerEntry, LedgerSource, Question, ReviewGate, RunWaveEffect, ScopePath, Slice, Status, TddPlan, Tier, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../src/core/types.ts";
 import type { RunState } from "../src/core/state.ts";
-import { CONSULT_PROPERTIES, END_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, WAVE_SCRIPTS, describe as tag, fieldsOf, traceWaveEffect } from "./support/ac4-properties.ts";
+import { CONSULT_PROPERTIES, END_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, WAVE_SCRIPTS, describe as tag, fieldsOf, isPartialWarning, traceWaveEffect } from "./support/ac4-properties.ts";
 import type { WaveAnswer } from "./support/ac4-properties.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
+import { SharedRef, asksPartial } from "./support/partial-ref.ts";
 import * as sim from "./support/sim.ts";
 import type { ListingKind, RunInfo, Script, Trace } from "./support/sim.ts";
 import { Rng, SENTINEL, branchSteps, chaosPolicy, err, fileDiff, ok, shell, slice } from "./support/sim.ts";
@@ -46,7 +47,7 @@ function violations(t: Trace): string[] {
 /** The run with each wave replaced by the steps of its branches, slice by slice: for the checks that read every effect in its order. */
 function flat(t: Trace): Trace {
   if (t.run.waves === 0) return t;
-  const steps = t.steps.flatMap((s): sim.Step[] => (s.effect.kind === "runWave" ? branchSteps(t, s.effect) : [s]));
+  const steps = t.steps.flatMap((s): sim.Step[] => (s.effect.kind === "runWave" ? branchSteps(t, s.effect).map((x) => ({ ...x, run: s.run })) : [s]));
   return { ...t, steps, effects: steps.map((s) => s.effect) };
 }
 
@@ -1212,12 +1213,19 @@ const fansOut = (plan: TddPlan): boolean => {
 const WAVE_RUNS = 300;
 /** The runs from this one on have a `slices.maxParallel` (2B-2 amendments C16), 1 and 2 in turn; those before it have none. */
 const LIMITED_FROM = 200;
+/** The generated run `n` with waves; `partial` answers the effects that ask for the partial branch, which draw nothing then. */
+function waveRun(n: number, partial?: (e: Extract<Effect, { kind: "shell" }>) => EffectResult): Trace {
+  const { info, policy } = genRun(runRng(n), n, "any");
+  if (n >= LIMITED_FROM) info.cfg.slices.maxParallel = 1 + (n % 2);
+  const merges = new Rng(SEED ^ Math.imul(n + 1, 0x1b873593)); // a stream of its own: now and then a slice does not merge with those that have landed
+  return sim.runScripted(info, {}, (e, k, nth) => {
+    if (partial !== undefined && asksPartial(e)) return partial(e);
+    return k.startsWith("merge-tree:") && merges.chance(0.15) ? CONFLICT : policy(e, k, nth);
+  }, n);
+}
 describe(`generated runs with waves (${WAVE_RUNS}, seeded: the same generator, slices that need any of those before them)`, () => {
   const runs = Array.from({ length: WAVE_RUNS }, (_, n) => {
-    const { info, policy } = genRun(runRng(n), n, "any");
-    if (n >= LIMITED_FROM) info.cfg.slices.maxParallel = 1 + (n % 2);
-    const merges = new Rng(SEED ^ Math.imul(n + 1, 0x1b873593)); // a stream of its own: now and then a slice does not merge with those that have landed
-    return { n, trace: sim.runScripted(info, {}, (e, k, nth) => (k.startsWith("merge-tree:") && merges.chance(0.15) ? CONFLICT : policy(e, k, nth)), n) };
+    return { n, trace: waveRun(n) };
   });
 
   test("every property holds on every run, inside its branches too, and every run replays", () => {
@@ -1227,6 +1235,27 @@ describe(`generated runs with waves (${WAVE_RUNS}, seeded: the same generator, s
       return v.length === 0 ? [] : [report(trace, `run #${n} (seed ${trace.info.input.seed}): ${v.join("; ")}`)];
     });
     assert.deepEqual(bad.slice(0, 3), []);
+  });
+
+  test("whatever the owner does to the partial branch while a run works: the run is the same but for one warning, and it names the branch only where it is (A14)", () => {
+    const seen = new Map<string, number>();
+    for (const { n } of runs) {
+      const ref = new SharedRef(new Rng(SEED ^ Math.imul(n + 1, 0x2545f491)));
+      const [t, plain] = [waveRun(n, (e) => ref.answer(e)), waveRun(n, () => shell(0))];
+      const why = report(t, `run #${n}`);
+      const others = (x: Trace): string[] => x.effects.filter((e) => !asksPartial(e)).map(sim.keyOf);
+      assert.deepEqual(others(t), others(plain), why);
+      assert.deepEqual({ ...t.result, warnings: t.result.warnings.filter((w) => !isPartialWarning(w)), partialBranch: plain.result.partialBranch }, plain.result, why);
+      assert.deepEqual(violations(t), [], why);
+      const warned = t.result.warnings.some(isPartialWarning);
+      const last = t.effects.filter(asksPartial).at(-1);
+      if (t.result.partialBranch !== null) assert.ok(ref.at !== null && last?.cmd.includes(` '${ref.at}'`) && !warned, why);
+      else if (t.run.slices.length > 0) assert.ok(warned || (ref.at === null && t.result.featureBranch !== null), why);
+      for (const what of ref.seen) seen.set(what, (seen.get(what) ?? 0) + 1);
+      if (warned) seen.set("a warning", (seen.get("a warning") ?? 0) + 1);
+    }
+    const least: [string, number][] = [["made", 60], ["moved", 30], ["deleted", 15], ["checked out", 15], ["somebody else's", 15], ["lost, done", 10], ["lost, not done", 10], ["a warning", 20]];
+    assert.deepEqual(least.filter(([what, n]) => (seen.get(what) ?? 0) < n), [], JSON.stringify([...seen]));
   });
 
   test("no batch is wider than the limit; at 1 there is no wave, no integration worktree, no merge, and one check record a slice", () => {
