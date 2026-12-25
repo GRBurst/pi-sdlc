@@ -227,6 +227,10 @@ describe("a run that this build cannot continue asks its owner before it does an
       what: `begun by ${begun ?? "0.4 or older"}`, plan: SERIAL, at: "commit:beta:1", now: { version: "1.0.1", begun },
       says: [`It was begun by pi-sdlc ${begun ?? "0.4 or older"}.`, "pi-sdlc 1.0.1 is installed."], accepted: [],
     })),
+    { // to repair the file would not help
+      what: "begun by 1.0.0, and a typo in the config file", plan: SERIAL, at: "commit:beta:1", now: { version: "1.0.1", begun: "1.0.0", configText: "{" },
+      says: ["It was begun by pi-sdlc 1.0.0.", "pi-sdlc 1.0.1 is installed.", "Only the version that began a run can go on with it"], accepted: [],
+    },
     ...([["a typo in the config file", "{", "is not valid JSON"], ["a config file that is gone", null, "cannot read"], ["a config of an unknown key", '{"bogus":1}', "is invalid"]] as const).map(([what, configText, why]): Case => ({
       what, plan: SERIAL, at: "commit:beta:1", now: { configText }, says: ["The configuration cannot be used: ", ".pi/agent/pi-sdlc/config.json", why], accepted: [],
     })),
@@ -273,8 +277,8 @@ describe("a run that this build cannot continue asks its owner before it does an
       const r = resultOf(cut);
       const last = cut.worlds[1];
       assert.equal(r.status, "failed");
-      for (const part of [...c.says, "git branch --list 'pi-extensible-workflows/r1/*'"]) assert.ok(r.message.includes(part), r.message);
-      if (c.now.configText !== undefined) assert.ok(r.message.includes(ORIGIN) && r.message.includes("git branch --list '*context-flag-partial'"), r.message);
+      for (const part of [...c.says, "--branches='pi-extensible-workflows/r1/*' ", c.now.version !== undefined && c.now.configText === undefined ? "git log sdlc/context-flag-partial`" : "git branch --list '*context-flag-partial'`"]) assert.ok(r.message.includes(part), r.message);
+      if (c.now.configText !== undefined && c.now.version === undefined) assert.ok(r.message.includes(ORIGIN), r.message);
       if (!isUnread(c)) assert.ok(r.message.includes(ORIGIN) && r.message.includes("The configuration or the build changed since the run began."));
       assert.deepEqual([last.questions.length, last.ctx.logged], [1, []]);
       assert.deepEqual(r.slices.map((s) => s.id), c.accepted);
