@@ -47,6 +47,9 @@ and `resume.md` differ, this file holds.
 - **A10 (M1) D5** sets a run back only if its abort is less than 10 s old, notes a run only while it
   is running, pausing, paused or awaiting input, and waits for pew's `stopped` for a bounded time.
   It is built only if the owner agrees (question 1).
+  (Changed while building: pew's own event tells an aborted call from Stop, not the state read at the abort, which is still
+  `running` while a Stop is being written. The 10 s count from that event, which follows the abort at once. `/new`, `/resume` and a
+  fork lose the run as a quit does, so they are treated as one; `/reload` cannot cut a run.)
 - **A11 (M5) A stale `index.lock` or `HEAD.lock`** in a worktree of the run (never the owner's checkout) is removed before the
   first live effect that uses that worktree after a replay.
 - **A12 (M6) `remove`** half done: `rm -rf` of the registered path, then `git worktree remove --force`. Never

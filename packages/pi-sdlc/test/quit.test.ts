@@ -3,7 +3,7 @@
 // under test in checks/real-pew/quit.test.ts.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeQuit } from "../src/adapter/quit.ts";
@@ -35,7 +35,7 @@ function pew({ states = [STOPPED], runs = ["r1"], store = {}, gone }: Options = 
   const now = (): unknown => structuredClone(states[Math.min(log.reads, states.length) - 1] ?? states[0]);
   class Pew {
     constructor(...args: unknown[]) {
-      if (args[0] === gone) throw new Error("no such project");
+      if (gone !== undefined && args[0] === gone) throw new Error("no such project");
       log.made.push(args);
       Object.assign(this, store);
     }
@@ -215,5 +215,22 @@ describe("quit: the end time in pew's summary", () => {
       assert.deepEqual(await after((directory) => ({ directory, loadSummary })), { files: [], summary: null, written: 1 });
     }
     assert.deepEqual(await after(() => ({ loadSummary: async () => SUMMARY })), { files: [], summary: null, written: 1 });
+  });
+
+  test("the new summary cannot take its place: no temporary file is left", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sdlc-quit-"));
+    try {
+      mkdirSync(join(dir, "summary.json")); // no file can be renamed over a directory
+      const { quit, log } = pew({ store: { directory: dir, loadSummary: async () => SUMMARY } });
+      quit.stateChanged(EVENT);
+      await quit.shutdown({ reason: "quit" });
+      assert.deepEqual([readdirSync(dir), log.written.length], [["summary.json"], 1]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a pew that cannot write the state: the summary stays too", async () => {
+    assert.deepEqual(await after((directory) => ({ directory, loadSummary: async () => SUMMARY, updateState: undefined })), { files: [], summary: null, written: 0 });
   });
 });

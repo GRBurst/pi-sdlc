@@ -177,7 +177,7 @@ worktree and launch writes; `session_shutdown` during a shell, then a new proces
   `interrupted`. The resume then answers with it and never runs the function: a `failed` made of the shutdown's `CANCELLED`
   came back as the result of a `completed` run.
 - **A function that rejects stores nothing.** The run stays `interrupted` (`stopped` after `workflow_stop` or an abort of the
-  foreground tool call), and the resume runs the function again: finished steps replay, the one in flight runs again. So the
+  foreground tool call; see "Quitting pi"), and the resume runs the function again: finished steps replay, the one in flight runs again. So the
   run loop rejects with `CANCELLED` once a stop shows, by the signal or a `CANCELLED` (`src/adapter/workflow.ts`).
 - **pew marks the run before it aborts `ctx.run.signal`** (`pew:host.ts:878-879,1613-1614`). In between, its calls are
   `CANCELLED` already, with two exceptions. A checkpoint is `RESUME_INCOMPATIBLE` "Cannot await input for interrupted run"
@@ -197,6 +197,31 @@ worktree and launch writes; `session_shutdown` during a shell, then a new proces
   settings of a stopped run"); `test/config-resume.test.ts` changes every one of them at several stops.
 - **A gap of milliseconds.** pew enters an agent's, a shell's or a checkpoint's answer by its position before the step has its own
   entry. A stop between the two **and** a change that puts another step there: the resumed run takes the answer for the new step's.
+
+## Quitting pi
+
+pi 1.10.0, pew 6.4.0; `checks/real-pew/quit.test.ts` holds what is measured. `src/adapter/quit.ts` builds on it.
+
+- **pi aborts first.** Every way out calls `session.abort()`, waits until the session is idle, so until the `workflow` call has
+  ended, and only then emits `session_shutdown` (`agent-session-runtime.js`: `dispose` with the reason `quit`, `teardownCurrent`
+  with `new`, `resume` or `fork`; measured for `new`). `/reload` is refused while a call runs. Measured in a terminal: Ctrl-C
+  twice, Ctrl-D, `/quit`, a closed window; without one: SIGTERM, SIGHUP to the process group, the end of the input. A terminal
+  that is lost gives all of it 5 s (`TERMINAL_LOST_EXIT_TIMEOUT_MS`).
+- **So pew's own shutdown comes too late.** It marks a run `interrupted` (`pew:host.ts:1605-1613`), but the aborted call has made it
+  `stopped` already (`:1437`), and pew passes over such a run at every later start (`:1262`). This holds for the life that launched
+  the run. A resumed one hangs on no call, and pew interrupts it itself.
+- **Which stop it was** only pew's event tells: `workflow:run-state-changed` on `pi.events`, sent after the state is stored, has the
+  `reason` `CANCELLED` for an aborted call (Esc, a quit, "Abort workflow" after a provider error) and `stopped` for Stop in
+  `/workflow` and `workflow_stop`. On disk the two look the same: both end with the error `CANCELLED`.
+- **pew's lock is no lock for others**: `updateState` runs in a lane of its own `RunStore` object (`pew:store.ts:52,150`). After an abort
+  pew writes, in this order: the state, the error, `delivery.state: "delivered"`; a cut shell's end in between
+  (`activeShells`). A write is safe after the last of them. 60 runs with parallel slices, each quit at a random moment on a busy machine: all
+  `interrupted`; in 24 more the write took 65 to 226 ms of pi's end and never had to wait for pew.
+- **What is written**: `state: "interrupted"`, `delivery.state: "attached"`, no `error`, no `failedAt`; in `summary.json` no `terminalAt`, which pew
+  would keep as the end of the resumed run (`pew:store.ts:33`). With that the run is what a SIGKILL and pew's next start leave, but for
+  the agent that was cut: `cancelled` with its error, as after an interruption by pew, where the crash leaves `running`. pew's shutdown
+  gives the session's lease back in either case.
+- **At an open question** in the terminal Ctrl-C goes to the dialog, and pew asks again (`pew:host.ts:959-964`): it does not end pi.
 
 ## Overview display (U15)
 

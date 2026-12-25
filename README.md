@@ -456,43 +456,36 @@ proposal's path, and counts questions by shift and those the owner decided.
   ```sh
   git branch --list 'pi-extensible-workflows/<runId>/*' --format='%(refname:short) %(contents:subject)'
   ```
-- **Quitting pi** (an orderly exit; measured with SIGTERM) while a run is
-  attached in the foreground *cancels* it, with no recovery: relaunch with
-  `/sdlc-hybrid`. A failed run is relaunched too, never retried
-  (`workflow_retry` is blocked). Pew's per-run branches and worktrees never
-  collide with a new run's, but the feature branch `<prefix><slug>` and the
-  partial branch must be free. Check an old feature branch before you delete it:
-  it may hold the finished work of a run that was stopped in finalize.
-  `/workflow` can delete a run's kept
-  worktrees. Do not move a run's worktrees; copy what you need: finalize takes one
-  that was moved with `mv` for removed, and deletes its branch and git's record of
-  it.
-- **A crash, or quitting pi while the run is in the background,** leaves the run
-  interrupted: pi offers `Resume: sdlc-hybrid` at the next start and `/workflow`
-  lists it as interrupted. Resume continues it under the same run id and replays
-  every step that had ended, a failed one too, without new model requests or
-  commands; the step that was in progress starts again. Only a person can resume, **in the TUI**: the model's
-  `workflow_resume` is refused, and pi's RPC mode exits at startup when that
-  prompt is raised. A run whose state cannot be replayed stops with an error
-  that says to relaunch. A run that goes on says so once in its log:
-  `resumed: 23 recorded steps are taken over, the first new one is agent implement:a:0`.
-- **A resumed run that the installed pi-sdlc cannot continue asks you**, before
-  any model, command or write. That is a run that another version began, the last
-  digit included, one whose configuration file cannot be read or is invalid, or one
-  that would now take another step than its record has, because the configuration
-  or the build changed. The question says which version began it, what is wrong with
-  the file or which two steps differ, and how to finish the run:
-  - *Keep it* (also Escape): the run waits and says so in its log. Nothing in it
-    changes. Quit pi, install the version that began it, or repair the
-    configuration or put it back, start pi and resume the run: it goes on as if you
-    had not been asked. Until then the question comes at every resume.
-  - *End it*: the run ends `failed` with the same facts and cannot be resumed.
-    After a changed configuration the slices accepted before the step in question
-    go on the partial branch. At another version, or without a usable configuration,
-    the run's record is not read, so no branch is made: the command above lists what
-    the run has accepted.
-
-  Without a dialog (pi's print mode) the run waits and its log has the facts.
+- **Quitting pi leaves the run resumable**, in the foreground too: Ctrl-C twice,
+  Ctrl-D, `/quit`, a closed terminal, a `kill`. So does leaving the session with
+  `/new`, `/resume`, `/fork` or `/clone`: the run waits in the session that it was
+  started in. (Pew stops a foreground run then, for good; pi-sdlc sets a run that
+  was cut in the last 10 seconds back to interrupted.)
+- **To end a run for good**, choose Stop in `/workflow`. Esc ends it for good too,
+  but only if pi runs on for 10 seconds: a quit before that counts as the reason,
+  and the next start offers the run. Choose `Skip` there, then Stop and Delete in
+  `/workflow`. The same holds for "Abort workflow" in pew's dialog after a
+  provider error. While a run asks you something, Ctrl-C only closes the question,
+  and pew asks it again: answer it, or close the terminal.
+- **A failed run is relaunched** with `/sdlc-hybrid`, never retried
+  (`workflow_retry` is blocked), and so is one that was stopped. Pew's per-run
+  branches and worktrees never collide with a new run's, but the feature branch
+  `<prefix><slug>` and the partial branch must be free. Check an old feature
+  branch before you delete it: it may hold the finished work of a run that was
+  stopped in finalize. `/workflow` can delete a run's kept worktrees. Do not move
+  a run's worktrees; copy what you need: finalize takes one that was moved with
+  `mv` for removed, and deletes its branch and git's record of it.
+- **After a quit or a crash** the run is interrupted: pi offers
+  `Resume: sdlc-hybrid` at the next start of the session and `/workflow` lists it
+  as interrupted. Resume continues it under the same run id and replays every step
+  that had ended, a failed one too, without new model requests or commands; the
+  step that was in progress starts again. Only a person can resume, **in the
+  TUI**: the model's `workflow_resume` is refused, and pi's RPC mode exits at
+  startup when that prompt is raised. A run whose state cannot be replayed stops
+  with an error that says to relaunch. Do not resume a run that an earlier
+  pi-sdlc version started; relaunch it. Such a run may be refused (a 0.2.0 run on
+  0.2.1 fails at its first replayed staged diff read) or be taken on and fail
+  later (see "Upgrading from 0.3").
 - **A killed process (SIGKILL)** can leave pew's worker (`pi-wf-*/child.cjs`)
   running and `pi-wf-*` directories in the runtime temporary directory. Kill the
   worker and remove those directories before relaunching.

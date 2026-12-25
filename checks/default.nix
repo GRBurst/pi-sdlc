@@ -313,6 +313,8 @@ in {
       pew-record-context = pewRecord (planted "pew-record-context" "sed -i 's/await ctx.shell(/await own.shell(/' packages/pi-sdlc/src/adapter/interpreter.ts");
       pew-record-wave = pewRecord (planted "pew-record-wave" "sed -i '/^      await perform(e);/d' packages/pi-sdlc/src/adapter/workflow.ts");
       pew-record-killed = pewRecord (planted "pew-record-killed" "sed -i 's/(job.undecided(outcome) ? { again: true } : {})/{}/' packages/pi-sdlc/src/adapter/effect-record.ts");
+      # pew's event by another name: no fake can tell
+      real-pew-quit-event = realPew (planted "real-pew-quit-event" "sed -i 's/workflow:run-state-changed/workflow:run-changed/' packages/pi-sdlc/src/adapter/quit.ts");
       # a slice whose ref has moved before pi died: the command that runs again must know it
       real-pew-landing-once = realPew (planted "real-pew-landing-once" "sed -i 's/ || \\[ .*readRefCmd(input.ref).*\\]`,/`,/' packages/pi-sdlc/src/core/merge-queue.ts");
       # a run of 0.4 begins again under the owner's old Yes, unless a record without a version is another version's
