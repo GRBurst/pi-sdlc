@@ -55,6 +55,9 @@ export const HOME = "/home/u";
 export const ALL_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", "workflow"];
 
 /** `git` 2.41.0 in a clean repository at `top`: a commit, no feature branch, an identity. */
+/** The version the world's command gives the launch line. */
+export const WORLD_VERSION = "9.8.7";
+
 export function cleanRepo(top = REPO): Record<string, ExecAnswer> {
   return {
     "rev-parse --show-toplevel --git-common-dir": { code: 0, stdout: `${top}\n.git\n` },
@@ -171,6 +174,7 @@ export function makeWorld(o: WorldOptions = {}) {
       log.removed.push(path);
       if (o.removeFails !== undefined) throw new Error(o.removeFails);
     },
+    version: WORLD_VERSION,
     launches: {
       agentDir: o.agentDir ?? `${o.home ?? HOME}/.pi/agent`,
       discard: (nonce: string) => (log.events.push("discard"), log.discarded.push(nonce), true),

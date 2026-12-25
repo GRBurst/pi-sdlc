@@ -93,6 +93,8 @@ export interface LaunchDeps {
   /** Step (3) (M2.3's store, the same instance as G1's and G2's); `discard` drops this call's pending nonce;
    * `agentDir` is the one source of the launch dir (step 1b). */
   launches: Pick<LaunchStore, "record" | "discard" | "agentDir">;
+  /** The installed version, named in the launch line. */
+  version: string;
   /** F4: the notice about the tier question's rate over earlier runs, or null (`readTierNotice`). */
   tierNotice(): Promise<string | null>;
   /** `bytes(4)` → the seed (8 hex chars), `uuid()` → the nonce. */
@@ -315,7 +317,7 @@ export function makeCommand(deps: CommandDeps) {
         // v0.2.2: the launch line comes after the idle check, in the same synchronous step as the send (no await), so a
         // launch that fails never leaves one; a failing append is only a missing line and never blocks the launch
         try {
-          deps.pi.appendEntry(LAUNCH_ENTRY, buildLaunchEntry(call));
+          deps.pi.appendEntry(LAUNCH_ENTRY, buildLaunchEntry(call, deps.version));
         } catch {
           // a line the owner does not see changes nothing the run needs
         }

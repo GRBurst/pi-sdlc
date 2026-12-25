@@ -486,7 +486,7 @@ describe("activate: the production default path (no factories override)", () => 
     assert.equal(typeof (log.commands[0][1] as { handler: unknown }).handler, "function");
     assert.deepEqual(log.renderers.map((r) => r[0]), [OVERVIEW_ENTRY, LAUNCH_ENTRY]);
     const line = (log.renderers[1][1] as (e: unknown, o: unknown, t: unknown) => { children: { children: { args: unknown[] }[] }[] })({ data: { task: "t", contextFiles: 0, nonce: "abcdefghij" } }, { expanded: false }, {});
-    assert.match(String(line.children[1].children[0].args[0]), /^sdlc-hybrid ▸ t · .* · run code abcdefgh$/);
+    assert.match(String(line.children[1].children[0].args[0]), /^sdlc-hybrid ▸ t · .* · run code abcdefgh · pi-sdlc \?$/);
     // a runtime replacement (P6b: /resume reloads the extensions in the same process) activates again on a new pi: it registers again
     const again = { registered: [] as Record<string, Record<string, any>>[], on: [] as unknown[], commands: [] as unknown[], renderers: [] as unknown[] };
     const pi2 = { on: (...a: unknown[]) => void again.on.push(a), registerCommand: (...a: unknown[]) => void again.commands.push(a), registerEntryRenderer: (...a: unknown[]) => void again.renderers.push(a), appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };

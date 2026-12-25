@@ -11,7 +11,7 @@ import { contextFacts, createLaunchDir } from "../src/adapter/launch-dir.ts";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
 import { LAUNCH_ENTRY, LAUNCH_INSTRUCTION, START_NOTICE, buildLaunchCall, buildLaunchMessage } from "../src/core/launch.ts";
 import type { LaunchCall } from "../src/core/launch.ts";
-import { HOME, NONCE, REPO, cleanRepo, makeWorld } from "./support/command-world.ts";
+import { HOME, NONCE, REPO, WORLD_VERSION, cleanRepo, makeWorld } from "./support/command-world.ts";
 import type { WorldOptions } from "./support/command-world.ts";
 
 const AGENT = `${HOME}/.pi/agent`;
@@ -265,7 +265,7 @@ test("M1 on the real file system: a record failure leaves no launch dir", async 
 test("v0.2.2: one launch entry, right before the message, with exactly {task, tierFloor, contextFiles, nonce}", async () => {
   const w = await launch(`--tier critical --context a.md --context "/abs/b c.md" -- fix the bug`);
   assert.deepEqual(w.log.entries, [
-    { type: LAUNCH_ENTRY, data: { task: "fix the bug", tierFloor: "critical", contextFiles: 2, nonce: NONCE } },
+    { type: LAUNCH_ENTRY, data: { version: WORLD_VERSION, task: "fix the bug", tierFloor: "critical", contextFiles: 2, nonce: NONCE } },
   ]);
   assert.equal(LAUNCH_ENTRY, "sdlc-launch");
   assert.deepEqual(w.log.events.slice(-2), ["entry", "send"]);
@@ -273,7 +273,7 @@ test("v0.2.2: one launch entry, right before the message, with exactly {task, ti
 
 test("v0.2.2: without --tier the entry has no tierFloor key; the message is byte for byte the launch message", async () => {
   const w = await launch("fix the bug");
-  assert.deepEqual(w.log.entries, [{ type: LAUNCH_ENTRY, data: { task: "fix the bug", contextFiles: 0, nonce: NONCE } }]);
+  assert.deepEqual(w.log.entries, [{ type: LAUNCH_ENTRY, data: { version: WORLD_VERSION, task: "fix the bug", contextFiles: 0, nonce: NONCE } }]);
   assert.equal("tierFloor" in (w.log.entries[0].data as object), false);
   const call = buildLaunchCall({ task: "fix the bug", seed: "deadbeef", nonce: NONCE, startContext: [] }, 4);
   assert.deepEqual(w.log.sent, [buildLaunchMessage(call)]);

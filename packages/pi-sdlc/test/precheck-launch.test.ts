@@ -951,16 +951,20 @@ describe("no host I/O in the core (facts are gathered in M2.7)", () => {
 describe("v0.2.2 launch entry", () => {
   const call = buildLaunchCall({ task: "fix the bug", tierFloor: "low", seed: "deadbeef", nonce: "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b", startContext: [{ path: "/p/1-a.md", bytes: 3 }] });
 
-  test("buildLaunchEntry: exactly {task, tierFloor?, contextFiles, nonce} from the call; JSON-safe (no undefined key)", () => {
-    assert.deepEqual(buildLaunchEntry(call), { task: "fix the bug", tierFloor: "low", contextFiles: 1, nonce: call.args.nonce });
+  test("buildLaunchEntry: exactly {version, task, tierFloor?, contextFiles, nonce} from the call; JSON-safe (no undefined key)", () => {
+    assert.deepEqual(buildLaunchEntry(call, "9.8.7"), { version: "9.8.7", task: "fix the bug", tierFloor: "low", contextFiles: 1, nonce: call.args.nonce });
     const bare = buildLaunchCall({ task: "t", seed: "deadbeef", nonce: "n", startContext: [] });
-    assert.deepEqual(Object.keys(buildLaunchEntry(bare)), ["task", "contextFiles", "nonce"]);
+    assert.deepEqual(Object.keys(buildLaunchEntry(bare, "9.8.7")), ["version", "task", "contextFiles", "nonce"]);
   });
 
   test("formatLaunchLine: task, tier floor, context count, the first 8 characters of the nonce", () => {
-    assert.equal(formatLaunchLine(buildLaunchEntry(call)), "sdlc-hybrid ▸ fix the bug · tier floor low · context: 1 file · run code 6f1c2b3a");
-    const bare = buildLaunchEntry(buildLaunchCall({ task: "t", seed: "deadbeef", nonce: "abcdefghijkl", startContext: [] }));
-    assert.equal(formatLaunchLine(bare), "sdlc-hybrid ▸ t · tier floor none · context: 0 files · run code abcdefgh");
+    assert.equal(formatLaunchLine(buildLaunchEntry(call, "9.8.7")), "sdlc-hybrid ▸ fix the bug · tier floor low · context: 1 file · run code 6f1c2b3a · pi-sdlc 9.8.7");
+    const bare = buildLaunchEntry(buildLaunchCall({ task: "t", seed: "deadbeef", nonce: "abcdefghijkl", startContext: [] }), "9.8.7");
+    assert.equal(formatLaunchLine(bare), "sdlc-hybrid ▸ t · tier floor none · context: 0 files · run code abcdefgh · pi-sdlc 9.8.7");
+  });
+
+  test("formatLaunchLine: a foreign entry without a version shows pi-sdlc ?", () => {
+    assert.equal(formatLaunchLine({ task: "t", contextFiles: 0, nonce: "abc" }), "sdlc-hybrid ▸ t · tier floor none · context: 0 files · run code abc · pi-sdlc ?");
   });
 
   test("a long task is cut to 120 code points with an ellipsis (never in the middle of a surrogate pair)", () => {
@@ -972,8 +976,8 @@ describe("v0.2.2 launch entry", () => {
   });
 
   test("v0.2.2 review L3: the cut is exactly at 120 code points: 121 show 119 and …, 120 show all (astral characters too)", () => {
-    const TAIL = " · tier floor none · context: 0 files · run code n";
-    const line = (task: string): string => formatLaunchLine({ task, contextFiles: 0, nonce: "n" });
+    const TAIL = " · tier floor none · context: 0 files · run code n · pi-sdlc 9.8.7";
+    const line = (task: string): string => formatLaunchLine({ version: "9.8.7", task, contextFiles: 0, nonce: "n" });
     for (const ch of ["x", "😀", "𝔸"]) {
       assert.equal(line(ch.repeat(121)), `sdlc-hybrid ▸ ${ch.repeat(119)}…${TAIL}`, `${ch} × 121`);
       assert.equal(line(ch.repeat(500)), `sdlc-hybrid ▸ ${ch.repeat(119)}…${TAIL}`, `${ch} × 500`);
@@ -999,10 +1003,10 @@ describe("v0.2.2 launch entry", () => {
 
   test("v0.2.2 review L4: a foreign contextFiles (a string, a fraction, a negative, NaN, ∞) shows as 0 files, the exact line", () => {
     for (const contextFiles of ["1\n2", "many", "3", 1.5, -1, NaN, Infinity, null, [2], { n: 2 }, true]) {
-      assert.equal(formatLaunchLine({ task: "t", contextFiles, nonce: "n" }), "sdlc-hybrid ▸ t · tier floor none · context: 0 files · run code n", String(contextFiles));
+      assert.equal(formatLaunchLine({ task: "t", contextFiles, nonce: "n" }), "sdlc-hybrid ▸ t · tier floor none · context: 0 files · run code n · pi-sdlc ?", String(contextFiles));
     }
     for (const bad of [undefined, null, 7, "x", [], { task: 5, contextFiles: "many", nonce: {} }]) {
-      assert.equal(formatLaunchLine(bad), "sdlc-hybrid ▸  · tier floor none · context: 0 files · run code ", JSON.stringify(bad));
+      assert.equal(formatLaunchLine(bad), "sdlc-hybrid ▸  · tier floor none · context: 0 files · run code  · pi-sdlc ?", JSON.stringify(bad));
     }
   });
 });

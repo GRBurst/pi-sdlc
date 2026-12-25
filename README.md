@@ -40,8 +40,9 @@ runtime facts: [`docs/runtime-facts.md`](docs/runtime-facts.md).
   the flags before the task, or put `--` in front of a task that must speak of a
   flag.
 - On launch one line is shown in the transcript (`sdlc-hybrid ▸ <task> · tier
-  floor <x|none> · context: <n files> · run code <first 8 of the nonce>`); it is
-  for you only and is not sent to the model.
+  floor <x|none> · context: <n files> · run code <first 8 of the nonce> · pi-sdlc
+  <version>`, the installed version); it is for you only and is not sent to the
+  model.
 
 Prechecks report all failures at once: pew loaded, session idle, valid config, a
 git repository at its root (not a dotfile repository) with a commit and a clean

@@ -58,16 +58,18 @@ const NONCE_SHOWN_CHARS = 8;
 
 /** The entry's data: JSON-safe, an absent tier floor is an omitted key. */
 export interface LaunchEntryData {
+  /** The installed pi-sdlc version that launched the run. */
+  version: string;
   task: string;
   tierFloor?: Tier;
   contextFiles: number;
   nonce: string;
 }
 
-/** What the launch line shows of a call: the task, the tier floor, the number of starting-context files, the nonce. */
-export function buildLaunchEntry(call: LaunchCall): LaunchEntryData {
+/** What the launch line shows of a call: the version, the task, the tier floor, the number of starting-context files, the nonce. */
+export function buildLaunchEntry(call: LaunchCall, version: string): LaunchEntryData {
   const { task, tierFloor, startContext, nonce } = call.args;
-  return { task, ...(tierFloor === undefined ? {} : { tierFloor }), contextFiles: startContext.length, nonce };
+  return { version, task, ...(tierFloor === undefined ? {} : { tierFloor }), contextFiles: startContext.length, nonce };
 }
 
 /** The first `max` code points of an already one-lined text; `…` replaces the rest. */
@@ -82,6 +84,7 @@ export function formatLaunchLine(data: unknown): string {
   const d = typeof data === "object" && data !== null ? (data as Record<string, unknown>) : {};
   const text = (v: unknown): string => (typeof v === "string" ? oneLine(v) : "");
   const files = typeof d.contextFiles === "number" && Number.isInteger(d.contextFiles) && d.contextFiles >= 0 ? d.contextFiles : 0;
+  const version = cut(text(d.version), 32) || "?";
   const tier = cut(text(d.tierFloor), 16) || "none";
   const code = Array.from(text(d.nonce)).slice(0, NONCE_SHOWN_CHARS).join("");
   const parts = [
@@ -89,6 +92,7 @@ export function formatLaunchLine(data: unknown): string {
     `tier floor ${tier}`,
     `context: ${files} file${files === 1 ? "" : "s"}`,
     `run code ${code}`,
+    `pi-sdlc ${version}`,
   ];
   return parts.join(" · ");
 }

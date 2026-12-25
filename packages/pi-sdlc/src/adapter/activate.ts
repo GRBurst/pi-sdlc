@@ -245,6 +245,7 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
       fetch: sys.fetch,
       realpath: sys.realpath,
       contextFacts,
+      version: VERSION,
       createLaunchDir,
       removeLaunchDir: (dir) => sys.rm(dir, { recursive: true, force: true }),
       launches,
