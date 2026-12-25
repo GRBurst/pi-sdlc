@@ -41,6 +41,12 @@ export interface GuardianConfig {
 /** What a tamper finding does to a review (spec §5.4, X10). */
 export const TAMPER = ["flag", "fail"] as const;
 
+/** A command of the owner's that prints a witness document (`witness-doc.ts`); the plan phase runs it once per run. */
+export interface WitnessCommand {
+  name: string; // ^[a-z][a-z0-9-]{0,31}$, unique
+  cmd: string; // shell text, run as it is
+}
+
 /** Deterministic tier scoring: weights per kind and level, vetoes, thresholds (since config version 3). */
 export interface ScoringConfig {
   weights: Record<(typeof RISK_SIGNAL_KINDS)[number], { level1: number; level2: number }>;
@@ -49,6 +55,7 @@ export interface ScoringConfig {
   thinTestsCap: number;
   fanIn: { level1: number; level2: number };
   docExtensions: string[];
+  commands?: WitnessCommand[]; // 0..8, run in this order; absent: none
 }
 
 /** A language guide (spec §6, X7). */
@@ -253,6 +260,10 @@ const distinct = (what: string): Check => (v, p) =>
   Array.isArray(v) && new Set(v).size !== v.length ? fail(p, `must not repeat ${what}`) : [];
 const both = (...cs: Check[]): Check => (v, p) => cs.flatMap((c) => c(v, p));
 
+const witnessCommand = strict({
+  name: matches(/^[a-z][a-z0-9-]{0,31}$/, "a command name ^[a-z][a-z0-9-]{0,31}$"), // unique: rule (g)
+  cmd: holds((v) => isStr(v) && v !== "" && !v.includes("\u0000"), "must be a non-empty command without NUL"), // `q` takes no NUL
+});
 const levelWeights = strict({ level1: int(0, 20), level2: int(0, 20) });
 const scoring = strict({
   weights: strict(Object.fromEntries(RISK_SIGNAL_KINDS.map((k) => [k, levelWeights]))),
@@ -268,7 +279,7 @@ const scoring = strict({
   thinTestsCap: int(0, 20),
   fanIn: strict({ level1: int(1, 10000), level2: int(1, 10000) }),
   docExtensions: list(matches(/^\.[^./]+$/, 'an extension like ".md"'), 0, 32),
-});
+}, { commands: list(witnessCommand, 0, 8) }); // optional: a file rendered before the option is valid
 
 /** A manifest is matched against a path's last segment, an extension is ext(p): other values never match (F4). */
 const manifest = holds((v) => isStr(v) && v !== "" && !v.includes("/"), "must be a file name (no /)");
@@ -462,6 +473,15 @@ function concurrencyRule(raw: unknown, errors: ConfigError[]): ConfigError[] {
   return sum > MAX_CONCURRENCY ? fail(base, `local + cloud must be at most ${MAX_CONCURRENCY} (is ${sum})`) : [];
 }
 
+/** (g) scoring.commands: names unique. A name counts once its own rule passed, whatever else is wrong with its entry. */
+function commandRule(raw: unknown, errors: ConfigError[]): ConfigError[] {
+  const base = "workflows.hybrid.scoring.commands";
+  const commands = get(raw, ...base.split("."));
+  if (!Array.isArray(commands)) return [];
+  const names = commands.map((c: unknown, i) => (passed(errors, `${base}.${i}.name`) ? get(c, "name") : undefined));
+  return names.flatMap((name, i) => (name !== undefined && names.indexOf(name) < i ? fail(`${base}.${i}.name`, "duplicate command name") : []));
+}
+
 /** (d) languages.guides: names unique, each guide with a manifest or an extension. */
 function languageRule(raw: unknown, errors: ConfigError[]): ConfigError[] {
   const guides = get(raw, "languages", "guides");
@@ -490,6 +510,6 @@ export function parseConfig(raw: unknown): ConfigResult {
   const fieldErrors = fields(aliases)(raw, ROOT);
   const versionErrors = fieldErrors.filter((e) => e.path === "version");
   if (versionErrors.length > 0) return { ok: false, errors: versionErrors };
-  const errors = [...fieldErrors, ...providerRule(raw, fieldErrors), ...gateRule(raw, fieldErrors), ...languageRule(raw, fieldErrors), ...scoringRule(raw, fieldErrors), ...concurrencyRule(raw, fieldErrors)];
+  const errors = [...fieldErrors, ...providerRule(raw, fieldErrors), ...gateRule(raw, fieldErrors), ...languageRule(raw, fieldErrors), ...scoringRule(raw, fieldErrors), ...concurrencyRule(raw, fieldErrors), ...commandRule(raw, fieldErrors)];
   return errors.length === 0 ? { ok: true, value: raw as SdlcConfig } : { ok: false, errors };
 }

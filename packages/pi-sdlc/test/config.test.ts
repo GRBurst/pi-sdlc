@@ -623,6 +623,68 @@ test("batchWidth is the smaller of slices.maxParallel and both lanes together; l
   }
 });
 
+// --- workflows.hybrid.scoring.commands: the configured witness commands (F3) ---
+
+const COMMANDS = "workflows.hybrid.scoring.commands";
+const NAME_MSG = "must be a command name ^[a-z][a-z0-9-]{0,31}$";
+const CMD_MSG = "must be a non-empty command without NUL";
+/** The default config with `scoring.commands`. */
+const commanded = (commands: unknown): Json => {
+  const c: Json = defaultConfig();
+  hy(c).scoring.commands = commands;
+  return c;
+};
+const command = (name: unknown, cmd: unknown = "lint --json"): Json => ({ name, cmd });
+const named = (n: number): Json[] => Array.from({ length: n }, (_, i) => command(`c${i}`));
+
+test("scoring.commands (CT-1, AC-4): a file without it is valid and stays as it is; so are 0 to 8 commands", () => {
+  const old: Json = defaultConfig();
+  assert.equal(Object.hasOwn(hy(old).scoring, "commands"), false);
+  assert.deepEqual(parseConfig(old), { ok: true, value: defaultConfig() });
+  const lists = [[], [command("lint")], named(8), [command("a".repeat(32)), command("a-1-", "f() { echo '{}'; }\nf \"$HOME\" # ü"), command("b", " ")]];
+  for (const list of lists) assert.deepEqual(parseConfig(commanded(list)), { ok: true, value: commanded(list) });
+});
+
+/** [name, the commands value, its exact errors as [path under scoring.commands, message]]. */
+const COMMAND_ERRORS: [string, unknown, [string, string][]][] = [
+  ...[null, {}, "lint", 1].map((v): [string, unknown, [string, string][]] => [`AC-4: ${JSON.stringify(v)}`, v, [["", "must be an array"]]]),
+  ["AC-4: nine commands", named(9), [["", "must have 0..8 entries"]]],
+  ["CT-1: an entry that is no object", [command("lint"), "lint"], [[".1", "must be an object"]]],
+  ["CT-1: an entry with another key", [{ ...command("lint"), timeoutMs: 5 }], [[".0.timeoutMs", "unknown key"]]],
+  ["CT-1: an empty entry", [{}], [[".0.name", "missing"], [".0.cmd", "missing"]]],
+  ...["", "Lint", "1a", "a_b", "-a", "a b", "a\n", "a".repeat(33), 1, null].map((v): [string, unknown, [string, string][]] =>
+    [`AC-2: the name ${JSON.stringify(v)}`, [command(v)], [[".0.name", NAME_MSG]]]),
+  ...["", "a\u0000b", 1, null, ["lint"]].map((v): [string, unknown, [string, string][]] =>
+    [`AC-3: the cmd ${JSON.stringify(v)}`, [command("lint", v)], [[".0.cmd", CMD_MSG]]]),
+  ["AC-5: a name three times", [command("a"), command("b"), command("a"), command("a")], [[".2.name", "duplicate command name"], [".3.name", "duplicate command name"]]],
+  ["AC-5: two invalid names that are equal are not counted", [command("A"), command("A")], [[".0.name", NAME_MSG], [".1.name", NAME_MSG]]],
+  ["AC-5: a name counts whatever else is wrong with its entry", [command("a", ""), command("a")], [[".0.cmd", CMD_MSG], [".1.name", "duplicate command name"]]],
+];
+
+for (const [name, value, errors] of COMMAND_ERRORS) {
+  test(`scoring.commands: ${name} fails`, () => {
+    assert.deepEqual(parseConfig(commanded(value)), { ok: false, errors: errors.map(([path, message]) => ({ path: `${COMMANDS}${path}`, message })) });
+  });
+}
+
+test("scoring.commands is the only key of scoring that may be absent; one spelled wrong is unknown", () => {
+  const c: Json = defaultConfig();
+  delete hy(c).scoring.veto;
+  hy(c).scoring.command = [];
+  const errors = [{ path: "workflows.hybrid.scoring.command", message: "unknown key" }, { path: "workflows.hybrid.scoring.veto", message: "missing" }];
+  assert.deepEqual(parseConfig(c), { ok: false, errors });
+});
+
+test("scoring.commands (AC-5): what is around or in the list never makes parseConfig throw", () => {
+  const broken = [[null, command("a"), command("a")], [[]], [undefined], [{ name: { toString: null } }], { length: 9 }];
+  for (const v of broken) assert.equal(parseConfig(commanded(v)).ok, false, JSON.stringify(v));
+  for (const scoring of [null, [], 5, { commands: [command("a"), command("a")] }]) {
+    const c: Json = defaultConfig();
+    hy(c).scoring = scoring;
+    assert.equal(parseConfig(c).ok, false, JSON.stringify(scoring));
+  }
+});
+
 test("riskFloor is an unknown key", () => {
   const c: Json = defaultConfig();
   c.workflows.hybrid.riskFloor = [];
