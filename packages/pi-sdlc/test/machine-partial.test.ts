@@ -6,7 +6,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { PHASES, createMachine } from "../src/core/machine.ts";
-import type { PhaseTable } from "../src/core/machine.ts";
+import type { Machine, PhaseTable } from "../src/core/machine.ts";
 import { WARNINGS_MAX_BYTES, finish } from "../src/core/state.ts";
 import type { RunFacts } from "../src/core/state.ts";
 import { utf8Bytes } from "../src/core/text.ts";
@@ -223,6 +223,21 @@ describe("the machine's own failed ends, and a partial branch that cannot be mad
     const happy = sim.happyWorld(info, new Map());
     const t = sim.runMachine(info, (e) => (e.kind === "runWave" ? undefined : happy(e)), false, createMachine(table));
     assert.equal(t.result.message, "phase adjust (after slices) is not part of this machine");
+    assert.equal(t.result.partialBranch, NAME, report(t));
+    assert.deepEqual(acceptedSlicesInSight(t), []);
+  });
+
+  test("a state whose phase the table lacks: failed, with the partial branch", () => {
+    const real = createMachine(PHASES);
+    const lacking = createMachine({ ...PHASES, slices: undefined });
+    const machine: Machine = {
+      start: real.start,
+      advance: (s, r, c) => (s.phase === "slices" && s.run.slices.length === 1 ? lacking : real).advance(s, r, c),
+    };
+    const info = infoOf({});
+    const happy = sim.happyWorld(info, new Map());
+    const t = sim.runMachine(info, (e) => (e.kind === "runWave" ? undefined : happy(e)), false, machine);
+    assert.equal(t.result.message, "phase slices is not part of this machine");
     assert.equal(t.result.partialBranch, NAME, report(t));
     assert.deepEqual(acceptedSlicesInSight(t), []);
   });
