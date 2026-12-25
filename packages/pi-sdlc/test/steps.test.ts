@@ -217,7 +217,7 @@ describe("steps/*.md", () => {
     duty1("plan", /black-box/i, /public interface/i);
     test("plan.md, plan_review.md: independent slices are built at the same time, so only `dependsOn` orders them (2B-2 amendments C13)", () => {
       assert.ok(text("plan").includes("slices that do not depend on each other are built at the same time, each without the other's changes."));
-      assert.ok(text("plan_review").includes("no slice may need code of a slice that it does not reach through `dependsOn`: the two are built at the same time."));
+      assert.ok(text("plan_review").includes("no slice may need code of a slice that it does not reach through `dependsOn`."));
       for (const s of STEPS) assert.doesNotMatch(text(s), /one after the other|later slice creates/, s);
     });
     test("plan.md, plan_review.md: what they say of slices built at the same time gives way to the prompt of a run that builds one at a time (C16)", () => {
@@ -226,7 +226,7 @@ describe("steps/*.md", () => {
         assert.ok(text(s).includes(" Unless the prompt says otherwise, independent slices run their checks at the same time on one machine"), s);
         assert.equal(text(s).split("at the same time").length - 1, 2, `${s}: no other sentence claims it`);
       }
-      assert.ok(text("plan_review").includes("the two are built at the same time. This holds as well when the prompt says that they are not: the plan's list gives no order."));
+      assert.ok(text("plan_review").includes("Unless the prompt says otherwise, the two are built at the same time; where it does, the plan's list still gives no order."));
     });
     for (const s of ["plan", "plan_review"] as const) {
       duty1(s, /at the same time on one machine/, /only one process/, /fixed port/, /database/, /lock/, /outside the worktree/, /`suiteCheck`/, /`dependsOn`/);

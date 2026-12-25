@@ -55,6 +55,8 @@ test("the call's concurrency is the config's local + cloud, in the record and in
   const worlds: [WorldOptions, number][] = [
     [{}, 4], // the fixture's 1 + 3
     [{ config: (c) => void Object.assign(c.workflows.hybrid, { concurrency: { local: 2, cloud: 5 } }) }, 7],
+    // the limit of slices built at once is none of the agents'
+    [{ config: (c) => void Object.assign(c.slices, { maxParallel: 1 }) }, 4],
   ];
   for (const [o, concurrency] of worlds) {
     const w = await launch("fix the bug", o);

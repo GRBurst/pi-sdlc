@@ -122,7 +122,13 @@ mid-conversation.
    If your tests cannot do without such a thing, set `slices.maxParallel = 1`. The
    run then builds one slice at a time, each on top of the one before it, ordered
    by `dependsOn` and then by slice id. No two of its checks overlap and nothing is
-   merged. The planner and the plan's reviewer are told so.
+   merged. The planner and the plan's reviewer are told so. One exception: if pi is
+   killed during a check, the check may still be running when you resume, and the
+   resumed run starts it again. Wait for it to end, or stop it, first.
+
+   Set the limit before you launch. A stopped run reads the configuration again
+   when it is resumed, and one that is resumed with another `slices.maxParallel` can
+   end `failed` or build slices a second time. After a change, launch anew.
 5. **Adjustment** (only if questions were queued and the guardian is on). The
    queued non-blocking questions get a disposition in a batched consult; at most
    one extra slice may result, none if the plan is full (see "Owner proposals
@@ -428,7 +434,8 @@ proposal's path, and counts questions by shift and those the owner decided.
 - **A check must now prepare what git ignores.** A check or suite check that needs a git-ignored file
   which its agent made (`node_modules`, build output) passed in 0.3. The merged
   tree of parallel slices is checked where no agent worked, so it can fail there
-  (not at `slices.maxParallel = 1`, where nothing is merged).
+  (not at `slices.maxParallel = 1`, where nothing is merged; the planner is asked
+  for such checks all the same).
 
 ## Install (Home Manager)
 
