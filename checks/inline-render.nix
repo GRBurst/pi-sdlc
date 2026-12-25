@@ -1,4 +1,4 @@
-# What the core makes of a model's text (packages/pi-sdlc/src/core/{text,contained}.ts), rendered by the two
+# What the core makes of a model's text (packages/pi-sdlc/src/core/{text,brief}.ts), rendered by the two
 # renderers the owner reads it with: pi's own Markdown component (pi-tui of ./npm) and cmark-gfm,
 # GitHub's parser (inline-render/inline-render.test.ts). `root` is the repository under test.
 {

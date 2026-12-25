@@ -991,6 +991,14 @@ describe("the overview gate (spec §8, X11): every requirement id named, one mor
     assert.ok(c1.context.includes("- Node 22 \\*is\\* installed"), "and the assumptions");
   });
 
+  test("a brief's terminal control characters are in no text: not in what the gate scans, the file or C1", () => {
+    const a = happy();
+    a.brief = ok({ overview: `${OVERVIEW.replace("AC-1", "AC\u001b-1")}\u001b[1;3r\u009b\u202e` });
+    const { effects, run } = handedOver(INPUT, defaultConfig(), a);
+    assert.equal(run.overview?.text, `${OVERVIEW}[1;3r\n\n${NO_SECTIONS}`);
+    assert.ok(!/(?![\t\n])\p{Cc}|\u202e|\\u00|\\u202e/u.test(JSON.stringify(checkpoints(effects)) + run.overview?.text));
+  });
+
   test("signals are listed and the tier is untouched, whatever the proposal", () => {
     const FAN: Design["riskSignals"] = [{ signal: "high_fan_in", path: "src/util.ts", why: "imported everywhere" }];
     const a = happy();

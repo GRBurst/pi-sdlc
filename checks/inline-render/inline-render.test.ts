@@ -4,13 +4,18 @@
 //    exactly as it does with a plain word there, the word replaced by `oneLine` of the text: no style, block, link or math appears, and
 //    no character goes missing.
 //  - Such a line cut to a length (`cutLine`): it must render as the start of the whole line and "…".
-//  - The core's sections after a brief that may leave anything open (`contained`): they must render as they do alone.
+//  - An overview.md as the view shows it (`makeOverviewRenderer`, with pi's components): whatever its brief leaves open, the core's sections
+//    and the footer must be the lines they are alone, and nothing may steer the terminal. In the file, which GitHub shows as one text, only
+//    what `tidyBrief` closes is kept from them.
+//  - The documents of this repository: `tidyBrief` must leave them as they are.
 // TEXTS sets how many random texts are tried, SEED which.
 import { spawnSync } from "node:child_process";
+import { globSync, readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
-import { appendOverviewSections, overviewSections } from "../../packages/pi-sdlc/src/core/brief.ts";
+import { makeOverviewRenderer } from "../../packages/pi-sdlc/src/adapter/overview-view.ts";
+import { appendOverviewSections, c1Checkpoint, overviewParts, overviewSections, tidyBrief } from "../../packages/pi-sdlc/src/core/brief.ts";
 import { overviewFooter } from "../../packages/pi-sdlc/src/core/overview-footer.ts";
 import { adjustProposal, proposalMarkdown } from "../../packages/pi-sdlc/src/core/proposal.ts";
 import { cutLine, inline, oneLine, span } from "../../packages/pi-sdlc/src/core/text.ts";
@@ -23,7 +28,7 @@ const { MODULES, CMARK_GFM } = process.env;
 if (!MODULES || !CMARK_GFM) throw new Error("MODULES (a node_modules with pi-tui) and CMARK_GFM (the program) are required");
 const TEXTS = Number(process.env.TEXTS ?? 4000);
 const SEED = Number(process.env.SEED ?? 1);
-const { Markdown } = await import(pathToFileURL(`${MODULES}/@earendil-works/pi-tui/dist/index.js`).href);
+const { Box, Markdown, Text } = await import(pathToFileURL(`${MODULES}/@earendil-works/pi-tui/dist/index.js`).href);
 
 /** Two plain words, for the document that shows what the place itself looks like. */
 const WORDS = ["Zqaqz", "Zwbwz"] as const;
@@ -103,9 +108,18 @@ function briefs(): { brief: string; design: Design }[] {
   // what ends the title or the label of a definition, math, html and fences, or nothing
   const ends = ["]:", "b]:", "]: b", "\"", "a\"", "\"a\"", "'", ")", "(a)", "$$", "\\]", "-->", "?>", "]]>", "</pre>", "```", "~~~", "<b>", "x", "x", ""];
   const text = (): string => (rng.chance(0.7) ? rng.pick(ends) : hostileText(rng));
-  return Array.from({ length: TEXTS * 2 }, () => ({ brief: hostileMarkdown(rng), design: designWith(text(), text()) }));
+  return [
+    ...FOUND.map((brief) => ({ brief: `# A flag\n\n**Tier** standard.\n\n${brief}`, design: designWith("The database may be dropped", "All users get the role [admin]") })),
+    ...Array.from({ length: TEXTS * 2 }, () => ({ brief: hostileMarkdown(rng), design: designWith(text(), text()) })),
+  ];
 }
-const AFTER_A_BRIEF = "the overview's sections, after a brief that may leave anything open";
+/** The briefs that a review found: a scroll region, line-drawing characters, math behind a tab, an element behind an address. */
+const FOUND = ["Text.\u001b[1;3r", "Text.\u001b(0", "Text.\u001b)0\u000e", "x\t\\[", "x\t$$", "www.\f<details>", "[a", "<pre>", "[a]: b \"c"];
+
+const ID_LINES = ["", "- ", "2. ", "> ", "- [x] ", "- a\n  - "].map((mark) => `${mark}[AC-2]: Unchanged`);
+const ID_LINE = "a definition with a requirement id for its label is shown";
+/** Briefs that leave a fence open, at the top level and in a list. */
+const OPEN_FENCES = ["```ts\na", "~~~~\na\n~~~", "- ```\n  a", "- a\n\n  ```\n  b\n", "1. ```\n   a\n   ```\n2. ```\n   b", "1. ```sh\n   a\n   ```\n\nb"];
 
 /** Fails with the first few texts that render as something else. */
 function noneOf(wrong: readonly string[], tried: number): void {
@@ -120,7 +134,16 @@ const CLOSE = 0x10f100;
 /** A theme that writes each style as a pair of private characters no generated text has. */
 const theme = Object.fromEntries(STYLES.map((name, i) => [name, (s: string) => String.fromCodePoint(OPEN + i) + s + String.fromCodePoint(CLOSE + i)]));
 
-const linesByPi = (markdown: string): string[] => (new Markdown(markdown, 0, 0, theme).render(600) as string[]).map((l) => l.trimEnd());
+const trimmed = (lines: string[]): string[] => lines.map((l) => l.trimEnd());
+const linesByPi = (markdown: string): string[] => trimmed(new Markdown(markdown, 0, 0, theme).render(600));
+
+const entry = makeOverviewRenderer({ Box, Text, Markdown, getMarkdownTheme: () => theme });
+/** The lines of the entry in the session, without the box's margin. */
+const linesOfEntry = (path: string, text: string): string[] =>
+  trimmed((entry({ data: { path, text } }, { expanded: false }, {}) as { render(width: number): string[] }).render(602)).slice(1, -1).map((l) => l.slice(1));
+/** What pi writes for colours and links. */
+const OWN_SEQUENCES = /\u001b\[[\d;]*m|\u001b\]8;[^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+const STEERS = /(?![\t\n])\p{Cc}|[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
 
 /** What pi shows: each character with the styles it has. */
 interface Shown { readonly text: string; readonly styles: string[] }
@@ -208,15 +231,48 @@ describe("pi's Markdown component", () => {
     noneOf(wrong, some.length);
   });
 
-  test(AFTER_A_BRIEF, () => {
+  test("an overview's sections and footer in the view, after a brief that may leave anything open", () => {
+    const path = "/launch/overview.md";
     const wrong: string[] = [];
     const some = briefs();
     for (const { brief, design } of some) {
-      const alone = linesByPi(overviewSections(design));
-      const got = linesByPi(appendOverviewSections(brief, design));
+      const text = appendOverviewSections(brief, design);
+      const { summary, pointer } = overviewFooter(text, path);
+      const alone = [...linesByPi(overviewSections(design)), ...linesByPi(summary), pointer];
+      const got = linesOfEntry(path, text);
       if (alone.some((l, i) => l !== got[got.length - alone.length + i])) wrong.push(`${JSON.stringify([brief, design.assumptions])} shows ${JSON.stringify(got)}`);
+      if (STEERS.test(text) || STEERS.test(got.join("\n").replace(OWN_SEQUENCES, ""))) wrong.push(`${JSON.stringify(brief)} steers the terminal`);
     }
     noneOf(wrong, some.length);
+  });
+
+  test("the first owner question as a background run posts it: a title that starts a comment hides nothing", () => {
+    const { name, prompt, context } = c1Checkpoint({ ...designOf("low"), title: "Strip <!-- comments" }, "critical", "/launch/overview.md", "`-->` is dropped.");
+    const shown = linesByPi(`Workflow x checkpoint ${name}: ${prompt}\nContext: ${JSON.stringify(context)}\nRespond with workflow_respond.`).join("\n");
+    assert.ok(shown.includes("Strip < !-- comments at tier critical? Overview: /launch/overview.md"), shown);
+  });
+
+  test(ID_LINE, () => {
+    for (const line of ID_LINES) assert.ok(linesByPi(tidyBrief(line)).join("\n").includes("[AC-2]: Unchanged"), line);
+  });
+});
+
+describe("the documents of this repository", () => {
+  const root = new URL("../../", import.meta.url).pathname;
+  const documents = globSync("{README,todo,docs/**/*,packages/**/*}.md", { cwd: root });
+
+  test("tidyBrief leaves them as they are, but for control characters", () => {
+    assert.ok(documents.length > 30 && documents.includes("README.md"), documents.join(" "));
+    for (const name of documents) {
+      const text = readFileSync(root + name, "utf8");
+      assert.equal(tidyBrief(text), text.replace(/[^\P{Cc}\t\n]/gu, ""), name);
+    }
+  });
+
+  test("the overview of an older version is shown in two parts", () => {
+    const parts = overviewParts(readFileSync(`${root}docs/pre-designed/pi-sdlc-followups-0.5/f3-witness-commands/02-overview.md`, "utf8"));
+    assert.equal(parts.length, 2);
+    assert.match(parts[1], /^## Design assumptions\n\n- [^#]*\n\n## Risk signals\n[^#]*$/);
   });
 });
 
@@ -229,18 +285,11 @@ const html = (s: string): string => s.replaceAll("&", "&amp;").replaceAll("<", "
 
 /** The documents as cmark-gfm's HTML, one process for all of them. */
 function shownByGitHub(docs: readonly string[]): string[] {
-  return parsedByGitHub(["--unsafe"], docs.join("\n\n<!--next-->\n\n")).split("<!--next-->").map((s) => s.trim().replace(MAIL, "$1"));
-}
-
-function parsedByGitHub(options: readonly string[], input: string): string {
-  const args = [...options, "-t", "html", ...["footnotes", "table", "strikethrough", "autolink", "tasklist"].flatMap((e) => ["-e", e])];
-  const { stdout, status, error } = spawnSync(CMARK_GFM as string, args, { input, encoding: "utf8", maxBuffer: 2 ** 30 });
+  const args = ["--unsafe", "-t", "html", ...["footnotes", "table", "strikethrough", "autolink", "tasklist"].flatMap((e) => ["-e", e])];
+  const { stdout, status, error } = spawnSync(CMARK_GFM as string, args, { input: docs.join("\n\n<!--next-->\n\n"), encoding: "utf8", maxBuffer: 2 ** 30 });
   if (status !== 0) throw error ?? new Error(`cmark-gfm exited with ${status}`);
-  return stdout;
+  return stdout.split("<!--next-->").map((s) => s.trim().replace(MAIL, "$1"));
 }
-
-/** What cmark-gfm writes for any html of the text, without --unsafe. */
-const HTML = "<!-- raw HTML omitted -->";
 
 describe("cmark-gfm, GitHub's parser", () => {
   const tried = pairs();
@@ -290,23 +339,13 @@ describe("cmark-gfm, GitHub's parser", () => {
     noneOf(wrong, lines.length);
   });
 
-  test(AFTER_A_BRIEF, () => {
-    const some = briefs();
-    const wrong: string[] = [];
-    // html of the brief's own is as wrong as a section that renders otherwise: a browser may leave its element open
-    const right = (d: { brief: string; design: Design }, shown: string, alone: string): boolean => shown.endsWith(alone) && !shown.includes(HTML);
-    const parsed = (docs: readonly string[]): string[] => parsedByGitHub([], docs.join("\n\n<!--next-->\n\n")).split(HTML).map((s) => s.trim());
-    for (let i = 0; i < some.length; i += 500) {
-      const part = some.slice(i, i + 500);
-      const alone = parsed(part.map((d) => overviewSections(d.design)));
-      const docs = part.map((d) => appendOverviewSections(d.brief, d.design));
-      const together = parsed(docs);
-      if (together.length === part.length && part.every((d, k) => right(d, together[k], alone[k]))) continue;
-      part.forEach((d, k) => { // one at a time: a brief that leaves something open takes the next document too
-        const shown = parsedByGitHub([], docs[k]).trim();
-        if (!right(d, shown, alone[k])) wrong.push(`${JSON.stringify([d.brief, d.design.assumptions])} shows ${shown}`);
-      });
-    }
-    noneOf(wrong, some.length);
+  test("the overview's sections in the file, after a brief that leaves a fence open", () => {
+    const design = designWith("[a]: b", "~~~");
+    const [alone] = shownByGitHub([overviewSections(design)]);
+    for (const brief of OPEN_FENCES) assert.ok(shownByGitHub([appendOverviewSections(brief, design)])[0].endsWith(alone), brief);
+  });
+
+  test(ID_LINE, () => {
+    for (const line of ID_LINES) assert.ok(shownByGitHub([tidyBrief(line)])[0].includes("[AC-2]: Unchanged"), line);
   });
 });

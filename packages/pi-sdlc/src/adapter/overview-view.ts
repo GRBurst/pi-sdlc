@@ -5,6 +5,7 @@
 // checkpoint's `context` (the overview's lines, capped) is the core's, see runtime-facts. `activate` (M2.9) registers the renderer with pi.
 // Adapter: pi and pi-tui come in through injection; no import of either.
 import { basename } from "node:path";
+import { OVERVIEW_FILE, overviewParts } from "../core/brief.ts";
 import { overviewFooter } from "../core/overview-footer.ts";
 
 export const OVERVIEW_ENTRY = "sdlc-overview";
@@ -50,8 +51,9 @@ interface ThemeLike {
 }
 
 /** The entry renderer: Box ⊃ Text(the file's name: overview.md, q3.md, adjust.md; spec §8) + Markdown(the whole text, 0, 0, markdown
- * theme) + the decision footer (slice footer-render): Markdown(footer.summary) and Text(footer.pointer, "Full text: <path>"), each
- * left out when empty, only when `data.path` is a string. The footer is the pure `overviewFooter(text, path)`, computed at render
+ * theme; an overview.md has one for the brief and one for the core's sections, `overviewParts`, so that nothing the brief leaves
+ * open reaches them) + the decision footer (slice footer-render): Markdown(footer.summary) and Text(footer.pointer, "Full text:
+ * <path>"), each left out when empty, only when `data.path` is a string. The footer is the pure `overviewFooter(text, path)`, computed at render
  * time from the stored entry: no I/O, nothing persisted changes, and old entries get the footer when they are rendered again. */
 export function makeOverviewRenderer(tui: TuiConstructors) {
   return (entry: { data?: { path?: unknown; text?: unknown } }, _options: { expanded: boolean }, theme: ThemeLike): unknown => {
@@ -59,8 +61,9 @@ export function makeOverviewRenderer(tui: TuiConstructors) {
     const box = new tui.Box(1, 1, bg);
     const path = entry.data?.path;
     const text = typeof entry.data?.text === "string" ? entry.data.text : "";
-    box.addChild(new tui.Text(basename(typeof path === "string" ? path : ""), 0, 0));
-    box.addChild(new tui.Markdown(text, 0, 0, tui.getMarkdownTheme()));
+    const name = basename(typeof path === "string" ? path : "");
+    box.addChild(new tui.Text(name, 0, 0));
+    for (const part of name === OVERVIEW_FILE ? overviewParts(text) : [text]) box.addChild(new tui.Markdown(part, 0, 0, tui.getMarkdownTheme()));
     if (typeof path === "string") {
       const footer = overviewFooter(text, path);
       if (footer.summary !== "") box.addChild(new tui.Markdown(footer.summary, 0, 0, tui.getMarkdownTheme()));

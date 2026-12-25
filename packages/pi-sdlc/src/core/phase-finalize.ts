@@ -38,8 +38,7 @@ import { STATUS_CMD, headCmd, parseHead, parseStatus } from "./phase-slices.ts";
 import { cleanupPrompt, indentRest, requirementLine } from "./prompts.ts";
 import { isUsageReport, renderReport, reportFacts } from "./report.ts";
 import { checkTail } from "./signature.ts";
-import { assumptionBullets, signalBullet } from "./brief.ts";
-import { contained } from "./contained.ts";
+import { assumptionBullets, signalBullet, tidyBrief } from "./brief.ts";
 import { inline, oneLine, span } from "./text.ts";
 import {
   INTEGRATION_WORKTREE_ID, INTEGRATION_WORKTREE_NAME, adjustmentSlice, finish, freshAgent, hasLedger, openedPlan, proceed, resultOf,
@@ -407,17 +406,17 @@ const artifactsDir = (cfg: SdlcConfig): string => cfg.artifacts.dir.split("/").f
 
 /** design.md: the approved design, its requirements (`<id> (<kind>): <text>`, §14.3), its assumptions, the alternatives it
  * rejected and its risk signals (the model's text one escaped line each, as the overview's appended sections have it; an
- * empty section says so), and the effective tier with the proposed one. The texts that are markdown leave nothing open (`contained`). */
+ * empty section says so), and the effective tier with the proposed one. The summary and the design are markdown, tidied as the brief is. */
 function designMarkdown(d: Design, tier: Tier): string {
   const assumptions = assumptionBullets(d);
   const options = d.alternatives.filter((a) => oneLine(a.option) !== "");
   const alternatives = options.length === 0 ? ["None."] : options.map((a) => `- ${inline(a.option)} (rejected: ${inline(a.whyRejected)})`);
   const signals = d.riskSignals.length === 0 ? ["None."] : d.riskSignals.map(signalBullet);
   return [
-    `# ${contained(d.title)}`, "", contained(d.summary), "", "## Design", "", contained(d.design), "", "## Requirements", "",
-    ...d.requirements.map((r) => `- ${indentRest(contained(requirementLine(r)))}`), "",
+    `# ${inline(d.title)}`, "", tidyBrief(d.summary), "", "## Design", "", tidyBrief(d.design), "", "## Requirements", "",
+    ...d.requirements.map((r) => `- ${indentRest(requirementLine(r))}`), "",
     "## Assumptions", "", ...assumptions, "", "## Alternatives", "", ...alternatives, "", "## Risk signals", "", ...signals, "",
-    "## Tier", "", `${tier} (proposed ${d.tier}): ${d.tierRationale}`, "",
+    "## Tier", "", `${tier} (proposed ${d.tier}): ${inline(d.tierRationale)}`, "",
   ].join("\n");
 }
 
@@ -425,11 +424,11 @@ function designMarkdown(d: Design, tier: Tier): string {
  * and a line that marks the adjustment slice (`adjustment`: its id, null when none was opened), which stands on all the others whatever
  * its planner listed. */
 function planMarkdown(plan: TddPlan, adjustment: string | null): string {
-  const lines = ["# Plan", "", `Suite check: ${plan.suiteCheck ?? "none"}`, ""];
+  const lines = ["# Plan", "", `Suite check: ${plan.suiteCheck === null ? "none" : span(plan.suiteCheck)}`, ""];
   for (const s of plan.slices) {
     lines.push(
       `## Slice ${s.id}`, "", `- goal: ${inline(s.goal)}`, ...(s.id !== adjustment && s.dependsOn?.length ? [`- depends on: ${s.dependsOn.join(", ")}`] : []),
-      `- files: ${s.files.join(", ")}`, `- tests: ${s.tests.join(", ")}`, `- check: ${span(s.check)}`,
+      `- files: ${s.files.map(span).join(", ")}`, `- tests: ${s.tests.map(span).join(", ")}`, `- check: ${span(s.check)}`,
       `- estimated implementation lines: ${s.estImplLines}`, `- covers: ${s.covers.join(", ")}`,
       ...(s.mechanical === true ? ["- mechanical: yes"] : []), ...(s.startAtCloud === true ? ["- starts at the cloud rung: yes"] : []),
       ...(s.id === adjustment ? ["- adjustment slice: yes, built on all the others"] : []), "",

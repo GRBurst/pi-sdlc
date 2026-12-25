@@ -4,12 +4,12 @@
 // ENCODED value of a checkpoint (prompt ≤ 1024 bytes, `JSON.stringify(context)` ≤ 4096 bytes,
 // `pew:validation.ts:16-17`), so every cap here is counted on the encoded bytes (`utf8Bytes`, the
 // core's one byte helper), with `JSON.stringify` as the measure of the context.
-import { contained } from "./contained.ts";
 import { contextSection, prompt as promptText, requirementsSection } from "./prompts.ts";
 import { quoteJson } from "./plan.ts";
 import { effectiveTier } from "./routing.ts";
 import { SCHEMAS } from "./schemas.ts";
-import { inline, oneLine as oneLineText, span, utf8Bytes } from "./text.ts";
+import { inline, oneLine, span, utf8Bytes } from "./text.ts";
+import { REQUIREMENT_PREFIX } from "./types.ts";
 import type { Design, Effect, StartContextItem, Tier } from "./types.ts";
 
 /** What C1's context may encode to: pew's 4096 less a margin (spec §8). */
@@ -42,7 +42,7 @@ function tierLine(design: Design, tier: Tier, tierFloor: Tier | undefined): stri
 const missingSection = (missing: readonly string[]): string =>
   missing.length === 0
     ? ""
-    : `Your previous overview did not name these requirements by their ids: ${[...new Set(missing.map(oneLineText))].join(", ")}. ` +
+    : `Your previous overview did not name these requirements by their ids: ${[...new Set(missing.map(oneLine))].join(", ")}. ` +
       "Write the whole overview again, and name each of them by its id exactly as listed above, as a word of its own: " +
       "not inside a longer id, and not joined to other letters, digits or hyphens.";
 
@@ -118,7 +118,7 @@ function occursAsToken(text: string, id: string): boolean {
 /** The design's assumptions, a bullet each (escaped, one line; a whitespace-only one is skipped), `None stated.` when none is left.
  * Shared by the overview and design.md. */
 export const assumptionBullets = (design: Design): string[] => {
-  const items = design.assumptions.filter((a) => oneLineText(a) !== "").map((a) => `- ${inline(a)}`);
+  const items = design.assumptions.filter((a) => oneLine(a) !== "").map((a) => `- ${inline(a)}`);
   return items.length === 0 ? ["None stated."] : items;
 };
 
@@ -129,6 +129,10 @@ export const signalBullet = (s: Design["riskSignals"][number]): string => `- ${s
 export const RISK_NOTE =
   "The design's risk signals are notes; they do not set the tier. The tier is scored from the planned files after the plan.";
 
+export const OVERVIEW_FILE = "overview.md";
+/** The first line of the core's sections (`overviewParts`). */
+const SECTIONS_HEADING = "## Design assumptions";
+
 /** The two sections the core appends to the brief's overview, so that the owner sees the design's assumptions and risk signals at C1
  * whatever the brief wrote (D24 Q4, X3; spec §8). `## Design assumptions`: each assumption a bullet, or `None stated.`. `## Risk signals`:
  * `- <signal> at <path>: <why>` per signal, a blank line (a list would swallow the next line), then the fixed line that the signals are notes and do not set the tier. Every field is the model's text: one line, the signal and the path as code spans (`span`),
@@ -137,20 +141,66 @@ export function overviewSections(design: Design): string {
   const assumptions = assumptionBullets(design);
   const signals = design.riskSignals.map(signalBullet);
   return [
-    "## Design assumptions", "", ...assumptions, "",
+    SECTIONS_HEADING, "", ...assumptions, "",
     "## Risk signals", "", ...signals, ...(signals.length === 0 ? [] : [""]),
     RISK_NOTE,
   ].join("\n");
 }
 
-/** What the owner reads of a brief is what pi's markdown view renders (M6.8 review M1), so the brief is made safe for the text the core appends
- * and for the gate that scans it: nothing it leaves open reaches that text, and no html comment hides a part of it (`contained`). */
-export const tidyBrief = (overview: string): string => contained(overview);
+/** What steers a terminal (every control character but a tab and a line end) or turns a line round. What joins characters stays: emoji need it. */
+const UNSEEN = /(?![\t\n])\p{Cc}|[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+/** A fence's first line: the blanks and the list markers before it, the run, the info string. */
+const FENCE_OPEN = /^((?:[ \t]|[-*+][ \t]|\d{1,9}[.)][ \t])*)(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE = /^[ \t]*(`{3,}|~{3,})\s*$/;
+/** At the start of a line, an item, a task or a quote: a bracket that holds a requirement id, before its colon. */
+const ID_LABEL = new RegExp(
+  String.raw`^(?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t]|\[[ xX]\] )*\[(?=[^\]]*\b(?:${Object.values(REQUIREMENT_PREFIX).join("|")})-\d)[^\]]*\](?=:)`,
+);
+/** The columns of the blanks and markers a line starts with; a tab ends at the next fourth. */
+const columns = (start: string): number => start.replace(/[^\t]{0,3}\t/g, "    ").length;
+
+/** Markdown a model wrote (the brief's overview; the design's texts in design.md), made safe for the text the core writes after it and for
+ * the gate that scans it (M6.8 review M1). It stays the author's but for this:
+ *  - characters that steer a terminal go (`UNSEEN`): they would reach what other components of the view show;
+ *  - `<!--` becomes `&lt;!--`: a comment would hide what follows, and the ids in it;
+ *  - `[AC-1]: text` becomes `[AC-1]\: text`: it is a link definition, which no renderer shows, and the gate counts its id;
+ *  - a code fence left open is closed on a line of its own, as far in as it began, so that this ends it in a list item too.
+ * Html, math and definitions left open end with their component in pi's view (`overviewParts`); in the file they may take what follows.
+ * Idempotent. */
+export function tidyBrief(overview: string): string {
+  const lines = overview.replace(/\r\n?/g, "\n").replace(UNSEEN, "").replaceAll("<!--", "&lt;!--").split("\n");
+  let open: { run: string; width: number; inItem: boolean } | null = null;
+  for (const [i, line] of lines.entries()) {
+    const indent = columns(/^[ \t]*/.exec(line)?.[0] ?? "");
+    if (open?.inItem && indent < open.width && line.trim() !== "") open = null; // the list item has ended, and the fence with it
+    if (open !== null) {
+      const run = FENCE_CLOSE.exec(line)?.[1];
+      if (run?.[0] === open.run[0] && run.length >= open.run.length && indent <= open.width + 3) open = null;
+      continue;
+    }
+    const m = FENCE_OPEN.exec(line);
+    if (m !== null && !(m[2][0] === "`" && m[3].includes("`"))) open = { run: m[2], width: columns(m[1]), inItem: m[1].trim() !== "" };
+    else lines[i] = line.replace(ID_LABEL, "$&\\");
+  }
+  if (open !== null) {
+    if (lines.at(-1) === "") lines.pop();
+    lines.push(" ".repeat(open.width) + open.run);
+  }
+  return lines.join("\n");
+}
 
 /** `overview.md` (spec §8): the tidied brief (`tidyBrief`) without its trailing whitespace, a blank line, the core's two sections, one final newline. */
 export function appendOverviewSections(overview: string, design: Design): string {
   const brief = tidyBrief(overview).trimEnd();
   return `${brief === "" ? "" : `${brief}\n\n`}${overviewSections(design)}\n`;
+}
+
+/** The text of `overview.md` as the brief and the core's sections, for a view that renders each apart, so that nothing a brief leaves open reaches
+ * the sections. They start at the last line that is their heading: the core writes it once after the brief, and no text of the design below it
+ * can be that line (`inline`, `span`). One part without such a line, or without a brief. */
+export function overviewParts(text: string): string[] {
+  const at = `\n${text}`.lastIndexOf(`\n${SECTIONS_HEADING}\n`);
+  return at <= 0 ? [text] : [text.slice(0, at), text.slice(at)];
 }
 
 /** The checkpoint effect of C1 without its `kind` (the machine adds it): `view` is the overview's
@@ -174,16 +224,14 @@ function cutWithin(text: string, room: number, size: (cp: string) => number): st
  * included (`JSON.stringify` writes a lone surrogate as a 6-byte `\udXXX`). */
 const elementBytes = (s: string): number => utf8Bytes(json(s));
 
-/** Newlines and other control characters (C0, DEL, C1) in a title, each run as one space: the dialog
- * shows the prompt on one line. Leading and trailing blanks go too. */
-const oneLine = (title: string): string => title.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
 const ELLIPSIS = "…";
 
 /** C1's prompt (§8): "Approve design ‹title› at tier ‹t›? Overview: ‹path›" in at most 1024 bytes.
  * The title is cut first, at a code-point boundary, with an `…` that is counted (nothing, not even
  * the `…`, when fewer than 3 bytes are left for it); the path is never cut. A path that leaves no
  * room even for an empty title is the caller's error (the adapter's launch dir is far shorter): a
- * RangeError, never a cut path. */
+ * RangeError, never a cut path. A dialog shows the prompt as it is, a background run as markdown, where `<!--` in the title would hide
+ * the tier: a blank in it reads well in both. */
 function c1Prompt(title: string, tier: Tier, overviewPath: string): string {
   const head = "Approve design ";
   const tail = ` at tier ${tier}? Overview: ${overviewPath}`;
@@ -195,7 +243,7 @@ function c1Prompt(title: string, tier: Tier, overviewPath: string): string {
         `whose fixed text takes ${fixed} bytes`,
     );
   }
-  const line = oneLine(title);
+  const line = oneLine(title).replaceAll("<!--", "< !--");
   if (utf8Bytes(line) <= room) return `${head}${line}${tail}`;
   const mark = utf8Bytes(ELLIPSIS);
   const shown = room < mark ? "" : `${cutWithin(line, room - mark, utf8Bytes)}${ELLIPSIS}`;

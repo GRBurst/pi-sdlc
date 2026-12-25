@@ -20,6 +20,7 @@ const FRAGMENTS = [
   "\\", "\\\\", "\\*", "\\(", "\\)", "\\[", "\\]", "\\(x\\)", "\\[x\\]", "\\$", "\\a", "\\frac{a}{b}", "\\`", "\\<b>",
   "$", "$$", "$x$", "$$x$$", "$x^2", "$5", " $ ", "$HOME", "$`x`$", "{", "}", "{#a}", "^", "^a^", "==a==", ":a:", ":::", "\"", "'", "%", "+",
   "a", "b", "x", "word", "1", "0..20", "é", "日本", "。", "“a”", "…", " ", " ", " ", "\n", "\t",
+  "\u001b[1;3r", "\u001b(0", "\u009b2J", "\u202e",
 ];
 
 /** A text that is not blank: single characters, or fragments with or without blanks between them. */
@@ -39,12 +40,14 @@ const OPENERS = [
   "<pre>", "<pre", "</pre>", "<script>", "<style>", "<textarea>", "<details>", "<div>", "</div>", "<b>", "<a href=\"x\">", "<a href='", "<!--", "-->", "<?x", "?>", "<!X", "<![CDATA[", "<a:b>", "<https://e.x>", "<https://e.x`>",
   "$$", "$$ a+b", "\\[", "\\[ a", "\\]", "\\(", "$", "[a", "[a]", "[a]:", "[a]: b", "[a]: <b", "[a]: b \"c", "[a]: b (c", "[a]: b 'c", "[^1]: a", "[", "]", "]:", "]: b", "\"", "'", "(", ")", "![a](", "\\", "\\\\", "\\`", "\\<b>",
   "| a | b |", "|---|---|", "| ` | <b> ` |", "`<b>`", "<mailto:a`>", "===", "---", "# a", "## Design assumptions", "**", "_", "~~", "a", "b c", "word",
+  "[AC-1]: x", "[AC-2]:", "\u001b[1;3r", "\u001b(0", "\u000e", "\u009b2J", "\u202e", "x\t$$", "www.\f<details>",
 ];
 
 /** What a last line can leave open at the top level. */
 const LAST = [
   "[a", "[a `b`", "[a]:", "[a]: b \"c", "[a]: b (c", "[a]: b 'c", "\\[", "\\[ a", "$$ a+b", "x\\[ a", "x $$ a+b", "```", "```js", "~~~ a", "```\n```\t", "```\n```~", "~~~\n~~~\u00a0",
   "<pre>", "<script>", "<textarea x", "<?x", "<!X", "<![CDATA[", "<!--", "<details>", "a <b>", "www.e.x\\<b>", "[^1]: a[^1]", "- [^1]: a\n\n[^1]",
+  "x\t\\[", "x\t$$", "www.\f<details>", "a\u001b[1;3r", "a\u001b(0", "a\u001b)0\u000e", "a\u001b[8m", "a\u001b]8;;x",
 ];
 
 /** Markdown whose fences, html, math, definitions and lists are opened anywhere and seldom closed. */
@@ -88,5 +91,6 @@ export const POSITIONS: readonly Position[] = [
   { name: "a bullet, once bare and once in brackets (phase-finalize.ts, report.ts)", doc: (a, b) => `- ${a} (rejected: ${b})\n- q3: ${b} (assessed: ${a})\n` },
   { name: "an option: bold, and the text under it (proposal.ts)", doc: (a, b) => `1. **${a}**\n   ${b}\n2. **${b}**\n   ${a}\n` },
   { name: "a second line after code spans (proposal.ts why)", doc: (a, b) => `S2: \`humanAt.shift2\` is \`high\`.\nEscalated by the guardian: ${a}\n\n- Escalated by the guardian: ${b}\n` },
+  { name: "the lines of a quote (report.ts, the message)", doc: (a, b) => `## Message\n\n> ${a}\n> ${b}\n>\n> ${a}\n\n## Tier\n`, never: BRACKET },
   { name: "under link definitions a brief wrote", doc: (a, b) => `[a]: http://e.x "t"\n[b]: http://e.x\n[a b]: http://e.x\n[x]: http://e.x\n[^1]: note\n\n- ${a}\n- ${b}\n` },
 ];

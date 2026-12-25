@@ -1822,8 +1822,8 @@ describe("M6.31: an S2 scope ruling (spec §5.6 Applying, §9; AC16)", () => {
       const alphaPlan = s.git("show", `${FEATURE}:docs/sdlc/${SLUG}/plan.md`).split("## Slice beta")[0].split("## Slice alpha")[1] ?? "";
       const planLine = (k: string): string[] => alphaPlan.split("\n").filter((l) => l.startsWith(`- ${k}: `));
       assert.equal(planLine("files").length, 1, alphaPlan);
-      assert.ok(planLine("files")[0].split(": ")[1].split(", ").includes(EXTRA), alphaPlan);
-      assert.ok(!planLine("tests").some((l) => l.split(": ")[1].split(", ").includes(EXTRA)), alphaPlan);
+      assert.ok(planLine("files")[0].split(": ")[1].split(", ").includes(`\`${EXTRA}\``), alphaPlan);
+      assert.ok(!planLine("tests").some((l) => l.split(": ")[1].split(", ").includes(`\`${EXTRA}\``)), alphaPlan);
       assert.deepEqual(worktreePaths(s.git), [s.repo]);
       assertCallerUnchanged(s);
     });

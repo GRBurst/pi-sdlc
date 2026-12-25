@@ -935,13 +935,13 @@ const DESIGN_MD = [
 const PLAN_MD = [
   "# Plan",
   "",
-  "Suite check: npm test",
+  "Suite check: `npm test`",
   "",
   "## Slice alpha",
   "",
   "- goal: Do alpha",
-  "- files: src/alpha.ts",
-  "- tests: test/alpha.test.ts",
+  "- files: `src/alpha.ts`",
+  "- tests: `test/alpha.test.ts`",
   "- check: `node --test test/alpha.test.ts`",
   "- estimated implementation lines: 40",
   "- covers: AC-1, AC-2",
@@ -950,8 +950,8 @@ const PLAN_MD = [
   "",
   "- goal: Do beta",
   "- depends on: alpha",
-  "- files: src/beta.ts",
-  "- tests: test/beta.test.ts",
+  "- files: `src/beta.ts`",
+  "- tests: `test/beta.test.ts`",
   "- check: `node --test test/beta.test.ts`",
   "- estimated implementation lines: 40",
   "- covers: AC-1, AC-2",
@@ -1002,7 +1002,7 @@ describe("artifacts.commit (spec §9, OQ6, §19 A2)", () => {
     const plan: TddPlan = { slices: [slice("alpha", { mechanical: true, startAtCloud: true })], suiteCheck: null };
     const w = writeOf(drive({}, { cfg: ARTIFACTS(), plan, tier: "critical" }).effects, "worktree");
     assert.equal(w.files["docs/sdlc/context-flag/plan.md"], [
-      "# Plan", "", "Suite check: none", "", "## Slice alpha", "", "- goal: Do alpha", "- files: src/alpha.ts", "- tests: test/alpha.test.ts",
+      "# Plan", "", "Suite check: none", "", "## Slice alpha", "", "- goal: Do alpha", "- files: `src/alpha.ts`", "- tests: `test/alpha.test.ts`",
       "- check: `node --test test/alpha.test.ts`", "- estimated implementation lines: 40", "- covers: AC-1, AC-2", "- mechanical: yes", "- starts at the cloud rung: yes", "",
     ].join("\n"));
   });
@@ -2252,9 +2252,11 @@ describe("M6.25 design.md lists the requirements, the assumptions, the alternati
 
   test("what the design's own markdown leaves open ends before the core's next section", () => {
     const text = designOf({
-      ...RICH, title: "A <details>", summary: "Uses:\n\n```\ncode", design: "<pre>\nx", requirements: [{ id: "AC-1", kind: "ac", text: "see <!-- this" }],
+      ...RICH, title: "~~~ <mode>\n# x", summary: "Uses:\n\n```\ncode\u001b(0", design: "`Set<a>` <!-- x", requirements: [{ id: "AC-1", kind: "ac", text: "a <b>" }],
+      tierRationale: "Small.\n\n## Risk signals\n\nNone.",
     });
-    assert.ok(text.startsWith("# A \\<details>\n\nUses:\n\n```\ncode\n```\n\n## Design\n\n\\<pre>\nx\n\n## Requirements\n\n- AC-1 (ac): see &lt;!-- this\n\n## Assumptions\n"), text);
+    assert.ok(text.startsWith("# \\~\\~\\~ \\<mode> # x\n\nUses:\n\n```\ncode(0\n```\n\n## Design\n\n`Set<a>` &lt;!-- x\n\n## Requirements\n\n- AC-1 (ac): a <b>\n\n## Assumptions\n"), text);
+    assert.ok(text.endsWith("## Tier\n\nstandard (proposed low): Small. ## Risk signals None.\n"), text);
   });
 });
 
@@ -2280,7 +2282,7 @@ describe("M6.25 plan.md lists each slice's covers and marks the adjustment slice
       const text = planOf({ plan: ADJ, facts: { adjust: stage } });
       assert.equal(text, [
         PLAN_MD,
-        "## Slice gamma", "", "- goal: Log the copy", "- files: src/gamma.ts", "- tests: test/gamma.test.ts", "- check: `node --test test/gamma.test.ts`",
+        "## Slice gamma", "", "- goal: Log the copy", "- files: `src/gamma.ts`", "- tests: `test/gamma.test.ts`", "- check: `node --test test/gamma.test.ts`",
         "- estimated implementation lines: 40", "- covers: AC-2", "- adjustment slice: yes, built on all the others", "",
       ].join("\n"));
     });
@@ -3887,11 +3889,16 @@ describe("M6.25 review N1/N2: blank list items and the plan's model text", () =>
     assert.deepEqual(l.slice(l.indexOf("## Alternatives") + 1, l.indexOf("## Risk signals")), ["", "None.", ""]);
   });
 
-  test("N2: plan.md's goal is one escaped line and the check a code span", () => {
-    const plan: TddPlan = { slices: [slice("alpha", { goal: "Do it\n# Heading *x*", check: "sh -c 'a `b`'\n# x" })], suiteCheck: null };
+  test("N2: plan.md's goal is one escaped line, the checks and paths are code spans", () => {
+    const plan: TddPlan = {
+      slices: [slice("alpha", { goal: "Do it\n# Heading *x*", check: "sh -c 'a `b`'\n# x", files: ["src/__init__.py", "a*.ts"], tests: ["t/*_a_*.ts"] })],
+      suiteCheck: "node --test test/*.ts && node test/*.mjs",
+    };
     const lines = planOf(plan).split("\n");
     assert.ok(lines.includes("- goal: Do it # Heading \\*x\\*"), lines.join("\n"));
     assert.ok(lines.includes("- check: ``sh -c 'a `b`' # x``"), lines.join("\n"));
+    assert.ok(lines.includes("- files: `src/__init__.py`, `a*.ts`") && lines.includes("- tests: `t/*_a_*.ts`"), lines.join("\n"));
+    assert.ok(lines.includes("Suite check: `node --test test/*.ts && node test/*.mjs`"), lines.join("\n"));
     assert.equal(lines.filter((l) => l.startsWith("#")).length, 2);
   });
 });

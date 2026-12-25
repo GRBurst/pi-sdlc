@@ -321,9 +321,10 @@ in {
       inline-render-round-bracket = inlineRender (planted "inline-render-round-bracket" "sed -i 's|^const MARKUP = new RegExp(\\[|&/[(]/,|' packages/pi-sdlc/src/core/text.ts");
       inline-render-footnote = inlineRender (planted "inline-render-footnote" "sed -i '/ a footnote.s text/d' packages/pi-sdlc/src/core/text.ts");
       inline-render-asterisk = inlineRender (planted "inline-render-asterisk" "sed -i '/ but not one between blanks$/d' packages/pi-sdlc/src/core/text.ts");
-      # around the escape: a text taken for the core's own line, a definition that hides the overview's sections, a cut code span left open
+      # around the escape: a text taken for the core's own line, the overview in one component, a terminal's control characters, a cut code span left open
       inline-render-own-line = inlineRender (planted "inline-render-own-line" "sed -i 's/(l.startsWith(\"## \") || /(/' packages/pi-sdlc/src/core/overview-footer.ts");
-      inline-render-definition = inlineRender (planted "inline-render-definition" "sed -i 's/\\.replace(LABEL, .*);/;/' packages/pi-sdlc/src/core/contained.ts");
+      inline-render-one-component = inlineRender (planted "inline-render-one-component" "sed -i 's/ ? overviewParts(text) : \\[text\\]/ ? [text] : [text]/' packages/pi-sdlc/src/adapter/overview-view.ts");
+      inline-render-control = inlineRender (planted "inline-render-control" "sed -i 's/\\.replace(UNSEEN, \"\")//' packages/pi-sdlc/src/core/brief.ts");
       inline-render-cut-code = inlineRender (planted "inline-render-cut-code" "sed -i 's/…\${pad}\${ticks}/…\${pad}/' packages/pi-sdlc/src/core/text.ts");
       format-unformatted = format (planted "format-unformatted" "printf '{a=1;}\\n' > checks/unformatted.nix");
       # AC-17: the manifest check's negative cases, over a planted copy of the source

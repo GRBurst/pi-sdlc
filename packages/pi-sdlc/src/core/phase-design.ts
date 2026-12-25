@@ -4,7 +4,7 @@
 // result fails it (§15), also an evidence or `phase` effect that fails. Every step is one effect and
 // one `advance`; the sub-state names the effect that is being awaited. The phase never reads usage
 // and never seals its end: the machine does both for every phase. Pure: no node, pi or pew imports.
-import { appendOverviewSections, briefPrompt, c1Checkpoint, overviewProblems, tidyBrief } from "./brief.ts";
+import { OVERVIEW_FILE, appendOverviewSections, briefPrompt, c1Checkpoint, overviewProblems, tidyBrief } from "./brief.ts";
 import { READ_CAP, classifyRead, gitCmd, readCmd } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
 import { guidesFor, lsFiles, repoLanguages } from "./languages.ts";
@@ -24,7 +24,6 @@ const PRE_DESIGN_TIER: Tier = "standard";
 const LS_FILES = "git ls-files -z";
 
 const C2 = "sdlc-raise-critical";
-const OVERVIEW_FILE = "overview.md";
 
 /** The brief agents the overview gate allows: the first (0) and one more (1) after a miss (spec §8, X11). */
 type Attempt = 0 | 1;

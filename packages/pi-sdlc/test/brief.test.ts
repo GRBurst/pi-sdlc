@@ -7,7 +7,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  C1_CONTEXT_MAX, C1_PROMPT_MAX, TRUNCATION_LINE, appendOverviewSections, briefPrompt, c1Checkpoint, overviewProblems, overviewSections, tidyBrief,
+  C1_CONTEXT_MAX, C1_PROMPT_MAX, TRUNCATION_LINE, appendOverviewSections, briefPrompt, c1Checkpoint, overviewParts, overviewProblems, overviewSections, tidyBrief,
 } from "../src/core/brief.ts";
 import { contextListing, requirementsSection } from "../src/core/prompts.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
@@ -15,6 +15,8 @@ import { inline, oneLine, span } from "../src/core/text.ts";
 import { RISK_SIGNAL_KINDS } from "../src/core/types.ts";
 import type { Design, RiskSignalKind, StartContextItem, Tier } from "../src/core/types.ts";
 import { cpuTimed } from "./support/cpu-time.ts";
+import { hostileMarkdown, hostileText } from "./support/hostile-text.ts";
+import { Rng } from "./support/sim.ts";
 import { PewValidationError, pewInput, validateCheckpoint } from "./support/pew-validation.ts";
 
 /** mulberry32: a small deterministic PRNG over a 32-bit seed. */
@@ -206,6 +208,13 @@ describe("c1Checkpoint: the shape and the prompt", () => {
     const cut = c1Checkpoint({ ...DESIGN, title: "ab\ncd ".repeat(400) }, TIER, OVERVIEW_PATH, "x");
     assert.ok(cut.prompt.includes("ab cd ab cd") && cut.prompt.includes("… at tier"));
     assert.ok(!/[\u0000-\u001f\u007f-\u009f]/.test(cut.prompt));
+  });
+
+  test("a title cannot turn the line round, nor hide the tier: a background run shows the prompt as markdown, a dialog as it is", () => {
+    const prompt = (title: string): string => c1Checkpoint({ ...DESIGN, title }, TIER, OVERVIEW_PATH, "`-->`").prompt;
+    assert.equal(prompt("a\u202eb"), `Approve design a b at tier ${TIER}? Overview: ${OVERVIEW_PATH}`);
+    assert.equal(prompt("Strip <!-- comments"), `Approve design Strip < !-- comments at tier ${TIER}? Overview: ${OVERVIEW_PATH}`);
+    assert.equal(prompt("Map<K, V> * 2"), `Approve design Map<K, V> * 2 at tier ${TIER}? Overview: ${OVERVIEW_PATH}`, "no backslash");
   });
 
   test("the effect minus kind and view is what pew's checkpoint() accepts", () => {
@@ -403,7 +412,7 @@ describe("c1Checkpoint: properties over random input (seeded)", () => {
       const tail = ` at tier ${tier}? Overview: ${path}`;
       assert.ok(e.prompt.startsWith(head) && e.prompt.endsWith(tail), `${label}: head and tail are the template's, the path whole`);
       const shown = e.prompt.slice(head.length, e.prompt.length - tail.length);
-      const line = title.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim(); // F7: what the dialog shows of the title
+      const line = oneLine(title); // F7: what the dialog shows of the title
       assert.ok(!/[\u0000-\u001f\u007f-\u009f]/.test(shown), `${label}: no control character in the title`);
       assert.equal(e.view, path);
       assert.equal(e.name, NAME);
@@ -975,19 +984,64 @@ describe("tidyBrief: what the owner sees is what the gate counts and what the co
     assert.equal(tidyBrief("# T\n\n```\ncode"), "# T\n\n```\ncode\n```");
     assert.equal(tidyBrief("# T\n\n```ts\ncode\n"), "# T\n\n```ts\ncode\n```");
     assert.equal(tidyBrief("~~~~\ncode"), "~~~~\ncode\n~~~~");
-    assert.equal(tidyBrief("   `````\ncode\n```\nmore"), "   `````\n   code\n   ```\n   more\n   `````", "a shorter run does not close it; the indent, which is not shown, holds in a list item too");
+    assert.equal(tidyBrief("   `````\ncode\n```\nmore"), "   `````\ncode\n```\nmore\n   `````", "a shorter run does not close it");
+    assert.equal(tidyBrief("```\ncode\n    ```\nmore"), "```\ncode\n    ```\nmore\n```", "nor one four columns further in");
+    assert.equal(tidyBrief("```\ncode\n   ```\nmore"), "```\ncode\n   ```\nmore", "but one three columns in");
     assert.equal(tidyBrief("~~~\ncode\n```\nmore"), "~~~\ncode\n```\nmore\n~~~", "another character does not close it");
     assert.equal(tidyBrief("```\na\n```\n\n```\nb"), "```\na\n```\n\n```\nb\n```", "the second fence is the open one");
   });
 
   test("a closed fence, an indented code block and a backtick line that is no fence are left alone", () => {
-    for (const t of ["```\na\n```", "```\na\n````", "~~~~\na\n~~~~~~\nb", "    ```\n    code", "``` `x` ```\ntext", "``\ntext"]) {
+    for (const t of ["```\na\n```", "```\na\n````", "~~~~\na\n~~~~~~\nb", "    ```\n    code\n    ```", "``` `x` ```\ntext", "``\ntext"]) {
       assert.equal(tidyBrief(t), t, JSON.stringify(t));
     }
   });
 
-  test("it is idempotent", () => {
-    for (const t of ["<!-- x", "```\nx", "~~~~\n<!-- AC-1", "plain"]) assert.equal(tidyBrief(tidyBrief(t)), tidyBrief(t), t);
+  test("a fence in a list item is one: closed there, not by a line behind the list, which would open another", () => {
+    for (const t of [
+      "1. ```sh\n   npm i\n   ```\n2. ```sh\n   npm test\n   ```\n\n## Rollout\n\n- a", "10. ```\n    a\n    ```\n\nb", "-\t```\n\ta\n\t```\nb", "- - ~~~\n    a\n    ~~~\nb",
+      "1. Do:\n    ```sh\n    npm i\n   ```\n\n## Rest", "- ```\n  the item ends, and with it the fence\n\nb", "- a\n\n  ```\n  code\n  ```\nb",
+    ]) assert.equal(tidyBrief(t), t);
+    assert.equal(tidyBrief("- ```\n  code\n\n  more"), "- ```\n  code\n\n  more\n  ```", "a blank line ends no item");
+    assert.equal(tidyBrief("- a\n\n  ```\n  code\n"), "- a\n\n  ```\n  code\n  ```");
+    assert.equal(tidyBrief("- ```\n  a\n\nb\n\n```\nc"), "- ```\n  a\n\nb\n\n```\nc\n```", "the open one is the last");
+  });
+
+  test("a definition of a requirement id, which no renderer shows, becomes text: the gate counts the id", () => {
+    assert.equal(tidyBrief("- [AC-1]: The list keeps its order.\n- [AC-2]: Unchanged"), "- [AC-1]\\: The list keeps its order.\n- [AC-2]\\: Unchanged");
+    for (const mark of ["", "  ", "* ", "1. ", "12) ", "> ", "> - ", "- [ ] ", "-\t", "    "]) {
+      assert.equal(tidyBrief(`${mark}[INV-10]: Unchanged`), `${mark}[INV-10]\\: Unchanged`);
+    }
+    assert.equal(tidyBrief("[**NEG-1**, CT-2]: x"), "[**NEG-1**, CT-2]\\: x");
+    for (const t of ["[why]: http://e.x", "[^1]: a note on AC-1", "see [AC-1]: x", "[AC-1](http://e.x)", "[AC-1] : x", "[XAC-1]: x", "```\n[AC-1]: x\n```"]) assert.equal(tidyBrief(t), t);
+  });
+
+  test("no character that steers a terminal or turns a line round is left; tabs, line ends and joined emoji are", () => {
+    assert.equal(tidyBrief("a\u001b[1;3r\u001b(0\u000e\u0000\u007f\u009bb\f\v\u0085"), "a[1;3r(0b");
+    assert.equal(tidyBrief("a\r\nb\rc\n\td"), "a\nb\nc\n\td");
+    assert.equal(tidyBrief("\u061c\u200e\u200fa\u202a\u202b\u202c\u202d\u202eb\u2066\u2067\u2068\u2069"), "ab");
+    assert.equal(tidyBrief("👩\u200d💻 a\u200bb\u200cc"), "👩\u200d💻 a\u200bb\u200cc");
+    assert.equal(tidyBrief("<\u0000!--\n`\u0001``\nx"), "&lt;!--\n```\nx\n```", "before the other rules");
+  });
+
+  test("everything else is the author's: html, math, notes and links stay as they are", () => {
+    const t = "<details>\n\n$$ a $$\n\n[a]: http://e.x \"t\"\n[^1]: n\n\n`Promise<User | null>` or `Set<string>`\n\n| `a || b` |\n|---|\n\n> q\nlazy";
+    assert.equal(tidyBrief(t), t);
+  });
+
+  test("property (seeded): it is idempotent, as the gate and the sections each apply it", () => {
+    const rng = new Rng(0x7a11);
+    for (let i = 0; i < 5000; i++) {
+      const once = tidyBrief(hostileMarkdown(rng));
+      assert.equal(tidyBrief(once), once);
+    }
+  });
+
+  test("linear in the length", () => {
+    for (const part of ["`", "```\n", "- ```\n", "- ", "1. ", "1", " ", "\t", "> ", "[", "[AC-1", "[AC-1 ", "\u001b", "<!--"]) {
+      const { ms } = cpuTimed(() => tidyBrief(part.repeat(Math.ceil(100_000 / part.length))));
+      assert.ok(ms < 1000, `${JSON.stringify(part)}: ${ms} ms`);
+    }
   });
 
   test("appendOverviewSections applies it: the sections follow a visible `&lt;!--` and a closed fence, and are the last lines", () => {
@@ -996,5 +1050,29 @@ describe("tidyBrief: what the owner sees is what the gate counts and what the co
     assert.equal(appendOverviewSections("# T\n\nAC-1 AC-2\n\n<!-- note", d), `# T\n\nAC-1 AC-2\n\n&lt;!-- note\n\n${sections}\n`);
     assert.equal(appendOverviewSections("# T\n\n```\ncode\n", d), "# T\n\n```\ncode\n```\n\n" + sections + "\n");
     assert.equal(appendOverviewSections("~~~~\ncode", d), `~~~~\ncode\n~~~~\n\n${sections}\n`);
+  });
+});
+
+describe("overviewParts: the brief and the core's sections, for a view that renders them apart", () => {
+  const HEADING = "## Design assumptions";
+
+  test("split at the last line that is the core's heading; nothing is lost", () => {
+    const brief = `# T\n\n${HEADING}\n\nNone.`;
+    assert.deepEqual(overviewParts(appendOverviewSections(brief, DESIGN)), [`${brief}\n\n`, `${overviewSections(DESIGN)}\n`]);
+  });
+
+  test("a text without that line, or with nothing above it, is one part", () => {
+    for (const t of ["", "# T\n\nold", `x ${HEADING}\ny`, `# T\n${HEADING} of mine\n`, appendOverviewSections("", DESIGN)]) assert.deepEqual(overviewParts(t), [t]);
+  });
+
+  test("property (seeded): whatever the brief and the design say, the second part is the core's sections", () => {
+    const rng = new Rng(0x5b117);
+    const text = (): string => (rng.chance(0.3) ? rng.pick([HEADING, `a\n${HEADING}\nb`, `${HEADING}\r`]) : hostileText(rng));
+    for (let i = 0; i < 3000; i++) {
+      const d = { ...DESIGN, assumptions: [text(), text()], riskSignals: [{ signal: "high_fan_in" as const, path: text(), why: text() }] };
+      const parts = overviewParts(appendOverviewSections(`# T\n${hostileMarkdown(rng)}\n${text()}`, d));
+      assert.equal(parts.length, 2);
+      assert.equal(parts[1], `${overviewSections(d)}\n`);
+    }
   });
 });
