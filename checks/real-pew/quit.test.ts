@@ -5,9 +5,10 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ONE_SLICE, closeAll, counted, essence, nothingLeft, pause, play, term, tipOf, told } from "./play.ts";
+import { ONE_SLICE, answer, closeAll, counted, essence, nothingLeft, pause, play, term, tipOf, told } from "./play.ts";
 import type { End, Played, PlayOptions, Stop } from "./play.ts";
-import type { Pi, RunOnDisk, World } from "./world.ts";
+import { world } from "./world.ts";
+import type { Pi, RunOnDisk, Terminal, World } from "./world.ts";
 
 const RED = "implement:base:1.0";
 const GREEN = "implement:base:2.0";
@@ -69,6 +70,33 @@ describe("quitting pi with a run in the foreground", { concurrency: true }, () =
       assert.deepEqual(cut.states, [...stops.map(() => "interrupted"), "completed"]);
       assert.equal(cut.w.offered().length, stops.length);
       await asWhole(cut, again);
+    });
+  }
+
+  // the nix check gives a terminal; a sandbox may refuse one
+  const skip = process.env.TERMINAL === undefined && "no terminal";
+  const ways: Record<string, (t: Terminal) => void> = { "Ctrl-C twice": (t) => t.type("\x03\x03"), "closing the window": (t) => t.close() };
+  for (const [name, leave] of Object.entries(ways)) {
+    test(`in a terminal, ${name}: the next start offers the run, and it completes`, { skip }, async () => {
+      let ended = false;
+      const w = await world({ approve: (prompt) => !prompt.includes("critical"), script: (r) => (ended ? answer(r, ONE_SLICE) : new Promise(() => undefined)) });
+      try {
+        const t = w.terminal();
+        await t.sees("(local) fast"); // the line below the input: pi reads it now
+        t.type("/sdlc-hybrid Add a context flag");
+        await t.sees("Add a context flag");
+        t.type("\r");
+        await until(() => w.requests.length > 0);
+        leave(t);
+        await t.exited;
+        assert.equal(w.run()?.state, "interrupted");
+        ended = true;
+        const pi = w.start();
+        await w.until("the end of the run", pi, () => ["completed", "failed", "stopped"].includes(w.run()?.state ?? ""));
+        assert.deepEqual([w.offered().length, w.result().status], [1, "completed"], w.result().message);
+      } finally {
+        await w.close();
+      }
     });
   }
 

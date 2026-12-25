@@ -136,6 +136,17 @@ export interface Pi {
   readonly exited: Promise<void>;
 }
 
+/** pi as a person has it: its own interface in a terminal. */
+export interface Terminal {
+  type(keys: string): void;
+  /** Until pi has drawn a text that holds this; fails when the terminal ends before. */
+  sees(text: string): Promise<void>;
+  /** Closes the window: the kernel hangs up on pi. */
+  close(): void;
+  /** pi itself has ended. */
+  readonly exited: Promise<void>;
+}
+
 /** What pew has on disk for the one run. */
 export interface RunOnDisk {
   readonly runId: string;
@@ -159,6 +170,8 @@ export interface World {
   kills(): string[];
   /** Starts pi on the one session; a run that is interrupted is resumed. */
   start(): Pi;
+  /** The same in a terminal (`script` of util-linux makes one). */
+  terminal(): Terminal;
   /** Launches with the command; ends when the process does or the run has ended. */
   launch(pi: Pi, task: string): void;
   /** All runs, by their ids, and the one of a world that has one. */
@@ -294,6 +307,8 @@ exec ${realGit} "$@"
   mkdirSync(at("tmp"));
   for (const key of Object.keys(env)) if (key.startsWith("PI_") && key !== "PI_OFFLINE") delete env[key];
   const cli = join(MODULES, "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
+  const session = ["--model", "local/fast", "--session-id", SESSION];
+  const windows: ChildProcess[] = [];
   const alive = new Set<Pi>();
   const lives: Pi[] = [];
   let closed = false;
@@ -308,7 +323,7 @@ exec ${realGit} "$@"
 
   function start(): Pi {
     if (closed) throw new Error("the world is closed");
-    const child = spawn(process.execPath, [cli, "--mode", "rpc", "--model", "local/fast", "--session-id", SESSION], { cwd: repo, env, detached: true, stdio: ["pipe", "pipe", "pipe"] }); // its own group: a git of pew's own ends no more than it
+    const child = spawn(process.execPath, [cli, "--mode", "rpc", ...session], { cwd: repo, env, detached: true, stdio: ["pipe", "pipe", "pipe"] }); // its own group: a git of pew's own ends no more than it
     writeFileSync(at("pi.pid"), String(child.pid));
     const records: Record<string, unknown>[] = [];
     let err = "";
@@ -349,6 +364,33 @@ exec ${realGit} "$@"
     return pi;
   }
 
+  function terminal(): Terminal {
+    const command = `stty cols 120 rows 40; echo $$ >${at("pi.pid")}; exec ${[process.execPath, cli, ...session].join(" ")}`;
+    const child = spawn("script", ["-qfec", command, "/dev/null"], { cwd: repo, env: { ...env, TERM: "xterm-256color", SHELL: "/bin/sh" }, detached: true, stdio: ["pipe", "pipe", "inherit"] });
+    windows.push(child);
+    let drawn = "";
+    let closed = false;
+    child.stdin.on("error", () => undefined); // it was closed
+    child.stdout.on("data", (c: Buffer) => { drawn += c.toString("utf8"); });
+    child.once("close", () => { closed = true; });
+    const text = (): string => drawn.replace(/\x1b\[[0-9;?<>=]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+    const look = (): Promise<void> => new Promise((done) => setTimeout(done, 20));
+    return {
+      type: (keys) => void child.stdin.write(keys),
+      async sees(what) {
+        while (!text().includes(what)) {
+          if (closed) throw new Error(`the terminal ended before it showed ${what}:\n${text().slice(-2000)}`);
+          await look();
+        }
+      },
+      close: () => void child.kill("SIGKILL"),
+      get exited() {
+        const pid = readFileSync(at("pi.pid"), "utf8").trim();
+        return (async () => { while (existsSync(join("/proc", pid))) await look(); })();
+      },
+    };
+  }
+
   function run(workflows = join(home, ".pi", "workflows")): RunOnDisk | null {
     const projects = join(workflows, "projects");
     if (!existsSync(projects)) return null;
@@ -379,7 +421,7 @@ exec ${realGit} "$@"
   ].join("\n");
 
   return {
-    box, repo, requests, lives, start, log,
+    box, repo, requests, lives, start, terminal, log,
     run: () => run(),
     offered: () => (existsSync(at("offered")) ? readdirSync(at("offered")) : []).map((n) => run(at("offered", n))).filter((r) => r !== null),
     journaled: (part) => {
@@ -410,6 +452,7 @@ exec ${realGit} "$@"
     },
     async close() {
       closed = true;
+      for (const child of windows) child.kill("SIGKILL");
       for (const pi of alive) {
         pi.child.kill("SIGKILL");
         await pi.exited;

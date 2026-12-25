@@ -8,7 +8,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { RESULT_MAX_BYTES } from "../../packages/pi-sdlc/src/core/state.ts";
 import type { UsageReport } from "../../packages/pi-sdlc/src/core/types.ts";
-import { FEATURE, ONE_SLICE, SUITE, about, closeAll, counted, essence, nothingLeft, pause, play, tipOf, told } from "./play.ts";
+import { FEATURE, ONE_SLICE, SUITE, about, closeAll, counted, essence, nothingLeft, pause, play, term, tipOf, told } from "./play.ts";
 import type { Played } from "./play.ts";
 import { TOKENS } from "./world.ts";
 
@@ -88,6 +88,16 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
     const agents = (u: UsageReport): object => Object.fromEntries([["total", u.total.agents], ...u.keys.map((k) => [k.name, k.agents])]) as object;
     const more = counted(unanswered.map((x) => x.split(":")[0]));
     assert.deepEqual(agents(two), Object.fromEntries(Object.entries(agents(one)).map(([name, n]) => [name, (n as number) + (name === "total" ? unanswered.length : more[name] ?? 0)])));
+  });
+
+  test("pi is quit in a wave, all three branches at work: the next start goes on, and only what had no answer is asked again", async () => {
+    const working = ["implement:left:1.0", "implement:middle:1.0", "implement:right:1.0"];
+    const [a, b] = await Promise.all([whole, play({ stops: [{ asked: working, end: term }] })]);
+    assert.deepEqual([b.states, b.w.offered().length], [["interrupted", "completed"], 1]);
+    assert.equal(tipOf(b), tipOf(a));
+    assert.deepEqual(essence(b.w.result()), essence(a.w.result()));
+    assert.deepEqual(counted(b.requests.flat()), counted([...a.requests.flat(), ...working]));
+    nothingLeft(b.w);
   });
 
   for (const [name, which] of [["the whole run", () => whole], ["the resumed run", () => cut]] as const) {
