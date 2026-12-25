@@ -175,7 +175,7 @@ describe("blocking consult, guardian route (spec §5.6 Blocking, Rulings, Ledger
     const e = agentAt(t, 0);
     assert.deepEqual({ ...e, prompt: "-" }, {
       kind: "agent", label: "guardian:-:1", step: "guardian", model: "sdlc-hybrid-guardian", prompt: "-", schema: "ruling",
-      worktree: null, session: "guardian-g1", retries: 0, guides: [],
+      worktree: null, session: "guardian-g1", retries: 0, guides: [], subject: JSON.stringify(a.asked),
     });
   });
   test("the first send of the generation carries the seed, then the consult naming the asking slice's worktree", () => {
@@ -433,7 +433,7 @@ describe("owner route: proposal, checkpoint, Yes / No (spec §5.6 Owner channel)
   test("Yes: proposals/q1.md written to the launch dir, sdlc-shift-q1 asked, the entry approved by the owner, then ledger and evidence", () => {
     const t = go([S3("q1")], [true]);
     assert.deepEqual(kinds(t), ["agent guardian:-:1", "write proposals/q1.md", "checkpoint sdlc-shift-q1", LEDGER_WRITE, "evidence guardian:1"]);
-    assert.deepEqual(writeAt(t, 1), { kind: "writeFiles", target: "launch", worktree: null, files: { "proposals/q1.md": text(S3("q1")) } });
+    assert.deepEqual(writeAt(t, 1), { kind: "writeFiles", target: "launch", worktree: null, files: { "proposals/q1.md": text(S3("q1")) }, subject: text(S3("q1")) });
     const c = t.effects[2];
     assert.ok(c.kind === "checkpoint");
     assert.equal(c.prompt, `Approve shift proposal q1 (S3, slice s1)? Proposal: ${PATH}`);

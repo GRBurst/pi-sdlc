@@ -37,7 +37,7 @@ import { startAt } from "./phase-slices.ts";
 import { validatePlan } from "./plan.ts";
 import { adjustCheckpoint, adjustName, adjustProposal } from "./proposal.ts";
 import type { AdjustItem } from "./proposal.ts";
-import { adjustmentPlanPrompt, adjustmentReviewPrompt, findingLine } from "./prompts.ts";
+import { adjustmentPlanPrompt, adjustmentReviewPrompt, findingLine, planSubject } from "./prompts.ts";
 import type { AdjustmentFacts } from "./prompts.ts";
 import { failedEffect, finish, freshAgent, handOver, openedPlan, proceed, sliceWorktreeName, tipWorktree, withEvidence } from "./state.ts";
 import type { OpenedPlan, Phase, PhaseAdvance, RunFacts, RunState } from "./state.ts";
@@ -169,7 +169,7 @@ function resolved(run: RunFacts, cfg: SdlcConfig, items: readonly AdjustItem[], 
   if (owner.length === 0) return adjusting(run, cfg, adjustment, false);
   const unassessed = run.ledger.filter((e) => e.route === "queue" && e.decision === "unassessed").map((e) => e.qid);
   const text = adjustProposal({ run: run.input.slug, items, adjustment, cfg, unassessed });
-  return proceed(at(run, { step: "proposal", owner, adjustment, text }), { kind: "writeFiles", target: "launch", worktree: null, files: { [proposalName(run)]: text } });
+  return proceed(at(run, { step: "proposal", owner, adjustment, text }), { kind: "writeFiles", target: "launch", worktree: null, files: { [proposalName(run)]: text }, subject: text });
 }
 
 /** The proposal written: its absolute path from the launch dir's answer, then the checkpoint `sdlc-adjust` (C1's caps). */
@@ -282,7 +282,7 @@ function planned(state: RunState<Sub>, cfg: SdlcConfig, adjustment: Adjustment, 
   const prompt = adjustmentReviewPrompt(state.run.input, f.opened.design, slice, warnings, cfg, f.facts);
   return proceed(
     at(state.run, { step: "review", adjustment, proposed: proposal, plan, warnings }),
-    freshAgent(cfg, "planReview", "plan_review", f.opened.tier, "adj", prompt, guidesFor("plan_review", state.run.languages, cfg)),
+    freshAgent(cfg, "planReview", "plan_review", f.opened.tier, "adj", prompt, guidesFor("plan_review", state.run.languages, cfg), planSubject(cfg, warnings)),
   );
 }
 

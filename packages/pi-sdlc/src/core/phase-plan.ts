@@ -18,7 +18,7 @@ import { guidesFor } from "./languages.ts";
 import { openEffect, openedWorktree, readHead } from "./open-slice.ts";
 import { scheduleOf } from "./phase-slices.ts";
 import { validatePlan } from "./plan.ts";
-import { findingLine, planPrompt, planReviewPrompt } from "./prompts.ts";
+import { findingLine, planPrompt, planReviewPrompt, planSubject } from "./prompts.ts";
 import { approvedDesign, failedEffect, finish, freshAgent, handOver, proceed, sliceWorktreeName, withEvidence } from "./state.ts";
 import type { Finished, Phase, PhaseAdvance, RunFacts, RunState, SliceWorktree } from "./state.ts";
 import { checkTail } from "./signature.ts";
@@ -161,8 +161,8 @@ function isSub(x: unknown): x is Sub {
  * its own step (spec §6). */
 const planAgent = (run: RunFacts, cfg: SdlcConfig, tier: Tier, round: number, prompt: string) =>
   freshAgent(cfg, "plan", "plan", tier, round, prompt, guidesFor("plan", run.languages, cfg));
-const reviewAgent = (run: RunFacts, cfg: SdlcConfig, tier: Tier, round: number, prompt: string) =>
-  freshAgent(cfg, "planReview", "plan_review", tier, round, prompt, guidesFor("plan_review", run.languages, cfg));
+const reviewAgent = (run: RunFacts, cfg: SdlcConfig, tier: Tier, round: number, prompt: string, warnings: readonly string[]) =>
+  freshAgent(cfg, "planReview", "plan_review", tier, round, prompt, guidesFor("plan_review", run.languages, cfg), planSubject(cfg, warnings));
 
 /** The approved plan as the run's evidence keeps it: the plan, every check command (the reviewer's
  * prompt lists them too, and the report), and the size warnings (§5.3). */
@@ -286,7 +286,8 @@ function recordTier(run: RunFacts, previous: Tier): PhaseAdvance {
     previous, floor: run.input.tierFloor, designTier: approved.design.tier, tier: run.tier, score: run.score, question: run.tierQuestion,
   });
   const content = JSON.stringify(record, null, 2);
-  return proceed(at(run, { step: "tier_record", content }), { kind: "writeFiles", target: "launch", worktree: null, files: { [TIER_FILE]: content } });
+  // the scoring alone may have decided the tier, with no question: the steps after this one are those of that tier
+  return proceed(at(run, { step: "tier_record", content }), { kind: "writeFiles", target: "launch", worktree: null, files: { [TIER_FILE]: content }, subject: run.tier });
 }
 
 /** Whatever the record's write answers, the run goes on with its tier, a failure one warning; only a cancellation ends it. */
@@ -359,7 +360,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const prompt = planReviewPrompt(run.input, approved.design, plan, verdict.warnings, cfg);
       return proceed(
         at(run, { step: "review", round: sub.round, plan, warnings: verdict.warnings }),
-        reviewAgent(run, cfg, approved.tier, sub.round, prompt),
+        reviewAgent(run, cfg, approved.tier, sub.round, prompt, verdict.warnings),
       );
     }
     case "invalid_evidence": {

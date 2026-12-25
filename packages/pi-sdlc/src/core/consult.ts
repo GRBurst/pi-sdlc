@@ -334,6 +334,7 @@ function send(run: RunFacts, cfg: SdlcConfig, cs: ConsultState, retry: boolean):
   const f = factsOf(run);
   if (f === null) return fault(run, cs, "the run has no approved design or plan");
   let body: string;
+  let subject = cs.asked; // the label has the generation alone
   if (cs.source !== null) {
     const at = sliceAt(run, f.plan, cs.source.sliceId);
     if (typeof at === "string") return fault(run, cs, at);
@@ -342,6 +343,7 @@ function send(run: RunFacts, cfg: SdlcConfig, cs: ConsultState, retry: boolean):
     const tip = tipWorktree(run);
     if (tip === null) return fault(run, cs, "no worktree holds the accepted slices");
     const entries = (cs.batches[cs.batch] ?? []).flatMap((id) => entryOf(run, id) ?? []);
+    subject = entries.map(({ qid, question }) => ({ qid, question }));
     const allowed = cs.kind === "queue" && cfg.workflows.hybrid.guardian.adjustment && f.plan.slices.length < cfg.maxSlices;
     const earlier = cs.items.filter((i) => i.disposition === "adjustment").map((i) => i.qid);
     body = queuePrompt(entries, accepted(run), tip.path, allowed, cs.batch === cs.batches.length - 1, earlier);
@@ -356,7 +358,7 @@ function send(run: RunFacts, cfg: SdlcConfig, cs: ConsultState, retry: boolean):
   // a rotation is a ledger event: not yet written until the consult's write
   const ledgerFile = rotation.length === 0 ? run.ledgerFile : null;
   const next: RunFacts = { ...run, ledgerEvents: [...run.ledgerEvents, ...rotation], guardian: { ...g, sends: g.sends + 1, consults: consult }, ledgerFile };
-  return { kind: "effect", run: next, cs: { ...cs, retry, at: { step: "guardian" } }, effect };
+  return { kind: "effect", run: next, cs: { ...cs, retry, at: { step: "guardian" } }, effect: { ...effect, subject: JSON.stringify(subject) } };
 }
 
 /** A step or a `then` no consult builds: a state its embedding phase did not check (`isConsultState`). */
@@ -523,7 +525,7 @@ function nextOwner(run: RunFacts, cs: ConsultState, cfg: SdlcConfig, f: Facts, s
   });
   return {
     kind: "effect", run, cs: { ...cs, at: { step: "proposal", qid: e.qid, text } },
-    effect: { kind: "writeFiles", target: "launch", worktree: null, files: { [proposalName(e.qid)]: text } },
+    effect: { kind: "writeFiles", target: "launch", worktree: null, files: { [proposalName(e.qid)]: text }, subject: text }, // the owner's Yes is to this text
   };
 }
 

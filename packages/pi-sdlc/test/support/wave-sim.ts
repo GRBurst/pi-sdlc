@@ -102,6 +102,14 @@ export class IntegrationRepo {
     this.tip = head;
   }
 
+  copy(): IntegrationRepo {
+    const repo = new IntegrationRepo(this.tip);
+    for (const [merge, parents] of this.parents) repo.parents.set(merge, parents);
+    repo.tips.push(...this.tips);
+    repo.made = this.made;
+    return repo;
+  }
+
   move(to: string): void {
     this.tip = to;
     this.tips.push(to);

@@ -423,7 +423,7 @@ describe("(3) owner-routed rulings: one proposal proposals/adjust.md and one che
     ];
     const text = adjustProposal({ run: "context-flag", items, adjustment: null, cfg: defaultConfig() });
     const write = d.effects.find((e) => e.kind === "writeFiles" && Object.hasOwn(e.files, "proposals/adjust.md"));
-    assert.deepEqual(write, { kind: "writeFiles", target: "launch", worktree: null, files: { "proposals/adjust.md": text } });
+    assert.deepEqual(write, { kind: "writeFiles", target: "launch", worktree: null, files: { "proposals/adjust.md": text }, subject: text });
     const cp = d.effects.find((e) => e.kind === "checkpoint");
     assert.deepEqual(cp, { kind: "checkpoint", ...adjustCheckpoint(2, PROPOSAL, text) });
     assert.deepEqual(decisions(d), [["q1", "guardian", "moot", "guardian"], ["q2", "owner", "backlog", "owner"], ["q3", "owner", "as_built", "owner"]]);

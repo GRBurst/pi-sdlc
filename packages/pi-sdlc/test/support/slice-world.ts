@@ -44,6 +44,14 @@ function repoOf(disk: PewDisk | undefined): IntegrationRepo {
   return repo;
 }
 
+/** What a process has left on `disk`, for one more process that goes on from there. */
+export function copyOf(disk: PewDisk): PewDisk {
+  const { removed } = disk.repository;
+  const copy = structuredClone({ ...disk, repository: { removed } });
+  repos.set(copy, repoOf(disk).copy());
+  return copy;
+}
+
 /** pew's `{path, branch}` for each slice scope and the integration's of run `runId`, below `tmp` (U6: `<worktreeRoot>/<16 hex>`, `pi-extensible-workflows/<runId>/<16 hex>`). */
 export const refsOf = (tmp: string, runId = "r1"): Record<string, WorktreeRef> =>
   Object.fromEntries(Object.entries(HEX).map(([name, hex]) => [name, { path: join(tmp, "wt", hex), branch: `pi-extensible-workflows/${runId}/${hex}` }]));

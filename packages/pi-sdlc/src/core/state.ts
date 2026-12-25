@@ -307,11 +307,12 @@ export function proceed(state: RunState, effect: Effect): Continue {
 
 /** A step's agent effect in a fresh session outside every scope (spec §11 label
  * `<step>:-:<attempt>`; the adjustment slice's planner and reviewer have the attempt `adj`, §5.6 (4), (5)): the alias `role` has at `tier`, the step's schema and retries, the language `guides` the caller
- * chose (copied: the effect owns its array). The config
+ * chose (copied: the effect owns its array), what it judges if that hangs on a setting. The config
  * names every fixed role (parseConfig), so a role without a model is a broken config, a RangeError,
  * not a run failure. */
 export function freshAgent(
   cfg: SdlcConfig, role: Role, step: Step, tier: Tier, attempt: number | "adj", prompt: string, guides: readonly string[],
+  subject?: string,
 ): Effect {
   const model = roleAlias(cfg, role, tier);
   if (model === undefined) throw new RangeError(`config has no model for role ${role}`);
@@ -326,6 +327,7 @@ export function freshAgent(
     session: null,
     retries: stepRetries(step),
     guides: [...guides],
+    ...(subject === undefined ? {} : { subject }),
   };
 }
 

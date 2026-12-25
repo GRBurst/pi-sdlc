@@ -370,6 +370,10 @@ export function planPrompt(
 /** What both plan reviews ask of a check: the worktree it runs in may hold no agent's leftovers (`CHECK_RULE`). */
 const UNPREPARED = "relies on something git ignores (`node_modules`) and does not prepare it";
 
+/** What a plan review stands for besides the plan, which is a recorded answer: the limits the plan is over, and whether its checks may
+ * need the machine for themselves. */
+export const planSubject = (cfg: SdlcConfig, warnings: readonly string[]): string => JSON.stringify({ warnings, serial: serial(cfg) });
+
 /** The plan-review prompt (§3 phase 4, R2, §5.3): the design, the plan, every check command the
  * machine will run (none has run yet: the reviewer is the only one who sees them) and the size
  * warnings of `validatePlan`. No context files (D20, F14). */

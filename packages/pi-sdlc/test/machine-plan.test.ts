@@ -14,7 +14,7 @@ import { PHASES, createMachine } from "../src/core/machine.ts";
 import { phaseDesign } from "../src/core/phase-design.ts";
 import { phasePlan } from "../src/core/phase-plan.ts";
 import { validatePlan } from "../src/core/plan.ts";
-import { contextListing, planPrompt, planReviewPrompt } from "../src/core/prompts.ts";
+import { contextListing, planPrompt, planReviewPrompt, planSubject } from "../src/core/prompts.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import { finish, handOver, initialFacts, openedPlan, proceed } from "../src/core/state.ts";
 import type { Advance, Phase, RunFacts, RunState } from "../src/core/state.ts";
@@ -296,8 +296,18 @@ describe("the plan review step", () => {
     assert.deepEqual(
       { ...agentOf(effects, "plan_review"), prompt: "" },
       { kind: "agent", label: "plan_review:-:0", step: "plan_review", model: "planReview-crit", prompt: "",
-        schema: "review", worktree: null, session: null, retries: 0, guides: [] },
+        schema: "review", worktree: null, session: null, retries: 0, guides: [], subject: planSubject(cfg, []) },
     );
+  });
+
+  test("what the review stands for: the limits the plan is over, and whether slices are built at the same time", () => {
+    const subject = (over: Partial<SdlcConfig["slices"]>): string | undefined => {
+      const cfg = defaultConfig();
+      Object.assign(cfg.slices, over);
+      return agentOf(handedOver(happy(), cfg).effects, "plan_review").subject;
+    };
+    assert.equal(subject({ maxFiles: 9 }), subject({}));
+    assert.equal(new Set([subject({}), subject({ maxImplLines: 1 }), subject({ maxParallel: 1 })]).size, 3);
   });
 
   test("the plan and the review both read the effective tier: startAtCloud is valid at critical only", () => {
