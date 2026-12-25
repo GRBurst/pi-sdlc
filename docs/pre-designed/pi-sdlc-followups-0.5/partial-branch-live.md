@@ -16,8 +16,12 @@ Rules: `resume-amendments.md`, A9 and A14. Code: `core/partial-branch.ts`; the m
   (`%(worktreepath)`) is empty while a branch is rebased; `git branch -f` and `-D` refuse that, too, in the process that writes. What
   remains: a ref that somebody moves, without having it checked out, between the look and the write. Its commit is in the branch's reflog (not
   after the deletion).
+- **A symbolic ref** of the name is somebody else's, whatever it points to: `git branch` would write through it (into a checked-out branch too,
+  and it makes the branch of one that points to none). The look says `symref`, and git is not asked.
 - **Deletion**: `delete-partial:-:0`, directly after the feature branch was made and before anything of the run is removed, also when the
-  caller's checkout has changed and the run then fails. Its failure is a warning.
+  caller's checkout has changed and the run then fails. The same shell asks that the feature branch is there and holds the accepted tip: it
+  was made an effect ago, and the owner may have deleted it since (a stop between the two). Its failure is a warning. A run that never made
+  the branch asks nothing and drops what it knew of the name: beside the feature branch there is nothing to say of it.
 - **Cost**: three git processes an acceptance, about 60 ms on a busy machine.
 
 ## What is said
@@ -27,19 +31,29 @@ Rules: `resume-amendments.md`, A9 and A14. Code: `core/partial-branch.ts`; the m
 - `partial branch X was not created: git branch exited 128: <git>; commit T holds every accepted slice`
 - `partial branch X is gone and was not created again: git branch exited 128: <git>; commit T …`
 - `partial branch X is still at commit A: git branch exited 128: fatal: cannot force update the branch 'X' used by worktree at '<path>'; it lacks slices beta, gamma; commit T …`
-- `partial branch X is at commit Z, where this run did not put it, and stays there: git branch exited 128: fatal: a branch named 'X' already exists; it lacks slice beta; commit T …`
+- `partial branch X is at commit Z, where this run did not put it last, and stays there: git branch exited 128: fatal: a branch named 'X' already exists; it lacks slice beta; commit T …`
+  (without "last" when the run never put it anywhere: else the owner may have moved it back to where the run once had it)
+- `partial branch X is a symbolic ref, which this run neither moves nor deletes; commit T …`
 - `it is not known whether partial branch X was created: <why>; commit T …`, or `… was moved to commit T: <why>; …`
 
 Deleting it:
 
 - `partial branch X was left at commit A: git branch exited 1: error: cannot delete branch 'X' used by worktree at '<path>'; feature branch F holds every accepted slice`
-- `partial branch X was left at commit Z, where this run did not put it; feature branch F …`
-- `it is not known whether partial branch X was deleted: <why>; feature branch F …`
+- `partial branch X was left at commit Z, where this run did not put it last; feature branch F …`
+- `partial branch X was left: it is a symbolic ref, which this run neither moves nor deletes; feature branch F …`
+- `partial branch X was left at commit A: feature branch F is not there or does not hold commit T, which holds every accepted slice`
+- `it is not known whether partial branch X was deleted: <why>; feature branch F …` (also for a failure that does not say where the branch
+  is: a branch that is gone is a success)
 
 The feature branch: `it is not known whether the feature branch F was created: <why>`.
 
-A completed run that never could make the branch keeps the warning `was not created`; one that deleted it has none, even if the last slice was
-not on it.
+A run that made the feature branch keeps no warning about a partial branch it never made; one that deleted its own has none, even if the last
+slice was not on it.
+
+The refusal of a launch (P8) says which runs go on: what `/workflow` offers to resume, an interrupted one among them; a stopped or ended one
+does not, and its branch is the owner's. It offers `git branch -d`, and names `-D` as what loses work. The README's command for a run that
+died leaves out what the checkout's HEAD holds (`--not HEAD`: an earlier, merged run of the same slug has the same subjects) and fixes the
+pattern type (`grep.patternType`); a test runs it as written.
 
 ## Not covered
 
