@@ -1,7 +1,7 @@
 // Plan-time extractors for the deterministic tier scoring (AC-4..AC-8, CT-7, CT-8): the planned
 // paths, the test/doc/subject classification, the tree/manifest/refs read commands, and the reducer
 // from their outputs to witnesses, levels and the `score` evidence. Pure: no node, pi or pew imports.
-import { q, readCmd } from "./commands.ts";
+import { READ_CAP, classifyRead, q, readCmd } from "./commands.ts";
 import type { ShellOutput } from "./commands.ts";
 import type { ScoringConfig } from "./config.ts";
 import { isTestPath, normPath } from "./plan.ts";
@@ -9,6 +9,7 @@ import { scoreTier } from "./scoring.ts";
 import { SURFACES_PATH, globMatch, parseSurfaces } from "./surfaces.ts";
 import { RISK_SIGNAL_KINDS } from "./types.ts";
 import type { Effect, Level, RiskSignalKind, TddPlan, TierScore, Witness } from "./types.ts";
+import { parseWitnessDoc } from "./witness-doc.ts";
 
 type ShellEffect = Extract<Effect, { kind: "shell" }>;
 
@@ -17,6 +18,8 @@ type ShellEffect = Extract<Effect, { kind: "shell" }>;
 export const TREE_LABEL = "score-tree:-:0";
 export const SURFACES_LABEL = "score-surfaces:-:0";
 export const refsLabel = (index: number): string => `score-refs:-:${index}`;
+/** The label of a configured witness command by its position in `scoring.commands`. */
+export const commandLabel = (index: number): string => `score-command:-:${index}`;
 
 export function treeShell(launchHead: string): ShellEffect {
   return { kind: "shell", label: TREE_LABEL, worktree: null, ...readCmd(`git ls-tree -r -z --name-only ${launchHead}`) };
@@ -36,6 +39,11 @@ export function refsShell(launchHead: string, basename: string, index = 0): Shel
     kind: "shell", label: refsLabel(index), worktree: null,
     ...readCmd(`git grep -l -z -I -E -e ${q(re)} ${launchHead} --; c=$?; [ $c -le 1 ] || exit $c`),
   };
+}
+
+/** A configured witness command as it is: a bounded read in the launch checkout, never a check (those mark the checkout's new files). */
+export function commandShell(cmd: string, index: number): ShellEffect {
+  return { kind: "shell", label: commandLabel(index), worktree: null, ...readCmd(cmd) };
 }
 
 // --- AC-5: the planned paths and their classification ---
@@ -156,6 +164,28 @@ export function applySurfaces(state: ScoreState, out: ShellOutput): ScoreState {
   return { ...state, witnesses: [...state.witnesses, ...found] };
 }
 
+/** `all` with the command witness `w`: one per kind and path, the higher level where the pair first came. */
+function withCommandWitness(all: readonly Witness[], w: Witness): Witness[] {
+  const same = all.findIndex((x) => x.rule === "command" && x.kind === w.kind && x.path === w.path);
+  if (same < 0) return [...all, w];
+  return w.level > all[same].level ? all.with(same, w) : [...all];
+}
+
+/** The output of the configured witness command `name`: its witnesses on planned paths join the score, those on other paths are
+ * dropped. A command that failed, or a document with any error, undecides the score and adds none. */
+export function applyCommand(state: ScoreState, out: ShellOutput, name: string): ScoreState {
+  if (state.undecided !== null) return state;
+  const read = `command ${name}`;
+  if (classifyRead(out) === "oversized") return undecide(state, `${read}: stdout over ${READ_CAP} bytes`);
+  if (out.exitCode !== 0) return undecide(state, failed(read, out));
+  const parsed = parseWitnessDoc(out.stdout);
+  if (!parsed.ok) return markUndecided(state, read, parsed.errors[0] ?? "invalid"); // an unknown key's name may hold line ends
+  const found = parsed.witnesses
+    .filter((w) => state.planned.includes(w.path))
+    .map((w): Witness => ({ kind: w.kind, level: w.level, path: w.path, rule: "command", detail: `${name}: ${w.detail}` }));
+  return { ...state, witnesses: found.reduce(withCommandWitness, state.witnesses) };
+}
+
 export function applyRefs(
   state: ScoreState,
   out: ShellOutput,
@@ -195,7 +225,7 @@ export function markUndecided(state: ScoreState, read: string, detail: string): 
   return undecide(state, `${read}: ${detail}`.split("\n")[0] ?? read);
 }
 
-const RULE_ORDER = { surface: 0, fan_in: 1, tests: 2 } as const;
+const RULE_ORDER = { surface: 0, command: 1, fan_in: 2, tests: 3 } as const;
 
 export function scoreOf(state: ScoreState, scoring: ScoringConfig): TierScore {
   const all = [...state.witnesses];

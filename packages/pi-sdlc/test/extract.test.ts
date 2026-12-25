@@ -3,15 +3,18 @@
 // the undecided reason and the byte-stable `score` evidence.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { READ_TIMEOUT_MS, q, readCmd } from "../src/core/commands.ts";
+import { READ_CAP, READ_TIMEOUT_MS, q, readCmd } from "../src/core/commands.ts";
 import type { ShellOutput } from "../src/core/commands.ts";
 import type { ScoringConfig } from "../src/core/config.ts";
 import {
   SURFACES_LABEL,
   TREE_LABEL,
+  applyCommand,
   applyRefs,
   applySurfaces,
   applyTree,
+  commandLabel,
+  commandShell,
   isDocPath,
   markUndecided,
   plannedPaths,
@@ -28,6 +31,7 @@ import type { ScoreState, SubjectFacts } from "../src/core/extract.ts";
 import { RISK_SIGNAL_KINDS } from "../src/core/types.ts";
 import type { TddPlan, Witness } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
+import { Rng } from "./support/sim.ts";
 
 const CFG = defaultConfig();
 const SCORING: ScoringConfig = CFG.workflows.hybrid.scoring;
@@ -61,8 +65,8 @@ const entry = (glob: string, kind: string, level: number): Record<string, unknow
 const manifest = (entries: readonly Record<string, unknown>[]): string =>
   JSON.stringify({ version: 1, surfaces: entries });
 
-/** The CT-8 witness sort: kind order, then planned-path order, then rule order (surface < fan_in < tests). */
-const RULE_ORDER: Record<string, number> = { surface: 0, fan_in: 1, tests: 2 };
+/** The CT-8 witness sort: kind order, then planned-path order, then rule order (surface < command < fan_in < tests). */
+const RULE_ORDER: Record<string, number> = { surface: 0, command: 1, fan_in: 2, tests: 3 };
 const plannedOrder = (planned: readonly string[]): Map<string, number> =>
   new Map(planned.map((p, i) => [p, i]));
 function sortTuple(planned: readonly string[]): (w: Witness) => [number, number, number] {
@@ -407,9 +411,119 @@ test("AC-8: an undecided score's levels and points come from the witnesses gathe
   ]);
 });
 
+// ---------------------------------------------------------------- F3: the configured witness commands
+
+/** A witness as a command prints it. */
+const printed = (kind: string, level: number, path: string, detail = "why"): Record<string, unknown> => ({ kind, level, path, rule: "command", detail });
+const docOut = (...witnesses: readonly unknown[]): ShellOutput => out(JSON.stringify({ version: 1, witnesses }));
+/** A decided score of a plan with `files`, before its reads. */
+const scoring = (...files: string[]): ScoreState => scoreStart(plan([{ files, tests: [] }]), SCORING, MARKERS);
+
+test("CT-3, NEG-1: a command is a plain bounded read outside every worktree, its text as it is, labelled by its position", () => {
+  assert.equal(commandLabel(0), "score-command:-:0");
+  assert.equal(commandLabel(7), "score-command:-:7");
+  for (const cmd of ["scan --json", "f() { echo '{}'; }\nf \"$HOME\" # it's"]) {
+    assert.deepEqual(commandShell(cmd, 3), { kind: "shell", label: "score-command:-:3", worktree: null, ...readCmd(cmd) });
+    assert.ok(commandShell(cmd, 3).cmd.includes(`/bin/sh -c ${q(cmd)} >`));
+    assert.ok(!commandShell(cmd, 3).cmd.includes("git "), "nothing marks new files");
+  }
+});
+
+test("AC-12: each witness on a planned path joins the score, named by its command; the others are dropped and leave it decided", () => {
+  const st = applyCommand(scoring("src/a.ts", "./src/b.ts"), docOut(
+    printed("auth_security_trust", 2, "src/b.ts", "reads a token"),
+    printed("auth_security_trust", 2, "src/c.ts"),
+    printed("high_fan_in", 1, "src/a.ts", "two\nlines"),
+    printed("high_fan_in", 1, "src"),
+  ), "tokens");
+  assert.deepEqual(st, {
+    ...scoring("src/a.ts", "src/b.ts"),
+    witnesses: [
+      { kind: "auth_security_trust", level: 2, path: "src/b.ts", rule: "command", detail: "tokens: reads a token" },
+      { kind: "high_fan_in", level: 1, path: "src/a.ts", rule: "command", detail: "tokens: two\nlines" },
+    ],
+  });
+  for (const none of [docOut(), docOut(printed("auth_security_trust", 2, "src/c.ts"))]) {
+    assert.deepEqual(applyCommand(scoring("src/a.ts"), none, "tokens"), scoring("src/a.ts"));
+  }
+});
+
+test("AC-13, NEG-3: a command that fails, or whose document has any error, undecides the score and adds no witness", () => {
+  const surface: Witness = { kind: "high_fan_in", level: 1, path: "src/a.ts", rule: "surface", detail: "src/**" };
+  const before: ScoreState = { ...scoring("src/a.ts"), basenames: ["a.ts"], remaining: ["a.ts"], witnesses: [surface] };
+  const good = printed("auth_security_trust", 2, "src/a.ts");
+  const valid = docOut(good).stdout;
+  const cases: [ShellOutput, string][] = [
+    [out(valid, 125), `command scan: stdout over ${READ_CAP} bytes`],
+    [out(valid, 1), "command scan: exited 1"],
+    [out(valid, 126), "command scan: exited 126"],
+    [out(valid, 127), "command scan: exited 127"],
+    [out(valid, null), "command scan: exited by signal"],
+    [out(""), "command scan: (root): not JSON"],
+    [out(`scanning ...\n${valid}`), "command scan: (root): not JSON"],
+    [docOut(good, { ...good, level: 3 }, 1), "command scan: witnesses.1.level: must be 1 or 2"],
+    [out(JSON.stringify({ version: 1, witnesses: [good], "a\nb": 1 })), "command scan: a"],
+  ];
+  assert.equal(READ_CAP, 1048576);
+  for (const [output, undecided] of cases) assert.deepEqual(applyCommand(before, output, "scan"), { ...before, remaining: [], undecided }, undecided);
+});
+
+test("AC-13: once the score is undecided, a command changes nothing", () => {
+  const st = markUndecided(scoring("src/a.ts"), "git ls-tree", "exited 1");
+  assert.equal(applyCommand(st, docOut(printed("auth_security_trust", 2, "src/a.ts")), "scan"), st);
+  assert.equal(applyCommand(st, out("", 1), "scan"), st);
+});
+
+test("INV-2: one witness per kind and path: the highest level, of equal ones the first, where the pair first came", () => {
+  const first = applyCommand(scoring("a", "b"), docOut(
+    printed("high_fan_in", 1, "a", "1"), printed("high_fan_in", 1, "b", "2"), printed("high_fan_in", 1, "a", "3"), printed("destructive_irreversible", 1, "a", "4"),
+  ), "one");
+  assert.deepEqual(first.witnesses.map((w) => [w.level, w.path, w.detail]), [[1, "a", "one: 1"], [1, "b", "one: 2"], [1, "a", "one: 4"]]);
+  const second = applyCommand(first, docOut(printed("high_fan_in", 2, "a", "5"), printed("high_fan_in", 2, "a", "6"), printed("high_fan_in", 1, "b", "7")), "two");
+  assert.deepEqual(second.witnesses.map((w) => [w.level, w.path, w.detail]), [[2, "a", "two: 5"], [1, "b", "one: 2"], [1, "a", "one: 4"]]);
+  assert.deepEqual(applyCommand(second, docOut(printed("high_fan_in", 1, "a", "8")), "three"), second);
+});
+
+test("INV-2: a command's witness stands beside a surface witness of the same kind and path", () => {
+  const surface: Witness = { kind: "high_fan_in", level: 2, path: "a", rule: "surface", detail: "*" };
+  const st = applyCommand({ ...scoring("a"), witnesses: [surface] }, docOut(printed("high_fan_in", 1, "a")), "scan");
+  assert.deepEqual(st.witnesses, [surface, { kind: "high_fan_in", level: 1, path: "a", rule: "command", detail: "scan: why" }]);
+  assert.equal(scoreOf(st, SCORING).levels.high_fan_in, 2);
+});
+
+test("INV-2, INV-3: over 300 generated runs of commands: the pairs are those of a plain model, and no level ever falls", () => {
+  const rng = new Rng(0xf33);
+  const files = ["a", "b", "c"];
+  let raised = 0;
+  for (let run = 0; run < 300; run++) {
+    let st = applyTree(scoring(...files), treeOut(...files.filter(() => rng.chance(0.7))), MARKERS);
+    st = { ...st, witnesses: rng.chance(0.5) ? [{ kind: "high_fan_in", level: 1, path: "a", rule: "surface", detail: "*" }] : [] };
+    const given = st.witnesses;
+    const model = new Map<string, Witness>(); // a Map keeps a key's first position
+    for (let i = rng.int(1, 4); i > 0; i--) {
+      const name = `c${i}`;
+      const ws = Array.from({ length: rng.int(0, 6) }, (_, n) => ({ kind: rng.pick(RISK_SIGNAL_KINDS), level: rng.pick([1, 2] as const), path: rng.pick([...files, "unplanned"]), detail: `${n}` }));
+      for (const w of ws.filter((x) => files.includes(x.path))) {
+        const key = `${w.kind} ${w.path}`;
+        if (w.level > (model.get(key)?.level ?? 0)) model.set(key, { ...w, rule: "command", detail: `${name}: ${w.detail}` });
+      }
+      const next = applyCommand(st, docOut(...ws.map((w) => ({ ...w, rule: "command" }))), name);
+      const [before, after] = [scoreOf(st, SCORING).levels, scoreOf(next, SCORING).levels];
+      for (const kind of RISK_SIGNAL_KINDS) {
+        assert.ok(after[kind] >= before[kind], `run ${run}: ${kind} fell from ${before[kind]} to ${after[kind]}`);
+        if (after[kind] > before[kind]) raised++;
+      }
+      st = next;
+    }
+    assert.deepEqual(st.witnesses, [...given, ...model.values()], `run ${run}`);
+    assert.equal(st.undecided, null);
+  }
+  assert.ok(raised > 200, `${raised} levels raised`);
+});
+
 // ---------------------------------------------------------------- CT-8: the score evidence
 
-test("CT-8: witnesses are unique by (kind, path, rule) and sorted by kind, then planned path, then rule (surface < fan_in < tests)", () => {
+test("CT-8: witnesses are unique by (kind, path, rule) and sorted by kind, then planned path, then rule (surface < command < fan_in < tests)", () => {
   const st: ScoreState = {
     planned: ["src/a.ts", "src/b.ts"],
     tests: [], docs: [], subjects: [], basenames: [], remaining: [],
@@ -417,7 +531,9 @@ test("CT-8: witnesses are unique by (kind, path, rule) and sorted by kind, then 
     witnesses: [
       { kind: "thin_or_missing_tests", level: 1, path: "src/b.ts", rule: "tests", detail: "x" },
       { kind: "high_fan_in", level: 2, path: "src/a.ts", rule: "fan_in", detail: "x" },
+      { kind: "high_fan_in", level: 1, path: "src/a.ts", rule: "command", detail: "x" },
       { kind: "high_fan_in", level: 1, path: "src/a.ts", rule: "surface", detail: "x" },
+      { kind: "thin_or_missing_tests", level: 2, path: "src/b.ts", rule: "command", detail: "x" },
       { kind: "public_or_wire_contract", level: 1, path: "src/b.ts", rule: "surface", detail: "x" },
       { kind: "high_fan_in", level: 2, path: "src/a.ts", rule: "fan_in", detail: "x" }, // a duplicate
     ],
@@ -425,8 +541,10 @@ test("CT-8: witnesses are unique by (kind, path, rule) and sorted by kind, then 
   const score = scoreOf(st, SCORING);
   assert.deepEqual(score.witnesses.map((w) => [w.kind, w.path, w.rule, w.level]), [
     ["high_fan_in", "src/a.ts", "surface", 1],
+    ["high_fan_in", "src/a.ts", "command", 1],
     ["high_fan_in", "src/a.ts", "fan_in", 2],
     ["public_or_wire_contract", "src/b.ts", "surface", 1],
+    ["thin_or_missing_tests", "src/b.ts", "command", 2],
     ["thin_or_missing_tests", "src/b.ts", "tests", 1],
   ]);
 });

@@ -593,7 +593,7 @@ export interface Witness {
   kind: RiskSignalKind;
   level: 1 | 2;
   path: string; // toplevel-relative
-  rule: "surface" | "fan_in" | "tests";
+  rule: "surface" | "command" | "fan_in" | "tests"; // command: a configured witness command, named in `detail`
   detail: string; // ≤ 300 chars
 }
 
