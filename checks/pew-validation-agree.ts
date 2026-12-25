@@ -93,15 +93,16 @@ const { RunLifecycle } = await import(pathToFileURL(`${PEW}/dist/src/host-runtim
 const { makeInterpreter } = await import(new URL("../../src/adapter/interpreter.ts", pathToFileURL(MIRROR)).href);
 for (const state of ["stopped", "interrupted"]) {
   const lifecycle = new RunLifecycle(state);
-  const interpret = makeInterpreter(
-    { run: { runId: "r1" }, shell: () => lifecycle.enter(), checkpoint: () => lifecycle.enterAwaitingInput() },
+  const ctx = { run: { runId: "r1" }, shell: () => lifecycle.enter(), checkpoint: () => lifecycle.enterAwaitingInput() };
+  const interpreter = makeInterpreter(
+    ctx,
     { timeouts: { agentMs: 1, implementMs: 1 }, budgetMarks: { take: () => undefined }, readUsage: () => Promise.reject(new Error("unused")) },
   );
   for (const effect of [
-    { kind: "shell", label: "s", cmd: "true", worktree: null, timeoutMs: 1 },
+    { kind: "shell", label: "s", cmd: "true", bare: "true", worktree: null, timeoutMs: 1 },
     { kind: "checkpoint", name: "n", prompt: "p", context: [], view: null },
   ]) {
-    const answer = await interpret(effect);
+    const answer = await interpreter.run(effect, ctx);
     assert.equal(answer.code, "CANCELLED", `a ${effect.kind} of a run pew has marked ${state}: ${JSON.stringify(answer)}`);
   }
 }
