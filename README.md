@@ -638,6 +638,24 @@ question has the two lines for it, and so has "Recovery" above.
 And go back only for a run that the older version began: 0.4 refuses one that a later
 version began (`call.json is not exactly {call, runId}`), and that run is then over.
 
+## Upgrading from 0.4
+
+- **Finish open runs with 0.4 first**, or relaunch them (see "Upgrading while a
+  run is open"). `config.json` keeps its format; every new setting is optional.
+- **A branch `<prefix><slug>-partial` that a run of 0.4 left** now refuses a
+  launch of a task with the same name. Rename or delete it (see "Recovery").
+- **Quitting pi no longer ends a run in the foreground.** The next start of the
+  session offers to resume it. To end it for good, choose Stop in `/workflow`.
+- **The overview at the design approval is a summary now.** It explains the
+  change and its architecture; the requirements, assumptions and risk signals are in
+  `design.md` beside it. If you approved by the list, read that file. The slot
+  `cloudFast` lets a small model write the overview below tier `critical`.
+- **A launch that builds slices in parallel is refused if git is older than
+  2.41.** 0.4 did not look, and the run failed later. `slices.maxParallel = 1` works
+  with an older git.
+- **A git hook less:** the start of a slice that is built alone no longer runs a
+  `post-merge` hook.
+
 ## Upgrading from 0.3
 
 - **Finish every open run before the upgrade**, or stop and delete it in
