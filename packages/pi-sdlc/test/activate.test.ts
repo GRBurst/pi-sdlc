@@ -167,9 +167,9 @@ describe("activate: registration with pew and pi", () => {
     assert.equal(r.agentSetupHooks.sdlcTurns, w.one("makeTurnBudgetHook").result);
   });
 
-  test("pi: one tool_call handler (the guards), one for the session's end, the command sdlc-hybrid, the overview and launch renderers at load", () => {
+  test("pi: one tool_call handler (the guards), those for the session's end, the command sdlc-hybrid, the overview and launch renderers at load", () => {
     const w = world();
-    assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start", "session_shutdown"]);
+    assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start", "session_before_switch", "session_before_fork", "session_shutdown"]);
     assert.equal(w.log.on[0].handler, w.one("makeToolCallGuard").result);
     assert.deepEqual(w.log.commands, [[COMMAND_NAME, w.one("makeCommand").result]]);
     const renderer = w.one("makeOverviewRenderer");
@@ -210,9 +210,10 @@ describe("activate: one shared object each", () => {
     const [{ event, handler }] = w.log.events;
     assert.deepEqual([w.log.events.length, event], [1, RUN_STATE_EVENT]);
     const stopped = { runId: "r1", cwd: "/repo", sessionId: "sess", state: "stopped", reason: "CANCELLED" };
+    const pi = async (type: string, more = {}): Promise<unknown> => (w.log.on.find((h) => h.event === type)?.handler as (e: unknown) => unknown)({ type, ...more });
     const quit = async (): Promise<number> => {
       (handler as (e: unknown) => void)(stopped);
-      await (w.log.on[1].handler as (e: unknown) => Promise<void>)({ type: "session_shutdown", reason: "quit" });
+      await pi("session_shutdown", { reason: "quit" });
       return w.log.made.length;
     };
     assert.equal(await quit(), 0, "no run of ours");
@@ -220,6 +221,12 @@ describe("activate: one shared object each", () => {
     assert.equal(await quit(), 1);
     assert.deepEqual(w.log.made, [["/repo", "sess", "r1"]]);
     assert.ok(w.log.sleeps.length > 0, "the injected sleep: this store never shows the stop");
+    for (const type of ["session_before_switch", "session_before_fork"]) {
+      (handler as (e: unknown) => void)(stopped);
+      assert.equal(await pi(type), undefined, "it cancels nothing");
+      await pi("session_shutdown", { reason: "new" });
+      assert.equal(w.log.made.length, 1, `${type}: what was stopped before is the owner's`);
+    }
   });
 
   test("one budgetMarks: the setup hook's and the run's interpreter's", async () => {
@@ -260,7 +267,7 @@ describe("activate: one shared object each", () => {
     const b = world();
     for (const w of [a, b]) {
       assert.equal(w.log.registered.length, 1, "no process-global 'registered' guard");
-      assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start", "session_shutdown"]);
+      assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start", "session_before_switch", "session_before_fork", "session_shutdown"]);
       assert.equal(w.log.commands.length, 1);
       assert.equal(w.log.renderers.length, 2); // the overview's and the launch line's
     }
@@ -473,7 +480,7 @@ describe("activate: the production default path (no factories override)", () => 
     assert.equal(typeof turns.setup, "function");
     assert.equal("prepare" in turns, false);
     assert.equal("optionsSchema" in turns, false);
-    assert.deepEqual(log.on.map((h) => h.event), ["tool_call", "session_start", "session_shutdown"]);
+    assert.deepEqual(log.on.map((h) => h.event), ["tool_call", "session_start", "session_before_switch", "session_before_fork", "session_shutdown"]);
     assert.equal(log.on[0].handler({ toolName: "read", input: {} }), undefined);
     assert.equal(log.commands[0][0], COMMAND_NAME);
     assert.equal(typeof (log.commands[0][1] as { handler: unknown }).handler, "function");
@@ -484,7 +491,7 @@ describe("activate: the production default path (no factories override)", () => 
     const again = { registered: [] as Record<string, Record<string, any>>[], on: [] as unknown[], commands: [] as unknown[], renderers: [] as unknown[] };
     const pi2 = { on: (...a: unknown[]) => void again.on.push(a), registerCommand: (...a: unknown[]) => void again.commands.push(a), registerEntryRenderer: (...a: unknown[]) => void again.renderers.push(a), appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };
     activate(pi2 as never, { register: (x) => void again.registered.push(x as never), RunStore: class { async loadStatus() { return {}; } }, source: SOURCE, tui: fakeTui(), system: { env: {}, home: HOME } });
-    assert.deepEqual([again.registered.length, again.on.length, again.commands.length, again.renderers.length], [1, 2, 1, 2]);
+    assert.deepEqual([again.registered.length, again.on.length, again.commands.length, again.renderers.length], [1, 4, 1, 2]);
     assert.notEqual(again.registered[0].agentSetupHooks.sdlcTurns, turns);
     assert.notEqual(again.registered[0].functions.sdlcHybrid, r.functions.sdlcHybrid);
     const box = (log.renderers[0][1] as (e: unknown, o: unknown, t: unknown) => { children: { constructor: { name: string } }[] })({ data: { path: "/o/overview.md", text: "# O" } }, { expanded: false }, {});

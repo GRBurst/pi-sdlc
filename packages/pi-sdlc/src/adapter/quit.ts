@@ -3,13 +3,11 @@
 // the next start, and pew offers it. This takes the `stopped` of a quit back to that. It is the one place that writes pew's state.
 // Which stop it was, pew's event says: the code `CANCELLED` for an aborted call, `stopped` for Stop in `/workflow`
 // (6.4.0 `host.ts:878,1437`). It is sent once the state is stored. A quit follows its abort at once, Esc is older: 10 s decide.
+// Before `/new`, `/resume` and a fork abort anything, pi says that it will leave: what is stopped by then, the owner has stopped.
 // pew's lock of a run is a lane inside its own `RunStore` object (`store.ts:52`), which another object does not share. So this writes
 // only when nothing of the stop is left for pew to write, which its last fields show; pi waits for the call to end before the event.
 // Another pew may do all of this differently. Whatever is not as here means that nothing is written, and the run stays stopped.
 // Adapter: no pew or pi import; `Store` is the structural part of pew's `RunStore` it touches.
-import { randomUUID } from "node:crypto";
-import { rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import type { RunStoreClass, RunStoreLike } from "./usage.ts";
 
 /** pew's event on `pi.events` (`types.ts:21,82`). */
@@ -32,9 +30,7 @@ export interface QuitDeps {
 }
 
 interface Store extends RunStoreLike {
-  readonly directory?: unknown;
   updateState?(update: (run: unknown) => unknown): Promise<unknown>;
-  loadSummary?(): Promise<unknown>;
 }
 interface Stopped {
   readonly cwd: string;
@@ -60,30 +56,37 @@ function interrupted(run: unknown): Fields {
   return { ...rest, state: "interrupted", delivery: { ...run.delivery, state: "attached" } };
 }
 
-/** pew keeps the first end time of its summary for good (`store.ts:33`), so the resumed run would seem to have ended at the quit. */
-async function forgetEnd(store: Store): Promise<void> {
-  const summary = await store.loadSummary?.(); // waits for the summary that pew writes after the state
-  if (!isObj(summary) || summary.terminalAt === undefined || typeof store.directory !== "string") return;
-  const { terminalAt: _terminalAt, ...rest } = summary;
-  const file = join(store.directory, "summary.json");
-  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`; // the name of pew's own, which its cleanup knows (`io.ts:41`)
-  try {
-    await writeFile(temporary, `${JSON.stringify(rest)}\n`, { mode: 0o600 });
-    await rename(temporary, file);
-  } finally {
-    await rm(temporary, { force: true });
-  }
-}
-
-/** One per `activate`: the listener for pew's event and the handler of pi's `session_shutdown`. */
+/** One per `activate`: the listener for pew's event and the handlers of pi's events at a session's end. */
 export function makeQuit({ RunStore, runs, sleep, now = Date.now }: QuitDeps) {
   const stopped = new Map<string, Stopped>();
+  const ignore = (): void => undefined;
+  let held: NodeJS.Timeout | undefined;
+
+  /** Between Ctrl-C twice and its exit pi has given the terminal back, for a second or more on a busy machine, and has no listener for
+   * SIGINT: a further Ctrl-C would end it at once, with the run `stopped` for good. So from the stop on SIGINT does nothing, until the
+   * run is dealt with. After Esc pi goes on, and Ctrl-C is a key to it and no signal: held for as long as a quit would count. */
+  function hold(): void {
+    if (held === undefined) process.on("SIGINT", ignore);
+    clearTimeout(held);
+    held = setTimeout(letGo, FRESH_MS).unref();
+  }
+  function letGo(): void {
+    clearTimeout(held);
+    held = undefined;
+    process.off("SIGINT", ignore);
+  }
 
   function stateChanged(event: unknown): void {
     if (!isObj(event) || event.state !== "stopped" || event.reason !== "CANCELLED") return;
     const { runId, cwd, sessionId } = event;
     if (typeof runId !== "string" || !runs.has(runId) || typeof cwd !== "string" || typeof sessionId !== "string") return;
     stopped.set(runId, { cwd, sessionId, at: now() });
+    hold();
+  }
+
+  function beforeLeave(): void {
+    stopped.clear();
+    letGo();
   }
 
   async function takeBack(runId: string, { cwd, sessionId }: Stopped): Promise<void> {
@@ -92,17 +95,16 @@ export function makeQuit({ RunStore, runs, sleep, now = Date.now }: QuitDeps) {
       if (read === READS) return;
       await sleep(INTERVAL_MS);
     }
-    if (typeof store.updateState !== "function") return;
-    await store.updateState(interrupted);
-    await forgetEnd(store);
+    await store.updateState?.(interrupted);
   }
 
   /** Never rejects: what fails leaves the run as pew has it, and pi ends as it would have. */
   async function shutdown({ reason }: { readonly reason?: unknown }): Promise<void> {
-    if (!LEAVES.has(reason)) return;
-    const fresh = [...stopped].filter(([, { at }]) => now() - at < FRESH_MS);
-    await Promise.allSettled(fresh.map(([runId, run]) => takeBack(runId, run)));
+    const isFresh = (age: number): boolean => age >= 0 && age < FRESH_MS; // below 0: the clock was set back, and nothing is known
+    const cut = LEAVES.has(reason) ? [...stopped].filter(([, { at }]) => isFresh(now() - at)) : [];
+    await Promise.allSettled(cut.map(([runId, run]) => takeBack(runId, run)));
+    letGo();
   }
 
-  return { stateChanged, shutdown };
+  return { stateChanged, beforeLeave, shutdown };
 }

@@ -74,17 +74,17 @@ function send(res: ServerResponse, model: string, a: Answer): void {
 
 /** pew offers an interrupted run while the session starts. pi's RPC mode reads its input only after that (1.10.0) and would end; so
  * this extension gives the owner's answer, "Resume", in its place, and keeps what pew has on disk by then in a new directory under
- * `offered`. Every other dialog goes to the client. */
-const owner = (workflows: string, offered: string): string => `import { cpSync, existsSync } from "node:fs";
+ * `offered`. Every other dialog goes to the client. At pi's end it takes `endsIn` ms before the next extension hears of it. */
+const owner = (workflows: string, offered: string, endsIn: number): string => `import { cpSync, existsSync } from "node:fs";
 const next = (n) => (existsSync(${JSON.stringify(offered)} + "/" + n) ? next(n + 1) : ${JSON.stringify(offered)} + "/" + n);
-export default (pi) => pi.on("session_start", (_event, { ui }) => {
+export default (pi) => (pi.on("session_shutdown", () => new Promise((done) => setTimeout(done, ${endsIn}))), pi.on("session_start", (_event, { ui }) => {
   const select = ui.select.bind(ui);
   ui.select = (title, options, ...rest) => {
     if (!options[0].startsWith("Resume: ")) return select(title, options, ...rest);
     cpSync(${JSON.stringify(workflows)}, next(1), { recursive: true, filter: (path) => !path.endsWith("/worktrees") });
     return Promise.resolve(options[0]);
   };
-});
+}));
 `;
 
 const MARK = "SCRIPTED-STEP ";
@@ -198,6 +198,8 @@ export interface WorldOptions {
   readonly approve?: (prompt: string) => boolean | undefined;
   /** The owner's choice in any other list; without it the first entry. */
   readonly choose?: (options: readonly string[]) => string;
+  /** How long pi's end lasts at least, in ms, before pi-sdlc hears of it: on a busy machine pi takes its time too. */
+  readonly endsIn?: number;
 }
 
 /** A way to end pi: at the next git command whose arguments match the shell pattern. */
@@ -268,7 +270,7 @@ export async function world(o: WorldOptions): Promise<World> {
   symlinkSync(join(MODULES, "pi-extensible-workflows"), pewLink);
   put(join(agentDir, "pi-extensible-workflows", "settings.json"), JSON.stringify({ concurrency: local + cloud, modelAliases: cfg.aliases }));
   put(join(agentDir, "models.json"), JSON.stringify({ providers: { local: providerOf("local"), cloud: providerOf("cloud") } }));
-  put(at("owner.js"), owner(join(home, ".pi", "workflows"), at("offered")));
+  put(at("owner.js"), owner(join(home, ".pi", "workflows"), at("offered"), o.endsIn ?? 0));
   put(join(agentDir, "settings.json"), JSON.stringify({
     extensions: [at("owner.js"), at("ext", "index.ts")],
     packages: [{ source: pewLink, extensions: ["-dist/starter/index.js", "-dist/subagents/index.js", "-dist/trajectory/index.js"], prompts: [], skills: [] }],

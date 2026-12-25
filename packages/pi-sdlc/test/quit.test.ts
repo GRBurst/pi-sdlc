@@ -3,9 +3,6 @@
 // under test in checks/real-pew/quit.test.ts.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { makeQuit } from "../src/adapter/quit.ts";
 import type { RunStoreClass } from "../src/adapter/usage.ts";
 
@@ -18,6 +15,10 @@ const STOPPED: Run = {
 };
 /** pew's event of it. */
 const EVENT = { runId: "r1", sessionId: "s", workflowName: "sdlc-hybrid", cwd: "/repo", previousState: "running", state: "stopped", reason: "CANCELLED", errorCode: "CANCELLED" };
+
+const listeners = process.listenerCount("SIGINT");
+/** How often SIGINT is held. */
+const held = (): number => process.listenerCount("SIGINT") - listeners;
 
 interface Options {
   /** The run at each read, the last one for every later read. */
@@ -104,14 +105,39 @@ describe("quit: which run it takes back", () => {
     });
   }
 
-  test("an abort that is 10 s old is the owner's: just below it is set back, at it not", async () => {
-    for (const [ms, n] of [[9_999, 1], [10_000, 0]] as const) {
+  test("an abort that is 10 s old is the owner's: just below it is set back, at it not, nor with a clock that was set back", async () => {
+    for (const [ms, n] of [[9_999, 1], [10_000, 0], [-1, 0]] as const) {
       const { quit, log, pass } = pew();
       quit.stateChanged(EVENT);
       pass(ms);
       await quit.shutdown({ reason: "quit" });
       assert.equal(log.written.length, n, `${ms} ms`);
     }
+  });
+
+  test("its age is that of the wall clock: a machine that slept has aged it", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+    const made: unknown[] = [];
+    class Pew {
+      constructor(...args: unknown[]) {
+        made.push(args);
+      }
+    }
+    const quit = makeQuit({ RunStore: Pew as unknown as RunStoreClass, runs: new Set(["r1"]), sleep: async () => undefined });
+    quit.stateChanged(EVENT);
+    t.mock.timers.setTime(1_010_000);
+    await quit.shutdown({ reason: "quit" });
+    assert.deepEqual(made, []);
+  });
+
+  test("what is stopped before pi begins to leave the session is the owner's; the run that the leaving cuts is set back", async () => {
+    const { quit, log } = pew({ runs: ["r0", "r1"] });
+    quit.stateChanged({ ...EVENT, runId: "r0" });
+    quit.beforeLeave();
+    assert.equal(held(), 0, "nothing to wait for");
+    quit.stateChanged(EVENT);
+    await quit.shutdown({ reason: "new" });
+    assert.deepEqual(log.made, [["/repo", "s", "r1"]]);
   });
 
   test("two runs: the one whose store fails does not keep the other from being set back", async () => {
@@ -153,9 +179,20 @@ describe("quit: only over the state that the stop leaves, once pew has written a
       quit.stateChanged(EVENT);
       await quit.shutdown({ reason: "quit" });
       assert.deepEqual(log.written, []);
-      assert.ok(log.slept > 0 && log.slept <= 2_000, `waited ${log.slept} ms`);
+      assert.equal(log.slept, 1_000);
     });
   }
+
+  test("two runs: one wait for both, a second in all", async () => {
+    const { quit, log } = pew({ runs: ["r0", "r1"], states: [null] });
+    quit.stateChanged({ ...EVENT, runId: "r0" });
+    quit.stateChanged(EVENT);
+    const done = quit.shutdown({ reason: "quit" });
+    await Promise.resolve();
+    assert.equal(log.made.length, 2, "the second does not wait for the first");
+    await done;
+    assert.equal(log.slept, 2 * 1_000);
+  });
 
   test("the state changes between the read and the write: the write is given up", async () => {
     let refused: unknown;
@@ -190,47 +227,57 @@ describe("quit: only over the state that the stop leaves, once pew has written a
   }
 });
 
-describe("quit: the end time in pew's summary", () => {
-  const SUMMARY = { schemaVersion: 1, runId: "r1", state: "interrupted", createdAt: "2001-01-01T00:00:00.000Z", updatedAt: "2001-01-01T00:01:00.000Z", terminalAt: "2001-01-01T00:01:00.000Z", agents: [] };
-  async function after(store: (dir: string) => Record<string, unknown>): Promise<{ files: string[]; summary: string | null; written: number }> {
-    const dir = mkdtempSync(join(tmpdir(), "sdlc-quit-"));
-    try {
-      const { quit, log } = pew({ store: store(dir) });
+describe("quit: Ctrl-C while pi ends", () => {
+  test("held once from the first stop on, and until the state is written", async () => {
+    let writing: number | undefined;
+    const { quit } = pew({ runs: ["r0", "r1"], store: { updateState: async () => { writing = held(); } } });
+    assert.equal(held(), 0);
+    quit.stateChanged({ ...EVENT, runId: "r0" });
+    quit.stateChanged(EVENT);
+    assert.equal(held(), 1);
+    await quit.shutdown({ reason: "quit" });
+    assert.deepEqual([writing, held()], [1, 0]);
+  });
+
+  test("not held for a stop that no quit has caused", () => {
+    const { quit } = pew();
+    quit.stateChanged({ ...EVENT, reason: "stopped" });
+    quit.stateChanged({ ...EVENT, runId: "r2" });
+    assert.equal(held(), 0);
+  });
+
+  test("pi goes on after the stop: held for 10 s from the last one, no longer", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { quit } = pew({ runs: ["r0", "r1"] });
+    quit.stateChanged({ ...EVENT, runId: "r0" });
+    t.mock.timers.tick(5_000);
+    quit.stateChanged(EVENT);
+    t.mock.timers.tick(9_999);
+    assert.equal(held(), 1);
+    t.mock.timers.tick(1);
+    assert.equal(held(), 0);
+    quit.stateChanged(EVENT);
+    assert.equal(held(), 1, "a later stop is held again");
+    t.mock.timers.tick(10_000);
+    assert.equal(held(), 0);
+  });
+
+  const ends: Record<string, { readonly options?: Options; readonly reason?: string; readonly late?: number }> = {
+    "the session is loaded again": { reason: "reload" },
+    "the stop is the owner's": { late: 10_000 },
+    "pew's state never shows the stop": { options: { states: [null] } },
+    "pew's store cannot be opened": { options: { gone: "/repo" } },
+    "pew's store cannot be read": { options: { store: { loadStatus: async () => { throw new Error("EIO"); } } } },
+    "the write fails": { options: { store: { updateState: async () => { throw new Error("ENOSPC"); } } } },
+  };
+  for (const [name, { options, reason = "quit", late = 0 }] of Object.entries(ends)) {
+    test(`${name}: let go all the same`, async () => {
+      const { quit, pass } = pew(options);
       quit.stateChanged(EVENT);
-      await quit.shutdown({ reason: "quit" });
-      const file = join(dir, "summary.json");
-      return { files: readdirSync(dir), summary: existsSync(file) ? readFileSync(file, "utf8") : null, written: log.written.length };
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+      assert.equal(held(), 1);
+      pass(late);
+      await quit.shutdown({ reason });
+      assert.equal(held(), 0);
+    });
   }
-
-  test("goes, or pew would keep it as the time at which the resumed run ended", async () => {
-    const { terminalAt: _t, ...rest } = SUMMARY;
-    assert.deepEqual(await after((directory) => ({ directory, loadSummary: async () => SUMMARY })), { files: ["summary.json"], summary: `${JSON.stringify(rest)}\n`, written: 1 });
-  });
-
-  test("none, or no summary to read: no file is written, the state is set back all the same", async () => {
-    for (const loadSummary of [async () => ({ ...SUMMARY, terminalAt: undefined }), async () => null, async () => { throw new Error("EIO"); }, undefined]) {
-      assert.deepEqual(await after((directory) => ({ directory, loadSummary })), { files: [], summary: null, written: 1 });
-    }
-    assert.deepEqual(await after(() => ({ loadSummary: async () => SUMMARY })), { files: [], summary: null, written: 1 });
-  });
-
-  test("the new summary cannot take its place: no temporary file is left", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "sdlc-quit-"));
-    try {
-      mkdirSync(join(dir, "summary.json")); // no file can be renamed over a directory
-      const { quit, log } = pew({ store: { directory: dir, loadSummary: async () => SUMMARY } });
-      quit.stateChanged(EVENT);
-      await quit.shutdown({ reason: "quit" });
-      assert.deepEqual([readdirSync(dir), log.written.length], [["summary.json"], 1]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("a pew that cannot write the state: the summary stays too", async () => {
-    assert.deepEqual(await after((directory) => ({ directory, loadSummary: async () => SUMMARY, updateState: undefined })), { files: [], summary: null, written: 0 });
-  });
 });

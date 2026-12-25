@@ -75,11 +75,22 @@ describe("quitting pi with a run in the foreground", { concurrency: true }, () =
 
   // the nix check gives a terminal; a sandbox may refuse one
   const skip = process.env.TERMINAL === undefined && "no terminal";
-  const ways: Record<string, (t: Terminal) => void> = { "Ctrl-C twice": (t) => t.type("\x03\x03"), "closing the window": (t) => t.close() };
-  for (const [name, leave] of Object.entries(ways)) {
+  const ways: Record<string, { readonly endsIn?: number; leave(t: Terminal, w: World): unknown }> = {
+    "Ctrl-C twice": { leave: (t) => t.type("\x03\x03") },
+    // pi has given the terminal back by then, so the third is a SIGINT
+    "Ctrl-C a third time, once pew has stopped the run": { endsIn: 2_000, leave: async (t, w) => {
+      t.type("\x03\x03");
+      await until(() => w.run()?.state === "stopped");
+      await wait(200); // pew tells it once it is on disk
+      t.type("\x03");
+      await t.sees("^C");
+    } },
+    "closing the window": { leave: (t) => t.close() },
+  };
+  for (const [name, { endsIn, leave }] of Object.entries(ways)) {
     test(`in a terminal, ${name}: the next start offers the run, and it completes`, { skip }, async () => {
       let ended = false;
-      const w = await world({ approve: (prompt) => !prompt.includes("critical"), script: (r) => (ended ? answer(r, ONE_SLICE) : new Promise(() => undefined)) });
+      const w = await world({ ...(endsIn === undefined ? {} : { endsIn }), approve: (prompt) => !prompt.includes("critical"), script: (r) => (ended ? answer(r, ONE_SLICE) : new Promise(() => undefined)) });
       try {
         const t = w.terminal();
         await t.sees("(local) fast"); // the line below the input: pi reads it now
@@ -87,7 +98,7 @@ describe("quitting pi with a run in the foreground", { concurrency: true }, () =
         await t.sees("Add a context flag");
         t.type("\r");
         await until(() => w.requests.length > 0);
-        leave(t);
+        await leave(t, w);
         await t.exited;
         assert.equal(w.run()?.state, "interrupted");
         ended = true;
@@ -103,6 +114,7 @@ describe("quitting pi with a run in the foreground", { concurrency: true }, () =
   const finals: Record<string, PlayOptions> = {
     "Stop in /workflow, then a quit": { ...quits({ asked: [RED], end: async (pi, w) => (await stopInWorkflow(pi, w), term(pi, w)) }), choose: inWorkflow },
     "Esc, then a quit 11 s later": quits({ asked: [RED], end: async (pi, w) => (await cancel(pi, w), await wait(11_000), term(pi, w)) }),
+    "Esc, then a new session at once": quits({ asked: [RED], end: async (pi, w) => (await cancel(pi, w), await pi.ask("new_session"), term(pi, w)) }),
   };
   for (const [name, options] of Object.entries(finals)) {
     test(`${name}: the run stays stopped`, async () => {
@@ -138,13 +150,13 @@ describe("quitting pi with a run in the foreground", { concurrency: true }, () =
     await asWhole(cut, [RED]);
   });
 
-  test("the run is left as a crash leaves it: the same fields, no error, no end time, still attached", async () => {
+  test("the run is left as a crash leaves it: the same fields, no error, still attached", async () => {
     const [quit, crash] = await Promise.all([term, undefined].map(async (end) => {
       const { w } = await play(quits({ asked: [RED], ...(end === undefined ? {} : { end }) }));
       const [run] = w.offered();
       const { delivery, ...state } = json(run, "state.json");
       const { toolCallId: _id, ...how } = delivery as Record<string, unknown>;
-      return { delivery: how, state: state.state, fields: Object.keys(state).sort(), summary: Object.keys(json(run, "summary.json")).sort() };
+      return { delivery: how, state: state.state, fields: Object.keys(state).sort() };
     }));
     assert.deepEqual(quit, crash);
     assert.deepEqual([quit.state, quit.delivery], ["interrupted", { mode: "foreground", state: "attached" }]);

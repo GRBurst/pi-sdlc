@@ -5,7 +5,7 @@
 // from them; M6.28); one record of the effects, asked by the workflow and registered beside it. Every call makes its own: pi
 // activates again in each runtime instance (a `/resume` or a session switch reloads the extensions in the same process, P6b), so
 // there is no process-global guard and no module-level state. Then it registers with pew (the functions `sdlcHybrid` and
-// `sdlcEffect`, the preparation hook `sdlcStep`, the setup hook `sdlcTurns`) and with pi (one `tool_call` handler for G1–G3, one for
+// `sdlcEffect`, the preparation hook `sdlcStep`, the setup hook `sdlcTurns`) and with pi (one `tool_call` handler for G1–G3, those for
 // the session's end with a listener for pew's event (`quit.ts`), the command `/sdlc-hybrid`, and at load the overview's entry renderer, U15).
 // The production I/O (fs, child_process, crypto, fetch, timers) is made here from defaults that a test replaces.
 // Adapter: no pew, typebox, pi or pi-tui import; `index.ts` injects pew's `register` and `RunStore`, pi-tui's
@@ -53,6 +53,7 @@ export const EXEC_MAX_BUFFER = 16 * 1024 * 1024;
 export interface ActivatePi extends CommandPi {
   on(event: "tool_call", handler: (event: ToolCallEvent) => ToolCallVerdict): void;
   on(event: "session_start", handler: (event: unknown, ctx: SessionContext) => void): void;
+  on(event: "session_before_switch" | "session_before_fork", handler: () => void): void;
   on(event: "session_shutdown", handler: ReturnType<typeof makeQuit>["shutdown"]): void;
   /** The bus between extensions; pew tells there how a run goes on. */
   events?: { on(channel: string, handler: (data: unknown) => void): unknown };
@@ -231,6 +232,8 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
   pi.on("session_start", (_event, ctx) => owner.started(ctx));
   const quit = makeQuit({ RunStore: deps.RunStore, runs, sleep: sys.sleep });
   pi.events?.on(RUN_STATE_EVENT, quit.stateChanged);
+  pi.on("session_before_switch", quit.beforeLeave);
+  pi.on("session_before_fork", quit.beforeLeave);
   pi.on("session_shutdown", quit.shutdown);
   pi.registerCommand(
     COMMAND_NAME,
