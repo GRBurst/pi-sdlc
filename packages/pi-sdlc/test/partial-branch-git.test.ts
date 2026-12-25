@@ -56,6 +56,11 @@ class Live {
     this.run = broughtTo(this.cfg, this.run, answer(r));
     return r;
   }
+  /** What finalize does before it deletes: the feature branch, at the last slice. */
+  finalize(at = this.tip): this {
+    this.git("branch", "-f", FEATURE, at);
+    return this;
+  }
   delete(answer: (r: Done) => EffectResult = known): Done {
     const command = deletePartial(this.cfg, this.run) ?? assert.fail("nothing to delete");
     const r = this.box.sh(command.cmd);
@@ -114,7 +119,7 @@ describe("the partial branch follows the accepted slices", () => {
       l.run = broughtTo(l.cfg, l.run, known(r));
       assert.deepEqual([r.status, l.at, l.problem], [0, tip, null], r.stderr);
     }
-    const gone = twice(String(deletePartial(l.cfg, l.run)?.cmd));
+    const gone = twice(String(deletePartial(l.cfg, l.finalize().run)?.cmd));
     assert.deepEqual([gone.status, l.at], [0, null], gone.stderr);
   });
 
@@ -203,6 +208,7 @@ describe("a partial branch that is not the run's to move stays, and the run says
     const alpha = l.accept("alpha");
     l.keep();
     l.accept("beta");
+    l.finalize();
     const amid = (cmd: string): Done =>
       l.box.sh(`git() { [ "$1" != branch ] || [ -e ../look ] || command git worktree add -q ../look ${NAME}; command git "$@"; }; ${cmd}`);
     assert.deepEqual([amid(l.command).status, l.at], [128, alpha]);
@@ -219,9 +225,24 @@ describe("a partial branch that is not the run's to move stays, and the run says
       const mine = String(l.at);
       l.accept("beta");
       assert.equal(l.keep().status, 128);
-      assert.equal(l.problem, lacks(l, `is at commit ${mine}, where this run did not put it, and stays there`, EXISTS, slices));
+      assert.equal(l.problem, lacks(l, `is at commit ${mine}, where this run did not put it last, and stays there`, EXISTS, slices));
       assert.equal(l.at, mine);
     }
+  });
+
+  test("the owner moved it back to an earlier slice of the run: the run did put it there once, so it says only that it did not last", () => {
+    const l = new Live();
+    const alpha = l.accept("alpha");
+    l.keep();
+    l.accept("beta");
+    l.keep();
+    l.git("branch", "-f", NAME, alpha);
+    l.accept("gamma");
+    assert.equal(l.keep().status, 128);
+    assert.equal(l.problem, lacks(l, `is at commit ${alpha}, where this run did not put it last, and stays there`, EXISTS, "slices beta, gamma"));
+    assert.equal(l.finalize().delete().status, 1);
+    assert.equal(l.problem, `partial branch ${NAME} was left at commit ${alpha}, where this run did not put it last; feature branch ${FEATURE} holds every accepted slice`);
+    assert.equal(l.at, alpha);
   });
 
   test("the owner's commit on top of the last slice: it lacks nothing, and is not the run's all the same", () => {
@@ -304,6 +325,59 @@ describe("a partial branch that is not the run's to move stays, and the run says
   });
 });
 
+describe("a branch of the name that is a symbolic ref is not the run's: never moved, never deleted", () => {
+  const said = `partial branch ${NAME} is a symbolic ref, which this run neither moves nor deletes`;
+  const left = `partial branch ${NAME} was left: it is a symbolic ref, which this run neither moves nor deletes`;
+  /** The owner's branch `mine` at `to` (null: it does not exist), and a symbolic ref to it under the run's name. */
+  function symref(l: Live, to: string | null): () => string[] {
+    if (l.at !== null) l.git("branch", "-D", NAME);
+    if (to !== null) l.git("branch", "mine", to);
+    l.git("symbolic-ref", REF, "refs/heads/mine");
+    return () => [l.git("symbolic-ref", REF), ...l.state()];
+  }
+
+  // git writes through a symbolic ref: `git branch -f` would move the owner's branch, `git branch` would make the one it points to
+  const points: [string, (l: Live, alpha: string) => string | null][] = [
+    ["a branch at the last slice", (l) => l.tip],
+    ["a branch where the run had put it", (_l, alpha) => alpha],
+    ["a branch of the owner's own", () => "main"],
+    ["a branch that does not exist", () => null],
+  ];
+  for (const [what, to] of points) {
+    for (const made of [true, false]) {
+      test(`to ${what}, the run ${made ? "having made the branch before" : "never having made it"}`, () => {
+        const l = new Live();
+        const alpha = l.accept("alpha");
+        if (made) l.keep();
+        const beta = l.accept("beta");
+        const state = symref(l, to(l, alpha));
+        const before = state();
+        assert.equal(l.keep().status, 1);
+        assert.deepEqual([state(), l.run.kept?.at, l.problem], [before, made ? [alpha] : [], `${said}; commit ${beta} holds every accepted slice`]);
+        if (!made) return assert.equal(deletePartial(l.cfg, l.run), null);
+        l.finalize();
+        const then = state();
+        assert.equal(l.delete().status, 1);
+        assert.deepEqual([state(), l.problem], [then, `${left}; feature branch ${FEATURE} holds every accepted slice`]);
+      });
+    }
+  }
+
+  test("to a branch that is checked out: the owner's checkout stays clean and on it", () => {
+    const l = new Live();
+    const alpha = l.accept("alpha");
+    l.keep();
+    const state = symref(l, alpha);
+    const dir = join(l.box.base, "look");
+    l.git("worktree", "add", "-q", dir, "mine");
+    const before = state();
+    l.accept("beta");
+    l.keep();
+    l.finalize().delete();
+    assert.deepEqual([state().slice(0, 4), l.box.git(dir)("status", "--porcelain"), l.git("rev-parse", "mine")], [before.slice(0, 4), "", alpha]);
+  });
+});
+
 describe("the partial branch is deleted once the feature branch is there", () => {
   test("where the run put it, and where it may have put it; again and gone are the same", () => {
     for (const last of [known, SIGNAL]) {
@@ -312,6 +386,7 @@ describe("the partial branch is deleted once the feature branch is there", () =>
       l.keep();
       l.accept("beta");
       l.keep(last);
+      l.finalize();
       const command = String(deletePartial(l.cfg, l.run)?.cmd);
       assert.deepEqual([l.delete().status, l.at, l.run.kept], [0, null, undefined]);
       assert.equal(l.box.sh(command).status, 0, "again");
@@ -331,7 +406,7 @@ describe("the partial branch is deleted once the feature branch is there", () =>
   test("checked out, or moved by the owner: it is left, and the feature branch has all of it", () => {
     const held = new Live();
     const alpha = held.accept("alpha");
-    held.keep();
+    held.finalize().keep();
     const look = join(held.box.base, "look");
     held.git("worktree", "add", "-q", look, NAME);
     assert.deepEqual([held.delete().status, held.at], [1, alpha]);
@@ -339,22 +414,52 @@ describe("the partial branch is deleted once the feature branch is there", () =>
 
     const moved = new Live();
     moved.accept("alpha");
-    moved.keep();
+    moved.finalize().keep();
     moved.git("branch", "-f", NAME, moved.commit(moved.tip, "mine"));
     const mine = moved.at;
     assert.deepEqual([moved.delete().status, moved.at], [1, mine]);
-    assert.equal(moved.problem, `partial branch ${NAME} was left at commit ${mine}, where this run did not put it; feature branch ${FEATURE} holds every accepted slice`);
+    assert.equal(moved.problem, `partial branch ${NAME} was left at commit ${mine}, where this run did not put it last; feature branch ${FEATURE} holds every accepted slice`);
+  });
+
+  test("in the shell that deletes it the feature branch is not there or lacks the last slice: it stays, and the warning says why", () => {
+    // as after a stop between the two effects, the owner having deleted or moved the feature branch before the resume
+    const features: [string, (l: Live, alpha: string) => void][] = [
+      ["gone", () => {}],
+      ["at the slice before", (l, alpha) => void l.finalize(alpha)],
+      ["on another history", (l) => void l.finalize(l.git("commit-tree", "main^{tree}", "-m", "another"))],
+      ["a tag only", (l) => void l.git("tag", FEATURE, l.tip)],
+    ];
+    for (const [what, feature] of features) {
+      const l = new Live();
+      const alpha = l.accept("alpha");
+      l.keep();
+      const beta = l.accept("beta");
+      l.keep();
+      feature(l, alpha);
+      const before = l.state();
+      assert.notEqual(l.delete().status, 0, what);
+      assert.deepEqual([l.state(), l.at], [before, beta], what);
+      assert.equal(l.problem, `partial branch ${NAME} was left at commit ${beta}: feature branch ${FEATURE} is not there or does not hold commit ${beta}, which holds every accepted slice`, what);
+    }
+  });
+
+  test("a feature branch that has gone on beyond the last slice holds it: deleted", () => {
+    const l = new Live();
+    l.accept("alpha");
+    l.keep();
+    l.finalize(l.commit(l.tip, "artifacts"));
+    assert.deepEqual([l.delete().status, l.at, l.run.kept], [0, null, undefined]);
   });
 
   test("nobody knows whether it was deleted", () => {
     const l = new Live();
     l.accept("alpha");
-    l.keep();
+    l.finalize().keep();
     l.delete(() => sim.err("SHELL_FAILED", "killed"));
     assert.equal(l.problem, `it is not known whether partial branch ${NAME} was deleted: SHELL_FAILED: killed; feature branch ${FEATURE} holds every accepted slice`);
     const away = new Live();
     away.accept("alpha");
-    away.keep();
+    away.finalize().keep();
     away.run = partialDeleted(away.cfg, away.run, FEATURE, known(away.box.sh(String(deletePartial(away.cfg, away.run)?.cmd), away.box.base)));
     assert.match(String(away.problem), /^it is not known whether partial branch sdlc\/context-flag-partial was deleted: git branch exited 1: fatal: not a git repository/);
   });

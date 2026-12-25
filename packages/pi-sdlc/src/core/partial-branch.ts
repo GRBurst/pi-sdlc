@@ -1,16 +1,18 @@
 // The partial branch (follow-ups 0.5, A9 and A14): the accepted slices of a run are on `<prefix><slug>-partial` from the first one on, where
 // the owner can look at them while the run works, until the feature branch holds them. The machine brings it to them, the one place that
-// sees every acceptance and every end; no phase does. finalize deletes it once the feature branch is there. A stopped run does not end (the
-// adapter rejects it before the machine sees an answer): its branch stays where the last acceptance put it, and it can be resumed.
+// sees every acceptance and every end; no phase does. finalize deletes it once the feature branch is there. A run that pi stops or ends under
+// does not end here (the adapter rejects it before the machine sees an answer): its branch stays where the last acceptance put it. An
+// interrupted run can be resumed, a stopped one cannot.
 //
-// The run moves and deletes the branch only from a commit where it may have put it itself, and never while a worktree has it checked out.
+// The run moves and deletes the branch only from a commit where it may have put it itself, never while a worktree has it checked out, and
+// never when the name is a symbolic ref.
 // What it may not do, or could not, is no failure: the run knows why (`KeptBranch.problem`), the next effect tries again, and the result has
 // what the last one said, one warning. Pure: no node, pi or pew imports.
 import { gitCmd, q } from "./commands.ts";
 import type { ShellCommand } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
 import { COMMIT_ID, clip, shellValue } from "./decode.ts";
-import { partialBranchName } from "./plan.ts";
+import { featureBranch, partialBranchName } from "./plan.ts";
 import { exited } from "./slice-attempt.ts";
 import { capWarnings, handOver, proceed, warningsOf } from "./state.ts";
 import type { Continue, Finished, KeptBranch, PhaseAdvance, RunFacts, RunState, SliceOutcome } from "./state.ts";
@@ -29,15 +31,21 @@ const placesOf = (run: RunFacts): readonly string[] => run.kept?.at ?? [];
  * when the integration worktree has not been brought to it yet); from then on the slices land on the integration branch. */
 const tipOf = (run: RunFacts, last: SliceOutcome): string => (run.waves > 0 && run.integration !== null ? run.integration.commit : last.commit);
 
-/** `at`: the commit the branch is at, nothing when there is none, `?` when git could not look. */
-const LOOK = `at() { git rev-parse -q --verify "$b^{commit}" || [ $? -eq 1 ] || echo '?'; }; `;
+/** What `at` prints for a name that is a symbolic ref: somebody else's, whatever it points to. git writes through one, into a branch that
+ * may be checked out, and makes the branch of one that points to none: `git branch` is never run on it. */
+const SYMREF = "symref";
+/** What the deletion prints when the feature branch is not there or does not hold every accepted slice. */
+const UNHELD = "unheld";
+
+/** `at`: the commit the branch is at, nothing when there is none, `?` when git could not look, `SYMREF`. */
+const LOOK = `at() { if git symbolic-ref -q "$b" >/dev/null; then echo ${SYMREF}; else git rev-parse -q --verify "$b^{commit}" || [ $? -eq 1 ] || echo '?'; fi; }; `;
 const look = (name: string): string => `b=${q(`refs/heads/${name}`)}; ${LOOK}`;
 const oneOf = (commits: readonly string[]): string => commits.map(q).join(" | ");
 
 /** Brings the branch to the commit that holds every accepted slice: makes it, moves it from where the run may have put it (`run.kept`), or
  * finds it there; null without an accepted slice. Run again it accepts what it did. Where the branch is anywhere else, `git branch` without
- * `-f` refuses it in git's words, as `-f` does for a branch that a worktree has checked out or rebases. A refusal prints where the branch is,
- * then the run's commits it lacks. A text that cannot be quoted is a RangeError.
+ * `-f` refuses it in git's words, as `-f` does for a branch that a worktree has checked out or rebases; a symbolic ref is left without git
+ * being asked. A refusal prints where the branch is, then the run's commits it lacks. A text that cannot be quoted is a RangeError.
  *
  * What remains of the race: git looks for a checkout in the very process that writes, but the commit is compared just before it. A ref that
  * somebody moves in between without having it checked out (`git branch -f`, a fetch into it) is moved on; the branch's reflog has that commit. */
@@ -50,25 +58,31 @@ export function partialCommand(cfg: SdlcConfig, run: RunFacts): ShellCommand | n
   const from = placesOf(run).filter((c) => c !== start);
   const own = [q(start), ...(run.launchHead === null ? [] : [q(`^${run.launchHead}`)]), '"^$a"'].join(" ");
   return gitCmd(
-    `${look(name)}case $(at) in ${q(start)}) ;; ${from.length === 0 ? "" : `${oneOf(from)}) git branch -f ${to};; `}*) git branch ${to};; esac || ` +
+    `${look(name)}case $(at) in ${q(start)}) ;; ${from.length === 0 ? "" : `${oneOf(from)}) git branch -f ${to};; `}${SYMREF}) false;; *) git branch ${to};; esac || ` +
       `{ s=$?; a=$(at); [ "$a" = ${q(start)} ] || { [ -z "$a" ] || { printf '%s\\n' "$a"; git rev-list ${own} 2>/dev/null || echo '?'; }; exit $s; }; }`,
   );
 }
 
 /** Deletes the branch from where the run may have put it, as `git branch -D` does it: not while a worktree has it. One that is gone is a
- * success. A refusal prints where the branch is. The race is that of `partialCommand`; here the branch's reflog goes with it. Null when the run never made the branch: there is nothing of its own to delete. */
+ * success. It goes only if the feature branch is there and holds every accepted slice, asked in the same shell: it was made an effect ago,
+ * and the owner may have deleted or moved it since (a stop between the two, then a resume). A refusal prints where the branch is, and
+ * `UNHELD` when that is why. The race is that of `partialCommand`; here the branch's reflog goes with it. Null when the run never made the
+ * branch: there is nothing of its own to delete. */
 export function deletePartial(cfg: SdlcConfig, run: RunFacts): ShellCommand | null {
   const from = placesOf(run);
-  if (from.length === 0) return null;
+  const last = run.slices.at(-1);
+  if (from.length === 0 || last === undefined) return null;
   const name = nameOf(cfg, run);
+  const feature = q(`refs/heads/${featureBranch(cfg.featureBranchPrefix, run.input.slug)}`);
+  const held = `held() { git merge-base --is-ancestor ${q(tipOf(run, last))} ${feature} 2>/dev/null; }; `;
   return gitCmd(
-    `${look(name)}case $(at) in '') ;; ${oneOf(from)}) git branch -q -D ${q(name)};; *) false;; esac || ` +
-      `{ s=$?; a=$(at); [ -z "$a" ] || { printf '%s\\n' "$a"; exit $s; }; }`,
+    `${look(name)}${held}case $(at) in '') ;; ${oneOf(from)}) held && git branch -q -D ${q(name)};; *) false;; esac || ` +
+      `{ s=$?; a=$(at); [ -z "$a" ] || { printf '%s\\n' "$a"; held || echo ${UNHELD}; exit $s; }; }`,
   );
 }
 
-/** What the answer of one of the two commands tells: git did it; or it did not, `git` being its words, `place` where the branch is (null:
- * there is none) and `rest` what else was printed; or nobody knows. */
+/** What the answer of one of the two commands tells: git did it; or it did not, `git` being its words, `place` where the branch is (a commit,
+ * `SYMREF`, or null: there is none) and `rest` what else was printed; or nobody knows. */
 type Told = { kind: "done" } | { kind: "refused"; git: string; place: string | null; rest: readonly string[] } | { kind: "unknown"; why: string };
 
 /** The bytes of git's words in a warning: enough for a branch's name and a worktree's path, and they leave room for what follows them. */
@@ -82,7 +96,7 @@ function toldBy(r: EffectResult): Told {
   const words = out.stderr.trim();
   const git = `git branch ${exited(out.exitCode)}${words === "" ? "" : `: ${clip(words, GIT_WORDS_BYTES)}`}`;
   const [place, ...rest] = out.stdout.trim().split("\n");
-  if (out.exitCode === null || !(place === "" || COMMIT_ID.test(place))) return { kind: "unknown", why: git };
+  if (out.exitCode === null || !(place === "" || place === SYMREF || COMMIT_ID.test(place))) return { kind: "unknown", why: git };
   return { kind: "refused", git, place: place === "" ? null : place, rest };
 }
 
@@ -99,6 +113,11 @@ function lacking(run: RunFacts, missing: readonly string[]): string {
 }
 
 const withKept = (run: RunFacts, kept: KeptBranch): RunFacts => ({ ...run, kept });
+
+const A_SYMREF = "a symbolic ref, which this run neither moves nor deletes";
+/** A commit that is none of `at`. A run that put the branch somewhere may have had it at this commit before (the owner moved it back), so
+ * only "last" is certain then. */
+const notPut = (at: readonly string[]): string => `where this run did not put it${at.length === 0 ? "" : " last"}`;
 
 /** The facts once `partialCommand` was answered: where the branch may be now, and why it does not hold every accepted slice. */
 export function broughtTo(cfg: SdlcConfig, run: RunFacts, r: EffectResult): RunFacts {
@@ -118,7 +137,8 @@ export function broughtTo(cfg: SdlcConfig, run: RunFacts, r: EffectResult): RunF
     }
     case "refused": {
       if (told.place === null) return withKept(run, { at, problem: problem(`${branch} ${at.length === 0 ? "was not created" : "is gone and was not created again"}: ${told.git}`) });
-      const where = at.includes(told.place) ? `is still at commit ${told.place}` : `is at commit ${told.place}, where this run did not put it, and stays there`;
+      if (told.place === SYMREF) return withKept(run, { at, problem: problem(`${branch} is ${A_SYMREF}`) });
+      const where = at.includes(told.place) ? `is still at commit ${told.place}` : `is at commit ${told.place}, ${notPut(at)}, and stays there`;
       return withKept(run, { at, problem: problem(`${branch} ${where}: ${told.git}; ${lacking(run, told.rest)}`) });
     }
   }
@@ -126,17 +146,29 @@ export function broughtTo(cfg: SdlcConfig, run: RunFacts, r: EffectResult): RunF
 
 /** The facts once `deletePartial` was answered: the branch is gone, or why it was left beside the feature branch `feature`. */
 export function partialDeleted(cfg: SdlcConfig, run: RunFacts, feature: string, r: EffectResult): RunFacts {
+  const last = run.slices.at(-1);
+  if (last === undefined) return run;
   const { kept: _kept, ...rest } = run;
   const at = placesOf(run);
   const branch = `partial branch ${nameOf(cfg, run)}`;
-  const left = (text: string): RunFacts => withKept(run, { at, problem: `${text}; feature branch ${feature} holds every accepted slice` });
+  const all = `feature branch ${feature} holds every accepted slice`;
+  const unknown = (why: string): RunFacts => withKept(run, { at, problem: `it is not known whether ${branch} was deleted: ${why}; ${all}` });
   const told = toldBy(r);
   switch (told.kind) {
     case "done": return rest;
-    case "unknown": return left(`it is not known whether ${branch} was deleted: ${told.why}`);
-    case "refused":
-      if (told.place === null) return rest;
-      return left(at.includes(told.place) ? `${branch} was left at commit ${told.place}: ${told.git}` : `${branch} was left at commit ${told.place}, where this run did not put it`);
+    case "unknown": return unknown(told.why);
+    case "refused": {
+      // a branch that is gone is exit 0, so only a shell that broke says no more than that it failed
+      if (told.place === null) return unknown(told.git);
+      const unheld = told.rest.includes(UNHELD);
+      const holds = unheld ? `feature branch ${feature} is not there or does not hold commit ${tipOf(run, last)}, which holds every accepted slice` : all;
+      const left =
+        told.place === SYMREF ? `was left: it is ${A_SYMREF};`
+        : !at.includes(told.place) ? `was left at commit ${told.place}, ${notPut(at)};`
+        : unheld ? `was left at commit ${told.place}:`
+        : `was left at commit ${told.place}: ${told.git};`;
+      return withKept(run, { at, problem: `${branch} ${left} ${holds}` });
+    }
   }
 }
 

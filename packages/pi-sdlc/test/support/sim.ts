@@ -91,9 +91,9 @@ const headOut = (ref: string, head: string): string => `${ref}\n${head}\n1\n`;
 export const REVIEWED_TREE = "7e57".repeat(10);
 /** The command that brings the partial branch to `start` (launch HEAD `HEAD`), from the commits `put` where the run put it, if any. */
 export const partialCmd = (start: string, put: readonly string[] = []): string =>
-  `b='refs/heads/sdlc/context-flag-partial'; at() { git rev-parse -q --verify "$b^{commit}" || [ $? -eq 1 ] || echo '?'; }; ` +
+  `b='refs/heads/sdlc/context-flag-partial'; at() { if git symbolic-ref -q "$b" >/dev/null; then echo symref; else git rev-parse -q --verify "$b^{commit}" || [ $? -eq 1 ] || echo '?'; fi; }; ` +
   `case $(at) in '${start}') ;; ${put.length === 0 ? "" : `${put.map((c) => `'${c}'`).join(" | ")}) git branch -f 'sdlc/context-flag-partial' '${start}';; `}` +
-  `*) git branch 'sdlc/context-flag-partial' '${start}';; esac || { s=$?; a=$(at); [ "$a" = '${start}' ] || { ` +
+  `symref) false;; *) git branch 'sdlc/context-flag-partial' '${start}';; esac || { s=$?; a=$(at); [ "$a" = '${start}' ] || { ` +
   `[ -z "$a" ] || { printf '%s\\n' "$a"; git rev-list '${start}' '^${HEAD}' "^$a" 2>/dev/null || echo '?'; }; exit $s; }; }`;
 /** The warning of a run that has the partial branch and does not know whether git brought it to `tip`; `first`: whether git made it. */
 export const partialUnknown = (why: string, tip: string, first = false): string =>

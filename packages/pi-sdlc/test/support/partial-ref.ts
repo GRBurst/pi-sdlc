@@ -43,7 +43,7 @@ export class SharedRef {
   }
 
   private git(cmd: string): EffectResult {
-    const from = [...cmd.matchAll(/'([0-9a-f]{40})'(?=(?: \| '[0-9a-f]{40}')*\) git branch -)/g)].map((m) => m[1]);
+    const from = [...cmd.matchAll(/'([0-9a-f]{40})'(?=(?: \| '[0-9a-f]{40}')*\) (?:held && )?git branch -)/g)].map((m) => m[1]);
     const target = / git branch '[^']*' '([0-9a-f]{40})'/.exec(cmd)?.[1] ?? null; // null: the command deletes
     if (this.at === target) return this.note("there", shell(0));
     if (this.at !== null && (this.held || !from.includes(this.at))) {

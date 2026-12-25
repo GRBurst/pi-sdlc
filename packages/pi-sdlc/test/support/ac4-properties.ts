@@ -622,7 +622,7 @@ export const acceptedSlicesInSight: Check = ({ info, steps, result, run }) => {
     if (labels.has(effect.label)) say("the label is not unique");
     labels.add(effect.label);
     if (effect.worktree !== null) say(`in ${effect.worktree}`);
-    for (const [, old] of effect.cmd.matchAll(/'([0-9a-f]{40})'(?=(?: \| '[0-9a-f]{40}')*\) git branch (?:-f|-q -D) )/g)) {
+    for (const [, old] of effect.cmd.matchAll(/'([0-9a-f]{40})'(?=(?: \| '[0-9a-f]{40}')*\) (?:held && )?git branch (?:-f|-q -D) )/g)) {
       if (!places.includes(old)) say(`touches the branch at ${old}, where the run did not put it`);
     }
     if (/ git branch -/.test(effect.cmd) && places.every((p) => p === null)) say("moves or deletes a branch the run did not make");

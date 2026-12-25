@@ -306,7 +306,12 @@ describe("while the run works the branch follows the accepted slices (A14)", () 
     const left = "; feature branch sdlc/context-flag holds every accepted slice";
     for (const [r, said] of [
       [shell(1, `${at}\n`, "error: cannot delete branch\n"), `partial branch ${NAME} was left at commit ${at}: git branch exited 1: error: cannot delete branch${left}`],
-      [shell(1, `${MOVED}\n`), `partial branch ${NAME} was left at commit ${MOVED}, where this run did not put it${left}`],
+      [shell(1, `${MOVED}\n`), `partial branch ${NAME} was left at commit ${MOVED}, where this run did not put it last${left}`],
+      [shell(1, `symref\n`), `partial branch ${NAME} was left: it is a symbolic ref, which this run neither moves nor deletes${left}`],
+      [shell(128, `${at}\nunheld\n`), `partial branch ${NAME} was left at commit ${at}: feature branch ${FEATURE} is not there or does not hold commit ${at}, which holds every accepted slice`],
+      [shell(1, `symref\nunheld\n`), `partial branch ${NAME} was left: it is a symbolic ref, which this run neither moves nor deletes; feature branch ${FEATURE} is not there or does not hold commit ${at}, which holds every accepted slice`],
+      // gone is exit 0: only a shell that broke answers otherwise without saying where the branch is
+      [shell(1, ""), `it is not known whether partial branch ${NAME} was deleted: git branch exited 1${left}`],
       [err("SHELL_FAILED", "spawn"), `it is not known whether partial branch ${NAME} was deleted: SHELL_FAILED: spawn${left}`],
     ] as const) {
       const t = run({ script: { "delete-partial:-:0": r } });
@@ -325,8 +330,16 @@ describe("while the run works the branch follows the accepted slices (A14)", () 
   test("the owner deleted or moved the branch, and git refuses it at the end: the warning says so", () => {
     const at = (r: EffectResult): string => run({ script: { "partial:beta:4": r }, policy: failing("check:beta:") }).result.warnings[0];
     assert.match(at(LOCKED), /^partial branch sdlc\/context-flag-partial is gone and was not created again: git branch exited 128: fatal: cannot lock ref; commit /);
-    assert.match(at(shell(128, `${MOVED}\n`, "fatal: exists\n")), new RegExp(`^partial branch ${NAME} is at commit ${MOVED}, where this run did not put it, and stays there: git branch exited 128: fatal: exists; it lacks no accepted slice; commit `));
+    assert.match(at(shell(128, `${MOVED}\n`, "fatal: exists\n")), new RegExp(`^partial branch ${NAME} is at commit ${MOVED}, where this run did not put it last, and stays there: git branch exited 128: fatal: exists; it lacks no accepted slice; commit `));
     assert.match(at(shell(128, `${MOVED}\n?\n`, "fatal: exists\n")), /; what it lacks is not known; /);
+  });
+
+  test("the deletion asks in its own shell whether the feature branch is there and holds the accepted tip", () => {
+    for (const plan of [PLAN, WIDE]) {
+      const t = run({ plan });
+      const tip = t.run.integration?.commit ?? commit(t, "beta");
+      assert.ok(command(t, "delete-partial:-:0").includes(`git merge-base --is-ancestor '${tip}' 'refs/heads/${FEATURE}'`), command(t, "delete-partial:-:0"));
+    }
   });
 
   test("a warning names five slices at most, and its end is not cut by what git says", () => {
