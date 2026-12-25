@@ -40,7 +40,8 @@ export interface GitFacts {
   statusError?: string;
 }
 
-/** P8's fact: the ref `featureBranchRef(featureBranchPrefix, call slug)` and whether it exists
+/** P8's fact, for one of the two branches a run of this task would use: the ref (`featureBranchRef` or `partialBranchRef` of
+ * `featureBranchPrefix` and the call slug) and whether it exists
  * (`show-ref --verify --quiet`: 0 = exists, 1 = absent). `error`: any other outcome (another exit code,
  * a signal, a timeout, a spawn error) with git's stderr: unknown, so P8 fails (closed). */
 export interface BranchFact {
@@ -69,6 +70,7 @@ export interface PrecheckFacts {
   gitEnvSet: boolean; // `GIT_DIR` or `GIT_WORK_TREE` is set
   git: GitFacts | null; // P4 to P7
   branch: BranchFact | null; // P8: null = not computable (the config or the arguments are invalid: P2/P3 fail), skipped
+  partial: BranchFact | null; // P8: `<prefix><slug>-partial`, null when `branch` is
   localHealth: { url: string; status: number | null } | null; // P9: null = skipped (`localHealthUrl = null`); status null = no answer
   identityOk: boolean; // P10: `git var GIT_COMMITTER_IDENT` = 0
   readToolsActive: boolean; // P11: grep, find and ls active after the handler's activation step
@@ -89,6 +91,16 @@ export interface PrecheckVerdict {
 const trimSlashes = (p: string): string => (p.length > 1 ? p.replace(/\/+$/, "") || "/" : p);
 /** git's text in a message: one line, at most `GIT_ERROR_MAX_BYTES`. */
 const gitText = (s: string): string => clip(oneLine(s), GIT_ERROR_MAX_BYTES);
+
+/** P8 for a partial branch that is there: what it is and what the owner can do with it. A command that loses work is named as one. */
+function partialThere(ref: string): string {
+  const name = ref.replace(/^refs\/heads\//, "");
+  return (
+    `the partial branch ${ref} already exists: a run of this task that does not complete keeps its accepted slices there. ` +
+    `Look at it (git log ${name}), then rename it (git branch -m ${name} <new-name>) or delete it ` +
+    `(git branch -d ${name}, which refuses while its work is not merged; -D deletes it even so, and that work is then on no branch of yours)`
+  );
+}
 
 /** P3's rule for a parsed task (the one source: the checks and the host's P8 gate): the reason, or null. */
 export function taskError(task: string): string | null {
@@ -134,6 +146,8 @@ export function evaluatePrechecks(f: PrecheckFacts): PrecheckVerdict {
     else if (git.porcelain !== "") fail("P7", "the working tree is not clean (`git status --porcelain` is not empty): commit or stash first");
     if (f.branch?.error !== undefined) fail("P8", `cannot check the feature branch ${f.branch.ref} (${gitText(f.branch.error)})`);
     else if (f.branch !== null && f.branch.exists) fail("P8", `the feature branch ${f.branch.ref} already exists`);
+    if (f.partial?.error !== undefined) fail("P8", `cannot check the partial branch ${f.partial.ref} (${gitText(f.partial.error)})`);
+    else if (f.partial !== null && f.partial.exists) fail("P8", partialThere(f.partial.ref));
   }
 
   if (f.localHealth !== null && f.localHealth.status !== 200) {

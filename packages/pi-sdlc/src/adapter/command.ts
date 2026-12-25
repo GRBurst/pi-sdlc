@@ -15,7 +15,7 @@ import { batchWidth, launchConcurrency } from "../core/config.ts";
 import type { SdlcConfig } from "../core/config.ts";
 import { LAUNCH_ENTRY, START_NOTICE, buildLaunchCall, buildLaunchEntry, buildLaunchMessage } from "../core/launch.ts";
 import { parseCommandArgs } from "../core/launch-args.ts";
-import { featureBranchRef, slugify } from "../core/plan.ts";
+import { featureBranchRef, partialBranchRef, slugify } from "../core/plan.ts";
 import { LOCAL_HEALTH_TIMEOUT_MS, evaluatePrechecks, formatPrecheckFailure, taskError } from "../core/precheck.ts";
 import type { BranchFact, ContextFileFact, GitFacts, PrecheckFacts, VersionFact } from "../core/precheck.ts";
 import { expandHome, loadConfig, message } from "./config-io.ts";
@@ -227,9 +227,12 @@ async function gather(deps: FactDeps, text: string, ctx: CommandContext): Promis
 
   const repo = await gitFacts(deps, ctx.cwd);
   let branch: BranchFact | null = null;
+  let partial: BranchFact | null = null;
   if (cfg !== null && args.ok && taskError(args.task) === null && repo !== null) {
-    // P8 is skipped (null) while P2 or P3 fails: the name needs the prefix and a valid task
-    branch = await branchFact(deps, ctx.cwd, featureBranchRef(cfg.featureBranchPrefix, slugify(args.task)));
+    // P8 is skipped (null) while P2 or P3 fails: the names need the prefix and a valid task
+    const slug = slugify(args.task);
+    branch = await branchFact(deps, ctx.cwd, featureBranchRef(cfg.featureBranchPrefix, slug));
+    partial = await branchFact(deps, ctx.cwd, partialBranchRef(cfg.featureBranchPrefix, slug));
   }
   const identity = await git(deps, ctx.cwd, "var", "GIT_COMMITTER_IDENT");
   // only slices built at the same time are merged, and only merging needs a newer git than 0.3 did
@@ -248,6 +251,7 @@ async function gather(deps: FactDeps, text: string, ctx: CommandContext): Promis
     gitEnvSet: deps.io.env.GIT_DIR !== undefined || deps.io.env.GIT_WORK_TREE !== undefined,
     git: repo,
     branch,
+    partial,
     localHealth: await health,
     identityOk: identity.code === 0,
     readToolsActive: READ_TOOLS.every((t) => now.includes(t)),

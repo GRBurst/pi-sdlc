@@ -26,7 +26,7 @@ import {
 } from "../src/core/launch.ts";
 import type { LaunchCall, LaunchParams } from "../src/core/launch.ts";
 import { parseCommandArgs } from "../src/core/launch-args.ts";
-import { featureBranch, featureBranchRef, slugify } from "../src/core/plan.ts";
+import { featureBranch, featureBranchRef, partialBranchName, partialBranchRef, slugify } from "../src/core/plan.ts";
 import type { StartContextItem, Tier } from "../src/core/types.ts";
 import { jsonValue } from "./support/pew-validation.ts";
 
@@ -59,6 +59,7 @@ function good(): PrecheckFacts {
       porcelain: "",
     },
     branch: { ref: "refs/heads/feature/add-a-feature", exists: false },
+    partial: { ref: "refs/heads/feature/add-a-feature-partial", exists: false },
     localHealth: { url: "http://h:1/health", status: 200 },
     identityOk: true,
     readToolsActive: true,
@@ -75,6 +76,7 @@ const file = (arg: string, over: Partial<PrecheckFacts["contextFiles"][number]> 
   ...over,
 });
 const branchWith = (over: Partial<NonNullable<PrecheckFacts["branch"]>>): PrecheckFacts["branch"] => ({ ...good().branch!, ...over });
+const partialWith = (over: Partial<NonNullable<PrecheckFacts["partial"]>>): PrecheckFacts["partial"] => ({ ...good().partial!, ...over });
 const gitWith = (over: Partial<NonNullable<PrecheckFacts["git"]>>): PrecheckFacts["git"] => ({ ...good().git!, ...over });
 const checks = (f: PrecheckFacts): string[] => evaluatePrechecks(f).errors.map((e) => e.check);
 const errs = (f: PrecheckFacts): PrecheckError[] => evaluatePrechecks(f).errors;
@@ -350,6 +352,49 @@ describe("P6, P7, P8: history, clean, branch free", () => {
   });
   test("P6 and P7 and P8 together", () => {
     assert.deepEqual(checks({ ...good(), git: gitWith({ hasHead: false, porcelain: "?? a" }), branch: branchWith({ exists: true }) }), ["P6", "P7", "P8"]);
+  });
+});
+
+describe("P8: the partial branch of an earlier run (follow-ups 0.5, A9)", () => {
+  const ref = "refs/heads/feature/add-a-feature-partial";
+  const there = errs({ ...good(), partial: partialWith({ exists: true }) });
+
+  test("it refuses the launch while it is there, and says what the branch is", () => {
+    assert.deepEqual(there.map((x) => x.check), ["P8"]);
+    assert.match(there[0].message, /the partial branch refs\/heads\/feature\/add-a-feature-partial already exists/);
+    assert.match(there[0].message, /a run of this task that does not complete keeps its accepted slices there/);
+  });
+
+  test("it says what the owner can do, by the branch's short name, and which command loses work", () => {
+    const m = there[0].message;
+    for (const command of ["git log feature/add-a-feature-partial", "git branch -m feature/add-a-feature-partial <new-name>", "git branch -d feature/add-a-feature-partial"]) {
+      assert.ok(m.includes(command), m);
+    }
+    assert.match(m, /-d [^;]*refuses while its work is not merged/);
+    assert.match(m, /-D deletes it even so, and that work is then on no branch of yours/);
+    // never a forced delete or a reset as a command to copy
+    assert.doesNotMatch(m, /git branch -D|--force|reset/);
+  });
+
+  test("an unknown answer fails closed and names git's text", () => {
+    const e = errs({ ...good(), partial: partialWith({ error: "git show-ref exited 128: fatal: bad packed-refs" }) });
+    assert.deepEqual(e.map((x) => x.check), ["P8"]);
+    assert.ok(e[0].message.startsWith(`cannot check the partial branch ${ref} (`), e[0].message);
+    assert.match(e[0].message, /exited 128: fatal: bad packed-refs/);
+  });
+
+  test("both branches there: both are told; none computed or no repository: skipped", () => {
+    const both = errs({ ...good(), branch: branchWith({ exists: true }), partial: partialWith({ exists: true }) });
+    assert.deepEqual(both.map((x) => x.check), ["P8", "P8"]);
+    assert.match(both[0].message, /^the feature branch /);
+    assert.match(both[1].message, /^the partial branch /);
+    assert.deepEqual(checks({ ...good(), partial: null }), []);
+    assert.deepEqual(checks({ ...good(), git: null, partial: partialWith({ exists: true }) }), ["P4"]);
+  });
+
+  test("the single source: the ref is the machine's partial branch name under the configured prefix", () => {
+    assert.equal(partialBranchName("sdlc/", "fix-the-bug"), "sdlc/fix-the-bug-partial");
+    assert.equal(partialBranchRef("sdlc/", "fix-the-bug"), "refs/heads/sdlc/fix-the-bug-partial");
   });
 });
 

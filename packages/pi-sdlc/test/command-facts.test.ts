@@ -10,6 +10,7 @@ import type { WorldOptions } from "./support/command-world.ts";
 
 const TASK = "fix the bug";
 const BRANCH_KEY = "show-ref --verify --quiet refs/heads/sdlc/fix-the-bug";
+const PARTIAL_KEY = `${BRANCH_KEY}-partial`;
 const without = (xs: string[], ...drop: string[]) => xs.filter((x) => !drop.includes(x));
 const repoWith = (over: WorldOptions["git"]) => ({ ...cleanRepo(), ...over });
 
@@ -25,6 +26,7 @@ test("the default world passes every check; git runs in ctx.cwd; nothing is acti
   assert.deepEqual(evaluatePrechecks(facts), { ok: true, errors: [] });
   assert.deepEqual(facts.git, { toplevel: REPO, commonDir: `${REPO}/.git`, hasHead: true, porcelain: "" });
   assert.deepEqual(facts.branch, { ref: "refs/heads/sdlc/fix-the-bug", exists: false });
+  assert.deepEqual(facts.partial, { ref: "refs/heads/sdlc/fix-the-bug-partial", exists: false });
   assert.equal(facts.localHealth, null);
   assert.equal(facts.home, HOME);
   assert.ok(w.log.exec.length > 0 && w.log.exec.every((e) => e.file === "git" && e.cwd === REPO));
@@ -53,6 +55,7 @@ const CASES: [string, string, WorldOptions, string?][] = [
   ["P7", "untracked file", { git: repoWith({ "status --porcelain --untracked-files=normal": { code: 0, stdout: "?? new.txt\n" } }) }],
   ["P7", "status fails (fail closed)", { git: repoWith({ "status --porcelain --untracked-files=normal": { code: 128, stderr: "fatal: bad index" } }) }],
   ["P8", "feature branch exists", { git: repoWith({ [BRANCH_KEY]: { code: 0 } }) }],
+  ["P8", "partial branch of an earlier run exists", { git: repoWith({ [PARTIAL_KEY]: { code: 0 } }) }],
   ["P9", "health 503", { config: (c) => void (c.localHealthUrl = "http://localhost:8080/health"), health: 503 }],
   ["P9", "health: no answer", { config: (c) => void (c.localHealthUrl = "http://localhost:8080/health"), health: null }],
   ["P10", "no identity", { git: repoWith({ "var GIT_COMMITTER_IDENT": { code: 128 } }) }],
@@ -87,10 +90,12 @@ test("P8 is not computed (null, no git call) when P2 or P3 fails; the prefix com
     const w = makeWorld(o);
     const facts = await gatherFacts(w.deps, text, w.ctx);
     assert.equal(facts.branch, null);
+    assert.equal(facts.partial, null);
     assert.ok(!w.log.exec.some((e) => e.args[0] === "show-ref"));
   }
   const w = makeWorld({ config: (c) => void (c.featureBranchPrefix = "feat/x/") });
-  assert.deepEqual((await gatherFacts(w.deps, "Do It!", w.ctx)).branch, { ref: "refs/heads/feat/x/do-it", exists: false });
+  const facts = await gatherFacts(w.deps, "Do It!", w.ctx);
+  assert.deepEqual([facts.branch, facts.partial], [{ ref: "refs/heads/feat/x/do-it", exists: false }, { ref: "refs/heads/feat/x/do-it-partial", exists: false }]);
 });
 
 test("P9 fetches localHealthUrl exactly as configured (nothing appended), with an abort signal; null skips", async () => {
@@ -203,6 +208,7 @@ const REVIEW_CASES: [string, string, WorldOptions, string?][] = [
   ["P8", "show-ref ended without an exit code (H1)", { git: repoWith({ [BRANCH_KEY]: { code: null } }) }],
   ["P8", "show-ref exited 128 (H1)", { git: repoWith({ [BRANCH_KEY]: { code: 128, stderr: "fatal: bad packed-refs" } }) }],
   ["P8", "show-ref exited 2 (H1)", { git: repoWith({ [BRANCH_KEY]: { code: 2 } }) }],
+  ["P8", "show-ref of the partial branch exited 128", { git: repoWith({ [PARTIAL_KEY]: { code: 128, stderr: "fatal: bad packed-refs" } }) }],
   ["P10", "var ended without an exit code", { git: repoWith({ [IDENT_KEY]: { code: null } }) }],
   ["P13", "git --version ended without an exit code", { git: repoWith({ "--version": { code: null } }) }],
   ["P13", "git --version exited 1", { git: repoWith({ "--version": { code: 1, stderr: "boom" } }) }],
@@ -276,7 +282,7 @@ test("L2: every git call carries the command's timeout (GIT_TIMEOUT_MS), in ctx.
   assert.ok(Number.isFinite(GIT_TIMEOUT_MS) && GIT_TIMEOUT_MS > 0);
   assert.deepEqual(
     w.log.exec.map((e) => [e.file, e.args[0], e.timeoutMs]),
-    [["git", "rev-parse", GIT_TIMEOUT_MS], ["git", "rev-parse", GIT_TIMEOUT_MS], ["git", "status", GIT_TIMEOUT_MS], ["git", "show-ref", GIT_TIMEOUT_MS], ["git", "var", GIT_TIMEOUT_MS], ["git", "--version", GIT_TIMEOUT_MS]],
+    [["git", "rev-parse", GIT_TIMEOUT_MS], ["git", "rev-parse", GIT_TIMEOUT_MS], ["git", "status", GIT_TIMEOUT_MS], ["git", "show-ref", GIT_TIMEOUT_MS], ["git", "show-ref", GIT_TIMEOUT_MS], ["git", "var", GIT_TIMEOUT_MS], ["git", "--version", GIT_TIMEOUT_MS]],
   );
 });
 
