@@ -25,5 +25,5 @@ test("AC-18: the section names the option and the bounds the code has; the scori
 });
 
 test("AC-18: what is said of changing the settings of a stopped run names the commands", { skip }, () => {
-  assert.match(readme(), /^\| `scoring` \| Refused if another command would run/m);
+  assert.match(readme(), /^\| `scoring` \| Asks you if another command would run/m);
 });
