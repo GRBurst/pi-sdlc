@@ -35,6 +35,13 @@ export function blockingFindings(reviews: readonly Review[]): Finding[] {
   });
 }
 
+/** The majors of every review of a failed gate, a passing one too, that are not among `blockingFindings`: the fix is told of them, the
+ * failure and its signature are not made of them. */
+export function otherMajors(reviews: readonly Review[]): Finding[] {
+  const blocking = new Set(blockingFindings(reviews));
+  return reviews.flatMap((r) => r.findings).filter((f) => f.severity === "major" && !blocking.has(f));
+}
+
 const cmp = (x: string, y: string): number => (x < y ? -1 : x > y ? 1 : 0);
 
 /** The failure of a blocked gate: kind `<step>_blocked`, detail `<name>: <messages>`, one message

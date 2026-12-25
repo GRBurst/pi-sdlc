@@ -541,6 +541,16 @@ describe("every prompt carries its inputs", () => {
     assert.deepEqual(lines.filter((l) => FINDINGS.some((f) => l.includes(f.message))), FINDINGS.map((f) => `- ${findingLine(f)}`));
   });
 
+  test("fix: what blocked and what was found beside it stand under two headings; without the second there is one", () => {
+    const also = [{ severity: "major" as const, file: "src/b.ts", message: "the error\nis swallowed" }];
+    const p = fixPrompt(INPUT, SLICE, { ...fail("final_review_blocked"), also }, FINDINGS, DIFF, null);
+    const shown = (fs: typeof FINDINGS): string => fs.map((x) => `- ${findingLine(x)}`).join("\n");
+    assert.ok(p.includes(`\n\nWhy the attempt failed:\n${shown(FINDINGS)}\n\nAlso found: fix what is right\n${shown(also)}\n\n`), p);
+    const alone = fixPrompt(INPUT, SLICE, { ...fail("final_review_blocked"), also: [] }, FINDINGS, DIFF, null);
+    assert.ok(alone.includes("Why the attempt failed:\n") && !alone.includes("Also found"));
+    assert.equal(alone, fixPrompt(INPUT, SLICE, fail("final_review_blocked"), FINDINGS, DIFF, null));
+  });
+
   test("fix: every failure kind has a gloss and a labelled detail slot of its own (F5b)", () => {
     const glosses = new Set<string>();
     for (const kind of FAILURE_KINDS) {

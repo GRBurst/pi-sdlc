@@ -344,6 +344,32 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
     );
   });
 
+  test("AC-1: the majors of every chunk of the failed gate reach the fix beside its blockers; the failure is the blocker's alone", () => {
+    const cfg = defaultConfig();
+    cfg.review.chunkLines = 5;
+    const wide = slice("alpha", { files: ["src/alpha.ts", "src/alpha2.ts"] });
+    const plan: TddPlan = { slices: [wide], suiteCheck: "npm test" };
+    const wideDiff = fileDiff("src/alpha.ts", 4) + fileDiff("src/alpha2.ts", 4) + fileDiff("test/alpha.test.ts", 3);
+    const passing: Review = { verdict: "pass", findings: [{ severity: "major", file: "src/alpha2.ts", message: "the error is swallowed" }, { severity: "minor", file: "src/alpha2.ts", message: "a name" }] };
+    const world = (second: Review): Script => ({
+      ...Object.fromEntries([0, 1].flatMap((a) => [
+        [`status:alpha:${a}`, shell(0, porcelain("?? src/alpha.ts", "?? src/alpha2.ts", "?? test/alpha.test.ts"))], [`diff:alpha:${a}`, shell(0, staged(wideDiff))],
+      ])),
+      "fix-diff:alpha:1": shell(0, wideDiff),
+      "final_review:alpha:0:1": ok(blocker("one assertion too few")),
+      "final_review:alpha:0:2": ok(second),
+    });
+    const { effects } = finalized(world(passing), { cfg, plan });
+    const { prompt } = agentOf(effects, "fix:alpha:1");
+    const detail = "final_review: one assertion too few";
+    assert.equal(prompt, fixPrompt(INPUT, wide, { kind: "final_review_blocked", detail, also: passing.findings.slice(0, 1) }, [finding("one assertion too few")], wideDiff, "npm test", EX));
+    assert.ok(prompt.includes('Why the attempt failed:\n- [blocker] "src/alpha.ts": one assertion too few\n\nAlso found: fix what is right\n- [major] "src/alpha2.ts": the error is swallowed\n'), prompt);
+    const failures = [passing, PASS].map((second) =>
+      drive(world(second), { cfg, plan }).states.flatMap((x) => (x.sub as { w?: { history: { failure: unknown }[] } } | null)?.w?.history.map((h) => h.failure) ?? [])[0]);
+    assert.notEqual(failures[0], undefined);
+    assert.deepEqual(failures[0], failures[1], "the signature of the blocker alone");
+  });
+
   test("a diff too large to read (the read answers 125) is told to the fix as not available, the fix still runs", () => {
     const { effects } = finalized({ "check:alpha:0": shell(1, "boom\n"), "fix-diff:alpha:1": shell(125) });
     assert.equal(agentOf(effects, "fix:alpha:1").prompt, fixPrompt(INPUT, ALPHA, { kind: "check_failed", detail: "boom\n" }, [], null, "npm test", EX));
@@ -1025,6 +1051,7 @@ describe("a malformed sub-state of the escalation fails the run instead of throw
     ["a settle_fold step whose failure has no detail", { step: "settle_fold", w: w1, fail: { kind: "check_failed", findings: [] } }],
     ["a fix_diff step whose findings are no list", { step: "fix_diff", w: w1, fail: { ...fail, findings: "x" } }],
     ["a fix_diff step whose findings are of no shape", { step: "fix_diff", w: w1, fail: { ...fail, findings: [{ severity: "blocker" }] } }],
+    ["a fix_diff step whose other majors are of no shape", { step: "fix_diff", w: w1, fail: { ...fail, also: [{ severity: "major" }] } }],
     ["a reset step of the first attempt", { step: "reset", w: { ...w1, a: 0, rung: 0, history: [] } }],
     ["a fix step without its attempt", { step: "fix", guides: [], fail }],
     ["a fix step of the first attempt", { step: "fix", guides: [], fail, w: { ...w1, a: 0, rung: 0, history: [] } }],

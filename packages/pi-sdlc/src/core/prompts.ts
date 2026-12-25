@@ -570,11 +570,12 @@ export function implementPrompt(
 /** What a fix attempt is told about the failure (§5.2): the kind and the kind's detail text — the
  * check's output, the paths outside the scope, the commit's output, the agent's failure. `blocking`: the text of
  * each question still blocking when a turn ended at the round cap (spec R7), in id order; the prompt lists them
- * in place of the detail (M6.21a review M2). */
+ * in place of the detail (M6.21a review M2). `also`: the majors of the failed gate that did not block. */
 export interface FixFailure {
   kind: FailureKind;
   detail: string;
   blocking?: readonly string[];
+  also?: readonly Finding[];
 }
 
 /** The most a question takes in a prompt line: 4 B × a question's 1000 characters (`schemas.ts`); the fix prompt's blocking
@@ -670,8 +671,8 @@ const FAILURE_NOTE: Readonly<Record<FailureKind, { label: string; gloss: string 
 });
 
 /** The fix prompt (§5.2): the slice, the failure (its kind, a gloss and the detail, cut to its last
- * 8 KiB like a check output), the findings of the reviews that blocked the attempt and the diff (at
- * most 100 KiB; `null`: too large to read). A cut says so in the prompt. */
+ * 8 KiB like a check output), the findings of the reviews that blocked the attempt, the other majors of
+ * that gate under a heading of their own, and the diff (at most 100 KiB; `null`: too large to read). A cut says so in the prompt. */
 export function fixPrompt(
   input: TaskOnly,
   slice: Slice,
@@ -681,6 +682,7 @@ export function fixPrompt(
   suiteCheck: string | null,
   extras?: PromptExtras,
 ): string {
+  const also = failure.also ?? [];
   const diffText =
     diff === null
       ? "(not available: the diff is too large to read; inspect the tree with git)"
@@ -699,7 +701,8 @@ export function fixPrompt(
     ...failureSections(failure),
     findings.length === 0
       ? "Findings: none"
-      : `Findings of the reviews that blocked this attempt:\n${bullets(findings.map(findingLine))}`,
+      : `Why the attempt failed:\n${bullets(findings.map(findingLine))}`,
+    also.length === 0 ? "" : `Also found: fix what is right\n${bullets(also.map(findingLine))}`,
     `Diff of the attempt so far (the tree you work in holds it):\n${diffText}`,
     failure.kind === "test_tamper" ? tamperFlags(extras?.flags ?? []) : "",
     "Fix the failure above in this tree: keep what works, do not weaken, skip or delete a test, and change no " +

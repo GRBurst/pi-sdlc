@@ -6,7 +6,7 @@
 import type { SdlcConfig } from "./config.ts";
 import type { FailureDetail } from "./signature.ts";
 import type { KeptEvidence } from "./state.ts";
-import { activeGates, blockingFindings, gateFailure, gateLabel, reviewBlocks } from "./gates.ts";
+import { activeGates, blockingFindings, gateFailure, gateLabel, otherMajors, reviewBlocks } from "./gates.ts";
 import { guidesFor, sliceLanguages } from "./languages.ts";
 import { inForce } from "./ledger.ts";
 import { reviewPrompt } from "./prompts.ts";
@@ -176,7 +176,7 @@ export function afterReview<W extends ReviewWhere>(cfg: SdlcConfig, c: ReviewCtx
 /** What the stored evidence says: the evidence that is kept now, and either the failure of a blocked gate or whether
  * another gate follows. */
 export type Judged =
-  | { kept: KeptEvidence; failure: FailureDetail & { findings: readonly Finding[] } }
+  | { kept: KeptEvidence; failure: FailureDetail & { findings: readonly Finding[]; also: readonly Finding[] } }
   | { kept: KeptEvidence; failure: null; more: boolean };
 
 export function judgeEvidence<W extends ReviewWhere>(cfg: SdlcConfig, c: ReviewCtx, sub: EvidenceStep<W>): Judged | Lost {
@@ -186,7 +186,7 @@ export function judgeEvidence<W extends ReviewWhere>(cfg: SdlcConfig, c: ReviewC
   const kept = { label: evidenceLabel(gate.name, c, sub.w), content: sub.content };
   if (sub.reviews.some(reviewBlocks)) {
     const findings = blockingFindings(sub.reviews);
-    return { kept, failure: { ...gateFailure(gate, findings), findings } };
+    return { kept, failure: { ...gateFailure(gate, findings), findings, also: otherMajors(sub.reviews) } };
   }
   return { kept, failure: null, more: sub.gate + 1 < gates.length };
 }

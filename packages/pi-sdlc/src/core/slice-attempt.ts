@@ -90,10 +90,12 @@ export const againFor = (why: Again["why"], files: readonly string[]): Again => 
 });
 
 /** What a failed attempt leaves (spec §5.2): its kind, the text that identifies it (the signature's
- * detail) and the findings of the reviews that blocked it (a fix prompt carries them); after a round cap the
+ * detail) and the findings of the reviews that blocked it (a fix prompt carries them), with the other majors of the
+ * failed gate in `also`; after a round cap the
  * text of each question still blocking, in id order (the fix prompt lists them, M6.21a review M2). */
 export interface AttemptFailure extends FailureDetail {
   readonly findings: readonly Finding[];
+  readonly also?: readonly Finding[];
   readonly blocking?: readonly string[];
 }
 
@@ -228,11 +230,12 @@ export function isWhere(x: unknown): x is Where {
 /** An attempt that follows a failed one: a fix, or a red-first attempt after `not_red`. */
 const isLater = (x: unknown): x is Where => isWhere(x) && x.history.length >= 1;
 
+const isFindings = (x: unknown): x is Finding[] => Array.isArray(x) && x.every((f) => findingValue(f) !== null);
+
 function isFailure(x: unknown): x is AttemptFailure {
-  const findings: unknown = isObj(x) ? x.findings : null;
   const blocking: unknown = isObj(x) ? x.blocking : undefined;
   return (
-    isObj(x) && isKind(x.kind) && isStr(x.detail) && Array.isArray(findings) && findings.every((f) => findingValue(f) !== null) &&
+    isObj(x) && isKind(x.kind) && isStr(x.detail) && isFindings(x.findings) && (x.also === undefined || isFindings(x.also)) &&
     (blocking === undefined || (Array.isArray(blocking) && blocking.every(isStr)))
   );
 }
@@ -493,12 +496,12 @@ function turnAgent(c: AttemptCtx, w: Where, turn: Turn, prompt: string, guides: 
 const turnPrompt = (cfg: SdlcConfig, c: AttemptCtx, w: Where, turn: "red" | "green", redOutput?: string): string =>
   implementPrompt(c.input, c.design, c.slice, turn, c.suiteCheck, redOutput, { ...extrasOf(cfg, c, null), again: w.again });
 
-/** The fix turn's prompt (spec §3 row 7, R4): the failure's kind and detail, the findings of every blocking chunk and the
- * staged diff (`null`: too large to read). After a `test_tamper` it carries the flags of the diff it shows: those that
+/** The fix turn's prompt (spec §3 row 7, R4): the failure's kind and detail, the findings of every blocking chunk, the other majors
+ * of the gate and the staged diff (`null`: too large to read). After a `test_tamper` it carries the flags of the diff it shows: those that
  * failed the attempt, or, for a turn that is asked again, what is left of them; after a round cap the questions still blocking, by their text. */
 function fixText(cfg: SdlcConfig, c: AttemptCtx, f: AttemptFailure, diff: string | null): string {
   const flags = f.kind === "test_tamper" && diff !== null ? diffFlags(diff, cfg.review, c.slice) : null;
-  const failure = { kind: f.kind, detail: f.detail, blocking: f.blocking ?? [] };
+  const failure = { kind: f.kind, detail: f.detail, blocking: f.blocking ?? [], also: f.also ?? [] };
   return fixPrompt(c.input, c.slice, failure, f.findings, diff, c.suiteCheck, extrasOf(cfg, c, flags));
 }
 

@@ -5,7 +5,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { fmix32, fnv1a32, sampled } from "../src/core/audit.ts";
-import { activeGates, blockingFindings, gateFailure, gateLabel, reviewBlocks } from "../src/core/gates.ts";
+import { activeGates, blockingFindings, gateFailure, gateLabel, otherMajors, reviewBlocks } from "../src/core/gates.ts";
 import { checkTail, isTrigger, norm, sig } from "../src/core/signature.ts";
 import { FAILURE_KINDS, GATE_STEPS, TIERS } from "../src/core/types.ts";
 import type { FailureKind, Finding, ReviewGate, Tier } from "../src/core/types.ts";
@@ -205,6 +205,15 @@ describe("gate failures and labels", () => {
     ]);
     assert.deepEqual(out.map((x) => x.message), ["b1", "b2", "m3"]);
     assert.deepEqual(blockingFindings([{ verdict: "pass", findings: [f("major", "m")] }]), []);
+  });
+  test("other majors: those of every chunk, passing ones too, in order, without the ones that blocked", () => {
+    const out = otherMajors([
+      { verdict: "pass", findings: [f("major", "m1: passing chunk"), f("minor", "dropped")] },
+      { verdict: "fail", findings: [f("blocker", "b2"), f("major", "m2")] },
+      { verdict: "fail", findings: [f("major", "blocked: no blocker beside it")] },
+      { verdict: "pass", findings: [f("major", "m2")] },
+    ]);
+    assert.deepEqual(out.map((x) => x.message), ["m1: passing chunk", "m2", "m2"]);
   });
   test("label is <name>:<slice>:<attempt>:<chunk>", () => {
     const g: ReviewGate = { name: "final2", step: "final_review", role: "x", when: "every_attempt", sample: 1 };
