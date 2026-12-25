@@ -225,6 +225,13 @@ test("CT-2: the context lists one line per witness in score order, paths quoted 
   ]);
 });
 
+test("F3, AC-16: a command's witness names the rule, the command and its detail, on one line; a failed command is the reason", () => {
+  const witnesses: Witness[] = [{ kind: "auth_security_trust", level: 2, path: "src/a.ts", rule: "command", detail: "tokens: reads\na token" }];
+  assert.deepEqual(tierCheckpoint(raise, mkScore(lv({ auth_security_trust: 2 }), witnesses), DEFAULT).context, ['- auth_security_trust 2 at "src/a.ts": command tokens: reads a token']);
+  const cp = tierCheckpoint(raise, mkScore(zero(), [], "command tokens: exited 2"), DEFAULT);
+  assert.ok(cp.prompt.includes("because the scoring could not decide: command tokens: exited 2: accept?"), cp.prompt);
+});
+
 test("CT-2: with no witnesses the context is the single line `no witnesses`", () => {
   assert.deepEqual(tierCheckpoint(lower, mkScore(zero()), DEFAULT).context, ["no witnesses"]);
 });

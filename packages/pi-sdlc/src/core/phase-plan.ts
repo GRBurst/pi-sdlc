@@ -10,7 +10,7 @@ import { classifyCheck, userCheckCmd } from "./commands.ts";
 import type { CheckVerdict } from "./commands.ts";
 import type { SdlcConfig } from "./config.ts";
 import { CLIP_BYTES, checkpointValue, clip, findingValue, isObj, planValue, reviewValue, shellValue } from "./decode.ts";
-import { applyRefs, applySurfaces, applyTree, markUndecided, refsShell, scoreEvidence, scoreOf, scoreStart, surfacesShell, treeShell } from "./extract.ts";
+import { applyCommand, applyRefs, applySurfaces, applyTree, commandShell, markUndecided, refsShell, scoreEvidence, scoreOf, scoreStart, surfacesShell, treeShell } from "./extract.ts";
 import type { ScoreState } from "./extract.ts";
 import { NO_FINDINGS, reviewBlocks, worstFirst } from "./gates.ts";
 import { guidesFor } from "./languages.ts";
@@ -33,7 +33,7 @@ interface Rejected {
   findings: (Finding | string)[];
 }
 
-/** Which effect the phase awaits. `index` is the position in the plan's slices; the approved plan is in
+/** Which effect the phase awaits. `index` is the position in the plan's slices (of a score read: in `scoring.commands` or the basenames); the approved plan is in
  * `run.plan` from the `plan_evidence` step on, and each worktree in `run.worktrees` once opened.
  * An evidence step keeps the `content` it asked the host to keep: `withEvidence` adds exactly that to
  * the facts once the host answered `ok`. `opened` is the hand-over, after which the phase is never advanced. */
@@ -46,6 +46,7 @@ type Sub =
   | { step: "plan_evidence"; content: string }
   | { step: "score_tree"; score: ScoreState }
   | { step: "score_surfaces"; score: ScoreState }
+  | { step: "score_command"; index: number; score: ScoreState }
   | { step: "score_refs"; index: number; score: ScoreState }
   | { step: "score_evidence"; score: ScoreState; content: string }
   | { step: "tier_question"; recommended: Tier; previous: Tier; direction: "raise" | "lower" }
@@ -75,6 +76,7 @@ function what(run: RunFacts, sub: Sub): string {
     case "plan_evidence": return "evidence plan";
     case "score_tree": return "score tree";
     case "score_surfaces": return "score surfaces";
+    case "score_command": return `score command ${sub.index}`;
     case "score_refs": return `score refs ${sub.index}`;
     case "score_evidence": return "evidence score";
     case "tier_question": return "C3";
@@ -103,7 +105,7 @@ const isFindings = (v: unknown): v is (Finding | string)[] =>
 
 const isBool = (v: unknown): v is boolean => typeof v === "boolean";
 const isTier = (v: unknown): v is Tier => v === "low" || v === "standard" || v === "critical";
-const RULES: readonly unknown[] = ["surface", "fan_in", "tests"];
+const RULES: readonly unknown[] = ["surface", "command", "fan_in", "tests"];
 const isSubject = (v: unknown): boolean => isObj(v) && typeof v.path === "string" && isBool(v.stemTest) && isBool(v.relatedTest);
 const isWitness = (v: unknown): boolean =>
   isObj(v) && RISK_SIGNAL_KINDS.some((k) => k === v.kind) && (v.level === 1 || v.level === 2) &&
@@ -135,6 +137,7 @@ function isSub(x: unknown): x is Sub {
     case "score_tree":
     case "score_surfaces":
       return isScoreState(x.score);
+    case "score_command":
     case "score_refs":
       return isCount(x.index) && isScoreState(x.score);
     case "score_evidence":
@@ -210,11 +213,19 @@ function openSlice(run: RunFacts, index: number): PhaseAdvance {
   return proceed(at(run, { step: "open", index }), openEffect(slice.id));
 }
 
-/** The next score read, or the score evidence. The manifest is read once, straight after the tree. */
-function nextScoreStep(run: RunFacts, cfg: SdlcConfig, head: string, score: ScoreState, afterTree: boolean): PhaseAdvance {
+/** The score read whose turn it is: the manifest (straight after the tree), the command at a position, or the references. */
+type ScoreTurn = "surfaces" | number | "refs";
+
+/** The next score read from `turn` on, or the score evidence. The manifest is read once, each configured command run once. */
+function nextScoreStep(run: RunFacts, cfg: SdlcConfig, head: string, score: ScoreState, turn: ScoreTurn): PhaseAdvance {
   const scoring = cfg.workflows.hybrid.scoring;
-  if (afterTree && score.manifestTracked && score.undecided === null) {
+  if (turn === "surfaces" && score.manifestTracked && score.undecided === null) {
     return proceed(at(run, { step: "score_surfaces", score }), surfacesShell(head));
+  }
+  if (turn !== "refs" && score.undecided === null) {
+    const index = turn === "surfaces" ? 0 : turn;
+    const command = scoring.commands?.[index];
+    if (command !== undefined) return proceed(at(run, { step: "score_command", index, score }), commandShell(command.cmd, index));
   }
   const b = score.remaining[0];
   if (b !== undefined && score.undecided === null) {
@@ -225,24 +236,29 @@ function nextScoreStep(run: RunFacts, cfg: SdlcConfig, head: string, score: Scor
   return proceed(at(run, { step: "score_evidence", score, content }), { kind: "evidence", label: "score", content });
 }
 
+/** How the score names the command at `index`: by its position when the config has none there. */
+const commandName = (cfg: SdlcConfig, index: number): string => cfg.workflows.hybrid.scoring.commands?.[index]?.name ?? `#${index}`;
+
 /** The score read that was awaited: a failed effect undecides the score (CANCELLED ends the run), a value that is no
  * shell result ends it. */
 function scoreRead(state: RunState<Sub>, sub: Sub, r: EffectResult, cfg: SdlcConfig, head: string): PhaseAdvance | null {
   const { run } = state;
   const markers = cfg.review.testPathMarkers;
   const scoring = cfg.workflows.hybrid.scoring;
-  if (sub.step !== "score_tree" && sub.step !== "score_surfaces" && sub.step !== "score_refs") return null;
+  if (sub.step !== "score_tree" && sub.step !== "score_surfaces" && sub.step !== "score_command" && sub.step !== "score_refs") return null;
   if (!r.ok) {
     if (r.code === "CANCELLED") return failedEffect(state, what(run, sub), r);
-    const read = sub.step === "score_tree" ? "git ls-tree" : sub.step === "score_surfaces" ? ".pi-sdlc/surfaces.json" : `git grep ${sub.score.remaining[0] ?? ""}`;
-    return nextScoreStep(run, cfg, head, markUndecided(sub.score, read, `${r.code}: ${r.message}`), false);
+    const read = sub.step === "score_tree" ? "git ls-tree" : sub.step === "score_surfaces" ? ".pi-sdlc/surfaces.json"
+      : sub.step === "score_command" ? `command ${commandName(cfg, sub.index)}` : `git grep ${sub.score.remaining[0] ?? ""}`;
+    return nextScoreStep(run, cfg, head, markUndecided(sub.score, read, `${r.code}: ${r.message}`), "refs");
   }
   const out = shellValue(r.value);
   if (out === null) return unexpected(state, "a shell result");
   switch (sub.step) {
-    case "score_tree": return nextScoreStep(run, cfg, head, applyTree(sub.score, out, markers), true);
-    case "score_surfaces": return nextScoreStep(run, cfg, head, applySurfaces(sub.score, out), false);
-    case "score_refs": return nextScoreStep(run, cfg, head, applyRefs(sub.score, out, head, scoring, markers), false);
+    case "score_tree": return nextScoreStep(run, cfg, head, applyTree(sub.score, out, markers), "surfaces");
+    case "score_surfaces": return nextScoreStep(run, cfg, head, applySurfaces(sub.score, out), 0);
+    case "score_command": return nextScoreStep(run, cfg, head, applyCommand(sub.score, out, commandName(cfg, sub.index)), sub.index + 1);
+    case "score_refs": return nextScoreStep(run, cfg, head, applyRefs(sub.score, out, head, scoring, markers), "refs");
   }
 }
 
@@ -289,7 +305,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
   const { run } = state;
   const sub = unchecked;
   const approved = approvedDesign(run);
-  if (sub.step === "score_tree" || sub.step === "score_surfaces" || sub.step === "score_refs") {
+  if (sub.step === "score_tree" || sub.step === "score_surfaces" || sub.step === "score_command" || sub.step === "score_refs") {
     if (approved === null) return lost(state, "approved design");
     const read = scoreRead(state, sub, r, cfg, approved.launchHead);
     if (read !== null) return read;
@@ -347,6 +363,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
     }
     case "score_tree":
     case "score_surfaces":
+    case "score_command":
     case "score_refs":
       return unexpected(state, "a shell result");
     case "score_evidence": {

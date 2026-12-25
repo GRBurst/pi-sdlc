@@ -13,7 +13,7 @@ import { oneLine } from "../src/core/text.ts";
 import { guidesFor, lsFiles, pathLanguages, repoLanguages } from "../src/core/languages.ts";
 import { createMachine } from "../src/core/machine.ts";
 import type { Machine } from "../src/core/machine.ts";
-import type { SdlcConfig } from "../src/core/config.ts";
+import type { SdlcConfig, WitnessCommand } from "../src/core/config.ts";
 import { PHASES } from "../src/core/machine.ts";
 import { QUEUE_BATCH_MAX } from "../src/core/guardian.ts";
 import { contextListing } from "../src/core/prompts.ts";
@@ -952,7 +952,7 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
       const planAt = es.findIndex((e) => e.kind === "phase" && e.name === "plan");
       const firstOpen = es.findIndex((e) => e.kind === "openWorktree");
       const end = firstOpen === -1 ? es.length : firstOpen;
-      const scoring = es.flatMap((e, i) => ((e.kind === "shell" && /^score-(tree|surfaces|refs):/.test(e.label)) || (e.kind === "evidence" && e.label === "score") || (e.kind === "checkpoint" && e.name === "sdlc-confirm-tier") ? [i] : []));
+      const scoring = es.flatMap((e, i) => ((e.kind === "shell" && /^score-(tree|surfaces|command|refs):/.test(e.label)) || (e.kind === "evidence" && e.label === "score") || (e.kind === "checkpoint" && e.name === "sdlc-confirm-tier") ? [i] : []));
       if (scoring.some((i) => i < planAt || i >= end)) out.push("a score effect outside the plan phase before the first worktree");
       const asked = es.filter((e) => e.kind === "checkpoint" && e.name === "sdlc-confirm-tier");
       if (asked.length > 1) out.push("two sdlc-confirm-tier checkpoints");
@@ -2245,6 +2245,55 @@ describe("AC-10: the plan-time tier question, end to end on the simulator", () =
     const t = sim.runScripted(info(), confirm(false));
     assert.equal(t.result.tier, "critical");
     assert.ok((filesOf(t)["report.md"] ?? "").includes("- question: recommended low (lower from critical): rejected"));
+  });
+});
+
+describe("F3: configured witness commands, end to end on the simulator", () => {
+  const COMMANDS: WitnessCommand[] = [{ name: "tokens", cmd: "scan --tokens" }, { name: "schema", cmd: "scan --schema" }];
+  const isCommand = (e: Effect): boolean => e.kind === "shell" && e.label.startsWith("score-command:");
+  const found = (...witnesses: unknown[]): EffectResult => shell(0, JSON.stringify({ version: 1, witnesses }));
+  /** Generated run `n` under `commands` (undefined: no such key), each of which finds nothing. */
+  const generated = (graph: Graph, n: number, commands: WitnessCommand[] | undefined): Trace => {
+    const { info, policy } = genRun(runRng(n), n, graph);
+    if (commands !== undefined) info.cfg.workflows.hybrid.scoring.commands = commands;
+    return sim.runScripted(info, { "score-command:-:0": found(), "score-command:-:1": found() }, policy, n);
+  };
+  /** What a run did, but for the commands themselves: every effect in its order, those of the branches too, and what it ended with. */
+  const rest = (t: Trace): unknown => ({ effects: normalised(sim.allEffects(t).filter((e) => !isCommand(e))), run: t.run, result: t.result });
+
+  for (const graph of ["chain", "any"] as const) {
+    test(`AC-11: an empty list gives the run of no list, and commands that find nothing add their own reads only (generated runs, ${graph === "chain" ? "serial" : "with waves"})`, () => {
+      const ran = { commands: 0, waves: 0 };
+      for (let n = 0; n < 60; n++) {
+        const none = generated(graph, n, undefined);
+        assert.ok(!sim.allEffects(none).some(isCommand), `run #${n}`);
+        assert.deepEqual(rest(generated(graph, n, [])), rest(none), `run #${n}`);
+        const both = generated(graph, n, COMMANDS);
+        assert.deepEqual(rest(both), rest(none), `run #${n}`);
+        const at = both.effects.flatMap((e, i) => (isCommand(e) ? [i] : []));
+        const decided = both.effects.some((e) => e.kind === "evidence" && e.label === "score") && both.run.score?.undecided === null;
+        assert.deepEqual(at.map((i) => both.effects[i].kind === "shell" && both.effects[i].worktree), decided ? [null, null] : [], `run #${n}`);
+        assert.deepEqual(sim.allEffects(both).filter(isCommand).length, at.length, `run #${n}: no branch runs a command`);
+        ran.commands += at.length;
+        ran.waves += both.run.waves;
+      }
+      assert.ok(ran.commands >= 40, `${ran.commands} commands run`);
+      assert.equal(ran.waves > 0, graph === "any");
+    });
+  }
+
+  test("AC-15, AC-16: a level-2 finding of a command raises a standard run to critical once the owner agrees; the report shows it", () => {
+    const cfg = defaultConfig();
+    cfg.artifacts.archiveDir = "/archive"; // report.md is written to the archive only
+    cfg.workflows.hybrid.scoring.commands = COMMANDS;
+    const witness = { kind: "auth_security_trust", level: 2, path: "src/alpha.ts", rule: "command", detail: "reads a token" };
+    const t = sim.runScripted({ input: sim.baseInput(), cfg, design: sim.designOf("standard"), plan: PLAN }, {
+      "score-command:-:0": found(witness), "score-command:-:1": found(), "checkpoint sdlc-confirm-tier": ok({ approved: true, viewWarning: null }),
+    });
+    assert.deepEqual([t.result.status, t.result.tier], ["completed", "critical"]);
+    const report = t.effects.flatMap((e) => (e.kind === "writeFiles" && e.files["report.md"] !== undefined ? [e.files["report.md"]] : [])).at(-1) ?? "";
+    assert.ok(report.includes("- `auth_security_trust` 2 at `src/alpha.ts`: command tokens: reads a token"), report);
+    assert.ok(report.includes("- question: recommended critical (raise from standard): approved"));
   });
 });
 

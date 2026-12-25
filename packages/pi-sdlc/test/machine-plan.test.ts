@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { userCheckCmd, GIT_TIMEOUT_MS } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { clip, findingValue, planValue, reviewValue, worktreeValue } from "../src/core/decode.ts";
-import { applyRefs, applySurfaces, applyTree, refsShell, scoreEvidence, scoreOf, scoreStart, surfacesShell, treeShell } from "../src/core/extract.ts";
+import { applyRefs, applySurfaces, applyTree, commandShell, refsShell, scoreEvidence, scoreOf, scoreStart, surfacesShell, treeShell } from "../src/core/extract.ts";
 import type { ScoreState } from "../src/core/extract.ts";
 import { PHASES, createMachine } from "../src/core/machine.ts";
 import { phaseDesign } from "../src/core/phase-design.ts";
@@ -1455,5 +1455,149 @@ describe("plan-time tier scoring: the reads, their failures and the decision (AC
     };
     assert.ok(plain !== undefined);
     assert.equal(contentOf({ ...approved("low"), design: other }), plain);
+  });
+});
+
+describe("configured witness commands in the plan phase (F3: AC-11, AC-13..AC-15, AC-17, NEG-1, NEG-2, NEG-4)", () => {
+  const MANIFEST = ".pi-sdlc/surfaces.json";
+  const COMMANDS = [{ name: "tokens", cmd: "scan --tokens 'src'" }, { name: "schema", cmd: "scan --schema" }];
+  const withCommands = (commands: { name: string; cmd: string }[] | null = COMMANDS): SdlcConfig => {
+    const cfg = defaultConfig();
+    if (commands !== null) cfg.workflows.hybrid.scoring.commands = commands;
+    return cfg;
+  };
+  const doc = (...witnesses: unknown[]): EffectResult => shell(0, `${JSON.stringify({ version: 1, witnesses })}\n`);
+  const auth = { kind: "auth_security_trust", level: 2, path: "src/alpha.ts", rule: "command", detail: "x" };
+  const designAt = (tier: Tier): Partial<RunFacts> => ({ ...approved(tier), design: { ...DESIGN, tier } });
+  /** The tree lists the plan's sources, one of its tests and the manifest; the manifest grades nothing, no file references another. */
+  const world = (over: Record<string, EffectResult> = {}) => (label: string): EffectResult | undefined => {
+    if (over[label] !== undefined) return over[label];
+    if (label === "score-tree:-:0") return shell(0, ["src/alpha.ts", "src/beta.ts", "test/alpha.test.ts", "test/beta.test.ts", MANIFEST, ""].join("\0"));
+    if (label === "score-surfaces:-:0") return shell(0, JSON.stringify({ version: 1, surfaces: [] }));
+    return label.startsWith("score-command:") ? doc() : label.startsWith("score-refs:") ? shell(0, "") : undefined;
+  };
+  const run = (over: Record<string, EffectResult> = {}, cfg: SdlcConfig = withCommands(), tier: Tier = "standard", a: Answers = happy()) => {
+    const r = scored(designAt(tier), ok({ approved: true, viewWarning: null }), a, world(over), cfg);
+    const seen: RunFacts | undefined = r.run;
+    return { ...r, run: seen };
+  };
+  const reads = (trace: string[]): string[] => trace.filter((t) => t.includes("score")).map((t) => t.replace(/^shell score-(.*) @-$/, "$1"));
+
+  test("AC-11, NEG-1: tree, surfaces, every command in the config's order, the references, the score evidence; each command as commandShell makes it", () => {
+    const { trace, effects } = run();
+    const i = trace.indexOf("evidence plan");
+    assert.deepEqual(reads(trace.slice(i + 1, i + 8)), ["tree:-:0", "surfaces:-:0", "command:-:0", "command:-:1", "refs:-:0", "refs:-:1", "evidence score"]);
+    assert.deepEqual(effects.filter((e) => e.kind === "shell" && e.label.startsWith("score-command:")), COMMANDS.map((c, n) => commandShell(c.cmd, n)));
+  });
+
+  test("AC-11: without a manifest the commands follow the tree; without a file to look up the score evidence follows them", () => {
+    const { trace } = run({ "score-tree:-:0": shell(0, "") });
+    assert.deepEqual(reads(trace), ["tree:-:0", "command:-:0", "command:-:1", "evidence score"]);
+  });
+
+  test("AC-11, NEG-2: without commands no command is run, and an empty list gives the effects and facts of none", () => {
+    const none = run({}, withCommands(null));
+    assert.deepEqual(reads(none.trace), ["tree:-:0", "surfaces:-:0", "refs:-:0", "refs:-:1", "evidence score"]);
+    const empty = run({}, withCommands([]));
+    assert.deepEqual([empty.effects, empty.run, empty.result], [none.effects, none.run, none.result]);
+  });
+
+  test("NEG-2: a score that is undecided before a command's turn runs none, and neither does a rejected plan", () => {
+    for (const label of ["score-tree:-:0", "score-surfaces:-:0"]) {
+      const { trace } = run({ [label]: shell(128) });
+      assert.ok(!trace.some((t) => t.startsWith("shell score-command:")), label);
+    }
+    const { trace, result } = run({}, withCommands(), "standard", { ...happy(), review: () => ok(structuredClone(FAIL)) });
+    assert.equal(result.status, "plan_rejected");
+    assert.ok(!trace.some((t) => t.includes("score")));
+  });
+
+  test("AC-15, NEG-4: a level-2 finding vetoes: tier critical, asked once; the evidence has its known keys and names the command", () => {
+    const { run: r, effects } = run({ "score-command:-:0": doc(auth, { ...auth, path: "src/unplanned.ts" }), "score-command:-:1": doc({ ...auth, kind: "high_fan_in", level: 1 }) });
+    assert.deepEqual([r?.score?.levels.auth_security_trust, r?.score?.vetoes, r?.score?.tier, r?.tier], [2, ["auth_security_trust"], "critical", "critical"]);
+    const witnesses = [
+      { kind: "high_fan_in", level: 1, path: "src/alpha.ts", rule: "command", detail: "schema: x" },
+      { kind: "auth_security_trust", level: 2, path: "src/alpha.ts", rule: "command", detail: "tokens: x" },
+    ];
+    const evidence = effects.find((e) => e.kind === "evidence" && e.label === "score");
+    const shown = JSON.parse(evidence?.kind === "evidence" ? evidence.content : "null");
+    assert.deepEqual(Object.keys(shown), ["tier", "score", "thresholds", "levels", "points", "vetoes", "undecided", "witnesses"]);
+    assert.deepEqual([shown.witnesses, shown.undecided], [witnesses, null]);
+    const asked = effects.filter((e) => e.kind === "checkpoint");
+    assert.deepEqual(asked.map((e) => e.kind === "checkpoint" && [e.name, e.context]), [["sdlc-confirm-tier", [
+      '- high_fan_in 1 at "src/alpha.ts": command schema: x', '- auth_security_trust 2 at "src/alpha.ts": command tokens: x',
+    ]]]);
+  });
+
+  const FAILURES: [string, EffectResult, string][] = [
+    ["too much output", shell(125), "command tokens: stdout over 1048576 bytes"],
+    ["an exit code", shell(2, "", "no such option\n"), "command tokens: exited 2"],
+    ["a signal", shell(null), "command tokens: exited by signal"],
+    ["no output", shell(0), "command tokens: (root): not JSON"],
+    ["a bad document beside a good witness", doc(auth, { ...auth, path: "/etc/passwd" }), "command tokens: witnesses.1.path: must be a toplevel-relative path"],
+    ["a timeout", err("TIMEOUT", "after 120000 ms\nkilled"), "command tokens: TIMEOUT: after 120000 ms"],
+    ["a failed effect", err("EFFECT_FAILED", "spawn"), "command tokens: EFFECT_FAILED: spawn"],
+  ];
+  for (const [what, answer, undecided] of FAILURES) {
+    test(`AC-13: ${what} undecides the score: no later command or reference read, tier critical, the run goes on`, () => {
+      const { trace, run: r, result } = run({ "score-command:-:0": answer });
+      assert.deepEqual(reads(trace), ["tree:-:0", "surfaces:-:0", "command:-:0", "evidence score"]);
+      assert.deepEqual([r?.score?.undecided, r?.score?.tier, r?.score?.witnesses], [undecided, "critical", []]);
+      assert.equal(result.message, "slices stub");
+    });
+  }
+
+  test("AC-13: a later command's failure keeps what the ones before it found", () => {
+    const { trace, run: r } = run({ "score-command:-:0": doc({ ...auth, level: 1 }), "score-command:-:1": shell(1) });
+    assert.deepEqual(reads(trace), ["tree:-:0", "surfaces:-:0", "command:-:0", "command:-:1", "evidence score"]);
+    assert.deepEqual([r?.score?.undecided, r?.score?.witnesses.map((w) => w.detail)], ["command schema: exited 1", ["tokens: x"]]);
+  });
+
+  test("AC-14: a cancelled command, and an answer that is no shell result, end the run failed, named by the command's position", () => {
+    for (const [answer, message] of [[err("CANCELLED", "stop"), "score command 1: CANCELLED: stop"], [ok("odd"), "score command 1: unexpected result (a shell result)"]] as const) {
+      const { result, trace } = run({ "score-command:-:1": answer });
+      assert.deepEqual([result.status, result.message], ["failed", message]);
+      assert.ok(!trace.includes("evidence score"));
+    }
+  });
+
+  /** One step from a persisted state of the plan phase, as a resumed run takes it. */
+  const resumed = (sub: unknown, r: EffectResult, cfg: SdlcConfig = withCommands()) => {
+    const state = JSON.parse(JSON.stringify({ phase: "plan", run: { ...initialFacts(INPUT, true), ...approved(), plan: PLAN }, sub }));
+    return phasePlan.advance(state, r, cfg);
+  };
+  const S = defaultConfig().workflows.hybrid.scoring;
+  const midway = (): ScoreState => applyTree(scoreStart(PLAN, S, []), { exitCode: 0, stdout: `src/alpha.ts\0${MANIFEST}\0`, stderr: "" }, []);
+  const witness = { ...auth, detail: "tokens: x" } as const;
+
+  test("AC-17: a persisted command step goes on where it stopped, with the command witnesses it holds", () => {
+    const at0 = resumed({ step: "score_command", index: 0, score: midway() }, doc(auth));
+    assert.deepEqual(at0.effect, commandShell(COMMANDS[1].cmd, 1));
+    const at1 = resumed({ step: "score_command", index: 1, score: { ...midway(), witnesses: [witness] } }, doc());
+    assert.deepEqual(at1.effect, refsShell(HEAD, "alpha.ts", 0));
+    assert.deepEqual((at1.state?.sub as { score: ScoreState }).score.witnesses, [witness]);
+  });
+
+  test("AC-17: a persisted command step with a wrong index or score, or a witness of an unknown rule, is an unknown sub-state", () => {
+    const score = midway();
+    const subs = [
+      ...[-1, 0.5, "0", null, undefined].map((index) => ({ step: "score_command", index, score })),
+      { step: "score_command", index: 0 }, { step: "score_command", index: 0, score: { ...score, planned: null } },
+      { step: "score_command", index: 0, score: { ...score, witnesses: [{ ...witness, rule: "guess" }] } },
+    ];
+    for (const sub of subs) assert.equal(resumed(sub, doc()).result?.message, "plan phase: unknown sub-state", JSON.stringify(sub));
+  });
+
+  test("AC-13: a command the config no longer has is named by its position, and nothing is run in its place", () => {
+    const { effect } = resumed({ step: "score_command", index: 3, score: midway() }, shell(1));
+    assert.equal(effect?.kind === "evidence" && JSON.parse(effect.content).undecided, "command #3: exited 1");
+    assert.deepEqual(resumed({ step: "score_command", index: 3, score: midway() }, doc()).effect, refsShell(HEAD, "alpha.ts", 0));
+  });
+
+  test("a state persisted by 0.4.0 at a score read is valid and runs the commands its config now has", () => {
+    const { effect } = resumed({ step: "score_surfaces", score: midway() }, shell(0, JSON.stringify({ version: 1, surfaces: [] })));
+    assert.deepEqual(effect, commandShell(COMMANDS[0].cmd, 0));
+    const refs = resumed({ step: "score_refs", index: 0, score: midway() }, shell(0, ""));
+    assert.equal(refs.effect?.kind, "evidence", "the reads after the commands' turn run none");
   });
 });

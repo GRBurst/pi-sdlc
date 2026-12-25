@@ -894,6 +894,10 @@ describe("AC-14: the `## Tier` section directly after `## Message`", () => {
     const zero = score({ levels: Object.fromEntries(Object.keys(LEVELS).map((k) => [k, 0])) as TierScore["levels"], score: 0, tier: "low" });
     assert.ok(section(tierFacts(zero)).includes("- levels: none"));
   });
+  test("F3, AC-16: a command's witness names the rule, the command and its detail, on one line", () => {
+    const lines = section(tierFacts(score({ witnesses: [wit(1, { rule: "command", detail: "tokens: reads\na token" })] })));
+    assert.equal(lines.at(-1), "- `high_fan_in` 2 at `src/f1.ts`: command tokens: reads a token");
+  });
   test("a witness's detail is one line; at most 50 witnesses, then the count of the rest", () => {
     const many = score({ witnesses: Array.from({ length: 51 }, (_, i) => wit(i, i === 0 ? { detail: "a\nb" } : {})) });
     const lines = section(tierFacts(many));
