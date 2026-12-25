@@ -41,7 +41,7 @@ missing, and the core appends every assumption and every risk signal. A real des
   The gate is one function from text to a list of problems, the place where the owner's tool is added. Its interface is not known yet:
   nothing is built for it, no option is reserved.
 - **O4, model.** A fifth slot `cloudFast` in the Nix module, null by default. `models.brief` defaults to `cloudFast:off` when the slot is
-  set and to today's `cloudMid:medium` when it is not. `config.json` holds resolved models, so its format and version do not change.
+  set, but at tier critical, and to today's `cloudMid:medium` otherwise (owner, 25 Dec: the trials had Haiku mislead on a security design). `config.json` holds resolved models, so its format and version do not change.
 - **O5, instructions for a small model without reasoning.** Short, positive, concrete rules in a fixed order, the output's skeleton given, one
   short example of good and bad wording (not from the domain of this repository, so that it is not copied), input marked as data; a planted
   instruction is not followed, but reported among the risks. The

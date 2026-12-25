@@ -409,9 +409,9 @@ in {
               role (
                 if cfg.slots.cloudFast == null
                 then "cloudMid:medium"
-                else "cloudFast:off"
+                else tierMap "cloudFast:off" "cloudFast:off" "cloudMid:medium"
               ) "step brief, which puts the finished design into plain words"
-              // {defaultText = literalExpression ''if slots.cloudFast == null then "cloudMid:medium" else "cloudFast:off"'';};
+              // {defaultText = literalExpression ''if slots.cloudFast == null then "cloudMid:medium" else {low = "cloudFast:off"; standard = "cloudFast:off"; critical = "cloudMid:medium";}'';};
             plan = role (tierMap "cloudMid:medium" "cloudMid:medium" "cloudMid:high") "step plan";
             planReview = role (tierMap "cloudMid:medium" "cloudMid:medium" "cloudMid:high") "step plan_review";
             implement = role "localFast:high" "step implement (ladder rung 0)";

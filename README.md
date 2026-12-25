@@ -158,7 +158,7 @@ Roles by tier in slot notation `<slot>:<thinking>`. Defaults (`F` = `localFast`,
 | recon | F:high | F:high | F:high |
 | design | T:high | T:high | T:high |
 | brief, without the slot `cloudFast` | M:medium | M:medium | M:medium |
-| brief, with it | cloudFast:off | cloudFast:off | cloudFast:off |
+| brief, with it | cloudFast:off | cloudFast:off | M:medium |
 | plan, plan review | M:medium | M:medium | M:high |
 | implement (rung 0) | F:high | F:high | F:high |
 | pre-review | F:high | F:high | F:high |
@@ -636,7 +636,8 @@ programs.piSdlc = {
   # providerRequirements if no provider needs a child extension.
   # The slots, "provider/model" without a thinking level. The default cells
   # need all but cloudFast: when it is set, it writes the overview (without
-  # thinking) instead of cloudMid.
+  # thinking) instead of cloudMid, but not at tier critical. Another choice:
+  # workflows.hybrid.models.brief, for all tiers or per tier.
   slots = {
     localFast = "local/fast";
     localDeep = "local/deep";

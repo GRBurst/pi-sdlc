@@ -188,16 +188,24 @@ in {
     expected = defaultAliases;
     actual = valueOf ["aliases"] {inherit slots;};
   };
-  "options: slots.cloudFast is the model of the brief alone, without a thinking level; models.brief wins over it" = {
+  "options: slots.cloudFast is the model of the brief below critical, without a thinking level; models.brief wins over it" = {
     expected = {
-      set = defaultAliases // {"sdlc-hybrid-brief" = "cloud/small:off";};
+      set =
+        removeAttrs defaultAliases ["sdlc-hybrid-brief"]
+        // {
+          "sdlc-hybrid-brief-low" = "cloud/small:off";
+          "sdlc-hybrid-brief-standard" = "cloud/small:off";
+          "sdlc-hybrid-brief-critical" = "cloud/mid:medium";
+        };
+      everywhere = defaultAliases // {"sdlc-hybrid-brief" = "cloud/small:off";};
       own = defaultAliases;
-      malformed = ["slots.cloudFast: small must be provider/model (provider without '/', ':' or space, non-empty model without space) (cells: models.brief)"];
+      malformed = ["slots.cloudFast: small must be provider/model (provider without '/', ':' or space, non-empty model without space) (cells: models.brief.low, models.brief.standard)"];
     };
     actual = let
       with' = cloudFast: over: {slots = slots // {inherit cloudFast;};} // over;
     in {
       set = valueOf ["aliases"] (with' "cloud/small" {});
+      everywhere = valueOf ["aliases"] (with' "cloud/small" {workflows.hybrid.models.brief = "cloudFast:off";});
       own = valueOf ["aliases"] (with' "cloud/small" {workflows.hybrid.models.brief = "cloudMid:medium";});
       malformed = (tableOf (with' "small" {})).errors or "<missing>";
     };
