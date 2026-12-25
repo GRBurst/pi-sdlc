@@ -8,7 +8,7 @@ import { clip } from "./decode.ts";
 import { isTestPath, normPath } from "./plan.ts";
 import { scoreTier } from "./scoring.ts";
 import { SURFACES_PATH, globMatch, parseSurfaces } from "./surfaces.ts";
-import { oneLine } from "./text.ts";
+import { textLines } from "./text.ts";
 import { RISK_SIGNAL_KINDS } from "./types.ts";
 import type { Effect, Level, RiskSignalKind, TddPlan, TierScore, Witness } from "./types.ts";
 import { parseWitnessDoc } from "./witness-doc.ts";
@@ -182,7 +182,7 @@ export function applyCommand(state: ScoreState, out: ShellOutput, name: string):
   if (classifyRead(out) === "oversized") return undecide(state, `${read}: stdout over ${READ_CAP} bytes`);
   if (out.exitCode === 124) return undecide(state, `${read}: timed out after ${READ_TIMEOUT_MS / 1000} s`);
   if (out.exitCode !== 0) {
-    const said = clip(oneLine(out.stderr.trimEnd().split("\n").at(-1) ?? ""), 200);
+    const said = clip(textLines(out.stderr).at(-1) ?? "", 200);
     return undecide(state, said === "" ? failed(read, out) : `${failed(read, out)}: ${said}`);
   }
   const parsed = parseWitnessDoc(out.stdout);

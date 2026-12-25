@@ -871,7 +871,7 @@ on stdout:
 - A command may print 1 MiB and has 120 s, then it is ended. If it fails, takes
   longer or prints anything but the document, none of its witnesses counts, the
   commands after it are not run, and the score is undecided, so `critical`; the run
-  goes on. The reason names the exit code and the last line of its stderr.
+  goes on. For an exit code other than 0 the reason has the last line of its stderr.
 - Commands run as you, without a sandbox and with an empty stdin. They must leave
   the checkout clean: pew opens no worktree beside uncommitted or new files, and
   the run would fail.

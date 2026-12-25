@@ -42,7 +42,7 @@ export function decideTier(i: { previous: Tier; scored: Tier; floor: Tier | unde
 
 /** CT-3: the reason of the tier question, the first case that applies. */
 function reasonOf(ask: TierAsk, score: TierScore, scoring: ScoringConfig): string {
-  if (score.undecided !== null) return `the scoring could not decide: ${oneLine(score.undecided)}`;
+  if (score.undecided !== null) return `the scoring could not decide: ${oneLine(score.undecided).replaceAll("<!--", "< !--")}`;
   if (score.vetoes.length > 0) return `a level-2 signal vetoes: ${score.vetoes.join(", ")}`;
   const { points } = scoreTier(score.levels, scoring);
   const contributions = RISK_SIGNAL_KINDS

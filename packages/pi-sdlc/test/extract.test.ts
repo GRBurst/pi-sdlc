@@ -489,6 +489,7 @@ test("AC-13, NEG-3: a command that fails, or whose document has any error, undec
   cases.push(
     [said("reading\nsh: line 1: no-such-scanner: command not found\n \n"), "command scan: exited 127: sh: line 1: no-such-scanner: command not found"],
     [said(" \n"), "command scan: exited 127"],
+    [said("10 %\r20 %\rERROR: no database\r\n\u0085"), "command scan: exited 127: ERROR: no database"],
     [said(`\u001b[31m${"x".repeat(900)}`), `command scan: exited 127: ${clip(`[31m${"x".repeat(900)}`, 200)}`],
   );
   assert.equal(READ_CAP, 1048576);

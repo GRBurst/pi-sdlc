@@ -187,6 +187,11 @@ test("CT-3: a veto is named ahead of the score arithmetic", () => {
   );
 });
 
+test("CT-3: what a command said cannot hide the rest of the prompt where it is shown as markdown", () => {
+  const { prompt } = tierCheckpoint(raise, mkScore(zero(), [], "command scan: exited 1: <!-- x"), DEFAULT);
+  assert.ok(!prompt.includes("<!--") && prompt.includes("exited 1: < !-- x"), prompt);
+});
+
 test("CT-3: an undecided score explains itself first, ahead of any veto", () => {
   const witnesses: Witness[] = [{ kind: "auth_security_trust", level: 2, path: "src/a.ts", rule: "surface", detail: "g" }];
   const score = mkScore(lv({ auth_security_trust: 2 }), witnesses, "git grep a.ts: exited by signal\nmore");
