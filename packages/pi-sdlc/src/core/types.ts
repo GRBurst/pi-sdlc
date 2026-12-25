@@ -626,7 +626,7 @@ export interface TierScore {
   vetoes: RiskSignalKind[];
   tier: Tier;
   undecided: string | null; // why the extraction could not decide (tier is then critical)
-  unmeasured: RiskSignalKind[] | null; // the kinds no extractor could see (F4b); null: the tree was not read, so nobody knows
+  unmeasured: RiskSignalKind[] | null; // the kinds no extractor could see (F4b); null: nobody knows (`scoreOf`)
 }
 
 /** The owner's answer to the one tier question. */

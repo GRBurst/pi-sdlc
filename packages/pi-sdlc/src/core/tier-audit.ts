@@ -89,5 +89,5 @@ export function tierAudit(records: readonly TierRecord[]): string | null {
   const kept = asked.filter((a) => !a.approved).length;
   const blind = asked.filter((a) => a.blind).length;
   return `tier question: asked in ${asked.length} of the last ${counted.length} runs that could ask (${percent} %, target at most ${TARGET_PERCENT} %). ` +
-    `You kept the old tier in ${kept} of the ${asked.length}. In ${blind} of the ${asked.length} the repository had no surfaces manifest. See README, "Tier audit".`;
+    `You kept the old tier in ${kept} of the ${asked.length}. In ${blind} of the ${asked.length} the repository had neither a surfaces manifest nor a witness command. See README, "Tier audit".`;
 }

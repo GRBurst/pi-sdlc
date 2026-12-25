@@ -203,7 +203,7 @@ test("F4b: a question after a tree that was not read says nothing about a manife
     ...Array.from({ length: 3 }, () => recorded({ score: score({ unmeasured: null, undecided: "x" }) })),
     ...Array.from({ length: 7 }, quiet),
   ];
-  assert.match(tierAudit(records) ?? "", /In 0 of the 3 the repository had no surfaces manifest\./);
+  assert.match(tierAudit(records) ?? "", /In 0 of the 3 the repository had neither a surfaces manifest nor a witness command\./);
 });
 
 test("AC-11: the notice names the kept old tiers and the questions of partly blind rules, and nothing else", () => {
@@ -214,7 +214,7 @@ test("AC-11: the notice names the kept old tiers and the questions of partly bli
   assert.equal(
     tierAudit(records),
     "tier question: asked in 4 of the last 12 runs that could ask (33 %, target at most 20 %). " +
-      "You kept the old tier in 3 of the 4. In 2 of the 4 the repository had no surfaces manifest. See README, \"Tier audit\".",
+      "You kept the old tier in 3 of the 4. In 2 of the 4 the repository had neither a surfaces manifest nor a witness command. See README, \"Tier audit\".",
   );
 });
 

@@ -1325,6 +1325,16 @@ describe("the tier record (F4 AC-3..AC-6)", () => {
     }
   });
 
+  test("AC-3: a raise, approved or rejected, is recorded as askable: the tier before the answer counts", () => {
+    const unread = (label: string): EffectResult | undefined => (label === "score-tree:-:0" ? shell(128, "", "fatal\n") : undefined);
+    for (const [answer, tier] of [[undefined, "critical"], [rejected, "standard"]] as const) {
+      const { effects } = scored(approved("standard"), answer, happy(), unread);
+      const record = recordOf(effects);
+      assert.deepEqual(record && [record.tier, record.askable, record.question],
+        [tier, true, { recommended: "critical", previous: "standard", direction: "raise", approved: answer === undefined }]);
+    }
+  });
+
   test("AC-3: the owner's floor is recorded, and a critical one makes the run unaskable", () => {
     const { effects } = scored(critical(), undefined, happy(), () => undefined, defaultConfig(), { ...INPUT, tierFloor: "critical" });
     const record = recordOf(effects);

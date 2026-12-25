@@ -260,12 +260,13 @@ export function scoreOf(state: ScoreState, scoring: ScoringConfig): TierScore {
     RISK_SIGNAL_KINDS.map((k) => [k, witnesses.reduce<number>((m, w) => (w.kind === k && w.level > m ? w.level : m), 0)]),
   ) as Record<RiskSignalKind, Level>;
   const r = scoreTier(levels, scoring);
-  // no command runs after a tree that was not read, so then nothing is known either
   const declared = state.manifestTracked === true || (scoring.commands?.length ?? 0) > 0;
+  // Nobody knows while the tree was not read, or when a declared source may be what left the score undecided.
+  const unknown = state.manifestTracked === null || (declared && state.undecided !== null);
   return {
     levels, witnesses, score: r.score, vetoes: r.vetoes,
     tier: state.undecided !== null ? "critical" : r.tier, undecided: state.undecided,
-    unmeasured: state.manifestTracked === null ? null : declared ? [] : [...DECLARED_KINDS],
+    unmeasured: unknown ? null : declared ? [] : [...DECLARED_KINDS],
   };
 }
 

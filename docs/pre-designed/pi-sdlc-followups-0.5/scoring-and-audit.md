@@ -309,6 +309,7 @@ What was not measured:
 
 - **AC-7** `scoreOf` sets `unmeasured` to the five kinds, in `RISK_SIGNAL_KINDS` order, when the manifest is not tracked and
   no command is configured; to `[]` when either is there. Score, vetoes, tier and the `score` evidence stay the same.
+  *Amended after review:* it is null (report `unknown`, not counted in the notice) when the tree was not read, or a manifest or command is declared and the score is undecided; C3 also names the kinds at the end of its prompt, the only text pew's foreground dialog shows (overrides AC-8's unchanged prompt).
 - **AC-8** C3's context begins with the `not measured` line when `unmeasured` is not empty, also when the witnesses
   are cut by the cap; without it the context is as in 0.4.0. The prompt is unchanged.
 - **AC-9** The report's `## Tier` section shows `- not measured: <kinds>` or `- not measured: none`.

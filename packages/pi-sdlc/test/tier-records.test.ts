@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readTierNotice, readTierRecords } from "../src/adapter/tier-records.ts";
+import { AUDIT_WAIT_MS, readTierNotice, readTierRecords } from "../src/adapter/tier-records.ts";
 import { AUDIT_WINDOW, tierAudit, tierRecord } from "../src/core/tier-audit.ts";
 import { RISK_SIGNAL_KINDS } from "../src/core/types.ts";
 import type { Level, RiskSignalKind, TierRecord } from "../src/core/types.ts";
@@ -126,3 +126,43 @@ test("the notice is tierAudit over the records read: set above the target, null 
     assert.equal(notice, tierAudit(await readTierRecords(agentDir)));
     assert.match(notice ?? "", /^tier question: asked in 3 of the last 11 runs that could ask \(27 %/);
   }));
+
+/** A stop that is aborted from its `at`th look on; `looks` counts them. */
+function stopAt(at: number) {
+  const stop = { looks: 0, get aborted(): boolean { return ++this.looks >= at; } };
+  return stop;
+}
+
+test("an aborted scan makes no further file call, while it lists the directories or reads the files", () =>
+  scratch(async (agentDir, launch) => {
+    for (let i = 0; i < 10; i++) putRecord(launch, `run-${i}`, record(i), i);
+    const listing = stopAt(4);
+    assert.deepEqual(await readTierRecords(agentDir, listing), []);
+    assert.equal(listing.looks, 4);
+    const reading = stopAt(14); // ten looks while listing, then one before each file
+    assert.deepEqual(points(await readTierRecords(agentDir, reading)), [9, 8, 7]);
+    assert.equal(reading.looks, 14);
+  }));
+
+test("a launch waits for the audit about a second, then gives it up and stops the scan", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let stop: { readonly aborted: boolean } | undefined;
+  const hung = readTierNotice("/nowhere", (_agentDir, given) => {
+    stop = given;
+    return new Promise<TierRecord[]>(() => undefined);
+  });
+  t.mock.timers.tick(AUDIT_WAIT_MS - 1);
+  assert.equal(stop?.aborted, false);
+  t.mock.timers.tick(1);
+  assert.equal(await hung, null);
+  assert.equal(stop?.aborted, true);
+  assert.equal(AUDIT_WAIT_MS, 1000);
+});
+
+test("a scan that is done within the wait shows its notice", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const records = Array.from({ length: 10 }, (_, i) => record(i, { asked: i < 3 }));
+  const quick = readTierNotice("/nowhere", async () => records);
+  t.mock.timers.tick(AUDIT_WAIT_MS - 1);
+  assert.equal(await quick, tierAudit(records));
+});

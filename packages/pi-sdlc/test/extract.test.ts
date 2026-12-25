@@ -670,3 +670,20 @@ test("F4b: while the tree is not read nobody knows what was measured: unmeasured
     }
   }
 });
+
+test("F4b: with a declared source and an undecided score nobody knows what was measured; without one the five kinds stay unmeasured", () => {
+  const start = scoreStart(plan([{ files: ["src/a.ts"], tests: [] }]), SCORING, MARKERS);
+  const read = (...tracked: string[]) => applyTree(start, treeOut(...tracked), MARKERS);
+  const commands = { ...SCORING, commands: [{ name: "scan", cmd: "true" }] };
+  const declared: [string, ScoreState, ScoringConfig][] = [
+    ["an invalid manifest", applySurfaces(read("src/a.ts", MANIFEST_PATH), out("{")), SCORING],
+    ["a manifest git cannot show", applySurfaces(read("src/a.ts", MANIFEST_PATH), out("", 128)), SCORING],
+    ["a command that fails", applyCommand(read("src/a.ts"), out("", 3), "scan"), commands],
+    ["a command that times out", applyCommand(read("src/a.ts"), out("", null), "scan"), commands],
+  ];
+  for (const [name, state, scoring] of declared) {
+    const score = scoreOf(state, scoring);
+    assert.deepEqual([score.undecided !== null, score.unmeasured], [true, null], name);
+  }
+  assert.deepEqual(scoreOf(markUndecided(read("src/a.ts"), "git grep a", "exited 2"), SCORING).unmeasured, BLIND);
+});

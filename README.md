@@ -237,9 +237,10 @@ other five kinds come from the surfaces manifest or a witness command. Without
 nothing measured them: C3's question names them at its end (and the first line
 of its context too), and the report's `## Tier` section lists them, so that a
 `low` or `standard` score is not read as "no security risk". The score, the tier
-and whether you are asked stay the same. When `git ls-tree` fails (the score is
-then undecided), nobody knows whether there is a manifest: C3 says nothing about
-it and the report says `unknown`.
+and whether you are asked stay the same. Sometimes nobody knows what was
+measured: `git ls-tree` fails, or a manifest or command is there and the score is
+undecided (it may be what failed). Then C3 says nothing about it and the report
+says `unknown`.
 
 The scored tier is never below `--tier`. When it and the design's tier fall on
 different sides of the standard/critical line, the owner gets one question,
@@ -295,8 +296,8 @@ launch directory once its tier is settled, before the first worktree opens:
 ```
 
 `tier` is the tier the run went on with, `design` the design's, `floor` your
-`--tier` (or `null`), `score` the plan-time score (`unmeasured` is `null` when the
-tree could not be read). `askable` is false when no
+`--tier` (or `null`), `score` the plan-time score (`unmeasured` is `null` when
+nobody knows what was measured). `askable` is false when no
 score could have led to the question (`--tier critical`, or an approved C2).
 `question` is `null` when you were not asked. The file holds these words,
 numbers and booleans only: no path and no text.
@@ -305,13 +306,12 @@ At each launch, once the prechecks have passed, the records are read, newest
 first by the file's time. When at least 10 of the newest 20 askable runs are
 there and more than 20 % of them asked, one warning says so, for example:
 
-> tier question: asked in 4 of the last 12 runs that could ask (33 %, target at most 20 %). You kept the old tier in 3 of the 4. In 2 of the 4 the repository had no surfaces manifest. See README, "Tier audit".
+> tier question: asked in 4 of the last 12 runs that could ask (33 %, target at most 20 %). You kept the old tier in 3 of the 4. In 2 of the 4 the repository had neither a surfaces manifest nor a witness command. See README, "Tier audit".
 
 What to do:
 
-- **No surfaces manifest** (the count means: neither a manifest nor a witness
-  command, so five kinds of risk were not measured): write a manifest or add a
-  command (see "Extension points").
+- **Neither a surfaces manifest nor a witness command** (five kinds of risk were
+  not measured): write a manifest or add a command (see "Extension points").
 - **You often kept the old tier**: the rules or their weights do not fit. The
   report's `## Tier` section and the `score` evidence of those runs show what
   counted; change `workflows.hybrid.scoring.*`.
@@ -324,6 +324,8 @@ Limits:
   nor do runs that ended before their plan was accepted or that an earlier
   version ran.
 - A run that is resumed writes its record again, and so counts as a newer one.
+- A launch waits about a second for it. With very many launch directories (they
+  are never removed by pi-sdlc) it is then given up and nothing is said.
 - It reads, and that is all: it never changes a tier and never stops a launch.
   A record that cannot be written is one warning of its run. There is no setting.
 
