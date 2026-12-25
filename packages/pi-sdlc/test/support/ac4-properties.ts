@@ -592,7 +592,8 @@ export const isPartialWarning = (w: string): boolean => /^(it is not known wheth
  * - The first effect after an acceptance, and one at an end that is neither `completed` nor has the feature branch, brings it to a commit that
  *   holds every slice accepted by then; else the run's facts say why not. No other effect asks for it.
  * - It is moved only from where the run may have put it, and deleted only once the feature branch is there.
- * - The result names it only where it is, and has one warning, the first, when it is not right in the end. */
+ * - The result names it only where it is, and has one warning, the first, when it is not right in the end; once the feature branch is
+ *   there, a run that never made it says nothing of it. */
 export const acceptedSlicesInSight: Check = ({ info, steps, result, run }) => {
   const name = `${info.cfg.featureBranchPrefix}${info.input.slug}-partial`;
   /** A name with a NUL is in no command: then the warning is all there is. */
@@ -613,7 +614,9 @@ export const acceptedSlicesInSight: Check = ({ info, steps, result, run }) => {
     const code = told(answer);
     if (kind === "branch" && code === 0) feature = true;
     if (effect.kind !== "shell" || !(brings || kind === "delete-partial")) {
-      if (!isDeepStrictEqual(facts.kept, (steps[i + 1]?.run ?? run).kept) && steps[i + 1]?.run.slices.length === facts.slices.length) say("changes what is known of the partial branch");
+      const next = steps[i + 1]?.run ?? run;
+      const forgets = kind === "branch" && code === 0 && places.every((p) => p === null) && next.kept === undefined;
+      if (!forgets && !isDeepStrictEqual(facts.kept, next.kept) && next.slices.length === facts.slices.length) say("changes what is known of the partial branch");
       return;
     }
     if (labels.has(effect.label)) say("the label is not unique");
@@ -648,6 +651,7 @@ export const acceptedSlicesInSight: Check = ({ info, steps, result, run }) => {
   const warned = result.warnings.filter(isPartialWarning);
   const why = run.kept?.problem ?? null;
   if (!isDeepStrictEqual(warned, why === null ? [] : [why]) || (why !== null && result.warnings[0] !== why)) out.push(`the warnings about the partial branch are ${JSON.stringify(warned)}, the run knows ${why}`);
+  if (feature && places.every((p) => p === null) && why !== null) out.push(`there is no partial branch of this run beside the feature branch, and it warns: ${why}`);
   if (why === null && !feature && run.slices.length > 0 && places.some((p) => p === null)) out.push("the accepted slices are nowhere, and nothing says so");
   return out;
 };

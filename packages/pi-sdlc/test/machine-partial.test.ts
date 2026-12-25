@@ -279,11 +279,19 @@ describe("while the run works the branch follows the accepted slices (A14)", () 
     }
   });
 
-  test("git refuses it to the end: one warning, the last one's, and the run completes", () => {
-    const t = run({ policy: refusing() });
-    assert.equal(t.result.status, "completed", report(t));
-    assert.deepEqual(t.result.warnings, [`${NOT_CREATED}${commit(t, "beta")} holds every accepted slice`]);
-    assert.deepEqual([t.effects.filter(isDelete), acceptedSlicesInSight(t)], [[], []], "it made none, so it deletes none");
+  test("git never takes it and the feature branch is made: there is no partial branch of this run, and nothing is said of one", () => {
+    const happy = run({});
+    // the last answer is a refusal, or somebody's branch has the name, or the name's branch is gone again by finalize
+    for (const r of [LOCKED, shell(128, `${MOVED}\n`, "fatal: a branch of that name already exists\n")]) {
+      const t = run({ policy: refusing(r) });
+      assert.deepEqual([t.result, t.run.kept], [happy.result, undefined], report(t));
+      assert.deepEqual([t.effects.filter(isDelete), acceptedSlicesInSight(t)], [[], []], "it made none, so it deletes none");
+    }
+  });
+
+  test("the same when the run then fails: with the feature branch made, nothing is said of a partial branch it never made", () => {
+    const t = run({ policy: refusing(), script: { "remove:alpha:0": failed } });
+    assert.deepEqual([t.result.status, t.result.featureBranch, t.result.partialBranch, t.result.warnings], ["failed", FEATURE, null, []], report(t));
   });
 
   test("the last slice is not on it, the branch is deleted all the same: no warning about a branch that is gone", () => {

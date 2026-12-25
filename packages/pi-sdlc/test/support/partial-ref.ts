@@ -4,7 +4,8 @@ import type { Effect, EffectResult } from "../../src/core/types.ts";
 import { err, shell } from "./sim.ts";
 import type { Rng } from "./sim.ts";
 
-const OWNERS = "0e".repeat(20);
+/** The commit of a branch that is the owner's own. */
+export const OWNERS = "0e".repeat(20);
 
 /** Whether the effect is one of those that ask for the partial branch. */
 export const asksPartial = (e: Effect): e is Extract<Effect, { kind: "shell" }> => e.kind === "shell" && /^(keep|partial|delete-partial):/.test(e.label);

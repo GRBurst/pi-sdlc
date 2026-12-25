@@ -25,7 +25,7 @@ import type { RunState } from "../src/core/state.ts";
 import { CONSULT_PROPERTIES, END_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, WAVE_SCRIPTS, describe as tag, fieldsOf, isPartialWarning, traceWaveEffect } from "./support/ac4-properties.ts";
 import type { WaveAnswer } from "./support/ac4-properties.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
-import { SharedRef, asksPartial } from "./support/partial-ref.ts";
+import { OWNERS, SharedRef, asksPartial } from "./support/partial-ref.ts";
 import * as sim from "./support/sim.ts";
 import type { ListingKind, RunInfo, Script, Trace } from "./support/sim.ts";
 import { Rng, SENTINEL, branchSteps, chaosPolicy, err, fileDiff, ok, shell, slice } from "./support/sim.ts";
@@ -1250,7 +1250,8 @@ describe(`generated runs with waves (${WAVE_RUNS}, seeded: the same generator, s
       const warned = t.result.warnings.some(isPartialWarning);
       const last = t.effects.filter(asksPartial).at(-1);
       if (t.result.partialBranch !== null) assert.ok(ref.at !== null && last?.cmd.includes(` '${ref.at}'`) && !warned, why);
-      else if (t.run.slices.length > 0) assert.ok(warned || (ref.at === null && t.result.featureBranch !== null), why);
+      // beside a feature branch nothing is said of a branch of the name that is not the run's
+      else if (t.run.slices.length > 0) assert.ok(warned || (t.result.featureBranch !== null && (ref.at === null || ref.at === OWNERS)), why);
       for (const what of ref.seen) seen.set(what, (seen.get(what) ?? 0) + 1);
       if (warned) seen.set("a warning", (seen.get("a warning") ?? 0) + 1);
     }

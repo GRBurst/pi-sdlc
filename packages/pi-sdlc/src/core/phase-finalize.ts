@@ -627,7 +627,11 @@ function askRemove(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, index: numb
  * any point has the accepted slices on one of the two, and nothing of the run is removed before that. Whatever becomes of it, the run goes on. */
 function askDeletePartial(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance {
   const command = deletePartial(cfg, run);
-  if (command === null) return afterBranches(run, cfg, c, fin);
+  // A run that never made the branch has none to speak of: what an earlier look said of the name is old news once the feature branch is there.
+  if (command === null) {
+    const { kept: _kept, ...without } = run;
+    return afterBranches(without, cfg, c, fin);
+  }
   return proceed(at(run, { step: "delete_partial", fin }), { kind: "shell", label: "delete-partial:-:0", worktree: null, ...command });
 }
 
