@@ -1,0 +1,53 @@
+# Stop and resume: binding amendments to `resume.md`
+
+From the independent review (`resume-review.md`, with the measurements). Where this file
+and `resume.md` differ, this file holds.
+
+- **A1 (H1) The key.** As in the review's table: a shell by label, worktree and SHA-256 of
+  the command text before its wrapper; an agent by label, step, session, worktree and schema
+  name; a checkpoint by name and SHA-256 of prompt and context; `writeFiles` by target,
+  worktree and file names; the rest by label or name. Timeouts, models, prompts and
+  guides are not in it: changing them before a resume is allowed. `ShellCommand` gets a field with
+  the unwrapped text, set by every wrapper in `core/commands.ts` (also `boundedReadCmd`).
+  The host hashes, the core stays pure.
+- **A2 (H2) A killed shell.** If a shell answers `exitCode` null or 143, `sdlcEffect` asks it
+  once more in the same invocation. At a shutdown pew refuses the second call with `CANCELLED`
+  and nothing of ours is recorded; on a resume it is live. Every shell effect may run twice (I5).
+  A command that ends itself with 143 costs one more run, no more.
+- **A3 (H3) The context.** Shells, checkpoints, worktrees and agents without a session run
+  through the context that `sdlcEffect` is given; sessions through the outer one. A test drives
+  pew's real `withWorkflowFunctions` and `RunStore` for this, not the fakes alone.
+- **A4 (H4) A wave's composition** is one entry before its branches start: the wave's number and
+  its slice ids in order. Another composition on a resume is a mismatch.
+- **A5 (B1) D3 asks with pi's own dialog** (`ctx.ui.select`), never with a pew checkpoint, so that nothing
+  enters the other version's journal. "Keep it" waits until pi ends and asks again at the next
+  start. Without a UI: `ctx.log`, then wait. AC-7 has a case with an owner question still to
+  come in the old version.
+- **A6 (M4) A mismatch inside a wave** stops all branches like a cancellation, then the run loop
+  asks. It never reaches the core as a slice's failure.
+- **A7 (H1, H4, "CANCELLED")** No failure of any kind is recorded once the run's signal has aborted.
+- **A8 (M7) Two rules get property tests** in `machine-properties.test.ts`: checkpoint names are
+  unique in a run; a session gets no send after a failed one. The recorder refuses the second
+  loudly.
+- **A9 (D4 is cut.)** No `keep` effect, no branch that moves while a run works. Instead today's
+  `<slug>-partial` is made at *every* end that is not `completed`, if a slice was accepted and the
+  feature branch does not hold it. `partialBranch` names it only if this run made it or it is
+  at the run's tip; after the `branch` step the message names the feature branch. A run that
+  never ends is resumed; for a dead one the README's command (4.1) lists the slices. AC-8 to
+  AC-10 become: every such end names a branch that holds the accepted work, or says that none
+  could be made; the launch refuses while that branch exists. (Reason: the branch could be checked out by the
+  owner and move under his work, it could be named without holding the work, and it cost the most tests.)
+- **A10 (M1) D5** sets a run back only if its abort is less than 10 s old, notes a run only while it
+  is running, pausing, paused or awaiting input, and waits for pew's `stopped` for a bounded time.
+  It is built only if the owner agrees (question 1).
+- **A11 (M5) A stale `index.lock`** in a worktree of the run (never the owner's checkout) is removed before the
+  first live effect that uses that worktree after a replay.
+- **A12 (M6) `remove`** half done: `rm -rf` of the registered path, then `git worktree remove --force`. Never
+  `git worktree prune`.
+- **A13** The description of `sdlcEffect` is one short line; its breadcrumb is the effect's label if
+  `invoke` takes one.
+
+## Order
+
+R3 (running) and R1 with R2 as one stream first. Then R5 with A5, R4 as cut by A9, R6 with A10. R7 last.
+Stream S needs stream G and touches none of R1 and R2's files but `activate.ts`.
