@@ -91,6 +91,13 @@ test("AC-12: no launch directory, one that is a file or one that cannot be read 
     }
   }));
 
+test("AC-12: a record that cannot be opened is skipped", { skip: process.getuid?.() === 0 }, () =>
+  scratch(async (agentDir, launch) => {
+    putRecord(launch, "good", record(1), 1);
+    chmodSync(putRecord(launch, "denied", record(2), 2), 0o000);
+    assert.deepEqual(points(await readTierRecords(agentDir)), [1]);
+  }));
+
 test("AC-12: the reader writes nothing", () =>
   scratch(async (agentDir, launch) => {
     putRecord(launch, "a", record(1), 1);
