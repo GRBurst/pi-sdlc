@@ -162,9 +162,15 @@ export function overviewProblems(overview: string, design: Design): string[] {
 /** Whether a correction is worse than the overview it corrects: it has more problems, or lost a part. */
 export function isWorse(correction: CheckedOverview, first: CheckedOverview): boolean {
   const lacked = scanForm(first.overview.split("\n")).lacking.map((x) => x.part);
-  return correction.problems.length > first.problems.length ||
+  // a length problem the first draft had too is not new: the note of the faults can push a short correction over the cap
+  const firstTooLong = first.problems.some(isTooLong);
+  const news = correction.problems.filter((p) => !(firstTooLong && isTooLong(p)));
+  return news.length > first.problems.length ||
     scanForm(correction.overview.split("\n")).lacking.some((x) => !lacked.includes(x.part));
 }
+
+const TOO_LONG = "the whole text is too long";
+const isTooLong = (problem: string): boolean => problem.startsWith(TOO_LONG);
 
 function formProblems(lines: readonly string[]): string[] {
   const { lacking, others } = scanForm(lines);
@@ -218,7 +224,7 @@ function lengthProblem(overview: string, design: Design): string[] {
   if (all <= C1_CONTEXT_MAX) return [];
   const words = overview.split(/\s+/).filter((w) => w !== "").length;
   const fit = Math.floor((words * (C1_CONTEXT_MAX - core)) / (all - core));
-  return [`the whole text is too long: ${words} words, and only about ${fit} can be shown; ${Math.ceil((words - fit) / BULLET_WORDS) + 2} bullets or sentences have to go`];
+  return [`${TOO_LONG}: ${words} words, and only about ${fit} can be shown; ${Math.ceil((words - fit) / BULLET_WORDS) + 2} bullets or sentences have to go`];
 }
 
 function codeProblem(lines: readonly string[]): string[] {

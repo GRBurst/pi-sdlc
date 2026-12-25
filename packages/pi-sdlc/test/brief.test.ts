@@ -809,6 +809,15 @@ describe("isWorse: whether a correction is worse than the overview it corrects",
     assert.equal(isWorse(checked(ID), checked({ Architecture: "AC-1" })), false, "as many");
     assert.equal(isWorse(checked({}), checked(ID)), false);
   });
+  test("a length problem the first draft had too is not new: a correction under the cap with one fault is not worse", () => {
+    const tooLong = "the whole text is too long: 4000 words, and only about 3000 can be shown; 20 bullets or sentences have to go";
+    const fault = 'the heading "## Extra" is not in the form';
+    const first = { overview: "long", problems: [tooLong] };
+    assert.equal(isWorse({ overview: "corrected", problems: [tooLong, fault] }, first), false, "the note of the fault pushed it over");
+    assert.equal(isWorse({ overview: "corrected", problems: [fault] }, first), false);
+    assert.equal(isWorse({ overview: "corrected", problems: [fault, fault, fault] }, first), true, "three new faults");
+    assert.equal(isWorse({ overview: "corrected", problems: [tooLong, fault] }, { overview: "short", problems: [fault] }), true, "a length problem the first lacks is new");
+  });
 });
 
 describe("overviewProblems: a requirement id counts as a whole token only", () => {
