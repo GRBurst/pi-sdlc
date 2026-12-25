@@ -19,12 +19,12 @@ export type RecordedEffect = Exclude<Effect, { kind: "phase" }>;
 
 /** The context pew gives the invoked function. Its agents and shells are counted from 1, so what pew has stored of an effect that
  * was cut is found again. Only a session's calls belong to the workflow function's own: a handle dies with its invocation. */
-export interface EffectContext extends Omit<PewContext, "phase"> {
+export interface EffectContext extends PewContext {
   withWorktree(name: string, callback: (ref: WorktreeRef) => Promise<null>): Promise<unknown>;
 }
 
 /** The workflow function's context, as far as the record uses it. */
-export interface Invoker {
+export interface Invoker extends Pick<PewContext, "run"> {
   invoke(name: string, input: { readonly ticket: string }, label?: string): Promise<unknown>;
 }
 
@@ -71,14 +71,16 @@ export function keyOf(e: RecordedEffect): EffectKey {
   }
 }
 
-/** The step in a message. */
-function stepOf([kind, first, ...rest]: EffectKey): string {
+/** An effect in a message. */
+export const stepOf = (e: RecordedEffect): string => nameOf(keyOf(e));
+
+function nameOf([kind, first, ...rest]: EffectKey): string {
   const names = rest.filter((part) => Array.isArray(part)).flat();
   return [kind, ...(first === undefined ? [] : [String(first)]), ...(names.length === 0 ? [] : [`(${names.join(", ")})`])].join(" ");
 }
 
 function mismatch(recorded: EffectKey, asked: EffectKey): RecordError {
-  const [was, is] = [stepOf(recorded), stepOf(asked)];
+  const [was, is] = [nameOf(recorded), nameOf(asked)];
   const now = was === is ? "asks for the same step with another command, text or place" : `asks for ${is}`;
   return new RecordError(`the run cannot go on from its record: the record has ${was} where the run now ${now}; the configuration or the build changed since the run began`);
 }
@@ -86,17 +88,28 @@ function mismatch(recorded: EffectKey, asked: EffectKey): RecordError {
 interface Entry {
   readonly key: EffectKey;
   readonly outcome: EffectResult;
+  /** The outcome is a killed shell's and no answer: the next entry is the same effect again. */
+  readonly again?: true;
 }
+
+/** A shell that a signal ended has no exit code, or 143 when it ended the command's wrapper (commands.ts traps it). */
+function wasKilled(e: RecordedEffect, r: EffectResult): boolean {
+  if (e.kind !== "shell" || !r.ok) return false;
+  const exitCode = (r.value as { exitCode?: unknown } | null)?.exitCode;
+  return exitCode === null || exitCode === 143;
+}
+
+const cancelled = (message = "Workflow cancelled"): Error => Object.assign(new Error(message), { code: "CANCELLED" });
 
 const INPUT = { type: "object", additionalProperties: false, required: ["ticket"], properties: { ticket: { type: "string" } } };
 const OUTPUT = {
   type: "object", additionalProperties: false, required: ["key", "outcome"],
-  properties: { key: { type: "array", minItems: 1 }, outcome: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } } },
+  properties: { key: { type: "array", minItems: 1 }, outcome: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } }, again: { type: "boolean" } },
 };
 
 /** One per `activate`: the function to register and the way to ask through it. */
 export function makeEffectRecord() {
-  const jobs = new Map<string, { readonly key: EffectKey; readonly live: Live }>();
+  const jobs = new Map<string, { readonly key: EffectKey; readonly live: Live; readonly undecided: (r: EffectResult) => boolean }>();
   let tickets = 0;
 
   /** Rejects with `CANCELLED`, and pew stores nothing, when the effect was cancelled or failed after the run's signal had aborted:
@@ -105,27 +118,40 @@ export function makeEffectRecord() {
     const job = jobs.get(String(input.ticket));
     if (job === undefined) throw new Error(`${EFFECT_FUNCTION} runs only inside sdlcHybrid`);
     const outcome = await job.live(ctx);
-    if (!outcome.ok && (outcome.code === "CANCELLED" || ctx.run.signal?.aborted === true)) {
-      throw Object.assign(new Error(outcome.code === "CANCELLED" ? outcome.message : "Workflow cancelled"), { code: "CANCELLED" });
-    }
-    return { key: job.key, outcome };
+    if (!outcome.ok && outcome.code === "CANCELLED") throw cancelled(outcome.message);
+    if (!outcome.ok && ctx.run.signal?.aborted === true) throw cancelled();
+    return { key: job.key, outcome, ...(job.undecided(outcome) ? { again: true } : {}) };
   }
 
   /** The recorded outcome of `e`, else the one `live` gives, recorded. Rejects with `CANCELLED` when the run was stopped, with a
-   * `RecordError` when the entry is another effect's or could not be stored. */
+   * `RecordError` when the entry is another effect's or could not be stored.
+   * A machine that shuts down may end a shell before pew hears of it, and pew has then stored that end. So a killed shell is asked
+   * again, as the next entry, by this process or the next one. Only when it is killed twice in one process, with no stop, was it the
+   * command itself. On a replay the entries alone decide. */
   async function ask(ctx: Invoker, e: RecordedEffect, live: Live): Promise<Answer> {
+    const stopped = (): boolean => ctx.run.signal?.aborted === true;
+    let killed = false; // in this process
+    for (;;) {
+      const { entry, ran } = await entryOf(ctx, e, live, (r) => wasKilled(e, r) && (!killed || stopped()));
+      if (entry.again !== true) return { outcome: entry.outcome, replayed: !ran };
+      if (ran && stopped()) throw cancelled();
+      killed ||= ran;
+    }
+  }
+
+  async function entryOf(ctx: Invoker, e: RecordedEffect, live: Live, undecided: (r: EffectResult) => boolean): Promise<{ entry: Entry; ran: boolean }> {
     const key = keyOf(e);
     const ticket = String(++tickets);
     let ran = false;
-    jobs.set(ticket, { key, live: (inner) => ((ran = true), live(inner)) });
+    jobs.set(ticket, { key, live: (inner) => ((ran = true), live(inner)), undecided });
     try {
-      const entry = (await ctx.invoke(EFFECT_FUNCTION, { ticket }, "label" in e ? e.label : stepOf(key))) as Entry;
+      const entry = (await ctx.invoke(EFFECT_FUNCTION, { ticket }, "label" in e ? e.label : stepOf(e))) as Entry;
       if (JSON.stringify(entry.key) !== JSON.stringify(key)) throw mismatch(entry.key, key);
-      return { outcome: entry.outcome, replayed: !ran };
+      return { entry, ran };
     } catch (err) {
       const why = failure(err);
       if (err instanceof RecordError || why.ok || why.code === "CANCELLED") throw err;
-      throw new RecordError(`the step ${stepOf(key)} could not be recorded: ${why.code}: ${why.message}`, { cause: err });
+      throw new RecordError(`the step ${stepOf(e)} could not be recorded: ${why.code}: ${why.message}`, { cause: err });
     } finally {
       jobs.delete(ticket);
     }

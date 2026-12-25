@@ -1,7 +1,7 @@
 // The effect interpreter (spec §9, §14.3): one core `Effect` → one pew primitive → one `EffectResult`.
 // It decides nothing: options come from the effect and the config's timeouts, every pew error becomes
-// `{ok: false, code, message}` for the core to judge, and nothing throws. Scope grouping and
-// `openWorktree` are the run loop's (M2.5).
+// `{ok: false, code, message}` for the core to judge, and nothing throws. The worktree an effect runs in and
+// `openWorktree` are the run loop's (M2.5); it asks here only for an effect that the record does not hold.
 // Adapter: no pew or typebox import; `PewContext` is the structural part of pew's function context
 // this file touches (pi-extensible-workflows 6.4.0, `src/types.ts`).
 import { constants } from "node:fs";
@@ -10,7 +10,6 @@ import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import type { SdlcConfig } from "../core/config.ts";
 import { SCHEMAS } from "../core/schemas.ts";
 import type { Effect, EffectResult, UsageReport } from "../core/types.ts";
-import { makeContextTokenEntries, readRecorded, RECORD_FILE, writeRecorded } from "./context-tokens.ts";
 import type { ContextTokenEntries } from "./context-tokens.ts";
 import type { LaneKind, LaneScheduler } from "./lanes.ts";
 
@@ -42,8 +41,7 @@ export interface BudgetMarks {
 export interface InterpreterDeps {
   timeouts: Pick<SdlcConfig["timeouts"], "agentMs" | "implementMs">;
   budgetMarks: BudgetMarks;
-  /** The guardian sends' contexts the setup hook keeps (one store per activate, M6.28). Absent → no send is ever seen live,
-   * so every guardian handle send fails closed (`RESUME_STATE`) and a variant-F guardian answers null. */
+  /** The guardian sends' contexts the setup hook keeps (one store per activate, M6.28). Absent → a guardian's `contextTokens` are null. */
   contextTokens?: ContextTokenEntries;
   /** This run's usage read (M2.4); a throw is a failed effect, the core reports it as `usageError`. */
   readUsage(): Promise<{ usage: UsageReport | null; usageError: string | null }>;
@@ -64,7 +62,12 @@ export interface WriteDirs {
   worktree(name: string): string | undefined;
 }
 
-export type Interpret = (effect: Effect) => Promise<EffectResult>;
+export interface Interpreter {
+  /** Runs `effect` in `ctx`, the context of the invocation that runs it. Only the sends of a session use the run's own. */
+  run(effect: Effect, ctx: PewContext): Promise<EffectResult>;
+  /** `effect` was answered from the record. The next live send on its session repeats it first. */
+  replayed(effect: Effect): void;
+}
 
 type AgentEffect = Extract<Effect, { kind: "agent" }>;
 
@@ -103,48 +106,13 @@ const fault = (code: string, message: string): Error => Object.assign(new Error(
  * every other call of such a run is `CANCELLED`, and the run's signal may not have aborted yet. */
 const ENDED_RUN = /^Cannot await input for (stopped|interrupted) run$/;
 
-const resumeState = (message: string): EffectResult => ({ ok: false, code: "RESUME_STATE", message: `contextTokens: ${message}` });
-const why = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-
-/** One interpreter per run: it keeps the run's session handles, so a session name is created once. */
-export function makeInterpreter(ctx: PewContext, deps: InterpreterDeps): Interpret {
+/** One interpreter per run: it keeps the run's session handles, so a session name is created once. `own`: the context of the workflow
+ * function; a handle made on another one ends with the effect it was made in. */
+export function makeInterpreter(own: PewContext, deps: InterpreterDeps): Interpreter {
   const handles = new Map<string, { handle: PewHandle; config: string }>();
-  /** Per session name: the sends of this function invocation, so `k` = pew's `turn:<k>` (a resumed invocation counts its
-   * replayed sends again, in the same order). */
-  const sends = new Map<string, number>();
-  const entries = deps.contextTokens ?? makeContextTokenEntries(); // not wired: never live, so fail closed
-
-  /** The `contextTokens` of a guardian send that answered `ok` (spec §5.3), from `live`, the hook's entry taken after the send:
-   * present (a live send) → written to the record, then returned; absent (pew replayed the send) → the record's value; variant F
-   * (no session): the live value or null, the record untouched. */
-  async function withContext(e: AgentEffect, live: { readonly tokens: number | null } | undefined, k: number, outcome: Extract<EffectResult, { ok: true }>): Promise<EffectResult> {
-    if (e.session === null) return { ...outcome, contextTokens: live?.tokens ?? null };
-    const runId = ctx.run.runId;
-    const what = `send ${String(k)} on ${e.session} of run ${runId}`;
-    let dir: string | undefined;
-    try {
-      dir = deps.dirs?.launch();
-    } catch (err) {
-      return resumeState(`no launch dir to keep ${RECORD_FILE} in (${what}): ${why(err)}`);
-    }
-    if (dir === undefined || !isAbsolute(dir)) return resumeState(`no launch dir to keep ${RECORD_FILE} in (${what})`);
-    if (live !== undefined) {
-      try {
-        await writeRecorded(dir, runId, e.session, k, live.tokens);
-      } catch (err) {
-        return resumeState(`cannot write ${join(dir, RECORD_FILE)} (${what}): ${why(err)}`);
-      }
-      return { ...outcome, contextTokens: live.tokens };
-    }
-    let recorded: number | null | undefined;
-    try {
-      recorded = await readRecorded(dir, runId, e.session, k);
-    } catch (err) {
-      return resumeState(`cannot read ${join(dir, RECORD_FILE)} (${what}, a replayed send): ${why(err)}`);
-    }
-    if (recorded === undefined) return resumeState(`no record of ${what} in ${join(dir, RECORD_FILE)} (a replayed send); relaunch`);
-    return { ...outcome, contextTokens: recorded };
-  }
+  /** Per session name: its sends that were answered from the record and that pew has not been asked for in this process. pew counts
+   * the turns of a handle by its calls, and a turn continues the last one: without them the next send would be the first again. */
+  const unsent = new Map<string, AgentEffect[]>();
 
   /** The handle of `session`, created on first use; the create config is every later send's, so a
    * session named again with other metadata is a core fault, caught before it reaches a send. The guides (`sdlcGuides`) are part of
@@ -153,7 +121,7 @@ export function makeInterpreter(ctx: PewContext, deps: InterpreterDeps): Interpr
     const config = JSON.stringify([meta, worktree]); // pew refuses a send from another scope; the worktree is the scope's key
     const known = handles.get(session);
     if (known === undefined) {
-      const handle = ctx.agent.create({ name: session, ...meta });
+      const handle = own.agent.create({ name: session, ...meta });
       handles.set(session, { handle, config });
       return handle;
     }
@@ -168,7 +136,7 @@ export function makeInterpreter(ctx: PewContext, deps: InterpreterDeps): Interpr
   async function inLane(e: AgentEffect, call: () => Promise<unknown>): Promise<unknown> {
     const lanes = deps.lanes;
     if (lanes === undefined) return call();
-    const signal = ctx.run.signal;
+    const signal = own.run.signal;
     let began = false;
     try {
       return await lanes.scheduler.run({ lane: lanes.laneOf(e.model), key: e.worktree ?? e.session ?? e.step, priority: e.priority, signal }, async () => {
@@ -182,22 +150,25 @@ export function makeInterpreter(ctx: PewContext, deps: InterpreterDeps): Interpr
     }
   }
 
-  async function agent(e: AgentEffect): Promise<EffectResult> {
-    const token = `${ctx.run.runId}:${e.session ?? e.label}`; // the marks are one store per extension, shared by runs
+  const tokenOf = (e: AgentEffect): string => `${own.run.runId}:${e.session ?? e.label}`; // the marks are one store per extension, shared by runs
+  const metaOf = (e: AgentEffect): Options => ({ label: e.label, model: e.model, sdlcStep: e.step, sdlcTurnToken: tokenOf(e), sdlcGuides: [...e.guides], retries: e.retries });
+  function answerOf(e: AgentEffect): Options {
     const timeoutMs = e.step === "implement" || e.step === "fix" ? deps.timeouts.implementMs : deps.timeouts.agentMs;
-    const meta: Options = { label: e.label, model: e.model, sdlcStep: e.step, sdlcTurnToken: token, sdlcGuides: [...e.guides], retries: e.retries };
-    const answer: Options = e.schema === null ? { timeoutMs } : { outputSchema: SCHEMAS[e.schema], timeoutMs };
+    return e.schema === null ? { timeoutMs } : { outputSchema: SCHEMAS[e.schema], timeoutMs };
+  }
+  /** `handle.send` takes only outputSchema and timeoutMs (pew: INVALID_METADATA); the rest is the create config. */
+  const sendOn = (session: string, e: AgentEffect): Promise<unknown> => handleFor(session, metaOf(e), e.worktree).send(e.prompt, answerOf(e));
+
+  async function agent(e: AgentEffect, ctx: PewContext): Promise<EffectResult> {
+    const token = tokenOf(e);
     const guardian = e.step === "guardian";
-    let k = 0;
-    if (guardian) entries.clear(token); // an entry of an earlier send is never this send's
-    // The handle and the count belong to the call, not to the wait for a slot: a send that never reached pew is no turn.
+    if (guardian) deps.contextTokens?.clear(token); // an entry of an earlier send is never this send's
+    // The handle belongs to the call, not to the wait for a slot: a send that never reached pew is no turn.
     const call = async (): Promise<unknown> => {
-      // `handle.send` takes only outputSchema and timeoutMs (pew: INVALID_METADATA); the rest is the create config.
-      if (e.session === null) return ctx.agent(e.prompt, { ...meta, ...answer });
-      const handle = handleFor(e.session, meta, e.worktree);
-      k = (sends.get(e.session) ?? 0) + 1;
-      sends.set(e.session, k);
-      return handle.send(e.prompt, answer);
+      if (e.session === null) return ctx.agent(e.prompt, { ...metaOf(e), ...answerOf(e) });
+      for (const past of unsent.get(e.session) ?? []) await sendOn(e.session, past); // pew has the answer: no model is asked
+      unsent.delete(e.session);
+      return sendOn(e.session, e);
     };
     let outcome: EffectResult;
     try {
@@ -207,14 +178,15 @@ export function makeInterpreter(ctx: PewContext, deps: InterpreterDeps): Interpr
     }
     // The mark and the entry are per send: read them after every call, so that a stale one never meets a later send.
     const limit = deps.budgetMarks.take(token);
-    const live = guardian ? entries.take(token) : undefined;
+    const seen = guardian ? deps.contextTokens?.take(token) : undefined;
     if (!outcome.ok && outcome.code === "RESULT_INVALID" && limit !== undefined) {
       return { ok: false, code: "AGENT_FAILED", message: `turn_budget:${String(limit)}` };
     }
-    return guardian && outcome.ok ? withContext(e, live, k, outcome) : outcome;
+    // No entry: pew answered from its journal, a stop had come between its entry and the record's. The rule that reads it knows null.
+    return guardian && outcome.ok ? { ...outcome, contextTokens: seen?.tokens ?? null } : outcome;
   }
 
-  async function checkpoint(e: Extract<Effect, { kind: "checkpoint" }>): Promise<EffectResult> {
+  async function checkpoint(e: Extract<Effect, { kind: "checkpoint" }>, ctx: PewContext): Promise<EffectResult> {
     let viewWarning: string | null = null;
     if (e.view !== null && deps.showOverview !== undefined) {
       try {
@@ -268,10 +240,10 @@ export function makeInterpreter(ctx: PewContext, deps: InterpreterDeps): Interpr
     }
   }
 
-  async function run(e: Effect): Promise<EffectResult> {
+  async function execute(e: Effect, ctx: PewContext): Promise<EffectResult> {
     switch (e.kind) {
       case "agent":
-        return agent(e);
+        return agent(e, ctx);
       case "shell":
         return ok(await ctx.shell(e.cmd, { timeoutMs: e.timeoutMs }));
       case "phase":
@@ -288,7 +260,7 @@ export function makeInterpreter(ctx: PewContext, deps: InterpreterDeps): Interpr
       case "runWave":
         return refused("runWave is answered by the run loop, not the interpreter");
       case "checkpoint":
-        return checkpoint(e);
+        return checkpoint(e, ctx);
       case "writeFiles":
         return writeFiles(e);
       default:
@@ -296,11 +268,16 @@ export function makeInterpreter(ctx: PewContext, deps: InterpreterDeps): Interpr
     }
   }
 
-  return async (effect) => {
-    try {
-      return await run(effect);
-    } catch (err) {
-      return failure(err);
-    }
+  return {
+    async run(effect, ctx) {
+      try {
+        return await execute(effect, ctx);
+      } catch (err) {
+        return failure(err);
+      }
+    },
+    replayed(e) {
+      if (e.kind === "agent" && e.session !== null) unsent.set(e.session, [...(unsent.get(e.session) ?? []), e]);
+    },
   };
 }

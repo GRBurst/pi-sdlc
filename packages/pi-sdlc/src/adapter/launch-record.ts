@@ -166,7 +166,7 @@ async function syncDir(dir: string): Promise<void> {
 
 /** Opens a temp file for writing (mode 0600; no link followed; it never blocks: a FIFO planted at the name fails the open with ENXIO
  * or, with a reader, the type check, instead of holding the write for good) and pins the mode. Throws unless it is a regular file. */
-export async function openTempFile(temp: string): Promise<FileHandle> {
+async function openTempFile(temp: string): Promise<FileHandle> {
   const file = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
   try {
     if (!(await file.stat()).isFile()) throw new Error("the temp file is not a regular file");

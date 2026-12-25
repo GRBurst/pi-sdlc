@@ -2,9 +2,9 @@
 // state once: one `io` and, by config-io's rule, one agent dir, which the one launch store holds (the command and the
 // workflow take their launch dirs from it: M2.5 review L5, M2.7 review L4); one `runs` set (the workflow fills it, G3
 // reads it); one budget-marks store and one contextTokens store (the setup hook writes them, the run's interpreter takes
-// from them; M6.28). Every call makes its own: pi activates again in each runtime instance (a `/resume` or a session switch
+// from them; M6.28); one record of the effects, asked by the workflow and registered beside it. Every call makes its own: pi activates again in each runtime instance (a `/resume` or a session switch
 // reloads the extensions in the same process, P6b), so there is no process-global guard and no module-level state. Then it registers
-// with pew (the function `sdlcHybrid`, the preparation hook `sdlcStep`, the setup hook `sdlcTurns`) and with pi (one
+// with pew (the functions `sdlcHybrid` and `sdlcEffect`, the preparation hook `sdlcStep`, the setup hook `sdlcTurns`) and with pi (one
 // `tool_call` handler for G1–G3, the command `/sdlc-hybrid`, and at load the overview's entry renderer, U15).
 // The production I/O (fs, child_process, crypto, fetch, timers) is made here from defaults that a test replaces.
 // Adapter: no pew, typebox, pi or pi-tui import; `index.ts` injects pew's `register` and `RunStore`, pi-tui's
@@ -21,6 +21,8 @@ import type { CommandContext, CommandPi, ExecResult, FactDeps, LaunchDeps } from
 import { agentDir, loadConfig, message } from "./config-io.ts";
 import type { IoDeps } from "./config-io.ts";
 import { makeContextTokenEntries } from "./context-tokens.ts";
+import { makeEffectRecord } from "./effect-record.ts";
+import type { EffectRecord } from "./effect-record.ts";
 import { makeToolCallGuard } from "./guards.ts";
 import type { ToolCallEvent, ToolCallVerdict } from "./guards.ts";
 import { makeSdlcStepHook } from "./hook.ts";
@@ -55,7 +57,7 @@ export interface Registration {
   version: string;
   headline: string;
   source: string;
-  functions: { sdlcHybrid: ReturnType<typeof makeSdlcHybrid> };
+  functions: { sdlcHybrid: ReturnType<typeof makeSdlcHybrid>; sdlcEffect: EffectRecord["fn"] };
   agentPreparationHooks: { sdlcStep: SdlcStepHook };
   agentSetupHooks: { sdlcTurns: TurnBudgetHook };
 }
@@ -189,6 +191,7 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
   const runs = new Set<string>();
   const budgetMarks = make.makeBudgetMarks();
   const contextTokens = make.makeContextTokenEntries();
+  const record = makeEffectRecord();
 
   deps.register({
     version: VERSION,
@@ -199,12 +202,14 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
         io,
         launches,
         runs,
+        record,
         budgetMarks,
         contextTokens,
         RunStore: deps.RunStore,
         sleep: sys.sleep,
         overview: { pi, readText: sys.readFile },
       }),
+      sdlcEffect: record.fn,
     },
     agentPreparationHooks: { sdlcStep: make.makeSdlcStepHook(io) },
     agentSetupHooks: { sdlcTurns: make.makeTurnBudgetHook({ budgetMarks, contextTokens, cfg: () => loadConfig(io) }) },

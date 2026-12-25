@@ -3,11 +3,7 @@
 // spec, independent of the interpreter. `checkpoint` and `writeFiles` are M2.2b's.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { makeContextTokenEntries, RECORD_FILE } from "../src/adapter/context-tokens.ts";
-import { makeInterpreter } from "../src/adapter/interpreter.ts";
+import { makeContextTokenEntries } from "../src/adapter/context-tokens.ts";
 import type { InterpreterDeps } from "../src/adapter/interpreter.ts";
 import { createLaneScheduler } from "../src/adapter/lanes.ts";
 import type { LaneAcquireOptions, LaneScheduler } from "../src/adapter/lanes.ts";
@@ -16,6 +12,8 @@ import { SCHEMA_NAMES, STEPS } from "../src/core/types.ts";
 import type { Effect, EffectResult, RunWaveEffect, Step } from "../src/core/types.ts";
 import { makeFakeCtx, workflowError } from "./support/fake-ctx.ts";
 import type { FakeCall, Respond } from "./support/fake-ctx.ts";
+import { interpretOn } from "./support/interpret.ts";
+import { makeInterpreter } from "../src/adapter/interpreter.ts";
 
 const TIMEOUTS = { agentMs: 111_000, implementMs: 222_000, checkMs: 333_000 };
 const USAGE = { usage: null, usageError: "usage: nothing recorded" };
@@ -55,7 +53,7 @@ function makeMarks(initial: Record<string, number> = {}) {
 function setup(opts: { respond?: Respond; evidence?: boolean; marks?: Record<string, number>; usage?: () => Promise<unknown> } = {}) {
   const ctx = makeFakeCtx({ respond: opts.respond, evidence: opts.evidence });
   const marks = makeMarks(opts.marks);
-  const interpret = makeInterpreter(ctx, {
+  const interpret = interpretOn(ctx, {
     timeouts: TIMEOUTS,
     budgetMarks: marks,
     readUsage: (opts.usage ?? (async () => USAGE)) as () => Promise<{ usage: null; usageError: string }>,
@@ -66,6 +64,42 @@ function setup(opts: { respond?: Respond; evidence?: boolean; marks?: Record<str
 const failing = (code: string, message = `${code} message`): Respond => () => {
   throw workflowError(code, message);
 };
+
+// --- the record: which context an effect runs on, a killed command, the sends before a stop ----------
+
+/** An interpreter of a run whose effects run in a context of their own, as `sdlcEffect` gives it. */
+function recorded(respond?: Respond) {
+  const own = makeFakeCtx({ respond }); // the workflow function's: a handle lives as long as this one
+  const inner = makeFakeCtx({ respond });
+  const interpreter = makeInterpreter(own, { timeouts: TIMEOUTS, budgetMarks: makeMarks(), readUsage: async () => USAGE });
+  return { own, inner, ...interpreter };
+}
+
+test("a session's sends run on the run's own context, everything else on the one it is given", async () => {
+  const { own, inner, run } = recorded((c) => (c.op === "checkpoint" ? true : null));
+  await run(agentEffect({ session: "s-a0" }), inner);
+  await run(agentEffect(), inner);
+  await run({ kind: "shell", label: "s", cmd: "true", bare: "true", worktree: null, timeoutMs: 1000 }, inner);
+  await run({ kind: "checkpoint", name: "sdlc-c", prompt: "p", context: [], view: null }, inner);
+  await run({ kind: "evidence", label: "e", content: "c" }, inner);
+  assert.deepEqual(own.calls.map((c) => c.op), ["create", "send"]);
+  assert.deepEqual(inner.calls.map((c) => c.op), ["agent", "shell", "checkpoint", "evidence"]);
+});
+
+test("before the first live send on a session its replayed ones are repeated, once and in order; pew answers them from its journal", async () => {
+  const { own, inner, run, replayed } = recorded((c) => (c.op === "send" ? c.prompt : null));
+  const send = (session: string, prompt: string) => agentEffect({ label: `implement:${session}`, step: "implement", schema: "impl", session, prompt });
+  replayed(send("a-a0", "red"));
+  replayed(send("a-a0", "answers"));
+  replayed(send("b-a0", "red of b"));
+  replayed(agentEffect()); // a session's alone
+  replayed({ kind: "usage" });
+  assert.equal(own.calls.length, 0, "a replay asks pew for nothing");
+  assert.deepEqual(await run(send("a-a0", "green"), inner), { ok: true, value: "green" });
+  assert.deepEqual(await run(send("a-a0", "more"), inner), { ok: true, value: "more" });
+  assert.deepEqual(own.calls.map((c) => (c.op === "send" ? `${c.handle}: ${c.prompt}` : c.op)), ["create", "a-a0: red", "a-a0: answers", "a-a0: green", "a-a0: more"]);
+  assert.deepEqual(inner.calls, []);
+});
 
 // --- agent --------------------------------------------------------------------------------------
 
@@ -198,11 +232,10 @@ test("a worktree-null handle (the guardian's) is created and sent outside every 
 
 // --- shell, phase, usage, evidence ---------------------------------------------------------------
 
-test("shell: ctx.shell(cmd, {timeoutMs}); {exitCode, stdout, stderr} passes through, also a failing exit or a signal", async () => {
+test("shell: ctx.shell(cmd, {timeoutMs}); {exitCode, stdout, stderr} passes through, also a failing exit", async () => {
   for (const value of [
     { exitCode: 0, stdout: "out", stderr: "" },
     { exitCode: 2, stdout: "", stderr: "boom" },
-    { exitCode: null, stdout: "", stderr: "" },
   ]) {
     const { ctx, interpret } = setup({ respond: () => value });
     const r = await interpret({ kind: "shell", label: "check:s1:0", cmd: "make test", bare: "make test", worktree: "slice-s1", timeoutMs: 90_000 });
@@ -394,7 +427,7 @@ function laned(opts: { respond?: Respond; scheduler?: LaneScheduler; deps?: Part
   const run = new AbortController();
   const fake = makeFakeCtx({ respond: opts.respond });
   const ctx = Object.assign(fake, { run: { ...fake.run, signal: run.signal } });
-  const interpret = makeInterpreter(ctx, {
+  const interpret = interpretOn(ctx, {
     timeouts: TIMEOUTS,
     budgetMarks: makeMarks(),
     readUsage: async () => ({ usage: null, usageError: "x" }),
@@ -464,9 +497,7 @@ test("lanes: a full local lane holds a local agent back, not a cloud one; a shel
   assert.deepEqual((await Promise.all(running)).map((r) => r.ok), [true, true, true]);
 });
 
-test("lanes: a session is created and its send counted when the slot is granted, so k stays pew's turn", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "interpreter-lanes-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+test("lanes: a session is created when the slot is granted; each send has its own context tokens", async () => {
   const contextTokens = makeContextTokenEntries();
   const { respond, open } = heldAnswers((c) => {
     if (c.op !== "send") return "answer";
@@ -475,7 +506,7 @@ test("lanes: a session is created and its send counted when the slot is granted,
     contextTokens.update(token, c.prompt === "first" ? 1_000 : 2_000);
     return { rulings: [] };
   });
-  const { ctx, interpret } = laned({ respond, deps: { contextTokens, dirs: { launch: () => dir, archive: () => dir, worktree: () => undefined } } });
+  const { ctx, interpret } = laned({ respond, deps: { contextTokens } });
   const guardian = agentEffect({ step: "guardian", label: "guardian:-:1", session: "g1", schema: "ruling", model: LOCAL });
   const holder = interpret(agentEffect({ prompt: "holder", model: LOCAL }));
   const first = interpret({ ...guardian, prompt: "first" });
@@ -491,7 +522,6 @@ test("lanes: a session is created and its send counted when the slot is granted,
   await settle();
   open("second");
   assert.deepEqual(await second, { ok: true, value: { rulings: [] }, contextTokens: 2_000 });
-  assert.deepEqual(JSON.parse(await readFile(join(dir, RECORD_FILE), "utf8")), { runId: "r1", entries: { g1: { 1: 1_000, 2: 2_000 } } });
 });
 
 test("lanes: a run stopped while an agent waits for its slot: CANCELLED, no pew call, the queue is empty", async () => {

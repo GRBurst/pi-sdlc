@@ -18,6 +18,7 @@ import { makeContextTokenEntries } from "../src/adapter/context-tokens.ts";
 import { makeToolCallGuard, RETRY_REASON } from "../src/adapter/guards.ts";
 import type { GuardDeps } from "../src/adapter/guards.ts";
 import { makeSdlcStepHook } from "../src/adapter/hook.ts";
+import { EFFECT_FUNCTION } from "../src/adapter/effect-record.ts";
 import { makeInterpreter } from "../src/adapter/interpreter.ts";
 import type { InterpreterDeps } from "../src/adapter/interpreter.ts";
 import { contextFacts, createLaunchDir } from "../src/adapter/launch-dir.ts";
@@ -140,7 +141,7 @@ function world(system: ActivateDeps["system"] = {}) {
 const runCtx = { run: { cwd: "/repo", sessionId: "sess", runId: "r1", workflow: { name: "sdlc-hybrid" }, args: CALL.args } };
 
 describe("activate: registration with pew and pi", () => {
-  test("registers once: semver version (package.json's), headline, source, sdlcHybrid, sdlcStep, sdlcTurns", () => {
+  test("registers once: semver version (package.json's), headline, source, sdlcHybrid, sdlcEffect, sdlcStep, sdlcTurns", () => {
     const w = world();
     assert.equal(w.log.registered.length, 1);
     const r = w.log.registered[0] as Record<string, Record<string, unknown>>;
@@ -152,9 +153,10 @@ describe("activate: registration with pew and pi", () => {
     assert.equal(r.headline, HEADLINE);
     assert.ok(HEADLINE.trim().length > 0);
     assert.equal(r.source, SOURCE);
-    assert.deepEqual(Object.keys(r.functions), ["sdlcHybrid"]);
+    assert.deepEqual(Object.keys(r.functions), ["sdlcHybrid", EFFECT_FUNCTION]);
     assert.equal(r.functions.sdlcHybrid, w.one("makeSdlcHybrid").result);
-    assert.deepEqual(Object.keys(r.functions.sdlcHybrid as object).sort(), ["description", "input", "output", "run"]);
+    assert.equal(r.functions.sdlcEffect, (w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps).record.fn, "the function of the record that the workflow asks");
+    for (const f of Object.values(r.functions)) assert.deepEqual(Object.keys(f as object).sort(), ["description", "input", "output", "run"]);
     assert.deepEqual(Object.keys(r.agentPreparationHooks), ["sdlcStep"]);
     assert.equal(r.agentPreparationHooks.sdlcStep, w.one("makeSdlcStepHook").result);
     assert.deepEqual(Object.keys(r.agentSetupHooks), ["sdlcTurns"]);

@@ -9,6 +9,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSy
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { makeContextTokenEntries } from "../src/adapter/context-tokens.ts";
+import { EFFECT_FUNCTION, makeEffectRecord } from "../src/adapter/effect-record.ts";
 import { createLaunchDir } from "../src/adapter/launch-dir.ts";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
 import { makeSdlcHybrid } from "../src/adapter/workflow.ts";
@@ -218,12 +219,14 @@ async function scenario(o: Options = {}): Promise<Scenario> {
       io: { env: {}, home: box.home, readFile: (p) => readFile(p, "utf8") },
       launches,
       runs: new Set(),
+      record: makeEffectRecord(),
       budgetMarks: { take: () => undefined },
       contextTokens: tokens,
       RunStore: runStoreOf(() => g),
       sleep: async () => {},
     };
     const fn = makeSdlcHybrid(deps);
+    g.ctx.functions[EFFECT_FUNCTION] = deps.record.fn;
     s = { box, repo, agentDir, cfg, input, launchHead, g, plan, calls, git, run: () => fn.run(structuredClone(input), g.ctx) };
     return s;
   } catch (e) {
@@ -283,7 +286,7 @@ function assertCallerUnchanged(s: Scenario): void {
 // --- AC7: a complete run ---
 
 describe("AC7: a whole run on a real repository", () => {
-  test("two slices opened from the launch HEAD, stacked, one scope entry per attempt, the feature branch at the last tip, worktrees and slice branches removed, the caller untouched", async () => {
+  test("two slices opened from the launch HEAD, stacked, each attempt in its own worktree, the feature branch at the last tip, worktrees and slice branches removed, the caller untouched", async () => {
     await e2e({ betaLines: 200, archive: true }, async (s) => {
       const r = await s.run();
       assert.equal(r.status, "completed", r.message);
@@ -316,15 +319,13 @@ describe("AC7: a whole run on a real repository", () => {
       assert.deepEqual(r.slices.map((x) => [x.id, x.attempts]), [["alpha", 1], ["beta", 1]]);
       assert.deepEqual(r.checks, ["sh test/alpha.sh", "sh test/beta.sh", SUITE]);
 
-      // each slice's attempt (agents, review calls, the commit) in one scope entry of its own
+      // each slice's attempt (agents, review calls, the commit) in its own worktree
       for (const id of ["alpha", "beta"]) {
         const agents = s.g.log.flatMap((l) => (l.op === "agent" && l.label.split(":")[1] === id ? [l] : []));
         const commit = s.g.log.flatMap((l) => (l.op === "shell" && l.command.includes("commit -q -m") && l.command.includes(`sdlc(add-a-context-flag/${id})`) ? [l] : []));
         assert.equal(commit.length, 1, `slice ${id} is committed once`);
-        const entries = new Set([...agents.map((a) => a.entry), commit[0].entry]);
-        assert.equal(entries.size, 1, `slice ${id}: every call of its attempt is in one scope entry (${[...entries].join(", ")})`);
-        const [entry] = [...entries];
-        assert.equal(s.g.entries[entry - 1], `slice-${id}`);
+        assert.deepEqual([...new Set([...agents, ...commit].map((l) => l.scope))], [`slice-${id}`]);
+        assert.deepEqual([...new Set([...agents, ...commit].map((l) => s.g.entries[l.entry - 1]))], [`slice-${id}`]);
       }
 
       // one slice's diff over chunkLines → at least two review calls of each gate; the small slice has one

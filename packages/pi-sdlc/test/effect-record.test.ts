@@ -161,6 +161,82 @@ describe("sdlcEffect: one entry per effect", () => {
     assert.deepEqual(second.lived, []);
   });
 
+  describe("a shell that was killed: its answer is not taken for the command's own until it was killed twice in one process (A2)", () => {
+    const killed = ok({ exitCode: 143, stdout: "", stderr: "" });
+    const done = ok({ exitCode: 0, stdout: "done", stderr: "" });
+    const marks = (journal: Map<string, unknown>): boolean[] => [...journal.values()].map((x) => (x as { again?: boolean }).again === true);
+
+    for (const [name, answer] of [["ended by a signal", ok({ exitCode: null, stdout: "", stderr: "" })], ["whose wrapper was ended by a TERM", killed]] as const) {
+      test(`one ${name} is asked again as the next entry; the replay takes neither for an answer of its own process`, async () => {
+        const journal = new Map<string, unknown>();
+        const answers = [answer, done];
+        const first = life(journal);
+        assert.deepEqual(await first.ask(shell(), async () => answers.shift() ?? never()), { outcome: done, replayed: false });
+        assert.deepEqual([first.lived.length, marks(journal)], [2, [true, false]]);
+        for (const entry of journal.values()) assert.deepEqual(schemaErrors(first.record.fn.output, entry), []);
+        const second = life(journal);
+        assert.deepEqual(await second.ask(shell(), never), { outcome: done, replayed: true });
+        assert.deepEqual(await second.ask(shell({ label: "next" }), ok(1)), { outcome: ok(1), replayed: false });
+      });
+    }
+
+    test("killed twice in one process, it was the command itself: two runs, and none on a replay", async () => {
+      const journal = new Map<string, unknown>();
+      const first = life(journal);
+      assert.deepEqual(await first.ask(shell(), killed), { outcome: killed, replayed: false });
+      assert.deepEqual([first.lived.length, marks(journal)], [2, [true, false]]);
+      assert.deepEqual(await life(journal).ask(shell(), never), { outcome: killed, replayed: true });
+    });
+
+    test("killed at one shutdown after another: one run in each process, and the answer is the one of the process that lives", async () => {
+      const journal = new Map<string, unknown>();
+      const cancelled: EffectResult = { ok: false, code: "CANCELLED", message: "Run is interrupted" };
+      for (const aborts of [true, false, true, false]) { // the signal aborts at once, or pew has only marked the run and refuses the next call
+        const stopper = new AbortController();
+        const down = life(journal, { signal: stopper.signal });
+        let answered = false;
+        await assert.rejects(down.ask(shell(), async () => {
+          if (answered) return cancelled;
+          answered = true;
+          if (aborts) stopper.abort();
+          return killed;
+        }), { code: "CANCELLED" });
+        assert.equal(down.lived.length, aborts ? 1 : 2);
+      }
+      assert.deepEqual(marks(journal), [true, true, true, true]);
+      const last = life(journal);
+      assert.deepEqual(await last.ask(shell(), done), { outcome: done, replayed: false });
+      assert.equal(last.lived.length, 1);
+    });
+
+    test("the second kill of a process is the shutdown's when the signal has aborted", async () => {
+      const journal = new Map<string, unknown>();
+      const stopper = new AbortController();
+      const down = life(journal, { signal: stopper.signal });
+      await assert.rejects(down.ask(shell(), async () => (down.lived.length === 2 && stopper.abort(), killed)), { code: "CANCELLED" });
+      assert.deepEqual([down.lived.length, marks(journal)], [2, [true, true]]);
+      assert.deepEqual(await life(journal).ask(shell(), done), { outcome: done, replayed: false });
+    });
+
+    test("in the branches of a wave each has its own marks", async () => {
+      const journal = new Map<string, unknown>();
+      const wave = (l: ReturnType<typeof life>, order: string, answer: (id: string) => EffectResult[]) => l.ctx.parallel("wave-0", Object.fromEntries(["a", "b"].map((id) => [id, async () => {
+        for (let i = 0; i < 5 * order.indexOf(id); i++) await new Promise((go) => setImmediate(go));
+        const answers = answer(id);
+        return [await l.ask(shell({ label: id }), async () => answers.shift() ?? never()), await l.ask(shell({ label: `${id}2` }), async () => answers.shift() ?? never())].map((x) => (x.outcome as { value: unknown }).value);
+      }])));
+      const expected = { a: [{ exitCode: 0, stdout: "done", stderr: "" }, "a2"], b: ["b", "b2"] };
+      assert.deepEqual(await wave(life(journal), "ab", (id) => (id === "a" ? [killed, done, ok("a2")] : [ok("b"), ok("b2")])), expected);
+      assert.deepEqual(await wave(life(journal), "ba", () => []), expected);
+    });
+
+    test("an agent's answer is never a killed shell's", async () => {
+      const a = life(new Map());
+      assert.deepEqual(await a.ask(agent(), killed), { outcome: killed, replayed: false });
+      assert.equal(a.lived.length, 1);
+    });
+  });
+
   test("another effect than the recorded one gets no outcome: the error names both steps and says why", async () => {
     const journal = new Map<string, unknown>();
     await life(journal).ask(shell(), ok("secret"));

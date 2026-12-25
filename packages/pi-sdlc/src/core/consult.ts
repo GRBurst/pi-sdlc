@@ -102,7 +102,7 @@ export type ConsultKind = "blocking" | "queue" | "assess";
 /** The code of a guardian answer that does not decode: a guardian failure, retried as an agent failure (§5.6). */
 export const RULING_INVALID = "RULING_INVALID";
 /** The failures retried once on a rotated handle (§5.6 Guardian failure; the turn budget arrives as `AGENT_FAILED`). Any
- * other code (`UNKNOWN_MODEL`, `INVALID_METADATA`, `RESUME_STATE`, `CANCELLED`, …) fails the run at once (§15, rev 6.2). */
+ * other code (`UNKNOWN_MODEL`, `INVALID_METADATA`, `CANCELLED`, …) fails the run at once (§15, rev 6.2). */
 const RETRIED: ReadonlySet<string> = new Set(["AGENT_FAILED", "AGENT_TIMEOUT", "RESULT_INVALID", RULING_INVALID]);
 
 /** The answer the worker gets for one asked question, under its own handle (`ref`). */

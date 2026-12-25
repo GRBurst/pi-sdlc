@@ -5,7 +5,6 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { makeInterpreter } from "../src/adapter/interpreter.ts";
 import { makeShowOverview, OVERVIEW_ENTRY } from "../src/adapter/overview-view.ts";
 import { adjustCheckpoint, shiftCheckpoint } from "../src/core/proposal.ts";
 import { C1_CONTEXT_MAX, TRUNCATION_LINE, c1Checkpoint } from "../src/core/brief.ts";
@@ -13,6 +12,7 @@ import { checkpointValue, writeValue } from "../src/core/decode.ts";
 import type { Design, Effect } from "../src/core/types.ts";
 import { makeFakeCtx } from "./support/fake-ctx.ts";
 import type { Respond } from "./support/fake-ctx.ts";
+import { interpretOn } from "./support/interpret.ts";
 
 const TIMEOUTS = { agentMs: 1, implementMs: 2, checkMs: 3 };
 type Checkpoint = Extract<Effect, { kind: "checkpoint" }>;
@@ -21,7 +21,7 @@ type Write = Extract<Effect, { kind: "writeFiles" }>;
 async function rig(over: { respond?: Respond; showOverview?: (p: string) => Promise<void>; worktrees?: Record<string, string>; launch?: (root: string) => string } = {}) {
   const root = await mkdtemp(join(tmpdir(), "sdlc-write-"));
   const ctx = makeFakeCtx({ respond: over.respond });
-  const interpret = makeInterpreter(ctx, {
+  const interpret = interpretOn(ctx, {
     timeouts: TIMEOUTS,
     budgetMarks: { take: () => undefined },
     readUsage: async () => ({ usage: null, usageError: "x" }),
@@ -186,7 +186,7 @@ test("writeFiles refusals: unknown worktree, no worktree name, escaping or absol
     assert.equal(res.ok, false);
     assert.equal(res.ok ? "" : res.code, "INTERNAL_ERROR");
   }
-  const bare = makeInterpreter(makeFakeCtx(), { timeouts: TIMEOUTS, budgetMarks: { take: () => undefined }, readUsage: async () => ({ usage: null, usageError: "x" }) });
+  const bare = interpretOn(makeFakeCtx(), { timeouts: TIMEOUTS, budgetMarks: { take: () => undefined }, readUsage: async () => ({ usage: null, usageError: "x" }) });
   assert.equal((await bare({ kind: "writeFiles", target: "launch", worktree: null, files: { a: "x" } } as Write)).ok, false);
   await r.done();
 });
@@ -296,7 +296,7 @@ function viewRig(delivery: Delivery, files: Record<string, string>, answer = tru
   const order: string[] = [];
   const entries: { type: string; data: unknown }[] = [];
   const ctx = makeFakeCtx({ respond: () => (order.push("dialog"), answer) });
-  const interpret = makeInterpreter(ctx, {
+  const interpret = interpretOn(ctx, {
     timeouts: TIMEOUTS,
     budgetMarks: { take: () => undefined },
     readUsage: async () => ({ usage: null, usageError: "x" }),

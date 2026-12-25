@@ -1,6 +1,7 @@
 // A pew run across pi processes, for the `contextTokens` record (spec §5.3 rev 6.2; plan M6.28's fake-ctx requirements
 // (a)–(c), rev 6.4; probe P6b in m6-probes.md). `PewDisk` is what outlives a crash: the run's journal (one value per answered
-// send, `pew:host.ts:1126-1127` holds `{path, value}` only) and every handle's prepared configuration. `pewProcess` is one pi
+// send, `pew:host.ts:1126-1127` holds `{path, value}` only, and one per function called by `invoke`: the run's record) and every
+// handle's prepared configuration. `pewProcess` is one pi
 // process's view of it, built on `makeFakeCtx` (its scope rules and option checks stay): a send whose journal key is on disk is
 // answered from the journal at once, with no preparation and no setup hook (P6b: "no setup hook and no prepare in the new
 // process"); any other send runs live: the handle is prepared once across processes (pew `agent-execution.ts:1065-1069`: a
@@ -21,6 +22,8 @@ import type { FakeCall, FakeCtx } from "./fake-ctx.ts";
 
 /** What survives a KILL of pi: the journal and the prepared configurations (both in pew's run dir), and the repository. */
 export interface PewDisk {
+  /** The results of the functions called by `invoke`: the run's record. */
+  readonly record: Map<string, unknown>;
   readonly journal: Map<string, unknown>;
   readonly prepared: Map<string, unknown>;
   /** The journal's shells, apart from the sends that `journal` counts: the answers by pew's identity (`identities` of the fake ctx). */
@@ -31,7 +34,7 @@ export interface PewDisk {
   readonly repository: { readonly branches: Set<string>; readonly removed: Set<string> };
 }
 export const pewDisk = (): PewDisk => ({
-  journal: new Map(), prepared: new Map(), shells: new Map(), completed: {}, repository: { branches: new Set(), removed: new Set() },
+  record: new Map(), journal: new Map(), prepared: new Map(), shells: new Map(), completed: {}, repository: { branches: new Set(), removed: new Set() },
 });
 
 /** pew's `invokeFunction` (`host-runtime.ts:324,428-430`, `registry.ts:181-195`): a stored result is answered and the function does not run;
@@ -58,7 +61,7 @@ export type ChildAnswer =
 export interface PewProcessLog {
   /** The journal keys this process answered from the journal. */
   readonly replayed: string[];
-  /** The handles (pew ids) this process prepared, in order; a plain agent is `agent:<n>`. */
+  /** The handles (pew ids) this process prepared, in order; a plain agent by its identity (fake-ctx.ts). */
   readonly prepared: string[];
   /** Every setup hook call of this process: the pew handle id (null: a plain agent), `identity.turn`, `sdlcTurnToken`. */
   readonly setups: { handle: string | null; turn: number | null; token: unknown }[];
@@ -78,8 +81,6 @@ export interface PewProcessOptions {
   readonly args?: unknown;
   /** The run's signal (`ctx.run.signal`). */
   readonly signal?: AbortSignal;
-  /** KILL pi right after pew journaled this ordinal: the send's call throws, nothing after it runs in this process. */
-  readonly killAfterJournal?: number;
   /** The answer of a call that is no agent send (shell, checkpoint, `withWorktree`, evidence). Of these this fake journals a shell that answered, as pew does
    * (host.ts:639-641,672), but no checkpoint (pew does: host.ts:941): a resumed process answers it live again, alike only because the world is deterministic
    * (M6.29). Absent: the defaults below. */
@@ -89,12 +90,9 @@ export interface PewProcessOptions {
 /** pew's handle id: `operationPath("function-handle", digest([path, structuralPath, worktreeOwner]), name)` (`host-runtime.ts:375`); no run id. */
 export const handleId = (scope: string | null, name: string): string => `function-handle/${scope ?? "-"}/${name}`;
 
-export class Killed extends Error {}
-
 export function pewProcess(opts: PewProcessOptions): { ctx: FakeCtx; log: PewProcessLog } {
   const log: PewProcessLog = { replayed: [], prepared: [], setups: [], sessions: [] };
   const turns = new Map<string, number>();
-  let plain = 0;
   let ctx: FakeCtx | undefined;
 
   async function live(key: string, id: string | null, turn: number, call: Extract<FakeCall, { op: "send" | "agent" }>): Promise<unknown> {
@@ -133,7 +131,6 @@ export function pewProcess(opts: PewProcessOptions): { ctx: FakeCtx; log: PewPro
     for (const event of answer.events) for (const l of listeners) l(event as { readonly type: string });
     if ("fail" in answer) throw workflowError(answer.fail.code, answer.fail.message); // the events were seen; no journal entry
     opts.disk.journal.set(key, structuredClone(answer.value));
-    if (opts.killAfterJournal === opts.disk.journal.size) throw new Killed(`pi was killed after pew journaled ${key}`);
     return structuredClone(answer.value);
   }
 
@@ -160,9 +157,7 @@ export function pewProcess(opts: PewProcessOptions): { ctx: FakeCtx; log: PewPro
     } else {
       id = null;
       turn = 1;
-      // in a `parallel` the agents are counted per task (its structural path), whatever the order between the tasks
-      const identity = ctx?.identities.at(-1) ?? "";
-      key = identity.startsWith("agent  #") ? `agent:${++plain}` : identity;
+      key = ctx?.identities.at(-1) ?? ""; // this call's: it was recorded just now
     }
     if (opts.disk.journal.has(key)) {
       log.replayed.push(key);
@@ -170,7 +165,7 @@ export function pewProcess(opts: PewProcessOptions): { ctx: FakeCtx; log: PewPro
     }
     return live(key, id, turn, call);
   };
-  ctx = makeFakeCtx({ respond, run: { runId: opts.runId ?? "r1", signal: opts.signal, ...(opts.args === undefined ? {} : { args: opts.args }) } });
+  ctx = makeFakeCtx({ respond, journal: opts.disk.record, run: { runId: opts.runId ?? "r1", signal: opts.signal, ...(opts.args === undefined ? {} : { args: opts.args }) } });
   return { ctx, log };
 }
 

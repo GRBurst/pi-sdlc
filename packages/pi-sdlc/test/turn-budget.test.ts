@@ -10,7 +10,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { LoadResult } from "../src/adapter/config-io.ts";
 import { makeContextTokenEntries } from "../src/adapter/context-tokens.ts";
-import { makeInterpreter } from "../src/adapter/interpreter.ts";
 import { makeBudgetMarks, makeTurnBudgetHook } from "../src/adapter/turn-budget.ts";
 import type { BudgetMarkStore } from "../src/adapter/turn-budget.ts";
 import { STEPS } from "../src/core/types.ts";
@@ -18,6 +17,7 @@ import type { Effect } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { makeFakeCtx, workflowError } from "./support/fake-ctx.ts";
 import type { FakeCall } from "./support/fake-ctx.ts";
+import { interpretOn } from "./support/interpret.ts";
 import { abortedEnd, requestEnd, sendEvents } from "./support/fake-pew.ts";
 
 const loaded = (implementTurns: number, guardianTurns = 15): (() => Promise<LoadResult>) => {
@@ -278,13 +278,13 @@ function wired(limit: number, turns: () => number, result: () => unknown = () =>
   const seen: number[] = [];
   const ctx = makeFakeCtx({ respond: pewAgent(hook, turns, result, seen) });
   const timeouts = { agentMs: 1, implementMs: 2 };
-  return { seen, interpret: makeInterpreter(ctx, { timeouts, budgetMarks, readUsage: async () => ({ usage: null, usageError: null }) }) };
+  return { seen, interpret: interpretOn(ctx, { timeouts, budgetMarks, readUsage: async () => ({ usage: null, usageError: null }) }) };
 }
 
 test("marks are per run: two runs with the same session name do not meet each other's mark", async () => {
   const budgetMarks = makeBudgetMarks();
   const mk = (runId: string, fail: () => unknown) =>
-    makeInterpreter(makeFakeCtx({ run: { runId }, respond: fail as never }), { timeouts: { agentMs: 1, implementMs: 2 }, budgetMarks, readUsage: async () => ({ usage: null, usageError: null }) });
+    interpretOn(makeFakeCtx({ run: { runId }, respond: fail as never }), { timeouts: { agentMs: 1, implementMs: 2 }, budgetMarks, readUsage: async () => ({ usage: null, usageError: null }) });
   const a = mk("A", () => "x");
   const b = mk("B", invalid("bad"));
   budgetMarks.set("A:s-a0", 40); // run A's hook stopped a send

@@ -21,10 +21,10 @@ import type { Effect, EffectResult, Question, Ruling, SdlcResult, Slice, TddPlan
 import { CONSULT_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, describe as told } from "./support/ac4-properties.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { makeFakeCtx } from "./support/fake-ctx.ts";
-import { Killed, pewDisk } from "./support/fake-pew.ts";
+import { pewDisk } from "./support/fake-pew.ts";
 import * as sim from "./support/sim.ts";
 import type { Policy, Script, Trace } from "./support/sim.ts";
-import { ALPHA, BETA, GAMMA, INTEGRATION, makeWorld } from "./support/slice-world.ts";
+import { ALPHA, BETA, GAMMA, INTEGRATION, Killed, makeWorld } from "./support/slice-world.ts";
 import type { World, WorldOptions } from "./support/slice-world.ts";
 import { USAGE } from "./support/usage-fixture.ts";
 import { IntegrationRepo, runBranches } from "./support/wave-sim.ts";
@@ -1132,10 +1132,9 @@ describe("the simulated branches run as the wave runner runs them", () => {
   };
   async function real(wave: Wave, names: readonly string[], answer: (e: Effect) => EffectResult): Promise<{ result: EffectResult; asked: Effect[] }> {
     const ctx = makeFakeCtx();
-    const opened = new Map<string, string>();
-    for (const name of names) await ctx.withWorktree(name, async (ref) => { opened.set(name, ref.path); });
+    const opened = new Map(names.map((name) => [name, { path: `/runs/${name}`, branch: name }]));
     const asked: Effect[] = [];
-    const result = await executeWave(wave, { ctx, opened, openAnswer: (_name, ref) => ok(ref), interpret: async (e) => { asked.push(e); return answer(e); } });
+    const result = await executeWave(wave, { ctx, opened, perform: async (e) => { asked.push(e); return answer(e); } });
     return { result, asked };
   }
 

@@ -1,8 +1,8 @@
 // A whole run of the registered function `sdlcHybrid` in a scripted world (M6.29): the real core machine, the real run loop and
-// the real interpreter over a fake pew context; only what pew and the repository would answer is scripted, by effect. The
-// interpreter is wrapped at the loop's seam to see which effect is in flight, so that the fake ctx's own answer to a send, a
-// shell or a checkpoint is the simulated world's (`happyWorld` of sim.ts, then the test's `policy`); `writeFiles` is real, into
-// a scratch directory (the launch dir, the ledger, the proposals). Every effect is logged with the scope the fake ctx was in.
+// the real record and interpreter over a fake pew context; only what pew and the repository would answer is scripted, by effect. The
+// record is wrapped to see which effect is asked for, so that the fake ctx's own answer to a send, a shell or a checkpoint is the
+// simulated world's (`happyWorld` of sim.ts, then the test's `policy`); `writeFiles` is real, into a scratch directory (the launch
+// dir, the ledger, the proposals). Every effect that runs is logged with the scope the fake ctx was in.
 // Two kinds of context: the plain fake ctx, and `pewProcess` (fake-pew.ts: a journal that outlives a KILL, the setup hook), so
 // that a crash or an orderly shutdown and a cold resume run the same world in a second process. `deps.launches.consume` always answers ok, so G2's
 // cold-resume refusals (the launch store) are not exercised here; M6.28b's tests cover them. `run` closes the ctx it used when the
@@ -12,6 +12,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
 import { makeContextTokenEntries } from "../../src/adapter/context-tokens.ts";
 import type { ContextTokenEntries } from "../../src/adapter/context-tokens.ts";
+import { EFFECT_FUNCTION, makeEffectRecord } from "../../src/adapter/effect-record.ts";
 import { makeInterpreter } from "../../src/adapter/interpreter.ts";
 import { makeBudgetMarks, makeTurnBudgetHook } from "../../src/adapter/turn-budget.ts";
 import { makeSdlcHybrid } from "../../src/adapter/workflow.ts";
@@ -22,7 +23,7 @@ import type { Effect, EffectResult, RunInput, SdlcResult, TddPlan } from "../../
 import { defaultConfig } from "./config-fixture.ts";
 import { makeFakeCtx, workflowError } from "./fake-ctx.ts";
 import type { FakeCall, FakeCtx } from "./fake-ctx.ts";
-import { Killed, invokeFunction, pewProcess, sendEvents } from "./fake-pew.ts";
+import { invokeFunction, pewProcess, sendEvents } from "./fake-pew.ts";
 import type { ChildAnswer, ChildSend, PewDisk, PewProcessLog } from "./fake-pew.ts";
 import { HEAD, baseInput, designOf, happyWorld, keyOf, slice } from "./sim.ts";
 import type { Policy } from "./sim.ts";
@@ -45,7 +46,10 @@ function repoOf(disk: PewDisk | undefined): IntegrationRepo {
 export const refsOf = (tmp: string, runId = "r1"): Record<string, WorktreeRef> =>
   Object.fromEntries(Object.entries(HEX).map(([name, hex]) => [name, { path: join(tmp, "wt", hex), branch: `pi-extensible-workflows/${runId}/${hex}` }]));
 
-/** One interpreted effect: the scope the fake ctx was in while it ran (null: outside every scope) and its result. */
+/** The run's promise when pi was killed. */
+export class Killed extends Error {}
+
+/** One effect that ran, or a phase: the scope the fake ctx was in while it ran (null: outside every scope) and its result. */
 export interface Interpreted {
   readonly effect: Effect;
   readonly scope: string | null;
@@ -62,8 +66,11 @@ export interface WorldOptions {
   readonly plan?: TddPlan;
   /** What `withWorktree` answers for a scope's `entry`-th entry (1-based); undefined: the fixed ref of the scope. */
   readonly ref?: (name: string, entry: number) => WorktreeRef | undefined;
-  /** pi is KILLed right after the `n`-th interpreted effect (1-based): `run` rejects with `Killed`, and nothing runs any more. */
+  /** pi is KILLed right after the `n`-th effect that ran (1-based), before it is recorded: `run` rejects with `Killed`, and nothing
+   * runs any more. What pew itself has journaled of the effect stays. */
   readonly killAfter?: (effect: Effect, n: number) => boolean;
+  /** The same right after the `n`-th effect was recorded, or answered from the record. */
+  readonly killRecorded?: (effect: Effect, n: number, replayed: boolean) => boolean;
   /** pi shuts down in an orderly way during this effect, named as `effects()` does without the scope, or this scope entry (`withWorktree <name>`);
    * `nth` (0-based) counts its like. The run's signal aborts and pew cancels the call in flight, a shell just after its work was done and before
    * pew journaled it (the worst case, `pew:execution.ts:521`); an effect that is no pew call ends as it would.
@@ -82,6 +89,8 @@ export interface World {
   readonly launchDir: string;
   readonly ctx: FakeCtx;
   readonly interpreted: Interpreted[];
+  /** Every effect but a phase in the order it was asked for, with its outcome, which is the record's or a live one. */
+  readonly asked: { readonly effect: Effect; readonly result: EffectResult; readonly replayed: boolean }[];
   /** The setup hook's guardian contexts: one store per process, as `activate` makes it. */
   readonly entries: ContextTokenEntries;
   readonly deps: SdlcHybridDeps;
@@ -115,8 +124,8 @@ export function makeWorld(o: WorldOptions): World {
 
   const current = new AsyncLocalStorage<{ readonly effect: Effect; readonly nth: number }>();
   const counts = new Map<string, number>();
-  /** Counted once per interpreted effect, not per answer: a send that pew replays from its journal is never asked, yet it is the
-   * same effect in the same order, so a resumed process's policy sees the `nth` of the uninterrupted run. */
+  /** Counted once per effect asked for, not per answer: a replayed one runs nothing, yet it is the same effect in the same order,
+   * so a resumed process's policy sees the `nth` of the uninterrupted run. */
   const enter = (e: Effect): { effect: Effect; nth: number } => {
     const key = keyOf(e);
     const nth = counts.get(key) ?? 0;
@@ -232,11 +241,30 @@ export function makeWorld(o: WorldOptions): World {
   let kill: ((e: Killed) => void) | undefined;
   let killed = false;
   const forever = (): Promise<never> => new Promise(() => {});
+  const die = (e: Effect): Promise<never> => {
+    killed = true;
+    kill?.(new Killed(`pi was killed after the effect ${keyOf(e)}`));
+    return forever();
+  };
+  const record = makeEffectRecord();
+  const asked: World["asked"] = [];
+  const watched: typeof record = {
+    fn: record.fn,
+    async ask(c, e, live) {
+      if (killed) return forever();
+      const entry = enter(e);
+      const answer = await record.ask(c, e, (inner) => current.run(entry, () => live(inner)));
+      if (killed) return forever();
+      asked.push({ effect: e, result: answer.outcome, replayed: answer.replayed });
+      return o.killRecorded?.(e, asked.length, answer.replayed) === true ? die(e) : answer;
+    },
+  };
   const configPath = join(o.tmp, ".pi/agent/pi-sdlc/config.json");
   const deps: SdlcHybridDeps = {
     io: { env: {}, home: o.tmp, readFile: async (p) => (p === configPath ? JSON.stringify(cfg) : Promise.reject(new Error(`ENOENT: ${p}`))) },
     launches: { agentDir: join(o.tmp, ".pi/agent"), consume: async () => ({ status: "ok" }) },
     runs: new Set(),
+    record: watched,
     budgetMarks,
     contextTokens: entries,
     RunStore: class {
@@ -248,21 +276,18 @@ export function makeWorld(o: WorldOptions): World {
     ...(o.machine === undefined ? {} : { machine: o.machine }),
     makeInterpreter: (c, d) => {
       const real = makeInterpreter(c, d);
-      return async (e) => {
-        if (killed) return forever();
-        const entry = enter(e);
-        const scope = (c as FakeCtx).scope;
-        reach(label(e));
-        const result = await current.run(entry, () => real(e));
-        if (killed) return forever();
-        if (interrupted) stopper.abort();
-        interpreted.push({ effect: e, scope, result });
-        if (o.killAfter?.(e, interpreted.length) === true) {
-          killed = true;
-          kill?.(new Killed(`pi was killed after the effect ${keyOf(e)}`));
-          return forever();
-        }
-        return result;
+      return {
+        replayed: real.replayed,
+        async run(e, inner) {
+          if (killed) return forever();
+          const scope = (c as FakeCtx).scope;
+          reach(label(e));
+          const result = await real.run(e, inner);
+          if (killed) return forever();
+          if (interrupted) stopper.abort();
+          interpreted.push({ effect: e, scope, result });
+          return o.killAfter?.(e, interpreted.length) === true ? die(e) : result;
+        },
       };
     },
   };
@@ -279,12 +304,14 @@ export function makeWorld(o: WorldOptions): World {
     }
   };
   return {
-    input, refs, launchDir: join(o.tmp, ".pi/agent/pi-sdlc/launch", input.nonce), ctx, interpreted, entries, deps, fn, log,
+    input, refs, launchDir: join(o.tmp, ".pi/agent/pi-sdlc/launch", input.nonce), ctx, interpreted, asked, entries, deps, fn, log,
     newCtx: makePlain,
     async run(c) {
       counts.clear(); // an invocation starts the world's counters again (the policy's `nth`, `ref`'s entries), as a resumed function does
       entered.clear();
       const used = c ?? ctx;
+      const { functions } = used as Partial<FakeCtx>;
+      if (functions !== undefined) functions[EFFECT_FUNCTION] = record.fn;
       const invoke = (): Promise<SdlcResult> => fn.run(structuredClone(input), used);
       try {
         const death = new Promise<never>((_, reject) => void (kill = reject));

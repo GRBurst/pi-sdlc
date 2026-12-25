@@ -1,25 +1,19 @@
-// T context-tokens (spec §5.3 "Persistence", rev 6.2 F1; §5.6 rotation; §13 adapter; plan M6.28 with the fake-ctx
-// requirements (a)–(c) of rev 6.4; probes P4 and P6b of m6-probes.md). The rule under test, from the spec: before each guardian
-// send the adapter deletes the in-memory entry under the send's token; the setup hook creates it (null) at setup and every real
-// request's `message_end` updates it; after an `ok` send an entry present means a live send (its value is written to
-// `<launch dir>/context-tokens.json` as `[runId, handle, k]` and returned), an entry absent means pew replayed the send from its
-// journal (the record's value is returned). A replayed send without a record entry, or a record that cannot be written, is
-// `{ok: false, code: "RESUME_STATE"}`. Variant F's plain agents are neither recorded nor read. The expected records and rotation
-// events are literals written from the spec and the scripted token table, independent of the adapter's code.
-// M6.28 review (R2–R4, R7, R8, L3, L5): the record write's hardening (a planted temp link, a long 0644 leftover), a record that is no
-// regular file, two runs on one entries store, a failed send across a resume.
+// T context-tokens (spec §5.3 "Persistence"; §5.6 rotation; §13 adapter; probes P4 and P6b of m6-probes.md). The rule under test: before
+// each guardian send the adapter deletes the in-memory entry under the send's token; the setup hook creates it (null) at setup and every
+// real request's `message_end` updates it; after an `ok` send its value is a part of the outcome, which the run's record keeps. No
+// entry means that pew answered from its journal: null. The expected rotation events are literals written from the spec and the scripted
+// token table, independent of the adapter's code.
 // M6.28b: the same crash through the registered function `sdlcHybrid.run` with a new launch store per process: G2 passes the
 // resumed run from call.json, a retry (new runId) and an unbound launch fail before any agent.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { constants } from "node:fs";
-import { chmod, link, mkdir, mkdtemp, open, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { makeContextTokenEntries, readRecorded, RECORD_FILE, requestContext, writeRecorded } from "../src/adapter/context-tokens.ts";
+import { makeContextTokenEntries, requestContext } from "../src/adapter/context-tokens.ts";
 import type { ContextTokenEntries } from "../src/adapter/context-tokens.ts";
+import { EFFECT_FUNCTION, makeEffectRecord } from "../src/adapter/effect-record.ts";
 import { makeInterpreter } from "../src/adapter/interpreter.ts";
-import type { Interpret } from "../src/adapter/interpreter.ts";
 import { createLaunchDir, launchDirPath } from "../src/adapter/launch-dir.ts";
 import { writeCallFile } from "../src/adapter/launch-record.ts";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
@@ -36,37 +30,13 @@ import type { Advance, RunFacts } from "../src/core/state.ts";
 import type { Design, Effect, EffectResult, LedgerEvent, LedgerSource, Question, Ruling, RunInput, SdlcResult, TddPlan } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { makeFakeCtx, workflowError } from "./support/fake-ctx.ts";
+import { interpretOn } from "./support/interpret.ts";
 import { abortedEnd, handleId, pewDisk, pewProcess, requestEnd, sendEvents } from "./support/fake-pew.ts";
 import type { ChildAnswer, ChildSend, PewDisk } from "./support/fake-pew.ts";
-import { hasMkfifo, mkfifo } from "./support/fifo.ts";
 
 const TIMEOUTS = { agentMs: 111_000, implementMs: 222_000 };
 const readUsage = async () => ({ usage: null, usageError: "x" });
 const tmp = (): Promise<string> => mkdtemp(join(tmpdir(), "ctx-tokens-"));
-const recordOf = async (dir: string): Promise<unknown> => JSON.parse(await readFile(join(dir, RECORD_FILE), "utf8"));
-const exists = (p: string): Promise<boolean> => stat(p).then(() => true, () => false);
-/** The temp file the record is written to before the rename (an implementation name: the tests plant files at it). */
-const TEMP = ".context-tokens.json.tmp";
-
-/** `p`'s result, or "pending" when it has not settled within `ms`: a read that blocks is a failed assertion, not a stuck run. */
-async function settled<T>(p: Promise<T>, ms = 2_000): Promise<T | "pending"> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([p, new Promise<"pending">((resolve) => void (timer = setTimeout(() => resolve("pending"), ms)))]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-const prompt = async <T>(p: Promise<T>): Promise<T> => {
-  const r = await settled(p);
-  return r === "pending" ? assert.fail("still pending after 2 s: the call blocks") : r;
-};
-const rejected = async (p: Promise<unknown>): Promise<void> => {
-  assert.equal(await prompt(p.then(() => "resolved", () => "rejected")), "rejected");
-};
-/** Opens a FIFO's write end without blocking, which frees a reader that blocks in its open (a failing test must not hang the run). */
-const unblock = (fifo: string): Promise<void> => open(fifo, constants.O_WRONLY | constants.O_NONBLOCK).then((f) => f.close(), () => undefined);
-
 type AgentEffect = Extract<Effect, { kind: "agent" }>;
 const GUARDIAN: AgentEffect = {
   kind: "agent", label: "guardian:-:1", step: "guardian", model: "sdlc-hybrid-guardian", prompt: "consult", schema: "ruling",
@@ -149,175 +119,14 @@ describe("the entries (one store per activate: the setup hook writes, the interp
   });
 });
 
-// ---- the record file ----
-
-describe("the record <launch dir>/context-tokens.json: {runId, entries: {<handle>: {<k>: number | null}}}", () => {
-  test("written and read back by [runId, handle, k]; null is a value; an absent file or key is undefined", async () => {
-    const dir = await tmp();
-    assert.equal(await readRecorded(dir, "r1", "guardian-g1", 1), undefined, "no file");
-    await writeRecorded(dir, "r1", "guardian-g1", 1, 40_000);
-    await writeRecorded(dir, "r1", "guardian-g1", 2, null);
-    await writeRecorded(dir, "r1", "guardian-g2", 1, 7);
-    await writeRecorded(dir, "r1", "guardian-g1", 1, 41_000); // overwrites
-    assert.deepEqual(await recordOf(dir), { runId: "r1", entries: { "guardian-g1": { 1: 41_000, 2: null }, "guardian-g2": { 1: 7 } } });
-    assert.equal(await readRecorded(dir, "r1", "guardian-g1", 1), 41_000);
-    assert.equal(await readRecorded(dir, "r1", "guardian-g1", 2), null);
-    assert.equal(await readRecorded(dir, "r1", "guardian-g1", 3), undefined);
-    assert.equal(await readRecorded(dir, "r1", "guardian-g3", 1), undefined);
-    assert.equal(await readRecorded(dir, "r1", "toString", 1), undefined, "no inherited keys");
-    await rm(dir, { recursive: true });
-  });
-  test("entries of another runId are ignored: read undefined; a write replaces them with this run's", async () => {
-    const dir = await tmp();
-    await writeFile(join(dir, RECORD_FILE), JSON.stringify({ runId: "old", entries: { "guardian-g1": { 1: 5 } } }));
-    assert.equal(await readRecorded(dir, "r1", "guardian-g1", 1), undefined);
-    await writeRecorded(dir, "r1", "guardian-g2", 1, 6);
-    assert.deepEqual(await recordOf(dir), { runId: "r1", entries: { "guardian-g2": { 1: 6 } } });
-    await rm(dir, { recursive: true });
-  });
-  test("mode 0600, written whole by rename: a hard link to the old file keeps the old bytes, no temp file stays", async () => {
-    const dir = await tmp();
-    const file = join(dir, RECORD_FILE);
-    await writeFile(file, JSON.stringify({ runId: "r1", entries: { "guardian-g1": { 1: 1 } } }), { mode: 0o644 });
-    await chmod(file, 0o644);
-    const before = await readFile(file, "utf8");
-    await link(file, join(dir, "old"));
-    await writeRecorded(dir, "r1", "guardian-g1", 2, 2);
-    assert.equal(await readFile(join(dir, "old"), "utf8"), before, "the old inode is untouched: the new record was renamed over it");
-    assert.notEqual((await stat(file)).ino, (await stat(join(dir, "old"))).ino);
-    assert.equal((await stat(file)).mode & 0o777, 0o600);
-    assert.deepEqual(await recordOf(dir), { runId: "r1", entries: { "guardian-g1": { 1: 1, 2: 2 } } });
-    assert.deepEqual((await readdir(dir)).sort(), ["context-tokens.json", "old"]);
-    const fresh = await tmp();
-    await writeRecorded(fresh, "r1", "guardian-g1", 1, 3);
-    assert.equal((await stat(join(fresh, RECORD_FILE))).mode & 0o777, 0o600, "a new record too");
-    assert.deepEqual(await readdir(fresh), [RECORD_FILE]);
-    await rm(dir, { recursive: true });
-    await rm(fresh, { recursive: true });
-  });
-  test("a record that does not parse or has another shape fails a read and a write; the write leaves it as it was", async () => {
-    const dir = await tmp();
-    const file = join(dir, RECORD_FILE);
-    for (const text of [
-      "{", "[]", "null", JSON.stringify({ entries: {} }), JSON.stringify({ runId: "r1" }), JSON.stringify({ runId: "r1", entries: [] }),
-      JSON.stringify({ runId: "r1", entries: { "guardian-g1": 5 } }), JSON.stringify({ runId: "r1", entries: { "guardian-g1": { 1: "5" } } }),
-      JSON.stringify({ runId: "r1", entries: { "guardian-g1": { 1: -1 } } }),
-    ]) {
-      await writeFile(file, text);
-      await assert.rejects(readRecorded(dir, "r1", "guardian-g1", 1), Error, text);
-      await assert.rejects(writeRecorded(dir, "r1", "guardian-g1", 1, 1), Error, text);
-      assert.equal(await readFile(file, "utf8"), text);
-    }
-    await rm(dir, { recursive: true });
-  });
-  test("a temp file a crash left (0644, longer than the record) is overwritten whole: the record is 0600 and parses, no temp stays", async () => {
-    const dir = await tmp();
-    const temp = join(dir, TEMP);
-    await writeFile(temp, "x".repeat(4_000), { mode: 0o644 });
-    await chmod(temp, 0o644);
-    await writeRecorded(dir, "r1", "guardian-g1", 1, 7);
-    assert.deepEqual(await recordOf(dir), { runId: "r1", entries: { "guardian-g1": { 1: 7 } } }, "no byte of the leftover survives");
-    assert.equal((await stat(join(dir, RECORD_FILE))).mode & 0o777, 0o600, "the leftover's mode is not the record's");
-    assert.deepEqual(await readdir(dir), [RECORD_FILE]);
-    await rm(dir, { recursive: true });
-  });
-  test("a symbolic link at the temp path is not followed: the write fails, the target (present or absent) is untouched, the link is gone", async () => {
-    const dir = await tmp();
-    const outside = join(dir, "outside");
-    await writeFile(outside, "keep");
-    await symlink(outside, join(dir, TEMP));
-    await assert.rejects(writeRecorded(dir, "r1", "guardian-g1", 1, 1));
-    assert.equal(await readFile(outside, "utf8"), "keep");
-    assert.deepEqual((await readdir(dir)).sort(), ["outside"], "no record, and a failed write leaves no temp path behind");
-    await symlink(join(dir, "nowhere"), join(dir, TEMP)); // dangling: O_CREAT would create the target
-    await assert.rejects(writeRecorded(dir, "r1", "guardian-g1", 1, 1));
-    assert.deepEqual((await readdir(dir)).sort(), ["outside"]);
-    await rm(dir, { recursive: true });
-  });
-  test("a FIFO planted at the temp path fails the write at once (no reader; and with a reader), the record untouched", { skip: hasMkfifo ? false : "no mkfifo", timeout: 15_000 }, async () => {
-    const dir = await tmp();
-    const temp = join(dir, `.${RECORD_FILE}.tmp`);
-    await writeRecorded(dir, "r1", "guardian-g1", 1, 5);
-    mkfifo(temp);
-    try {
-      await rejected(writeRecorded(dir, "r1", "guardian-g1", 2, 6)); // no reader: a blocking open is the hang
-      mkfifo(temp); // the failed write removed the first one
-      const reader = await open(temp, constants.O_RDONLY | constants.O_NONBLOCK);
-      try {
-        await rejected(writeRecorded(dir, "r1", "guardian-g1", 2, 6)); // a reader: the type check refuses it
-      } finally {
-        await reader.close();
-      }
-    } finally {
-      await unblock(temp);
-    }
-    assert.equal(await readRecorded(dir, "r1", "guardian-g1", 1), 5);
-    assert.equal(await readRecorded(dir, "r1", "guardian-g1", 2), undefined);
-    await rm(dir, { recursive: true });
-  });
-  test("a record that is no regular file is refused, never read: a FIFO (it must not block), a symbolic link, a directory", { skip: hasMkfifo ? false : "no mkfifo", timeout: 15_000 }, async () => {
-    const dir = await tmp();
-    const file = join(dir, RECORD_FILE);
-    mkfifo(file);
-    try {
-      await rejected(readRecorded(dir, "r1", "guardian-g1", 1)); // no writer: an open that blocks is the hang
-      await rejected(writeRecorded(dir, "r1", "guardian-g1", 1, 1));
-    } finally {
-      await unblock(file);
-    }
-    // a valid record in the pipe, its writer gone (a reader that is held keeps the bytes): a read that does not look at the type returns it
-    const keeper = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
-    try {
-      const writer = await open(file, constants.O_WRONLY | constants.O_NONBLOCK);
-      await writer.writeFile(JSON.stringify({ runId: "r1", entries: { "guardian-g1": { 1: 5 } } }));
-      await writer.close();
-      await rejected(readRecorded(dir, "r1", "guardian-g1", 1));
-      await rejected(writeRecorded(dir, "r1", "guardian-g1", 2, 6));
-    } finally {
-      await keeper.close();
-      await unblock(file);
-    }
-    await rm(file);
-    const real = join(dir, "real.json");
-    await writeFile(real, JSON.stringify({ runId: "r1", entries: { "guardian-g1": { 1: 5 } } }));
-    await symlink(real, file);
-    await rejected(readRecorded(dir, "r1", "guardian-g1", 1));
-    await rejected(writeRecorded(dir, "r1", "guardian-g1", 2, 6));
-    assert.deepEqual(JSON.parse(await readFile(real, "utf8")), { runId: "r1", entries: { "guardian-g1": { 1: 5 } } }, "the link's target is untouched");
-    await rm(file);
-    await mkdir(file);
-    await rejected(readRecorded(dir, "r1", "guardian-g1", 1));
-    await rm(dir, { recursive: true });
-  });
-  test("the directory sync after the rename is best effort: a launch dir that cannot be opened for reading (mode 0300) takes the write", async () => {
-    const dir = await tmp();
-    await chmod(dir, 0o300);
-    try {
-      await writeRecorded(dir, "r1", "guardian-g1", 1, 5);
-    } finally {
-      await chmod(dir, 0o700);
-    }
-    assert.deepEqual(await recordOf(dir), { runId: "r1", entries: { "guardian-g1": { 1: 5 } } });
-    await rm(dir, { recursive: true });
-  });
-  test("a write into a missing directory, or over a directory, fails", async () => {
-    const dir = await tmp();
-    await assert.rejects(writeRecorded(join(dir, "gone"), "r1", "guardian-g1", 1, 1));
-    await mkdir(join(dir, RECORD_FILE));
-    await assert.rejects(writeRecorded(dir, "r1", "guardian-g1", 1, 1));
-    await rm(dir, { recursive: true });
-  });
-});
-
 // ---- the interpreter: one guardian send at a time ----
 
 /** How pew answers one agent call: live (the hook opened the entry and set the last request's context, or saw none: null),
  * replayed from the journal (no hook ran), or failed. */
 type Play = { live: number | null } | "replay" | { fail: string; seen?: number };
 
-/** `dir`: the launch dir the run bound; null: none bound; "throws": binding it throws (a nonce launchDirPath refuses). */
-function rig(dir: string | null, plays: Play[], opts: { runId?: string; entries?: ContextTokenEntries | null; marks?: Record<string, number> } = {}) {
-  const entries = opts.entries === null ? undefined : (opts.entries ?? makeContextTokenEntries());
+function rig(plays: Play[], opts: { runId?: string; entries?: ContextTokenEntries; marks?: Record<string, number> } = {}) {
+  const entries = opts.entries ?? makeContextTokenEntries();
   const budgetMarks = makeBudgetMarks();
   for (const [t, n] of Object.entries(opts.marks ?? {})) budgetMarks.set(t, n);
   const ctx = makeFakeCtx({
@@ -330,148 +139,34 @@ function rig(dir: string | null, plays: Play[], opts: { runId?: string; entries?
       const token = String((c.op === "send" ? c.merged : c.options).sdlcTurnToken);
       if ("fail" in p) {
         if (p.seen !== undefined) {
-          entries?.open(token); // the hook ran, a request was seen, then the send failed
-          entries?.update(token, p.seen);
+          entries.open(token); // the hook ran, a request was seen, then the send failed
+          entries.update(token, p.seen);
         }
         throw workflowError(p.fail, "the send failed");
       }
-      entries?.open(token);
-      if (p.live !== null) entries?.update(token, p.live);
+      entries.open(token);
+      if (p.live !== null) entries.update(token, p.live);
       return RULED;
     },
   });
-  const interpret = makeInterpreter(ctx, {
-    timeouts: TIMEOUTS,
-    budgetMarks,
-    readUsage,
-    ...(entries === undefined ? {} : { contextTokens: entries }),
-    ...(dir === null ? {} : {
-      dirs: {
-        launch: () => {
-          if (dir === "throws") throw new RangeError("launch nonce must match");
-          return dir;
-        },
-        archive: () => "",
-        worktree: () => undefined,
-      },
-    }),
-  });
-  return { interpret, entries, ctx };
+  return { interpret: interpretOn(ctx, { timeouts: TIMEOUTS, budgetMarks, readUsage, contextTokens: entries }), entries };
 }
+const ruled = (contextTokens: number | null): EffectResult => ({ ok: true, value: RULED, contextTokens });
 
-const resumeState = (r: EffectResult, ...parts: RegExp[]): void => {
-  assert.equal(r.ok, false, JSON.stringify(r));
-  assert.ok(!r.ok);
-  assert.equal(r.code, "RESUME_STATE");
-  for (const p of parts) assert.match(r.message, p);
-};
-
-describe("the interpreter: a guardian handle's send (spec §5.3)", () => {
-  test("a live send: ok with the entry's value as contextTokens, written to the record as [runId, handle, k]", async () => {
-    const dir = await tmp();
-    const { interpret } = rig(dir, [{ live: 47_500 }, { live: null }]);
-    assert.deepEqual(await interpret(GUARDIAN), { ok: true, value: RULED, contextTokens: 47_500 });
-    assert.deepEqual(await interpret(GUARDIAN), { ok: true, value: RULED, contextTokens: null }, "a live send without a request: null, recorded");
-    assert.deepEqual(await recordOf(dir), { runId: "r1", entries: { "guardian-g1": { 1: 47_500, 2: null } } });
-    await rm(dir, { recursive: true });
-  });
-  test("k is the send's ordinal on its handle in this invocation; another runId keys its own record", async () => {
-    const dir = await tmp();
-    const { interpret } = rig(dir, [{ live: 1 }, { live: 2 }, { live: 3 }, { live: 4 }]);
-    await interpret(gen(1));
-    await interpret(gen(1));
-    await interpret(gen(2));
-    const refused = await interpret({ ...gen(1), model: "another" }); // a core fault: never reaches pew, so no turn of the handle
-    assert.equal(refused.ok === false && refused.code, "INVALID_METADATA");
-    await interpret(gen(1));
-    assert.deepEqual(await recordOf(dir), { runId: "r1", entries: { "guardian-g1": { 1: 1, 2: 2, 3: 4 }, "guardian-g2": { 1: 3 } } });
-    const other = rig(dir, [{ live: 9 }], { runId: "r2" });
-    assert.deepEqual(await other.interpret(gen(1)), { ok: true, value: RULED, contextTokens: 9 });
-    assert.deepEqual(await recordOf(dir), { runId: "r2", entries: { "guardian-g1": { 1: 9 } } });
-    await rm(dir, { recursive: true });
-  });
-  test("a live send overwrites what the record held for its key", async () => {
-    const dir = await tmp();
-    await writeRecorded(dir, "r1", "guardian-g1", 1, 5);
-    const { interpret } = rig(dir, [{ live: 47_500 }]);
-    assert.deepEqual(await interpret(GUARDIAN), { ok: true, value: RULED, contextTokens: 47_500 });
-    assert.deepEqual(await recordOf(dir), { runId: "r1", entries: { "guardian-g1": { 1: 47_500 } } });
-    await rm(dir, { recursive: true });
-  });
-  test("a replayed send (no entry): the record's value of [runId, handle, k], null included; the record is not rewritten", async () => {
-    const dir = await tmp();
-    await writeRecorded(dir, "r1", "guardian-g1", 1, 41_000);
-    await writeRecorded(dir, "r1", "guardian-g1", 2, null);
-    const ino = (await stat(join(dir, RECORD_FILE))).ino;
-    const { interpret } = rig(dir, ["replay", "replay", { live: 60_000 }]);
-    assert.deepEqual(await interpret(GUARDIAN), { ok: true, value: RULED, contextTokens: 41_000 });
-    assert.deepEqual(await interpret(GUARDIAN), { ok: true, value: RULED, contextTokens: null });
-    assert.equal((await stat(join(dir, RECORD_FILE))).ino, ino, "a replay writes nothing");
-    assert.deepEqual(await interpret(GUARDIAN), { ok: true, value: RULED, contextTokens: 60_000 }, "the live send after the replays is k = 3");
-    assert.deepEqual(await recordOf(dir), { runId: "r1", entries: { "guardian-g1": { 1: 41_000, 2: null, 3: 60_000 } } });
-    await rm(dir, { recursive: true });
-  });
+describe("the interpreter: the context tokens are a part of a guardian's outcome (spec §5.3)", () => {
+  for (const [name, effect] of [["a send", GUARDIAN], ["a plain agent (variant F)", VARIANT_F]] as const) {
+    test(`${name}: the entry's value; null without a request, and when pew answered from its journal`, async () => {
+      const { interpret } = rig([{ live: 47_500 }, { live: null }, "replay"]);
+      assert.deepEqual([await interpret(effect), await interpret(effect), await interpret(effect)], [ruled(47_500), ruled(null), ruled(null)]);
+    });
+  }
   test("a stale in-memory entry of an earlier send is never returned: it is cleared before each send", async () => {
-    const dir = await tmp();
-    await writeRecorded(dir, "r1", "guardian-g1", 1, 41_000);
     const entries = makeContextTokenEntries();
     entries.open("r1:guardian-g1");
     entries.update("r1:guardian-g1", 999_999);
-    const { interpret } = rig(dir, ["replay", "replay"], { entries });
-    assert.deepEqual(await interpret(GUARDIAN), { ok: true, value: RULED, contextTokens: 41_000 });
-    entries.open("r1:guardian-g1");
-    entries.update("r1:guardian-g1", 999_999);
-    resumeState(await interpret(GUARDIAN), /guardian-g1/, /\b2\b/);
-    assert.deepEqual(await recordOf(dir), { runId: "r1", entries: { "guardian-g1": { 1: 41_000 } } }, "the stale value was not recorded either");
-    await rm(dir, { recursive: true });
+    assert.deepEqual(await rig(["replay"], { entries }).interpret(GUARDIAN), ruled(null));
   });
-  test("a replayed send without an entry → RESUME_STATE (fail closed): no file, no key, another run's record", async () => {
-    const dir = await tmp();
-    resumeState(await rig(dir, ["replay"]).interpret(GUARDIAN), /^contextTokens: /, /guardian-g1/);
-    await writeRecorded(dir, "r1", "guardian-g1", 1, 41_000);
-    const two = rig(dir, ["replay", "replay"]);
-    assert.equal((await two.interpret(GUARDIAN)).ok, true);
-    resumeState(await two.interpret(GUARDIAN), /guardian-g1/, /\b2\b/);
-    resumeState(await rig(dir, ["replay"], { runId: "r2" }).interpret(GUARDIAN), /guardian-g1/);
-    await writeFile(join(dir, RECORD_FILE), "{");
-    resumeState(await rig(dir, ["replay"]).interpret(GUARDIAN), /guardian-g1/);
-    await rm(dir, { recursive: true });
-  });
-  test("a record that cannot be written → RESUME_STATE: a missing launch dir, none at all, a directory in the way, a record that does not parse", async () => {
-    const dir = await tmp();
-    resumeState(await rig(join(dir, "gone"), [{ live: 1 }]).interpret(GUARDIAN), /^contextTokens: /, /guardian-g1/);
-    resumeState(await rig(null, [{ live: 1 }]).interpret(GUARDIAN), /guardian-g1/);
-    resumeState(await rig("throws", [{ live: 1 }]).interpret(GUARDIAN), /guardian-g1/, /launch nonce must match/);
-    resumeState(await rig(".", [{ live: 1 }]).interpret(GUARDIAN), /guardian-g1/); // a relative dir, though it exists
-    await mkdir(join(dir, RECORD_FILE));
-    resumeState(await rig(dir, [{ live: 1 }]).interpret(GUARDIAN), /guardian-g1/);
-    await rm(join(dir, RECORD_FILE), { recursive: true });
-    await writeFile(join(dir, RECORD_FILE), "{");
-    resumeState(await rig(dir, [{ live: 1 }]).interpret(GUARDIAN), /guardian-g1/);
-    assert.equal(await readFile(join(dir, RECORD_FILE), "utf8"), "{", "a record it cannot read is not overwritten");
-    await rm(dir, { recursive: true });
-  });
-  test("a symbolic link planted at the temp path → RESUME_STATE, its target untouched; a FIFO as the record → RESUME_STATE, no blocked read (live and replayed)", { skip: hasMkfifo ? false : "no mkfifo", timeout: 15_000 }, async () => {
-    const dir = await tmp();
-    const outside = join(dir, "outside");
-    await writeFile(outside, "keep");
-    await symlink(outside, join(dir, TEMP));
-    resumeState(await rig(dir, [{ live: 1 }]).interpret(GUARDIAN), /guardian-g1/);
-    assert.equal(await readFile(outside, "utf8"), "keep");
-    assert.deepEqual((await readdir(dir)).sort(), ["outside"], "the failed write removed the planted link");
-    const file = join(dir, RECORD_FILE);
-    mkfifo(file);
-    try {
-      resumeState(await prompt(rig(dir, [{ live: 1 }]).interpret(GUARDIAN)), /guardian-g1/);
-      resumeState(await prompt(rig(dir, ["replay"]).interpret(GUARDIAN)), /guardian-g1/);
-    } finally {
-      await unblock(file);
-    }
-    await rm(dir, { recursive: true });
-  });
-  test("two runs on one entries store (one activate) in one process: interleaved on the same session name, each send keeps its own entry and record", async () => {
-    const dir1 = await tmp();
-    const dir2 = await tmp();
+  test("two runs on one entries store (one activate) in one process: interleaved on the same session name, each send keeps its own entry", async () => {
     const entries = makeContextTokenEntries();
     let opened!: () => void;
     const hasOpened = new Promise<void>((resolve) => (opened = resolve));
@@ -489,57 +184,22 @@ describe("the interpreter: a guardian handle's send (spec §5.3)", () => {
         return RULED;
       },
     });
-    const i1 = makeInterpreter(ctx1, {
-      timeouts: TIMEOUTS, budgetMarks: makeBudgetMarks(), contextTokens: entries, readUsage, dirs: { launch: () => dir1, archive: () => "", worktree: () => undefined },
-    });
-    const r2 = rig(dir2, [{ live: 90_000 }], { runId: "r2", entries });
-    const first = i1(GUARDIAN);
+    const first = interpretOn(ctx1, { timeouts: TIMEOUTS, budgetMarks: makeBudgetMarks(), contextTokens: entries, readUsage })(GUARDIAN);
     await hasOpened;
-    assert.deepEqual(await r2.interpret(GUARDIAN), { ok: true, value: RULED, contextTokens: 90_000 });
+    assert.deepEqual(await rig([{ live: 90_000 }], { runId: "r2", entries }).interpret(GUARDIAN), ruled(90_000));
     release();
-    assert.deepEqual(await first, { ok: true, value: RULED, contextTokens: 40_000 }, "r2's clear and take left r1's entry alone");
-    assert.deepEqual(await recordOf(dir1), { runId: "r1", entries: { "guardian-g1": { 1: 40_000 } } });
-    assert.deepEqual(await recordOf(dir2), { runId: "r2", entries: { "guardian-g1": { 1: 90_000 } } });
-    await rm(dir1, { recursive: true });
-    await rm(dir2, { recursive: true });
+    assert.deepEqual(await first, ruled(40_000), "r2's clear and take left r1's entry alone");
   });
-  test("without an entries store (not wired) every guardian handle send fails closed", async () => {
-    const dir = await tmp();
-    resumeState(await rig(dir, [{ live: 1 }], { entries: null }).interpret(GUARDIAN), /guardian-g1/);
-    await rm(dir, { recursive: true });
-  });
-  test("a failed guardian send is pew's failure as it was (the turn budget mapped): nothing recorded", async () => {
-    const dir = await tmp();
-    const { interpret, entries } = rig(dir, [{ fail: "AGENT_TIMEOUT", seen: 70_000 }, { fail: "RESULT_INVALID", seen: 80_000 }], { marks: { "r1:guardian-g2": 15 } });
+  test("a failed guardian send is pew's failure as it was (the turn budget mapped), and its entry does not linger", async () => {
+    const { interpret, entries } = rig([{ fail: "AGENT_TIMEOUT", seen: 70_000 }, { fail: "RESULT_INVALID", seen: 80_000 }], { marks: { "r1:guardian-g2": 15 } });
     assert.deepEqual(await interpret(GUARDIAN), { ok: false, code: "AGENT_TIMEOUT", message: "the send failed" });
     assert.deepEqual(await interpret(gen(2)), { ok: false, code: "AGENT_FAILED", message: "turn_budget:15" });
-    assert.equal(await exists(join(dir, RECORD_FILE)), false);
-    assert.equal(entries?.take("r1:guardian-g1"), undefined, "the failed send's entry is taken too: none lingers");
-    assert.equal(entries?.take("r1:guardian-g2"), undefined);
-    await rm(dir, { recursive: true });
+    assert.deepEqual([entries.take("r1:guardian-g1"), entries.take("r1:guardian-g2")], [undefined, undefined]);
   });
-});
-
-describe("the interpreter: variant F and every other effect", () => {
-  test("variant F (session null): the live entry's value or null; the record is neither written nor read", async () => {
-    const dir = await tmp();
-    const { interpret } = rig(dir, [{ live: 30_000 }, "replay", { live: null }]);
-    assert.deepEqual(await interpret(VARIANT_F), { ok: true, value: RULED, contextTokens: 30_000 });
-    assert.deepEqual(await interpret({ ...VARIANT_F, label: "guardian:-:2" }), { ok: true, value: RULED, contextTokens: null }, "a replayed plain agent: null, no RESUME_STATE");
-    assert.equal(await exists(join(dir, RECORD_FILE)), false);
-    await writeFile(join(dir, RECORD_FILE), "{");
-    assert.deepEqual(await interpret({ ...VARIANT_F, label: "guardian:-:3" }), { ok: true, value: RULED, contextTokens: null }, "an unreadable record is never read");
-    assert.equal(await readFile(join(dir, RECORD_FILE), "utf8"), "{");
-    await rm(dir, { recursive: true });
-  });
-  test("any other step: no contextTokens key, no record, also with a session and an entry under its token", async () => {
-    const dir = await tmp();
-    const entries = makeContextTokenEntries();
-    const { interpret } = rig(dir, [{ live: 5 }, { live: 6 }], { entries });
+  test("any other step: no contextTokens key, also with a session and an entry under its token", async () => {
+    const { interpret } = rig([{ live: 5 }, { live: 6 }]);
     assert.deepEqual(await interpret({ ...GUARDIAN, step: "implement", label: "implement:s1:0", session: "s1-a0", schema: null }), { ok: true, value: RULED });
     assert.deepEqual(await interpret({ ...GUARDIAN, step: "plan", label: "plan:-:0", session: null, schema: "plan" }), { ok: true, value: RULED });
-    assert.equal(await exists(join(dir, RECORD_FILE)), false);
-    await rm(dir, { recursive: true });
   });
 });
 
@@ -586,53 +246,6 @@ const child = (s: ChildSend): ChildAnswer => ({
   value: { rulings: [R(`q${s.ordinal}`)] },
 });
 
-interface Process {
-  interpret: Interpret;
-  log: ReturnType<typeof pewProcess>["log"];
-}
-/** One pi process: its own activate state (entries, marks, the setup hook), its own pew view of the shared disk, a new interpreter. */
-function processOf(disk: PewDisk, dir: string, name: string, cfg: SdlcConfig, killAfterJournal?: number, childOf: (s: ChildSend) => ChildAnswer = child): Process {
-  const entries = makeContextTokenEntries();
-  const budgetMarks = makeBudgetMarks();
-  const hook = makeTurnBudgetHook({ contextTokens: entries, budgetMarks, cfg: async () => ({ ok: true, value: cfg }) });
-  const { ctx, log } = pewProcess({ disk, hook, child: childOf, name, ...(killAfterJournal === undefined ? {} : { killAfterJournal }) });
-  const interpret = makeInterpreter(ctx, {
-    timeouts: TIMEOUTS, budgetMarks, contextTokens: entries, readUsage, dirs: { launch: () => dir, archive: () => "", worktree: () => undefined },
-  });
-  return { interpret, log };
-}
-
-interface RunTrace {
-  agents: Effect[];
-  results: EffectResult[];
-  rotations: LedgerEvent[];
-  end: string;
-}
-/** The run loop: CONSULTS blocking consults of one question each, every effect through the interpreter; stops (pi is KILLed)
- * right after the `stopAfter`-th guardian send was answered. */
-async function scriptedRun(p: Process, cfg: SdlcConfig, stopAfter?: number): Promise<RunTrace> {
-  let run = FACTS;
-  const agents: Effect[] = [];
-  const results: EffectResult[] = [];
-  const trace = (end: string, at: RunFacts): RunTrace => ({ agents, results, rotations: at.ledgerEvents.filter((e) => e.event === "rotation"), end });
-  for (let i = 1; i <= CONSULTS; i++) {
-    const n = normalise(run, cfg, [Q(`w${i}`)], SRC);
-    let s = beginConsult(n.run, cfg, "blocking", n.asked, SRC);
-    while (s.kind === "effect") {
-      const r = await p.interpret(s.effect);
-      if (s.effect.kind === "agent") {
-        agents.push(s.effect);
-        results.push(r);
-        if (agents.length === stopAfter) return trace("killed", s.run);
-      }
-      s = stepConsult(s.run, s.cs, r, cfg);
-    }
-    if (s.kind !== "done") return trace(`${s.kind}: ${s.message}`, s.run);
-    run = s.run;
-  }
-  return trace("done", run);
-}
-
 /** Send n's generation and turn on it: rotations by tokens before sends 4 (120000 after send 3) and 7 (130000 after send 6). */
 const AT = [[1, 1], [1, 2], [1, 3], [2, 1], [2, 2], [2, 3], [3, 1]] as const;
 const ID = (g: number): string => handleId(null, `guardian-g${g}`);
@@ -640,137 +253,6 @@ const ROTATIONS: LedgerEvent[] = [
   { event: "rotation", consult: 4, generation: 2, reason: "tokens" },
   { event: "rotation", consult: 7, generation: 3, reason: "tokens" },
 ];
-const RECORD = {
-  runId: "r1",
-  entries: { "guardian-g1": { 1: 40_000, 2: 50_000, 3: 120_000 }, "guardian-g2": { 1: 50_000, 2: 60_000, 3: 130_000 }, "guardian-g3": { 1: 30_000 } },
-};
-
-describe("cold resume (P6b): the same scripted run, KILLed after send k and resumed in a new process, decides alike", () => {
-  const cfg = cfgOf();
-
-  test("the uninterrupted run: two token-triggered rotations, contextTokens per send, the record", async () => {
-    const dir = await tmp();
-    const p = processOf(pewDisk(), dir, "p0", cfg);
-    const t = await scriptedRun(p, cfg);
-    assert.equal(t.end, "done");
-    assert.deepEqual(t.rotations, ROTATIONS);
-    assert.deepEqual(t.results.map((r) => (r.ok ? r.contextTokens : r.code)), TOKENS);
-    assert.deepEqual(t.agents.map((e) => (e.kind === "agent" ? e.session : null)), AT.map(([g]) => `guardian-g${g}`));
-    assert.deepEqual(p.log.setups, AT.map(([g, turn]) => ({ handle: ID(g), turn, token: `r1:guardian-g${g}` })));
-    assert.deepEqual(await recordOf(dir), RECORD);
-    assert.equal((await stat(join(dir, RECORD_FILE))).mode & 0o777, 0o600);
-    await rm(dir, { recursive: true });
-  });
-
-  for (let k = 1; k < CONSULTS; k++) {
-    test(`KILL after send ${k}: sends 1..${k} replay with their recorded contextTokens; byte-equal guardian effects, the same rotations`, async () => {
-      const dir0 = await tmp();
-      const uninterrupted = await scriptedRun(processOf(pewDisk(), dir0, "p0", cfg), cfg);
-      await rm(dir0, { recursive: true });
-      const dir = await tmp();
-      const disk = pewDisk();
-      const p1 = processOf(disk, dir, "p1", cfg);
-      const first = await scriptedRun(p1, cfg, k);
-      assert.equal(first.end, "killed");
-      const p2 = processOf(disk, dir, "p2", cfg); // fresh hook maps, a new run loop, the same launch dir and pew disk
-      const resumed = await scriptedRun(p2, cfg);
-      assert.equal(resumed.end, "done");
-      assert.equal(JSON.stringify(resumed.agents), JSON.stringify(uninterrupted.agents), "byte-equal guardian effects");
-      assert.deepEqual(resumed.rotations, ROTATIONS);
-      assert.deepEqual(resumed.results, uninterrupted.results, "the same results, contextTokens included");
-      assert.deepEqual(p2.log.replayed, AT.slice(0, k).map(([g, turn]) => `${ID(g)}/turn:${turn}`), "no setup hook for a replayed send");
-      assert.deepEqual(p2.log.setups, AT.slice(k).map(([g, turn]) => ({ handle: ID(g), turn, token: `r1:guardian-g${g}` })));
-      const preparedBefore = new Set(AT.slice(0, k).map(([g]) => ID(g)));
-      assert.deepEqual(p2.log.prepared, [...new Set(AT.slice(k).map(([g]) => ID(g)))].filter((h) => !preparedBefore.has(h)), "a handle is prepared once across processes");
-      assert.deepEqual(await recordOf(dir), RECORD);
-      await rm(dir, { recursive: true });
-    });
-  }
-
-  test("(a), (b): resumed after send 2, the live send 3 on guardian-g1 gets the stored configuration, the same token, turn 3, and is recorded", async () => {
-    const dir = await tmp();
-    const disk = pewDisk();
-    await scriptedRun(processOf(disk, dir, "p1", cfg), cfg, 2);
-    assert.deepEqual(await recordOf(dir), { runId: "r1", entries: { "guardian-g1": { 1: 40_000, 2: 50_000 } } });
-    const p2 = processOf(disk, dir, "p2", cfg);
-    const t = await scriptedRun(p2, cfg, 3);
-    assert.deepEqual(p2.log.setups, [{ handle: ID(1), turn: 3, token: "r1:guardian-g1" }]);
-    assert.deepEqual(p2.log.prepared, [], "no preparation hook runs for guardian-g1 in the new process");
-    assert.deepEqual(p2.log.sessions, [{ preparedBy: "p1", for: ID(1) }]);
-    assert.deepEqual(t.results[2], { ok: true, value: { rulings: [R("q3")] }, contextTokens: 120_000 }, "the live entry");
-    assert.deepEqual(await recordOf(dir), { runId: "r1", entries: { "guardian-g1": { 1: 40_000, 2: 50_000, 3: 120_000 } } });
-    await rm(dir, { recursive: true });
-  });
-
-  test("a KILL after pew journaled send 3 but before the record was written: its replay has no entry → RESUME_STATE, the run fails", async () => {
-    const dir = await tmp();
-    const disk = pewDisk();
-    const first = await scriptedRun(processOf(disk, dir, "p1", cfg, 3), cfg, 3);
-    assert.equal(first.results[2]?.ok, false, "the KILL interrupted send 3 after the journal");
-    assert.deepEqual(await recordOf(dir), { runId: "r1", entries: { "guardian-g1": { 1: 40_000, 2: 50_000 } } });
-    const p2 = processOf(disk, dir, "p2", cfg);
-    const t = await scriptedRun(p2, cfg);
-    assert.deepEqual(t.results.slice(0, 2), [
-      { ok: true, value: { rulings: [R("q1")] }, contextTokens: 40_000 },
-      { ok: true, value: { rulings: [R("q2")] }, contextTokens: 50_000 },
-    ]);
-    resumeState(t.results[2], /guardian-g1/, /\b3\b/);
-    assert.equal(t.agents.length, 3, "no guardian send after it");
-    assert.match(t.end, /^failed: .*RESUME_STATE/);
-    assert.deepEqual(p2.log.setups, [], "nothing ran live");
-    await rm(dir, { recursive: true });
-  });
-
-  test("a failed send is no journal entry: KILLed right after it, it runs live again in the new process as the same [handle, k], and the run goes on as if it had not failed", async () => {
-    const dir0 = await tmp();
-    const uninterrupted = await scriptedRun(processOf(pewDisk(), dir0, "p0", cfg), cfg);
-    const dir = await tmp();
-    const disk = pewDisk();
-    const timesOut = (s: ChildSend): ChildAnswer =>
-      s.handle === ID(1) && s.turn === 2 ? { events: sendEvents(55_000, 70_000), fail: { code: "AGENT_TIMEOUT", message: "timed out" } } : child(s);
-    const p1 = processOf(disk, dir, "p1", cfg, undefined, timesOut);
-    const first = await scriptedRun(p1, cfg, 2);
-    assert.equal(first.end, "killed");
-    assert.deepEqual(first.results.map((r) => (r.ok ? r.contextTokens : r.code)), [40_000, "AGENT_TIMEOUT"]);
-    assert.deepEqual(p1.log.setups.map((s) => s.turn), [1, 2], "the failed send ran its setup hook");
-    assert.equal(disk.journal.size, 1, "pew journals an ok outcome only");
-    assert.deepEqual(await recordOf(dir), { runId: "r1", entries: { "guardian-g1": { 1: 40_000 } } }, "nothing is recorded for a failed send");
-    const p2 = processOf(disk, dir, "p2", cfg); // the timeout was transient
-    const resumed = await scriptedRun(p2, cfg);
-    assert.equal(resumed.end, "done");
-    assert.deepEqual(p2.log.replayed, [`${ID(1)}/turn:1`]);
-    assert.deepEqual(p2.log.setups[0], { handle: ID(1), turn: 2, token: "r1:guardian-g1" }, "the failed send runs live again, as turn 2");
-    assert.equal(JSON.stringify(resumed.agents), JSON.stringify(uninterrupted.agents));
-    assert.deepEqual(resumed.results, uninterrupted.results);
-    assert.deepEqual(resumed.rotations, ROTATIONS);
-    assert.deepEqual(await recordOf(dir), RECORD);
-    await rm(dir, { recursive: true });
-    await rm(dir0, { recursive: true });
-  });
-
-  test("variant F (rotateAfterSends 1): plain agents, no record; a resume after send 3 gives the same effects and rotations", async () => {
-    const f = cfgOf(1);
-    const dir0 = await tmp();
-    const u = await scriptedRun(processOf(pewDisk(), dir0, "p0", f), f);
-    assert.equal(u.end, "done");
-    assert.ok(u.agents.every((e) => e.kind === "agent" && e.session === null));
-    assert.deepEqual(u.rotations.map((e) => e.event === "rotation" && e.reason), Array(CONSULTS - 1).fill("sends"));
-    assert.deepEqual(u.results.map((r) => r.ok && r.contextTokens), TOKENS, "a live plain agent's value");
-    const dir = await tmp();
-    const disk = pewDisk();
-    await scriptedRun(processOf(disk, dir, "p1", f), f, 3);
-    const t = await scriptedRun(processOf(disk, dir, "p2", f), f);
-    assert.equal(t.end, "done");
-    assert.equal(JSON.stringify(t.agents), JSON.stringify(u.agents));
-    assert.deepEqual(t.rotations, u.rotations);
-    assert.deepEqual(t.results.map((r) => r.ok && r.contextTokens), [null, null, null, ...TOKENS.slice(3)], "replayed plain agents: null, never RESUME_STATE");
-    assert.equal(await exists(join(dir, RECORD_FILE)), false);
-    assert.equal(await exists(join(dir0, RECORD_FILE)), false);
-    await rm(dir, { recursive: true });
-    await rm(dir0, { recursive: true });
-  });
-});
-
 // ---- M6.28b: the same crash through the registered function: G2 passes the resumed run from call.json (spec §7 G2, §15) ----
 
 const LAUNCH_CALL: LaunchCall = { name: LAUNCH_NAME, script: LAUNCH_SCRIPT, args: INPUT, foreground: true, concurrency: 1 };
@@ -782,8 +264,10 @@ function consultMachine(cfg: SdlcConfig, stopAfter?: number) {
   const agents: Effect[] = [];
   const results: EffectResult[] = [];
   let end = "not started";
+  let rotations: LedgerEvent[] = [];
   const finish = (run: RunFacts, why: string): Advance => {
     end = why;
+    rotations = run.ledgerEvents.filter((e) => e.event === "rotation");
     return { state: { phase: "design", run, sub: null }, effect: null, result: { ...resultOf(run, "failed", why), usageError: "scripted" } };
   };
   const stepped = (s: ConsultStep, i: number): Advance => {
@@ -807,23 +291,38 @@ function consultMachine(cfg: SdlcConfig, stopAfter?: number) {
       return stepped(stepConsult(state.run, sub.cs, r, cfg), sub.i);
     },
   };
-  return { machine, trace: () => ({ agents, results, end }) };
+  return { machine, trace: () => ({ agents, results, end, rotations }) };
 }
 
+interface ProcessOptions {
+  readonly runId?: string;
+  /** pi is KILLed right after this guardian send was answered and recorded. */
+  readonly stopAfter?: number;
+  /** The same between pew's entry of the send and the record's. */
+  readonly stopWithin?: number;
+  readonly childOf?: (s: ChildSend) => ChildAnswer;
+}
 /** One pi process as `activate` wires it: a new launch store on the shared agent dir (nothing in memory), the setup hook's entries
  * shared with the run, a pew view of the shared disk; the run is `sdlcHybrid.run(args, ctx)`, G2 first. */
-function piProcess(agent: string, disk: PewDisk, name: string, cfg: SdlcConfig, o: { runId?: string; stopAfter?: number } = {}) {
+function piProcess(agent: string, disk: PewDisk, name: string, cfg: SdlcConfig, o: ProcessOptions = {}) {
   const launches = createLaunchStore({ agentDir: agent, writeFile: writeCallFile });
   const entries = makeContextTokenEntries();
   const budgetMarks = makeBudgetMarks();
   const hook = makeTurnBudgetHook({ contextTokens: entries, budgetMarks, cfg: async () => ({ ok: true, value: cfg }) });
-  const { ctx, log } = pewProcess({ disk, hook, child, name, runId: o.runId ?? "r1", args: structuredClone(INPUT) });
+  const { ctx, log } = pewProcess({ disk, hook, child: o.childOf ?? child, name, runId: o.runId ?? "r1", args: structuredClone(INPUT) });
+  const record = makeEffectRecord();
+  ctx.functions[EFFECT_FUNCTION] = record.fn;
   const m = consultMachine(cfg, o.stopAfter);
   const config = join(agent, "pi-sdlc", "config.json");
+  let die: (e: Error) => void;
+  const death = new Promise<never>((_, reject) => void (die = reject));
+  death.catch(() => undefined);
+  let agents = 0;
   const fn = makeSdlcHybrid({
     io: { env: { PI_CODING_AGENT_DIR: agent }, home: "/nonexistent", readFile: async (p) => (p === config ? JSON.stringify(cfg) : Promise.reject(new Error(`ENOENT: ${p}`))) },
     launches,
     runs: new Set(),
+    record,
     budgetMarks,
     contextTokens: entries,
     RunStore: class {
@@ -833,11 +332,23 @@ function piProcess(agent: string, disk: PewDisk, name: string, cfg: SdlcConfig, 
     },
     sleep: async () => {},
     machine: m.machine,
+    makeInterpreter: (c, d) => {
+      const real = makeInterpreter(c, d);
+      return {
+        replayed: real.replayed,
+        async run(e, inner) {
+          const r = await real.run(e, inner);
+          if (e.kind !== "agent" || ++agents !== o.stopWithin) return r;
+          die(new Error("killed"));
+          return death;
+        },
+      };
+    },
   });
-  return { launches, log, trace: m.trace, run: (): Promise<SdlcResult> => fn.run(structuredClone(INPUT), ctx) };
+  return { launches, log, trace: m.trace, run: (): Promise<SdlcResult> => Promise.race([fn.run(structuredClone(INPUT), ctx), death]) };
 }
 
-describe("M6.28b: KILL and cold resume of the registered function: G2 passes the bound run from call.json, the guardian replays", () => {
+describe("M6.28b: KILL and cold resume of the registered function: G2 passes the bound run from call.json, the guardian's answers come from the record", () => {
   const cfg = cfgOf();
   /** A launch: its dir and the launching process's record (unbound), as the command leaves it. */
   const launch = async (): Promise<{ base: string; agent: string; dir: string }> => {
@@ -846,47 +357,85 @@ describe("M6.28b: KILL and cold resume of the registered function: G2 passes the
     assert.equal((await createLaunchDir(agent, INPUT.nonce, [])).ok, true);
     return { base, agent, dir: launchDirPath(agent, INPUT.nonce) };
   };
-
-  test("the uninterrupted run through sdlcHybrid.run: done, the record as the interpreter-level run's", async () => {
+  /** One process after the other on one disk, the last to the end. */
+  async function lives(c: SdlcConfig, ...options: ProcessOptions[]) {
     const l = await launch();
-    const p = piProcess(l.agent, pewDisk(), "p0", cfg);
-    assert.equal((await p.launches.record(LAUNCH_CALL)).ok, true);
-    const r = await p.run();
-    assert.equal(p.trace().end, "done", r.message);
-    assert.deepEqual(p.trace().results.map((x) => (x.ok ? x.contextTokens : x.code)), TOKENS);
-    assert.deepEqual(await recordOf(l.dir), RECORD);
-    assert.deepEqual(JSON.parse(await readFile(join(l.dir, "call.json"), "utf8")), { call: LAUNCH_CALL, runId: "r1" });
-    await rm(l.base, { recursive: true });
+    try {
+      const disk = pewDisk();
+      const processes = [];
+      for (const [i, o] of options.entries()) {
+        const p = piProcess(l.agent, disk, `p${String(i)}`, c, o);
+        if (i === 0) assert.equal((await p.launches.record(LAUNCH_CALL)).ok, true);
+        const r = await p.run().catch((e: Error) => e);
+        assert.ok(!r.message.startsWith("launch arguments altered or reused"), `G2 refused the resumed run: ${r.message}`);
+        assert.equal(p.launches.pending(INPUT.nonce), undefined);
+        processes.push(p);
+      }
+      const last = processes[processes.length - 1];
+      return { log: last.log, ...last.trace(), files: await readdir(l.dir), call: JSON.parse(await readFile(join(l.dir, "call.json"), "utf8")) as unknown };
+    } finally {
+      await rm(l.base, { recursive: true });
+    }
+  }
+  const tokensOf = (results: readonly EffectResult[]): unknown[] => results.map((x) => (x.ok ? x.contextTokens : x.code));
+
+  test("the uninterrupted run: two rotations by tokens, contextTokens per send; no file keeps them", async () => {
+    const u = await lives(cfg, {});
+    assert.equal(u.end, "done");
+    assert.deepEqual(tokensOf(u.results), TOKENS);
+    assert.deepEqual(u.rotations, ROTATIONS);
+    assert.deepEqual(u.log.setups, AT.map(([g, turn]) => ({ handle: ID(g), turn, token: `r1:guardian-g${g}` })));
+    assert.deepEqual(u.call, { call: LAUNCH_CALL, runId: "r1" });
+    assert.ok(!u.files.some((name) => name.includes("token")), u.files.join(", "));
   });
 
-  for (const k of [1, 3, 6]) {
-    test(`KILL after send ${k}: a new process (a new store, nothing in memory) resumes runId r1; G2 passes, sends 1..${k} replay, the run equals the uninterrupted one`, async () => {
-      const u = await launch();
-      const p0 = piProcess(u.agent, pewDisk(), "p0", cfg);
-      await p0.launches.record(LAUNCH_CALL);
-      await p0.run();
-      const uninterrupted = p0.trace();
-      await rm(u.base, { recursive: true });
-
-      const l = await launch();
-      const disk = pewDisk();
-      const p1 = piProcess(l.agent, disk, "p1", cfg, { stopAfter: k });
-      assert.equal((await p1.launches.record(LAUNCH_CALL)).ok, true);
-      await p1.run();
-      assert.equal(p1.trace().end, "killed");
-      const p2 = piProcess(l.agent, disk, "p2", cfg);
-      const r = await p2.run();
-      assert.ok(!r.message.startsWith("launch arguments altered or reused"), `G2 refused the resumed run: ${r.message}`);
-      assert.equal(p2.trace().end, "done", r.message);
-      assert.equal(r.message, "done");
-      assert.deepEqual(p2.log.replayed, AT.slice(0, k).map(([g, turn]) => `${ID(g)}/turn:${turn}`), "the guardian replay");
-      assert.equal(JSON.stringify(p2.trace().agents), JSON.stringify(uninterrupted.agents), "byte-equal guardian effects");
-      assert.deepEqual(p2.trace().results, uninterrupted.results, "the same results, contextTokens included");
-      assert.deepEqual(await recordOf(l.dir), RECORD);
-      assert.equal(p2.launches.pending(INPUT.nonce), undefined);
-      await rm(l.base, { recursive: true });
+  for (let k = 1; k < CONSULTS; k++) {
+    test(`KILL after send ${k}: a new process (nothing in memory) goes on with send ${k + 1}; the run equals the uninterrupted one`, async () => {
+      const [u, r] = [await lives(cfg, {}), await lives(cfg, { stopAfter: k }, {})];
+      assert.equal(r.end, "done");
+      assert.equal(JSON.stringify(r.agents), JSON.stringify(u.agents), "byte-equal guardian effects");
+      assert.deepEqual(r.results, u.results, "the same results, contextTokens included");
+      assert.deepEqual(r.rotations, ROTATIONS);
+      assert.deepEqual(r.log.setups, AT.slice(k).map(([g, turn]) => ({ handle: ID(g), turn, token: `r1:guardian-g${g}` })), "each with its own turn and token");
+      const before = AT.slice(0, k);
+      assert.deepEqual(r.log.replayed, before.filter(([g]) => g === AT[k][0]).map(([g, turn]) => `${ID(g)}/turn:${turn}`), "pew repeats the turns of the generation that goes on");
+      assert.deepEqual(r.log.prepared, [...new Set(AT.slice(k).map(([g]) => ID(g)))].filter((h) => !before.some(([g]) => ID(g) === h)), "a handle is prepared once across processes");
+      const first = AT[k][1] === 1 ? "p1" : "p0";
+      assert.deepEqual(r.log.sessions[0], { preparedBy: first, for: ID(AT[k][0]) }, "and keeps its configuration");
     });
   }
+
+  test("a KILL between pew's entry of send 3 and the record's: pew answers it, its context is unknown (null), the run goes on", async () => {
+    const r = await lives(cfg, { stopWithin: 3 }, {});
+    assert.equal(r.end, "done");
+    assert.deepEqual(tokensOf(r.results).slice(0, 4), [40_000, 50_000, null, 50_000]);
+    assert.ok(r.log.replayed.includes(`${ID(1)}/turn:3`));
+    assert.equal(r.log.setups.length, CONSULTS - 3, "no send is paid for twice");
+  });
+
+  test("a failed send is an outcome like any other: after a KILL it is not asked again, though it would succeed now", async () => {
+    const timesOut = (s: ChildSend): ChildAnswer =>
+      s.handle === ID(1) && s.turn === 2 ? { events: sendEvents(55_000, 70_000), fail: { code: "AGENT_TIMEOUT", message: "timed out" } } : child(s);
+    const u = await lives(cfg, { childOf: timesOut });
+    assert.equal(u.end, "done");
+    assert.deepEqual(tokensOf(u.results).slice(0, 3), [40_000, "AGENT_TIMEOUT", 50_000]);
+    const r = await lives(cfg, { stopAfter: 2, childOf: timesOut }, {});
+    assert.equal(JSON.stringify(r.agents), JSON.stringify(u.agents));
+    assert.deepEqual(r.results, u.results);
+    assert.deepEqual(r.log.setups[0], { handle: ID(2), turn: 1, token: "r1:guardian-g2" }, "it goes on with the retry, on a new handle");
+  });
+
+  test("variant F (rotateAfterSends 1): plain agents; a resume after send 3 gives the same effects, results and rotations", async () => {
+    const f = cfgOf(1);
+    const u = await lives(f, {});
+    assert.equal(u.end, "done");
+    assert.ok(u.agents.every((e) => e.kind === "agent" && e.session === null));
+    assert.deepEqual(u.rotations.map((e) => e.event === "rotation" && e.reason), Array(CONSULTS - 1).fill("sends"));
+    assert.deepEqual(tokensOf(u.results), TOKENS);
+    const r = await lives(f, { stopAfter: 3 }, {});
+    assert.deepEqual([r.end, JSON.stringify(r.agents), r.results, r.rotations], ["done", JSON.stringify(u.agents), u.results, u.rotations]);
+    assert.deepEqual(r.log.replayed, []);
+  });
 
   test("KILL after send 3, then workflow_retry (a new runId) in the new process: reused before any agent, nothing replayed or sent", async () => {
     const l = await launch();

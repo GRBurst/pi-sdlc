@@ -1,32 +1,32 @@
 // The parallel wave runner (Package 2A spec §3.3): one `runWave` effect → one `ctx.parallel`, each branch a machine of its own
-// in one worktree of its own, its effects strictly one after the other. pew numbers a branch's calls by their order at the
-// structural path `wave-<index>/<branch id>`, so a resumed run replays them whatever the timing between the branches.
+// in one worktree of its own, its effects strictly one after the other. pew numbers a branch's entries by their order at the
+// structural path `wave-<index>/<branch id>`, so a resumed run finds them whatever the timing between the branches.
 // A branch may ask for little (`breach`); one that breaks a rule, throws or cannot have its worktree ends as a `failed` outcome
-// and its siblings run on: pew's `parallel` throws every result away when one task throws or answers no JSON. The exception is a
-// stopped run, known by its signal or, just before that aborts, by a `CANCELLED`: then the branches throw, and so does the wave.
+// and its siblings run on: pew's `parallel` throws every result away when one task throws or answers no JSON. The exceptions end
+// every branch: a stopped run, known by its signal or, just before that aborts, by a `CANCELLED`, and a run that cannot go on from
+// its record (`RecordError`). Then the branches throw, and so does the wave.
 // Adapter: no pew import; `WaveContext` is the structural part of pew's function context it touches (6.4.0).
 import { WAVE_ALLOWED_EFFECT_KINDS } from "../core/types.ts";
 import type {
   Effect, EffectResult, RunWaveEffect, WaveAllowedEffect, WaveBranchFinish, WaveBranchOutcome, WaveBranchSpec, WaveBranchStep, WaveJsonValue, WaveRunResult, WaveWorktreeInfo,
 } from "../core/types.ts";
+import { RecordError } from "./effect-record.ts";
 import { failure } from "./interpreter.ts";
-import type { Interpret, PewContext } from "./interpreter.ts";
+import type { PewContext } from "./interpreter.ts";
+import type { Perform } from "./run-effects.ts";
 import type { WorktreeRef } from "./workflow.ts";
 
 export interface WaveContext {
   readonly run: PewContext["run"];
   parallel(name: string, tasks: Record<string, () => Promise<WaveBranchOutcome>>): Promise<Record<string, WaveBranchOutcome>>;
-  withWorktree(name: string, callback: (ref: WorktreeRef) => Promise<null>): Promise<unknown>;
 }
 
 /** What the run loop lends the wave: all of it is the run's own, shared with the effects outside the wave. */
 export interface WaveDeps {
   readonly ctx: WaveContext;
-  readonly interpret: Interpret;
-  /** The run's worktrees: scope name → the path its `openWorktree` answered. `writeFiles` finds its directory here. */
-  readonly opened: ReadonlyMap<string, string>;
-  /** The run's answer to an `openWorktree`: refuses a branch outside the run's namespace, else records the path in `opened`. */
-  openAnswer(name: string, ref: WorktreeRef): EffectResult;
+  readonly perform: Perform;
+  /** The run's worktrees by name, as their `openWorktree` was answered. */
+  readonly opened: ReadonlyMap<string, WorktreeRef>;
 }
 
 const isBlank = (s: string): boolean => s.trim() === "";
@@ -69,8 +69,6 @@ function breach(e: WaveAllowedEffect, { id, worktree, ids }: { readonly id: stri
     const owner = ownerOf(e.session, ids);
     if (owner === undefined) return `${has}: a session of the branch ${id} is "${id}-" and at least one more character, without spaces around it, and never guardian-g<n>`;
     if (owner !== id) return `${has}: it belongs to the branch ${owner}`;
-    // the interpreter keeps the context tokens of such sends in one file of the run, read and written back whole: two branches would lose an entry
-    if (e.step === "guardian") return `${has}: a branch may run a guardian only without one`;
   }
   if (e.kind === "writeFiles" && e.target !== "worktree") return `writeFiles to ${e.target}: a branch writes only into its worktree`;
   if (e.worktree?.trim() !== worktree) return `${e.kind} in ${e.worktree === null ? "no worktree" : `the worktree ${e.worktree}`}: the branch's is ${worktree}`;
@@ -99,18 +97,18 @@ interface Shared {
   readonly ids: readonly string[];
   /** Hears of the session of every agent, of one without a session the label. */
   usesLabel(label: string): void;
-  /** The first `CANCELLED` a branch met. It is kept beside the call because pew's `parallel` makes an `INTERNAL_ERROR` of every
-   * error that is not its own, and the siblings see it here at once. */
+  /** The first `CANCELLED` or `RecordError` a branch met. It is kept beside the call because pew's `parallel` makes an
+   * `INTERNAL_ERROR` of every error that is not its own, and the siblings see it here at once. */
   readonly cancellation: { first?: unknown };
 }
 
-/** Runs one branch to its end. Rejects only when the run was stopped or on a `CANCELLED`: an effect's, the worktree's, or an error
- * with that code thrown by the machine itself. */
-async function runBranch(branch: WaveBranchSpec, { ctx, interpret, opened, openAnswer }: WaveDeps, { ids, usesLabel, cancellation }: Shared): Promise<WaveBranchOutcome> {
+/** Runs one branch to its end. Rejects only when the run was stopped or cannot go on: with an effect's `CANCELLED` or
+ * `RecordError`, or with an error with that code thrown by the machine itself. */
+async function runBranch(branch: WaveBranchSpec, { ctx, perform, opened }: WaveDeps, { ids, usesLabel, cancellation }: Shared): Promise<WaveBranchOutcome> {
   const { signal } = ctx.run;
   const { id } = branch;
   const name = branch.worktree.trim();
-  let worktree: WaveWorktreeInfo | null = null; // set on entry, for the rest of the branch
+  let worktree: WaveWorktreeInfo | null = null; // set by the first effect in it, for the rest of the branch
 
   const failed = (code: string, message: string): WaveBranchOutcome => ({ id, status: "failed", code, message, payload: null, worktree });
 
@@ -121,101 +119,54 @@ async function runBranch(branch: WaveBranchSpec, { ctx, interpret, opened, openA
     return failed("RESULT_INVALID", `the branch ended as ${said}, but its outcome is no JSON`);
   }
 
-  /** Keeps `err` if it is the wave's first cancellation; the first one is what every branch throws. */
-  const cancel = (err: unknown): unknown => (cancellation.first ??= err);
-
   /** Throws once the run is stopped or the wave cancelled: a branch asks for nothing more. */
   function throwIfStopped(): void {
     signal?.throwIfAborted();
     if (cancellation.first !== undefined) throw cancellation.first;
   }
 
-  /** A `CANCELLED` is no answer to go on with: it is thrown. */
-  function throwIfCancelled(r: EffectResult): void {
-    if (!r.ok && isCancelled(r)) throw cancel(Object.assign(new Error(r.message), { code: r.code }));
+  /** `e` as this branch may ask for it: in its worktree, an agent with its priority. */
+  function own(e: WaveAllowedEffect): WaveAllowedEffect {
+    if (e.kind === "evidence") return e;
+    if (e.kind === "agent") return { ...e, worktree: name, priority: e.priority ?? branch.priority };
+    return { ...e, worktree: name };
   }
 
-  /** The interpreter never throws, and a stopped run's `CANCELLED` is no answer for the machine: it could end `failed` on it. The
-   * signal alone does not tell: pew marks the run stopped before it aborts the signal (`host.ts:878-879`), and an effect in between
-   * is answered `CANCELLED` already. A sibling that waits for a lane by then may still reach pew, but asks for nothing after it. */
-  async function answer(e: WaveAllowedEffect): Promise<EffectResult> {
+  /** Runs the machine to its end. The signal alone does not tell of a stop: pew marks the run stopped before it aborts the signal
+   * (`host.ts:878-879`), and an effect in between rejects with `CANCELLED` already. A sibling that waits for a lane by then may
+   * still reach pew, but asks for nothing after it. */
+  async function drive(): Promise<WaveBranchOutcome> {
     throwIfStopped();
-    const result = await execute(e);
-    throwIfStopped();
-    throwIfCancelled(result);
-    return result;
-  }
-
-  async function execute(e: WaveAllowedEffect): Promise<EffectResult> {
-    switch (e.kind) {
-      case "openWorktree":
-        return { ok: true, value: worktree };
-      case "evidence":
-        return interpret(e);
-      case "agent":
-        usesLabel(e.session ?? e.label);
-        return interpret({ ...e, worktree: name, priority: e.priority ?? branch.priority });
-      default:
-        return interpret({ ...e, worktree: name });
-    }
-  }
-
-  /** Runs the machine from `step` on; the first effect in the worktree enters it, and the rest of the branch runs inside. */
-  async function drive(step: WaveBranchStep): Promise<WaveBranchOutcome> {
+    let step = branch.start();
     while (!step.done) {
       const e = step.effect;
       if (!isAllowed(e)) return failed("INVALID_WAVE_EFFECT", `a branch may not ask for ${e.kind}`);
       const why = breach(e, { id, worktree: name, ids });
       if (why !== null) return failed("INVALID_WAVE_EFFECT", why);
-      if (e.kind !== "evidence" && worktree === null) return enter(step, e.kind === "openWorktree");
-      step = branch.advance(step.state, await answer(e));
+      if (e.kind !== "evidence" && e.kind !== "openWorktree" && !opened.has(name)) return failed("WORKTREE_NOT_OPENED", `the worktree ${name} was not opened by this run: no openWorktree answered it`);
+      if (e.kind === "agent") usesLabel(e.session ?? e.label);
+      const result = await perform(own(e));
+      throwIfStopped();
+      if (e.kind === "openWorktree" && !result.ok) return failed(result.code, result.message);
+      const ref = opened.get(name);
+      if (e.kind !== "evidence" && ref !== undefined) worktree = { id, name, ...ref };
+      step = branch.advance(step.state, result);
     }
     return finished(step.outcome);
   }
 
-  async function enter(step: WaveBranchStep, opens: boolean): Promise<WaveBranchOutcome> {
-    throwIfStopped();
-    if (!opens && !opened.has(name)) return failed("WORKTREE_NOT_OPENED", `the worktree ${name} was not opened by this run: no openWorktree answered it`); // pew would make it
-    let entered = false;
-    const inside: { outcome?: WaveBranchOutcome } = {};
-    try {
-      await ctx.withWorktree(name, async (ref) => {
-        entered = true;
-        inside.outcome = admit(ref) ?? (await drive(step));
-        return null;
-      });
-    } catch (err) {
-      const why = failure(err);
-      if (isCancelled(why)) throw cancel(err);
-      if (entered || signal?.aborted) throw err;
-      if (!why.ok) return failed(why.code, why.message);
-    }
-    return inside.outcome ?? failed("WORKTREE_FAILED", `withWorktree(${name}) returned without entering its callback`);
-  }
-
-  /** Takes the entered worktree as the branch's own, or says why not. */
-  function admit(ref: WorktreeRef): WaveBranchOutcome | null {
-    throwIfStopped();
-    const known = opened.get(name);
-    if (known !== undefined && known !== ref.path) return failed("WORKTREE_PATH_MISMATCH", `the worktree ${name} is at ${ref.path}, it was opened at ${known}`);
-    const opening = openAnswer(name, ref);
-    throwIfCancelled(opening);
-    if (!opening.ok) return failed(opening.code, opening.message);
-    worktree = { id, name, path: ref.path, branch: ref.branch };
-    return null;
-  }
-
   try {
-    return await drive(branch.start());
+    return await drive();
   } catch (err) {
-    if (isCancelled(failure(err))) throw cancel(err);
+    if (isCancelled(failure(err)) || err instanceof RecordError) throw (cancellation.first ??= err); // the first one is what every branch throws
     if (signal?.aborted) throw err;
     return failed("BRANCH_THROWN", err instanceof Error ? err.message : String(err));
   }
 }
 
 /** The answer to a `runWave`: a `WaveRunResult`, or a failure when the wave could not run at all. Rejects only when the run was
- * stopped or with the first `CANCELLED` of a branch, also one that its machine threw. To be called outside every worktree scope. */
+ * stopped or with the first `CANCELLED` or `RecordError` of a branch, also one that its machine threw. To be called outside every
+ * worktree scope. */
 export async function executeWave(e: RunWaveEffect, deps: WaveDeps): Promise<EffectResult> {
   const why = invalid(e);
   if (why !== null) return { ok: false, code: "INVALID_WAVE", message: why };

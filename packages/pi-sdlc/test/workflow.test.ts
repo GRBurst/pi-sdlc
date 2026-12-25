@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as tick } from "node:timers/promises";
 import { makeContextTokenEntries } from "../src/adapter/context-tokens.ts";
+import { EFFECT_FUNCTION, makeEffectRecord } from "../src/adapter/effect-record.ts";
 import { makeInterpreter } from "../src/adapter/interpreter.ts";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
 import type { ConsumeResult } from "../src/adapter/launch-store.ts";
@@ -30,10 +31,10 @@ import { makeFakeCtx, workflowError } from "./support/fake-ctx.ts";
 import type { FakeCall, FakeCtx, FakeCtxOptions, WorktreeRef } from "./support/fake-ctx.ts";
 import { jsonValue } from "./support/pew-validation.ts";
 import { schemaErrors } from "./support/schema-validate.ts";
-import { Killed, handleId, pewDisk, pewProcess } from "./support/fake-pew.ts";
+import { handleId, pewDisk, pewProcess } from "./support/fake-pew.ts";
 import { baseInput, askedIds, designOf, happyWorld, s1Ruling, slice } from "./support/sim.ts";
 import type { Policy } from "./support/sim.ts";
-import { asking, makeWorld } from "./support/slice-world.ts";
+import { Killed, asking, makeWorld } from "./support/slice-world.ts";
 import type { World, WorldOptions } from "./support/slice-world.ts";
 
 type Cfg = ReturnType<typeof defaultConfig>;
@@ -120,6 +121,7 @@ function setup(o: SetupOptions = {}) {
       },
     },
     runs,
+    record: makeEffectRecord(),
     budgetMarks: { take: () => undefined },
     contextTokens: makeContextTokenEntries(),
     RunStore: store.Fake,
@@ -127,11 +129,18 @@ function setup(o: SetupOptions = {}) {
     ...o.deps,
   };
   const fn = makeSdlcHybrid(deps);
-  return { ctx, deps, runs, consumed, store, fn, run: () => fn.run(structuredClone(input), ctx) };
+  /** Another run's context with the same functions registered. */
+  const ctxOf = (options: FakeCtxOptions): FakeCtx => {
+    const other = makeFakeCtx(options);
+    other.functions[EFFECT_FUNCTION] = deps.record.fn;
+    return other;
+  };
+  ctx.functions[EFFECT_FUNCTION] = deps.record.fn;
+  return { ctx, ctxOf, deps, runs, consumed, store, fn, run: () => fn.run(structuredClone(input), ctx) };
 }
 
 // M6.28 review L4: the setup hook's guardian-context store is required where the run's interpreter is built, so that a wiring slip
-// (a store the hook and the run do not share, or none) is a compile error, not a RESUME_STATE at the first guardian send.
+// (a store the hook and the run do not share, or none) is a compile error, not a guardian whose rotation by tokens never comes.
 type ContextTokensRequired = undefined extends SdlcHybridDeps["contextTokens"] ? false : true;
 const contextTokensRequired: ContextTokensRequired = true;
 void contextTokensRequired;
@@ -284,7 +293,7 @@ const refOf = (n: number, runId = "r1"): WorktreeRef => {
   return { path: `/runs/${runId}/worktrees/${hex}`, branch: `pi-extensible-workflows/${runId}/${hex}` };
 };
 
-describe("the run loop's scopes (spec §9)", () => {
+describe("the worktree an effect runs in (spec §9)", () => {
   const EFFECTS: Effect[] = [
     { kind: "phase", name: "design" },
     sh("launch-head", null),
@@ -301,7 +310,7 @@ describe("the run loop's scopes (spec §9)", () => {
     { kind: "usage" },
   ];
 
-  test("an effect naming w runs inside withWorktree(w) until another value; phase and evidence stay; checkpoint and usage end the entry; re-entry calls withWorktree again", async () => {
+  test("each effect naming w enters withWorktree(w) for itself, every other one runs outside", async () => {
     const m = scripted(EFFECTS);
     const s = setup({ deps: { machine: m.machine } });
     const r = await s.run();
@@ -309,9 +318,11 @@ describe("the run loop's scopes (spec §9)", () => {
       "phase design @-",
       "shell @-",
       "withWorktree slice-alpha @-",
+      "withWorktree slice-alpha @-",
       "shell @slice-alpha",
-      "evidence @slice-alpha",
-      "phase slices @slice-alpha",
+      "evidence @-",
+      "phase slices @-",
+      "withWorktree slice-beta @-",
       "withWorktree slice-beta @-",
       "shell @slice-beta",
       "shell @-",
@@ -323,7 +334,7 @@ describe("the run loop's scopes (spec §9)", () => {
     ]);
     assert.equal(m.seen.length, EFFECTS.length);
     assert.deepEqual(m.seen.filter((x) => !x.result.ok), [], "every effect answered ok (the usage read too: outside every scope)");
-    assert.deepEqual(m.seen[2].result, { ok: true, value: refOf(1) }, "the loop answers openWorktree with the callback's {path, branch}");
+    assert.deepEqual(m.seen[2].result, { ok: true, value: refOf(1) }, "openWorktree is answered with the callback's {path, branch}");
     assert.deepEqual(m.seen[6].result, { ok: true, value: refOf(2) });
     const usage = m.seen[12].result;
     assert.ok(usage.ok);
@@ -341,7 +352,7 @@ describe("the run loop's scopes (spec §9)", () => {
     return call.op === "shell" ? { exitCode: 0, stdout: "", stderr: "" } : null;
   };
 
-  test("a scope that cannot be entered answers the effect that named it; the loop goes on outside", async () => {
+  test("a worktree that cannot be entered answers the effect that named it; the run goes on", async () => {
     const m = scripted([{ kind: "openWorktree", worktree: A }, sh("x", A), sh("y", null)]);
     const s = setup({ ctx: { respond: failing(new Set([A])) }, deps: { machine: m.machine } });
     await s.run();
@@ -370,27 +381,29 @@ describe("the run loop's scopes (spec §9)", () => {
     ]);
   });
 
-  test("an error after the callback was entered propagates; the machine gets no failure for an effect it has answered (M2.5 review M1)", async () => {
+  test("a fault of the core propagates; the machine gets one answer per effect (M2.5 review M1)", async () => {
     const boom = workflowError("INTERNAL_ERROR", "the core faulted");
     const m = scripted([{ kind: "openWorktree", worktree: A }, sh("x", A), sh("y", A), sh("z", null)], END, { at: 2, error: boom });
     const s = setup({ deps: { machine: m.machine } });
     await assert.rejects(s.run(), (e) => e === boom);
     assert.deepEqual(m.seen.map((x) => [x.effect.kind, x.result.ok]), [["openWorktree", true], ["shell", true]], "one answer per effect; no failure fed back");
-    assert.deepEqual(s.ctx.trace, ["withWorktree slice-alpha @-", "shell @slice-alpha"], "no further pew call");
+    assert.deepEqual(s.ctx.trace, ["withWorktree slice-alpha @-", "withWorktree slice-alpha @-", "shell @slice-alpha"], "no further pew call");
   });
 
-  test("a withWorktree that fails after its callback ran rethrows: the effects it answered are not answered again", async () => {
+  test("a withWorktree that fails after the effect ran: its outcome could not be recorded, so the run ends failed and names the step", async () => {
     const m = scripted([{ kind: "openWorktree", worktree: A }, sh("x", A), sh("y", null)]);
     const s = setup({ deps: { machine: m.machine } });
     const real = s.ctx.withWorktree;
-    const boom = workflowError("INTERNAL_ERROR", "the scope could not be closed");
     s.ctx.withWorktree = async (name, cb) => {
-      await real(name, cb);
-      throw boom;
+      const value = await real(name, cb);
+      if (s.ctx.trace.includes(`shell @${A}`)) throw workflowError("INTERNAL_ERROR", "the scope could not be closed");
+      return value;
     };
-    await assert.rejects(s.run(), (e) => e === boom);
-    assert.deepEqual(m.seen.map((x) => [x.effect.kind, x.result.ok]), [["openWorktree", true], ["shell", true]]);
-    assert.deepEqual(s.ctx.trace, ["withWorktree slice-alpha @-", "shell @slice-alpha"]);
+    const r = await s.run();
+    assert.deepEqual([r.status, r.message], ["failed", "the step shell x could not be recorded: INTERNAL_ERROR: the scope could not be closed"]);
+    assertStrict(r);
+    assert.deepEqual(m.seen.map((x) => [x.effect.kind, x.result.ok]), [["openWorktree", true]], "the machine is not told");
+    assert.deepEqual(shellsOf(s.ctx), ["echo x"], "nothing runs after it");
   });
 
   test("a withWorktree that returns without entering its callback fails the effect that named the scope; it is not called again (M2.5 review L3)", async () => {
@@ -412,7 +425,7 @@ describe("the run loop's scopes (spec §9)", () => {
     const m = scripted([{ kind: "openWorktree", worktree: A }, sh("x", A), sh("y", null), sh("z", A), sh("w", A)]);
     let entries = 0;
     const moved = { path: "/elsewhere/moved", branch: refOf(1).branch };
-    const s = setup({ ctx: { respond: (call) => (call.op === "withWorktree" ? (++entries === 1 ? refOf(1) : moved) : null) }, deps: { machine: m.machine } });
+    const s = setup({ ctx: { respond: (call) => (call.op === "withWorktree" ? (++entries <= 2 ? refOf(1) : moved) : null) }, deps: { machine: m.machine } });
     await s.run();
     assert.deepEqual(m.seen.slice(0, 3).map((x) => x.result.ok), [true, true, true]);
     for (const x of m.seen.slice(3)) {
@@ -626,8 +639,8 @@ describe("a wave in the run loop (Package 2A spec §3.3)", () => {
         },
       });
       const { trace } = s.ctx;
-      assert.deepEqual(trace.slice(0, 3), [`withWorktree ${A} @-`, `shell @${A}`, "parallel wave-2 @-"]);
-      assert.deepEqual(trace.slice(3, -3).sort(), [`shell @${A}`, `shell @${B}`, `withWorktree ${A} @-`, `withWorktree ${B} @-`]);
+      assert.deepEqual(trace.slice(0, 4), [`withWorktree ${A} @-`, `withWorktree ${A} @-`, `shell @${A}`, "parallel wave-2 @-"]);
+      assert.deepEqual(trace.slice(4, -3).sort(), [`shell @${A}`, `shell @${B}`, `withWorktree ${A} @-`, ...Array(3).fill(`withWorktree ${B} @-`)]);
       assert.deepEqual(trace.slice(-3), [`withWorktree ${B} @-`, `shell @${B}`, "shell @-"], "the run enters the worktree the wave opened");
       assert.deepEqual(m.seen.map((x) => x.result.ok), [true, true, true, true, true]);
       assert.equal(await readFile(join(ref(2).path, "x.md"), "utf8"), "from beta\n");
@@ -687,7 +700,7 @@ describe("a wave in the run loop (Package 2A spec §3.3)", () => {
   test("the lanes are the run's own: another run does not wait for its slots", async () => {
     const [one, two] = [heldAgents(), heldAgents()];
     const s = setup({ ctx: { respond: one.respond }, deps: { machine: scripted([agentIn("a", LOCAL, null)]).machine } }); // the config has one local slot
-    const other = makeFakeCtx({ respond: two.respond, run: { runId: "r2", args: structuredClone(INPUT) } });
+    const other = s.ctxOf({ respond: two.respond, run: { runId: "r2", args: structuredClone(INPUT) } });
     const runs = [s.run(), s.fn.run(structuredClone(INPUT), other)];
     await one.settle();
     assert.deepEqual([agentsOf(s.ctx), agentsOf(other)], [["a"], ["a"]]);
@@ -731,7 +744,7 @@ describe("two runs on one instance", () => {
       const m = scripted(effects);
       const s = setup({ home: tmp, cfg, ctx: { worktreeRoot: join(tmp, "wt1") }, deps: { machine: m.machine, budgetMarks: { take: (t) => (taken.push(t), undefined) } } });
       const input2: RunInput = { ...INPUT, nonce: "n-2", slug: "other-slug" };
-      const ctx2 = makeFakeCtx({ run: { runId: "r2", args: structuredClone(input2) }, worktreeRoot: join(tmp, "wt2") });
+      const ctx2 = s.ctxOf({ run: { runId: "r2", args: structuredClone(input2) }, worktreeRoot: join(tmp, "wt2") });
       await s.run();
       await s.fn.run(structuredClone(input2), ctx2);
       const [one, two] = [m.seen.slice(0, effects.length), m.seen.slice(effects.length)];
@@ -779,11 +792,14 @@ describe("a whole run on the real machine (spec §9, §15)", () => {
       deps: {
         makeInterpreter: (c, d) => {
           const real = makeInterpreter(c, d);
-          return async (e) => {
-            effects.push(e);
-            const want = e.kind === "checkpoint" || e.kind === "usage" ? null : "worktree" in e ? e.worktree : undefined;
-            if (want !== undefined && want !== ctx.scope) misplaced.push(`${e.kind} ${"label" in e ? e.label : ""} wants ${String(want)} @${String(ctx.scope)}`);
-            return e.kind === "usage" ? real(e) : translate(happy(e));
+          return {
+            replayed: real.replayed,
+            async run(e, inner) {
+              effects.push(e);
+              const want = "worktree" in e ? e.worktree : null;
+              if (want !== ctx.scope) misplaced.push(`${e.kind} ${"label" in e ? e.label : ""} wants ${String(want)} @${String(ctx.scope)}`);
+              return e.kind === "usage" ? real.run(e, inner) : translate(happy(e));
+            },
           };
         },
       },
@@ -1111,7 +1127,7 @@ describe("M6.29: KILL and cold resume in the middle of a consult (P6b): the hand
   const sendKeys = (xs: string[]): string[] => xs.filter((k) => k.startsWith("function-handle/"));
   const ledgerOf = (w: World): Promise<string> => readFile(join(w.launchDir, "ledger.json"), "utf8");
 
-  test("pi is KILLed after the guardian's send; the resumed run replays alpha's red and the guardian, sends the answer live as turn 2 and ends as the uninterrupted run", async () => {
+  test("pi is KILLed after the guardian's send; the resumed run replays the guardian and alpha's red, sends the answer live as turn 2 and ends as the uninterrupted run", async () => {
     await scratch(async (tmp0) => {
       const ref = makeWorld({ tmp: tmp0, policy: consultPolicy, pew: { disk: pewDisk(), name: "p0" } });
       const done = await ref.run();
@@ -1129,13 +1145,15 @@ describe("M6.29: KILL and cold resume in the middle of a consult (P6b): the hand
         const plain = (x: SdlcResult): string => JSON.stringify(x).replaceAll(tmp0, "<tmp>").replaceAll(tmp, "<tmp>"); // the result names the launch dir
         assert.equal(plain(r), plain(done), "the same result");
         assert.equal(await ledgerOf(p2), refLedger, "the same ledger");
-        assert.deepEqual(sendKeys(p2.log!.replayed), [`${handleId(A, "alpha-a0")}/turn:1`, `${handleId(null, "guardian-g1")}/turn:1`]);
+        assert.deepEqual(sendKeys(p2.log!.replayed), [`${handleId(null, "guardian-g1")}/turn:1`, `${handleId(A, "alpha-a0")}/turn:1`], "alpha's red turn only once its session goes on");
         const live = p2.log!.setups.filter((s) => s.handle !== null);
         assert.deepEqual(live[0], { handle: handleId(A, "alpha-a0"), turn: 2, token: "r1:alpha-a0" }, "the answer is the handle's live send 2, with its own token");
         assert.ok(!p2.log!.prepared.includes(handleId(A, "alpha-a0")) && !p2.log!.prepared.includes(handleId(null, "guardian-g1")), "no preparation for a handle that is known");
-        assert.deepEqual(p2.ctx.handleTrace, ref.ctx.handleTrace, "every handle made again by name in the scope it was made in");
+        const calls = (x: World, session: string): string[] => x.ctx.handleTrace.filter((t) => t.includes(` ${session} `));
+        for (const session of ["alpha-a0", "guardian-g1", "beta-a0"]) assert.deepEqual(calls(p2, session), calls(ref, session), "made again by name in the scope it was made in");
+        assert.equal(p2.ctx.handleTrace.length, ref.ctx.handleTrace.length);
         const guardian = (x: World) => x.interpreted.filter((i) => i.effect.kind === "agent" && i.effect.step === "guardian").map((i) => i.result);
-        assert.deepEqual(guardian(p2), guardian(ref), "the replayed send carries the recorded contextTokens");
+        assert.deepEqual(guardian(p2), guardian(ref).map((x) => ({ ...x, contextTokens: null })), "pew keeps the answer, not the size of its context: unknown for a send that was not recorded yet");
       });
     });
   });
@@ -1182,11 +1200,13 @@ describe("an orderly shutdown of pi during a run, then a resume (pew stores a re
     [`withWorktree ${A}`, 0, "evidence score @-"],
     ["agent guardian:-:1", 0, "agent guardian:-:1 @-"],
     ["writeFiles launch ledger.json,ledger.md", 0, "writeFiles launch ledger.json,ledger.md @-"],
-    [`withWorktree ${A}`, 2, "evidence guardian:1 @-"],
+    [`withWorktree ${A}`, 4, "evidence guardian:1 @-"],
     [`agent ${IMPL_ALPHA}`, 2, `agent ${IMPL_ALPHA} @${A}`],
     ["shell check:alpha:0", 0, `shell check:alpha:0 @${A}`],
-    ["evidence review:pre_review:alpha:0", 0, `evidence review:pre_review:alpha:0 @${A}`],
+    ["evidence review:pre_review:alpha:0", 0, "evidence review:pre_review:alpha:0 @-"],
     ["shell caller:-:0", 0, "shell caller:-:0 @-"],
+    ["shell remove:alpha:0", 0, "shell remove:alpha:0 @-"],
+    ["usage", 0, "usage @-"],
   ] as const) {
     test(`interrupted during ${at} #${String(nth)}: the run rejects with CANCELLED, stores no result, and ends after the resume as the uninterrupted one`, async () => {
       await scratch(async (tmp0) => {
@@ -1215,11 +1235,9 @@ describe("an orderly shutdown of pi during a run, then a resume (pew stores a re
     });
   });
 
-  // Finalize changes the repository in ways a second run of the function cannot repeat, and pew journals a shell only after its work.
+  // A command of finalize that cannot run on the state it left, and pew journals a shell only after its work.
   for (const [at, why] of [
     ["shell branch:-:0", /^the feature branch sdlc\/context-flag was not created: git branch .*already exists/],
-    ["shell remove:alpha:0", /^openWorktree slice-alpha: WORKTREE_FAILED: ENOENT/],
-    ["usage", /^openWorktree slice-alpha: WORKTREE_FAILED: ENOENT/],
   ] as const) {
     test(`known limit, a stop in finalize: interrupted during ${at}, whose work was done, the run rejects and stores no result, but the resume ends failed`, async () => {
       await scratch(async (tmp) => {
@@ -1259,11 +1277,14 @@ describe("a stopped run: `run` rejects with CANCELLED, the machine gets no answe
         machine: m.machine,
         makeInterpreter: (c, d) => {
           const real = makeInterpreter(c, d);
-          return async (e) => {
-            asked.push(e.kind);
-            const r = await real(e);
-            after?.(e, stop);
-            return r;
+          return {
+            replayed: real.replayed,
+            async run(e, inner) {
+              asked.push(e.kind);
+              const r = await real.run(e, inner);
+              after?.(e, stop);
+              return r;
+            },
           };
         },
         ...deps?.(stop),
@@ -1295,7 +1316,7 @@ describe("a stopped run: `run` rejects with CANCELLED, the machine gets no answe
 
     test(`inside a scope: ${how}`, async () => {
       const r = await stopped({ effects: [open, sh("x", A), sh("never", A), write], on: (call, stop) => (call.op === "shell" ? on(stop) : null) });
-      assert.deepEqual(r, { code: "CANCELLED", message, seen: [true], asked: ["shell"], trace: [ENTRY, `shell @${A}`], starts: 1 });
+      assert.deepEqual(r, { code: "CANCELLED", message, seen: [true], asked: ["shell"], trace: [ENTRY, ENTRY, `shell @${A}`], starts: 1 });
     });
 
     test(`at a scope's entry: ${how}`, async () => {
@@ -1325,9 +1346,9 @@ describe("a stopped run: `run` rejects with CANCELLED, the machine gets no answe
       };
     };
     const next = await stopped({ effects: [open, write], wrap: leaving });
-    assert.deepEqual([next.code, next.seen, next.asked], ["CANCELLED", [true], []]);
+    assert.deepEqual([next.code, next.seen, next.asked], ["CANCELLED", [], []]);
     const end = await stopped({ effects: [open], wrap: leaving });
-    assert.deepEqual([end.code, end.seen, end.asked], ["CANCELLED", [true], []]);
+    assert.deepEqual([end.code, end.seen, end.asked], ["CANCELLED", [], []]);
   });
 
   test("a withWorktree that returns without its callback, or fails after it, in a stopped run", async () => {
@@ -1342,7 +1363,7 @@ describe("a stopped run: `run` rejects with CANCELLED, the machine gets no answe
       };
     };
     const after = await stopped({ effects: [open, write], wrap: closing });
-    assert.deepEqual([after.code, after.seen, after.asked], ["CANCELLED", [true], []]);
+    assert.deepEqual([after.code, after.seen, after.asked], ["CANCELLED", [], []]);
   });
 
   test("a wave: also when only the signal shows the stop, whose reason has no pew code", async () => {

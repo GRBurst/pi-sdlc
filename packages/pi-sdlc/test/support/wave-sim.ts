@@ -24,7 +24,6 @@ function breach(e: Effect, b: WaveBranchSpec, ids: readonly string[]): string | 
     const session = e.session;
     const owner = ids.filter((id) => isAllowedBranchSession(id, session)).sort((x, y) => y.length - x.length)[0];
     if (owner !== b.id) return `agent ${e.label} has the session "${session}", which is not the branch ${b.id}'s`;
-    if (e.step === "guardian") return `agent ${e.label}: a guardian with a session`;
   }
   if (e.kind === "writeFiles" && e.target !== "worktree") return `writeFiles to ${e.target}`;
   const named = "worktree" in e ? e.worktree : null;
