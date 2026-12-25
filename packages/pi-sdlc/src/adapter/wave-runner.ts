@@ -4,7 +4,8 @@
 // A branch may ask for little (`breach`); one that breaks a rule, throws or cannot have its worktree ends as a `failed` outcome
 // and its siblings run on: pew's `parallel` throws every result away when one task throws or answers no JSON. The exceptions end
 // every branch: a stopped run, known by its signal or, just before that aborts, by a `CANCELLED`, and a run that cannot go on from
-// its record (`RecordError`). Then the branches throw, and so does the wave.
+// its record (`RecordError`). Then the branches throw, and so does the wave. After a `RecordError` pew's `parallel` waits for the
+// siblings: an effect of theirs that has begun, a paid turn too, ends first and is recorded; the next one does not start.
 // After a resume nothing new runs in any branch before every branch has taken over what its record holds: a step that differs from its
 // recorded one then stops the wave before it has added an entry, and the run's own configuration can still go on with it.
 // Adapter: no pew import; `WaveContext` is the structural part of pew's function context it touches (6.4.0).

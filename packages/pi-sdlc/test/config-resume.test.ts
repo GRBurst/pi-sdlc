@@ -1,9 +1,10 @@
-// What a change of the configuration between a stop and the resume does to a run (the table in docs/runtime-facts.md, "A changed
-// configuration"). Every key of the configuration is changed, at several stops of two runs that between them ask for nearly every
+// What a change of the configuration between a stop and the resume does to a run (the README's table in "Changing settings of a stopped
+// run"). Every key of the configuration is changed, at several stops of two runs that between them ask for nearly every
 // step. A resumed run may be refused; if it goes on, it ends as one of the two runs ends that nobody stopped (all of it under the old
 // configuration, or all of it under the new one), and every recorded answer was given for what the run would show now.
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -54,7 +55,7 @@ const SETTINGS: Readonly<Record<string, Setting>> = {
   "workflows.hybrid.startAtCloud": { after: "steps", changes: { "off": hybrid((h) => void (h.startAtCloud = false)) } },
   "workflows.hybrid.finalizeCleanup": { after: "steps", changes: { "off": hybrid((h) => void (h.finalizeCleanup = false)) } },
   "workflows.hybrid.concurrency": { after: "steps", told: /^plan:/, changes: {
-    "one lane each": hybrid((h) => void (h.concurrency = { local: 1, cloud: 1 })), "more": hybrid((h) => void (h.concurrency = { local: 2, cloud: 4 })),
+    "one lane each": hybrid((h) => void Object.assign(h.concurrency, { local: 1, cloud: 1 })), "more": hybrid((h) => void Object.assign(h.concurrency, { local: 2, cloud: 4 })),
   } },
   "workflows.hybrid.scoring": { after: "steps", changes: {
     "heavier weights": scoring((s) => Object.values(s.weights).forEach((w) => Object.assign(w, { level1: 3 - w.level1, level2: 6 }))),
@@ -275,6 +276,13 @@ for (const [name, scenario] of Object.entries(SCENARIOS)) {
     }
   });
 }
+
+const README = join(import.meta.dirname, "..", "..", "..", "README.md"); // not beside the package in its own nix build
+test("the README's table names every setting, and calls free those whose change is never refused", { skip: !existsSync(README) }, () => {
+  const table = readFileSync(README, "utf8").split("### Changing settings of a stopped run")[1].split("\n## ")[0].matchAll(/^\| (`.*?) \| (.*) \|$/gm);
+  const rows = [...table].flatMap(([, names, then]) => [...names.matchAll(/`([^`]+)`/g)].map(([, name]) => `${name}: ${then.startsWith("Free.") ? "stands" : "steps"}`));
+  assert.deepEqual(rows.sort(), Object.entries(SETTINGS).map(([k, s]) => `${k.replace("workflows.hybrid.", "")}: ${s.after}`).sort());
+});
 
 test("the settings that are said to decide steps do", () => {
   assert.deepEqual([...refused].sort(), Object.keys(SETTINGS).filter((k) => SETTINGS[k].after === "steps").sort());

@@ -2,8 +2,11 @@
 // it stores no agent call that failed, and it answers a shell by its position, not by its command, so that after a resume one failed
 // turn that succeeds now would give every later question the answer to another one.
 // `sdlcEffect` is a registered function, which the workflow function calls by pew's `invoke`: pew stores what it returns, `{key,
-// outcome}`, and answers with that on a resume without running it (`host-runtime.ts:341-355,428-430`). The key names the effect. An
-// outcome whose key is not the asked one never reaches the core.
+// outcome}`, and answers with that on a resume without running it (`host-runtime.ts:341-355,428-430`). The key names the effect. A
+// recorded outcome whose key is not the asked one never reaches the core.
+// A gap stays: pew enters an agent's, a shell's or a checkpoint's answer by its position, without a key, some milliseconds before the
+// effect's own entry. After a stop between the two the effect runs again and pew gives it that answer, also when the configuration was
+// changed and the effect at this position is another one now.
 // A call's input is JSON and the effect is not, so it carries a ticket for the job that waits here.
 // Adapter: no pew import; `EffectContext` is the structural part of pew's function context an effect runs in (6.4.0).
 import { createHash } from "node:crypto";

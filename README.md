@@ -127,11 +127,8 @@ mid-conversation.
    killed during a check, the check may still be running when you resume, and the
    resumed run starts it again. Wait for it to end, or stop it, first.
 
-   Set the limit before you launch. A stopped run reads the configuration again
-   when it is resumed. Prompts, models and time limits may be other ones then. If
-   the run would now take other steps than it has taken (another
-   `slices.maxParallel`, other `scoring.commands`, another branch prefix), it does
-   nothing before it has asked you (see "Recovery").
+   Set the limit before you launch: a run that was stopped is resumed under another
+   one only as far as "Changing settings of a stopped run" says.
 5. **Adjustment** (only if questions were queued and the guardian is on). The
    queued non-blocking questions get a disposition in a batched consult; at most
    one extra slice may result, none if the plan is full (see "Owner proposals
@@ -499,6 +496,32 @@ proposal's path, and counts questions by shift and those the owner decided.
 - **A killed process (SIGKILL)** can leave pew's worker (`pi-wf-*/child.cjs`)
   running and `pi-wf-*` directories in the runtime temporary directory. Kill the
   worker and remove those directories before relaunching.
+
+### Changing settings of a stopped run
+
+A resumed run reads the configuration again. What it has recorded stands, and the
+new values hold for the steps still to come. If a new value would have led to
+another step than the recorded one, or a recorded answer was given for something
+else than the run would show now (a review of other lines, say), the run is
+refused: it ends `failed` and names the step. Nothing passes unreviewed or
+unchecked because of a change.
+
+| Settings | Changed between a stop and the resume |
+|---|---|
+| `aliases`, `models`, `timeouts`, `budget`, `steps`, `languages.max`, `languages.guides`, `childExtensions`, `providerRequirements`, `localHealthUrl`, `gitDotDirs`, `guardian.seedLedgerBytes`, `guardian.inForceBytes`, `artifacts.archiveDir` | Free. |
+| `ladder`, `localRetryCap`, `localProviders`, `planReviewRounds` | Refused if the run has taken more attempts or rounds than are allowed now. |
+| `askRaiseToCritical`, `startAtCloud`, `maxSlices` | Refused if the question to raise the run would come or go, or the recorded plan would not be valid. |
+| `slices.maxFiles`, `slices.maxImplLines`, `slices.mechanicalFactor`, `slices.onExceed` | Refused if a reviewed plan is over other limits now, or a path that was added to a slice no longer fits. |
+| `slices.maxParallel`, `concurrency` | Refused if a wave would have other slices, or the plan was reviewed for slices built one at a time and now is not, or the reverse. |
+| `scoring` | Refused if another command would run, or the plan's score gives another tier. |
+| `reviews`, `review.chunkLines`, `review.testPathMarkers`, `review.testKeep`, `review.hygieneMarkers`, `review.skipMarkers`, `review.tamper` | Refused if a diff that was reviewed would have met another gate, or been cut or flagged in another way. The role of a gate is free. |
+| `guardian.enable`, `guardian.humanAt`, `guardian.rotateAfterSends`, `guardian.rotateAtTokens`, `guardian.maxRoundsPerTurn`, `guardian.maxConsults`, `guardian.maxAddedPaths`, `guardian.queueMax`, `guardian.adjustment` | Refused if a recorded consult would have gone another way. |
+| `finalizeCleanup`, `featureBranchPrefix`, `artifacts.commit`, `artifacts.dir` | Refused once finalize has taken the step. |
+
+What a prompt is made of besides (the steps' instructions, skills, guides,
+`AGENTS.md`) is free too. The evidence, the archive and the report name the models
+and limits that hold at the end, also for steps that ran under others. If you turn
+the guardian off, questions that were queued are dropped, with a warning.
 
 ## Guards
 
