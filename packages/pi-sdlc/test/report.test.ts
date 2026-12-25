@@ -890,11 +890,12 @@ describe("AC-14: the `## Tier` section directly after `## Message`", () => {
   test("no score: the single line `not scored`", () => {
     assert.deepEqual(section(tierFacts(null)), ["not scored"]);
   });
-  test("a score: the eight lines in order, then Witnesses", () => {
+  test("a score: the nine lines in order, then Witnesses", () => {
     assert.deepEqual(section(tierFacts(score())), [
       "- proposed by the design: standard", "- owner floor: none", "- scored: standard (score 4; standard from 2, critical from 5)",
       "- vetoes: none", "- undecided: no", "- question: none",
       "- levels: `high_fan_in` 2 (+3), `thin_or_missing_tests` 1 (+1)",
+      "- not measured: none",
       "### Witnesses", "- `high_fan_in` 2 at `src/f1.ts`: fan_in 1 files",
     ]);
   });
@@ -908,6 +909,10 @@ describe("AC-14: the `## Tier` section directly after `## Message`", () => {
     assert.equal(approved.at(-1), "none");
     const rejected = section(tierFacts(sc, { recommended: "low", previous: "standard", direction: "lower", approved: false }));
     assert.ok(rejected.includes("- question: recommended low (lower from standard): rejected"));
+  });
+  test("F4b AC-9: the kinds nothing measured are named", () => {
+    const lines = section(tierFacts(score({ unmeasured: ["auth_security_trust", "destructive_irreversible"] })));
+    assert.ok(lines.includes("- not measured: `auth_security_trust`, `destructive_irreversible`"), lines.join("\n"));
   });
   test("all levels zero: `- levels: none`", () => {
     const zero = score({ levels: Object.fromEntries(Object.keys(LEVELS).map((k) => [k, 0])) as TierScore["levels"], score: 0, tier: "low" });

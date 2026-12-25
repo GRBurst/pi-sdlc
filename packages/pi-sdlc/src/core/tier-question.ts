@@ -75,17 +75,21 @@ function promptOf(ask: TierAsk, reason: string): string {
 }
 
 /** CT-2: the `sdlc-confirm-tier` checkpoint. One context line per witness in score order, or the
- * single line `no witnesses`, capped like C1's context with a truncation line naming the evidence. */
+ * single line `no witnesses`, capped like C1's context with a truncation line naming the evidence.
+ * The kinds nothing measured come first, so that the cap never cuts them (F4b). */
 export function tierCheckpoint(ask: TierAsk, score: TierScore, scoring: ScoringConfig): TierCheckpoint {
   const lines = score.witnesses.length === 0
     ? ["no witnesses"]
     : score.witnesses.map(
         (w) => `- ${w.kind} ${w.level} at ${quotePath(w.path)}: ${w.rule} ${oneLine(w.detail)}`,
       );
+  const blind = score.unmeasured.length === 0
+    ? []
+    : [`- not measured: ${score.unmeasured.join(", ")} (no .pi-sdlc/surfaces.json at the launch HEAD, no witness command)`];
   return {
     name: "sdlc-confirm-tier",
     prompt: promptOf(ask, reasonOf(ask, score, scoring)),
-    context: cappedContext(lines.join("\n"), "… (truncated, see the score evidence)"),
+    context: cappedContext([...blind, ...lines].join("\n"), "… (truncated, see the score evidence)"),
     view: null,
   };
 }

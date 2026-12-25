@@ -3,6 +3,7 @@
 // contract text, independently of the implementation.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { C1_CONTEXT_MAX } from "../src/core/brief.ts";
 import type { ScoringConfig } from "../src/core/config.ts";
 import { scoreTier } from "../src/core/scoring.ts";
 import { decideTier, tierCheckpoint } from "../src/core/tier-question.ts";
@@ -247,6 +248,30 @@ test("CT-2: a context over the cap closes with the score-evidence truncation lin
   const cp = tierCheckpoint(raise, mkScore(lv({ public_or_wire_contract: 1 }), witnesses), DEFAULT);
   assert.equal(cp.context[cp.context.length - 1], "… (truncated, see the score evidence)");
   assert.ok(cp.context.length < witnesses.length);
+});
+
+const BLIND: RiskSignalKind[] = [
+  "public_or_wire_contract", "auth_security_trust", "schema_serialization_migration", "concurrency_unsafe_ffi", "destructive_irreversible",
+];
+const NOT_MEASURED = `- not measured: ${BLIND.join(", ")} (no .pi-sdlc/surfaces.json at the launch HEAD, no witness command)`;
+
+test("F4b AC-8: kinds nothing measured are the context's first line; the prompt and the rest are unchanged", () => {
+  const witnesses: Witness[] = [{ kind: "high_fan_in", level: 1, path: "src/a.ts", rule: "fan_in", detail: "5 referencing files" }];
+  for (const seen of [mkScore(lv({ high_fan_in: 1 }), witnesses), mkScore(zero())]) {
+    const before = tierCheckpoint(raise, seen, DEFAULT);
+    const blind = tierCheckpoint(raise, { ...seen, unmeasured: BLIND }, DEFAULT);
+    assert.deepEqual(blind, { ...before, context: [NOT_MEASURED, ...before.context] });
+  }
+});
+
+test("F4b AC-8: the cap on the context never cuts the not-measured line", () => {
+  const witnesses: Witness[] = Array.from({ length: 120 }, (_, i) => ({
+    kind: "high_fan_in" as const, level: 1 as const, path: `src/very/long/path/number-${i}/module.ts`, rule: "fan_in" as const, detail: "5 referencing files",
+  }));
+  const cp = tierCheckpoint(raise, { ...mkScore(lv({ high_fan_in: 1 }), witnesses), unmeasured: BLIND }, DEFAULT);
+  assert.equal(cp.context[0], NOT_MEASURED);
+  assert.equal(cp.context.at(-1), "… (truncated, see the score evidence)");
+  assert.ok(bytes(JSON.stringify(cp.context)) <= C1_CONTEXT_MAX);
 });
 
 test("CT-2: the prompt is capped at 1024 bytes, cutting only the reason at a code point boundary", () => {
