@@ -52,7 +52,7 @@ const SETTINGS: Readonly<Record<string, Setting>> = {
   "workflows.hybrid.localRetryCap": { after: "steps", changes: { "1": hybrid((h) => void (h.localRetryCap = 1)), "4": hybrid((h) => void (h.localRetryCap = 4)) } },
   "workflows.hybrid.planReviewRounds": { after: "steps", changes: { "1": hybrid((h) => void (h.planReviewRounds = 1)), "4": hybrid((h) => void (h.planReviewRounds = 4)) } },
   "workflows.hybrid.askRaiseToCritical": { after: "steps", changes: { "off": hybrid((h) => void (h.askRaiseToCritical = false)) } },
-  "workflows.hybrid.startAtCloud": { after: "steps", changes: { "off": hybrid((h) => void (h.startAtCloud = false)) } },
+  "workflows.hybrid.startAtCloud": { after: "steps", told: /^plan:/, changes: { "off": hybrid((h) => void (h.startAtCloud = false)) } },
   "workflows.hybrid.finalizeCleanup": { after: "steps", changes: { "off": hybrid((h) => void (h.finalizeCleanup = false)) } },
   "workflows.hybrid.concurrency": { after: "steps", told: /^plan:/, changes: {
     "one lane each": hybrid((h) => void Object.assign(h.concurrency, { local: 1, cloud: 1 })), "more": hybrid((h) => void Object.assign(h.concurrency, { local: 2, cloud: 4 })),
@@ -153,7 +153,7 @@ const SCENARIOS: Readonly<Record<string, Scenario>> = {
     policy: eventful, cfg: () => undefined,
     stops: [
       "checkpoint sdlc-approve-design", "plan_review:-:1", "guardian:-:1", "checkpoint sdlc-shift-q1", "implement:alpha:0 #3", "pre_review:alpha:0:2", "implement:beta:4",
-      "guardian:-:1 #2", "checkpoint sdlc-adjust", "plan_review:-:adj", "usage",
+      "guardian:-:1 #2", "write launch #5", "checkpoint sdlc-adjust", "plan_review:-:adj", "usage",
     ],
   },
   "a wave of three": {

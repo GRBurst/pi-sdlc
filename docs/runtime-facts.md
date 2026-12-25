@@ -193,7 +193,7 @@ worktree and launch writes; `session_shutdown` during a shell, then a new proces
 - **What names a recorded step** (`src/adapter/effect-record.ts`): its kind, label and place, a command's or a question's text, and,
   where a setting decides what an answer was given for, a hash of that (`subject` of the effect): the chunk of a review with its
   summary and flags; for a plan review the limits the plan is over and whether slices are built one at a time; the questions of a
-  consult; the text of a proposal; the tier of `tier.json`. Which settings that leaves free is in the README ("Changing settings of a
+  consult; the text of a proposal; the ledger; the tier of `tier.json`. Which settings that leaves free is in the README ("Changing settings of a
   stopped run"); `test/config-resume.test.ts` changes every one of them at several stops.
 - **A gap of milliseconds.** pew enters an agent's, a shell's or a checkpoint's answer by its position before the step has its own
   entry. A stop between the two **and** a change that puts another step there: the resumed run takes the answer for the new step's.

@@ -220,7 +220,7 @@ function rig(o: RigOptions = {}) {
     ...(o.lanes === undefined ? {} : { lanes: { scheduler: createLaneScheduler(o.lanes), laneOf: (alias: string) => (alias === LOCAL ? "local" as const : "cloud" as const) } }),
   });
   const interpreter: typeof real = { replayed: real.replayed, run: (e, inner) => (interpreted.push(e), real.run(e, inner)) };
-  const perform = makePerform(ctx, { record, interpreter, opened });
+  const perform = makePerform(ctx, { record, interpreter, opened, clock: { now: Date.now, sleep: async () => {} } });
   const wave = (branches: readonly WaveBranchSpec[], waveIndex = 0): Promise<EffectResult> => executeWave({ kind: "runWave", waveIndex, branches }, { ctx, perform, opened });
   return { ctx, opened, interpreted, wave, stop: () => stopper.abort() };
 }

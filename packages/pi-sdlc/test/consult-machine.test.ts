@@ -203,6 +203,7 @@ describe("blocking consult, guardian route (spec §5.6 Blocking, Rulings, Ledger
   test("the ledger write: ledger.json and ledger.md in the launch dir, with the entry", () => {
     assert.deepEqual(writeAt(t, 1), {
       kind: "writeFiles", target: "launch", worktree: null, files: { "ledger.json": ledgerJson([entry], []), "ledger.md": ledgerMarkdown([entry], []) },
+      subject: ledgerJson([entry], []),
     });
   });
   test("the evidence guardian:1: the questions, rulings and routes; kept in the facts", () => {

@@ -90,10 +90,11 @@ export function ledgerMarkdown(ledger: readonly LedgerEntry[], events: readonly 
 }
 
 /** The effect that writes the ledger to the launch dir, outside every scope: `ledger.json` and `ledger.md` of the run's entries and
- * events. The one builder of the consult's and the phase adjust's own ledger write (§5.6: after every consult the machine writes the ledger). */
+ * events. The one builder of the consult's and the phase adjust's own ledger write (§5.6: after every consult the machine writes the ledger).
+ * The guardian's settings route a recorded ruling, so a file that was written under others is not this ledger. */
 export function ledgerWrite(run: { readonly ledger: readonly LedgerEntry[]; readonly ledgerEvents: readonly LedgerEvent[] }): Extract<Effect, { kind: "writeFiles" }> {
   const files = { "ledger.json": ledgerJson(run.ledger, run.ledgerEvents), "ledger.md": ledgerMarkdown(run.ledger, run.ledgerEvents) };
-  return { kind: "writeFiles", target: "launch", worktree: null, files };
+  return { kind: "writeFiles", target: "launch", worktree: null, files, subject: files["ledger.json"] };
 }
 
 /** `SdlcResult.shifts` (§14.3): `consults` and the adjustment slice's id are the machine's, the rest counts the ledger. */
