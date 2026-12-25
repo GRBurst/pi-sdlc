@@ -355,14 +355,31 @@ describe("P6, P7, P8: history, clean, branch free", () => {
   });
 });
 
-describe("P8: the partial branch of an earlier run (follow-ups 0.5, A9)", () => {
+describe("P8: the partial branch is there (follow-ups 0.5, A9, A14)", () => {
   const ref = "refs/heads/feature/add-a-feature-partial";
   const there = errs({ ...good(), partial: partialWith({ exists: true }) });
 
-  test("it refuses the launch while it is there, and says what the branch is", () => {
+  test("it refuses the launch while it is there, and says what the branch can be: a run's that works, was stopped or ended early, of this task or another, or a finished feature branch", () => {
     assert.deepEqual(there.map((x) => x.check), ["P8"]);
-    assert.match(there[0].message, /the partial branch refs\/heads\/feature\/add-a-feature-partial already exists/);
-    assert.match(there[0].message, /a run of this task that does not complete keeps its accepted slices there/);
+    const m = there[0].message;
+    assert.ok(m.startsWith("the partial branch refs/heads/feature/add-a-feature-partial already exists. "), m);
+    assert.match(m, /A run of this task, or of one whose name shortens to the same, keeps its accepted slices there while it works, once it was stopped and when it ended early/);
+    assert.match(m, /it can also be the finished feature branch of a task with this name/);
+  });
+
+  test("a run that works is left alone and a stopped one resumed; only then is the branch renamed or deleted", () => {
+    const m = there[0].message;
+    const order = ["git log feature/add-a-feature-partial", "If its run still works, let it end", "if it was stopped or interrupted, resume it (/workflow)", "Else rename it (git branch -m ", "or delete it (git branch -d "].map((x) => m.indexOf(x));
+    assert.ok(order.every((at, i) => at > (order[i - 1] ?? 0)), `${order.join()}: ${m}`);
+    assert.match(m, /begin its text with other words/);
+  });
+
+  test("a feature branch whose name ends as a partial branch's may be the one of another task's run", () => {
+    const e = errs({ ...good(), branch: branchWith({ exists: true, ref: "refs/heads/sdlc/add-a-flag-partial" }) });
+    assert.deepEqual(e.map((x) => x.message), [
+      "the feature branch refs/heads/sdlc/add-a-flag-partial already exists: a run of a task named add-a-flag keeps its accepted slices on a branch of this name. Look at it (git log sdlc/add-a-flag-partial) before you rename or delete it",
+    ]);
+    assert.deepEqual(errs({ ...good(), branch: branchWith({ exists: true, ref: "refs/heads/sdlc/add-a-flag" }) }).map((x) => x.message), ["the feature branch refs/heads/sdlc/add-a-flag already exists"]);
   });
 
   test("it says what the owner can do, by the branch's short name, and which command loses work", () => {

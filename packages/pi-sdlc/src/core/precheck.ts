@@ -92,14 +92,28 @@ const trimSlashes = (p: string): string => (p.length > 1 ? p.replace(/\/+$/, "")
 /** git's text in a message: one line, at most `GIT_ERROR_MAX_BYTES`. */
 const gitText = (s: string): string => clip(oneLine(s), GIT_ERROR_MAX_BYTES);
 
-/** P8 for a partial branch that is there: what it is and what the owner can do with it. A command that loses work is named as one. */
+const shortName = (ref: string): string => ref.replace(/^refs\/heads\//, "");
+
+/** P8 for a partial branch that is there: what it can be and what the owner can do with it. Nothing here tells whose it is: a slug is a
+ * task's first characters, and a task whose name ends in "partial" has its feature branch here. A command that loses work is named as one. */
 function partialThere(ref: string): string {
-  const name = ref.replace(/^refs\/heads\//, "");
+  const name = shortName(ref);
   return (
-    `the partial branch ${ref} already exists: a run of this task that does not complete keeps its accepted slices there. ` +
-    `Look at it (git log ${name}), then rename it (git branch -m ${name} <new-name>) or delete it ` +
-    `(git branch -d ${name}, which refuses while its work is not merged; -D deletes it even so, and that work is then on no branch of yours)`
+    `the partial branch ${ref} already exists. A run of this task, or of one whose name shortens to the same, keeps its accepted slices there ` +
+    `while it works, once it was stopped and when it ended early; it can also be the finished feature branch of a task with this name. ` +
+    `Look at it first (git log ${name}). If its run still works, let it end; if it was stopped or interrupted, resume it (/workflow): it goes on with ` +
+    `this branch and deletes it when it completes. To run this task beside it, begin its text with other words. ` +
+    `Else rename it (git branch -m ${name} <new-name>) or delete it (git branch -d ${name}, which refuses while its work is not merged; ` +
+    `-D deletes it even so, and that work is then on no branch of yours)`
   );
+}
+
+/** P8 for a feature branch that is there. One whose name ends as a partial branch's may be just that, of a run that works. */
+function featureThere(ref: string): string {
+  const name = shortName(ref);
+  const other = /([^/]+)-partial$/.exec(name)?.[1];
+  const hint = other === undefined ? "" : `: a run of a task named ${other} keeps its accepted slices on a branch of this name. Look at it (git log ${name}) before you rename or delete it`;
+  return `the feature branch ${ref} already exists${hint}`;
 }
 
 /** P3's rule for a parsed task (the one source: the checks and the host's P8 gate): the reason, or null. */
@@ -145,7 +159,7 @@ export function evaluatePrechecks(f: PrecheckFacts): PrecheckVerdict {
     if (git.statusError !== undefined) fail("P7", `cannot read the working tree's state (${gitText(git.statusError)})`);
     else if (git.porcelain !== "") fail("P7", "the working tree is not clean (`git status --porcelain` is not empty): commit or stash first");
     if (f.branch?.error !== undefined) fail("P8", `cannot check the feature branch ${f.branch.ref} (${gitText(f.branch.error)})`);
-    else if (f.branch !== null && f.branch.exists) fail("P8", `the feature branch ${f.branch.ref} already exists`);
+    else if (f.branch !== null && f.branch.exists) fail("P8", featureThere(f.branch.ref));
     if (f.partial?.error !== undefined) fail("P8", `cannot check the partial branch ${f.partial.ref} (${gitText(f.partial.error)})`);
     else if (f.partial !== null && f.partial.exists) fail("P8", partialThere(f.partial.ref));
   }

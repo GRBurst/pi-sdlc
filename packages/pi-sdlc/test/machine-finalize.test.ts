@@ -1403,9 +1403,16 @@ describe("finalize (3): the feature branch (spec §9)", () => {
     assert.equal(result.message.split("\n").slice(1).join("\n"), "the feature branch sdlc/context-flag was not created: git branch exited 128\nskipped: the archive");
   });
 
-  test("a branch effect that fails fails the run, listing the rest", () => {
-    const { result } = drive({ "branch:-:0": err("SHELL_FAILED", "spawn") });
-    assert.equal(result.message, "it is not known whether the feature branch sdlc/context-flag was created: SHELL_FAILED: spawn\nskipped: removing the worktrees");
+  test("no answer, or one that does not tell: the run fails, listing the rest, and claims neither a branch nor none", () => {
+    for (const [answer, why] of [
+      [err("SHELL_FAILED", "spawn"), "SHELL_FAILED: spawn"],
+      [ok("x"), "unexpected result (a shell result)"],
+      [shell(null, "", "killed\n"), "git branch was ended by a signal: killed"],
+    ] as const) {
+      const { result } = drive({ "branch:-:0": answer });
+      assert.equal(result.message, `it is not known whether the feature branch sdlc/context-flag was created: ${why}\nskipped: removing the worktrees`);
+      assert.deepEqual([result.status, result.featureBranch], ["failed", null]);
+    }
   });
 
   test("a stderr longer than 1024 bytes is clipped", () => {
