@@ -48,6 +48,8 @@ export interface LaunchStore {
   record(call: LaunchCall): Promise<RecordResult>;
   /** The recorded call of a nonce that is not bound yet (deep-frozen; G1 clones it). */
   pending(nonce: string): LaunchCall | undefined;
+  /** Whether any call is pending (recorded, not bound yet). */
+  hasPending(): boolean;
   /** Drop a pending, unbound nonce from memory (its launch message was never sent: M2.7 review H2); true iff
    * dropped. An unknown or bound nonce, or one still being recorded, is left alone (false). No file is
    * touched: the command removes its launch dir itself. */
@@ -128,6 +130,11 @@ export function createLaunchStore(deps: LaunchStoreDeps): LaunchStore {
     pending(nonce) {
       const e = entries.get(nonce);
       return e !== undefined && e.runId === null ? e.call : undefined;
+    },
+
+    hasPending() {
+      for (const e of entries.values()) if (e.runId === null) return true;
+      return false;
     },
 
     discard(nonce) {

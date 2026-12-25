@@ -13,12 +13,14 @@ export interface ToolCallEvent {
 export type ToolCallVerdict = { block: true; reason: string } | undefined;
 
 export interface GuardDeps {
-  store: Pick<LaunchStore, "pending">;
+  store: Pick<LaunchStore, "pending" | "hasPending">;
   /** The runIds of this session's sdlc-hybrid runs (filled by `sdlcHybrid` from `ctx.run.runId`), read live. */
   runs: ReadonlySet<string>;
 }
 
 export const LAUNCH_REASON = "sdlcHybrid runs only from a pending launch: start it with /sdlc-hybrid";
+/** The refusal while a launch is pending: the right call is the one the launch message gave (no nonce, nothing to retype). */
+export const LAUNCH_REASON_PENDING = "sdlcHybrid runs only from a pending launch: a launch is pending, so call the workflow tool once with exactly the args that the launch message gave";
 export const RESPOND_REASON = "sdlc-hybrid checkpoints are answered by the owner in /workflow; do not answer them";
 export const RETRY_REASON = "sdlc-hybrid runs are relaunched with /sdlc-hybrid, not retried";
 
@@ -46,6 +48,8 @@ function nonceOf(args: unknown): unknown {
 export function makeToolCallGuard(deps: GuardDeps): (event: ToolCallEvent) => ToolCallVerdict {
   const isSdlcRun = (runId: unknown): boolean => typeof runId === "string" && deps.runs.has(runId);
 
+  const launchReason = (): string => (deps.store.hasPending() ? LAUNCH_REASON_PENDING : LAUNCH_REASON);
+
   return (event) => {
     const input = event.input;
     if (!isRecord(input)) return undefined;
@@ -58,8 +62,8 @@ export function makeToolCallGuard(deps: GuardDeps): (event: ToolCallEvent) => To
           Object.assign(input, structuredClone(call));
           return undefined;
         }
-        if (typeof input.name === "string" && input.name.trim() === LAUNCH_NAME) return block(LAUNCH_REASON);
-        if (typeof input.script === "string" && input.script.includes("sdlcHybrid")) return block(LAUNCH_REASON);
+        if (typeof input.name === "string" && input.name.trim() === LAUNCH_NAME) return block(launchReason());
+        if (typeof input.script === "string" && input.script.includes("sdlcHybrid")) return block(launchReason());
         return undefined;
       }
       case "workflow_respond":

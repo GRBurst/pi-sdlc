@@ -7,11 +7,11 @@ import { lstat as lstatP, open as openP, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
-import { makeToolCallGuard, RESPOND_REASON, RETRY_REASON } from "../src/adapter/guards.ts";
+import { LAUNCH_REASON, LAUNCH_REASON_PENDING, makeToolCallGuard, RESPOND_REASON, RETRY_REASON } from "../src/adapter/guards.ts";
 import { createLaunchDir } from "../src/adapter/launch-dir.ts";
 import { writeCallFile } from "../src/adapter/launch-record.ts";
 import type { RecordFs } from "../src/adapter/launch-record.ts";
-import { buildLaunchCall } from "../src/core/launch.ts";
+import { buildLaunchCall, LAUNCH_SCRIPT } from "../src/core/launch.ts";
 import type { LaunchCall } from "../src/core/launch.ts";
 
 const NONCE = "0b4f3c1e-2a6d-4e8f-9b10-3c5d7e9f1a2b";
@@ -543,7 +543,7 @@ test("G1: a workflow script naming sdlcHybrid without a pending nonce is blocked
     const before = clone(input);
     const verdict = await guard({ toolName: "workflow", input });
     assert.ok(verdict && verdict.block === true, JSON.stringify(input));
-    assert.ok(verdict.reason.includes("/sdlc-hybrid"), verdict.reason);
+    assert.equal(verdict.reason, LAUNCH_REASON_PENDING);
     assert.deepEqual(input, before);
   }
   // a consumed (bound) nonce is no longer pending: a second launch with it is blocked too
@@ -589,7 +589,7 @@ test("G1: every call named sdlc-hybrid without a pending nonce is blocked, obfus
     const before = clone(input);
     const verdict = await guard({ toolName: "workflow", input });
     assert.ok(verdict && verdict.block === true, JSON.stringify(input));
-    assert.ok(verdict.reason.includes("/sdlc-hybrid"), verdict.reason);
+    assert.equal(verdict.reason, LAUNCH_REASON_PENDING);
     assert.deepEqual(input, before);
   }
 });
@@ -708,4 +708,47 @@ test("G1: the recorded concurrency replaces the model's", async () => {
   const input: Record<string, unknown> = { ...clone(c), concurrency: 16 };
   assert.equal(await guard({ toolName: "workflow", input }), undefined);
   assert.equal(input.concurrency, 4);
+});
+
+// ---------- the refusal text: pending or not ----------
+
+test("the refusal of a launch without a pending call keeps the present text", async () => {
+  const store = createLaunchStore({ version: "1.0.0", agentDir: AGENT, writeFile: fakeFs().writeFile });
+  const guard = makeToolCallGuard({ store, runs: new Set<string>() });
+  assert.equal(store.hasPending(), false);
+  assert.deepEqual(await guard({ toolName: "workflow", input: { name: "sdlc-hybrid", script: LAUNCH_SCRIPT } }), { block: true, reason: LAUNCH_REASON });
+});
+
+test("the refusal while a launch is pending says so and names the workflow call with the launch message's args", async () => {
+  const { guard, store } = await setup();
+  assert.equal(store.hasPending(), true);
+  const verdict = await guard({ toolName: "workflow", input: { name: "sdlc-hybrid", script: LAUNCH_SCRIPT, args: { task: "x" } } });
+  assert.deepEqual(verdict, { block: true, reason: LAUNCH_REASON_PENDING });
+  assert.match(LAUNCH_REASON_PENDING, /pending/);
+  assert.match(LAUNCH_REASON_PENDING, /workflow tool/);
+  assert.match(LAUNCH_REASON_PENDING, /exactly the args that the launch message gave/);
+  assert.equal(LAUNCH_REASON_PENDING.includes(NONCE), false, "no nonce in the text");
+  assert.equal(LAUNCH_REASON_PENDING.includes("/sdlc-hybrid"), false, "it does not send the owner to type the command again");
+});
+
+test("the script form of the refusal gets the pending text too", async () => {
+  const { guard } = await setup();
+  assert.deepEqual(await guard({ toolName: "workflow", input: { name: "other", script: "return await sdlcHybrid(args)" } }), { block: true, reason: LAUNCH_REASON_PENDING });
+});
+
+test("the refusal reverts to the present text once the pending call is bound", async () => {
+  const { guard, store, c } = await setup();
+  assert.equal((await store.consume(clone(c.args), "run-1")).status, "ok");
+  assert.equal(store.hasPending(), false);
+  assert.deepEqual(await guard({ toolName: "workflow", input: { name: "sdlc-hybrid", script: LAUNCH_SCRIPT } }), { block: true, reason: LAUNCH_REASON });
+});
+
+test("hasPending: false after a discard, true for another pending nonce", async () => {
+  const store = createLaunchStore({ version: "1.0.0", agentDir: AGENT, writeFile: fakeFs().writeFile });
+  await store.record(call());
+  await store.record(call({ nonce: NONCE2 }));
+  assert.equal(store.discard(NONCE), true);
+  assert.equal(store.hasPending(), true);
+  assert.equal(store.discard(NONCE2), true);
+  assert.equal(store.hasPending(), false);
 });
