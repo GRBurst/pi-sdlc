@@ -626,6 +626,7 @@ export interface TierScore {
   vetoes: RiskSignalKind[];
   tier: Tier;
   undecided: string | null; // why the extraction could not decide (tier is then critical)
+  unmeasured: RiskSignalKind[]; // the kinds no extractor could see (F4b)
 }
 
 /** The owner's answer to the one tier question. */
@@ -634,4 +635,15 @@ export interface TierQuestion {
   previous: Tier;
   direction: "raise" | "lower";
   approved: boolean;
+}
+
+/** `tier.json` in the launch dir (F4): the run's tier decision, in enums, numbers and booleans only. */
+export interface TierRecord {
+  version: 1;
+  tier: Tier; // the one the run goes on with
+  design: Tier;
+  floor: Tier | null;
+  score: { tier: Tier; points: number; undecided: boolean; levels: Record<RiskSignalKind, Level>; unmeasured: RiskSignalKind[] };
+  askable: boolean; // whether some score could have led to the question
+  question: TierQuestion | null;
 }

@@ -632,3 +632,27 @@ test("NEG-3: the score never depends on Design.riskSignals, design.tier or the d
   // and the model text other than the slice paths changes nothing
   assert.equal(evA, runEvidence(pB));
 });
+// ---------------------------------------------------------------- F4b: what the rules could not see
+
+const BLIND = [
+  "public_or_wire_contract", "auth_security_trust", "schema_serialization_migration", "concurrency_unsafe_ffi", "destructive_irreversible",
+];
+
+test("F4b AC-7: without a tracked manifest and a configured command the five other kinds are unmeasured", () => {
+  const start = scoreStart(plan([{ files: ["src/a.ts"], tests: [] }]), SCORING, MARKERS);
+  const scoreWith = (tracked: string[], scoring: ScoringConfig) => scoreOf(applyTree(start, treeOut(...tracked), MARKERS), scoring);
+  const command = { ...SCORING, commands: [{ name: "scan", cmd: "true" }] };
+
+  assert.deepEqual(scoreWith(["src/a.ts"], SCORING).unmeasured, BLIND);
+  assert.deepEqual(scoreWith(["src/a.ts"], { ...SCORING, commands: [] }).unmeasured, BLIND);
+  assert.deepEqual(scoreWith(["src/a.ts", MANIFEST_PATH], SCORING).unmeasured, []);
+  assert.deepEqual(scoreWith(["src/a.ts"], command).unmeasured, []);
+});
+
+test("F4b AC-7: unmeasured changes no score, veto or tier, and is not in the score evidence", () => {
+  const state = applyTree(scoreStart(plan([{ files: ["src/a.ts"], tests: [] }]), SCORING, MARKERS), treeOut("src/a.ts"), MARKERS);
+  const blind = scoreOf(state, SCORING);
+  const seen = scoreOf({ ...state, manifestTracked: true }, SCORING);
+  assert.deepEqual({ ...blind, unmeasured: [] }, seen);
+  assert.equal(scoreEvidence(blind, SCORING), scoreEvidence(seen, SCORING));
+});

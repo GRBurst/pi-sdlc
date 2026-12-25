@@ -230,6 +230,9 @@ export function markUndecided(state: ScoreState, read: string, detail: string): 
 
 const RULE_ORDER = { surface: 0, command: 1, fan_in: 2, tests: 3 } as const;
 
+/** The kinds no built-in extractor produces: only a surfaces manifest or a witness command sees them. */
+const DECLARED_KINDS = RISK_SIGNAL_KINDS.filter((k) => k !== "high_fan_in" && k !== "thin_or_missing_tests");
+
 export function scoreOf(state: ScoreState, scoring: ScoringConfig): TierScore {
   const all = [...state.witnesses];
   if (state.undecided === null) {
@@ -257,9 +260,11 @@ export function scoreOf(state: ScoreState, scoring: ScoringConfig): TierScore {
     RISK_SIGNAL_KINDS.map((k) => [k, witnesses.reduce<number>((m, w) => (w.kind === k && w.level > m ? w.level : m), 0)]),
   ) as Record<RiskSignalKind, Level>;
   const r = scoreTier(levels, scoring);
+  const declared = state.manifestTracked || (scoring.commands?.length ?? 0) > 0;
   return {
     levels, witnesses, score: r.score, vetoes: r.vetoes,
     tier: state.undecided !== null ? "critical" : r.tier, undecided: state.undecided,
+    unmeasured: declared ? [] : [...DECLARED_KINDS],
   };
 }
 

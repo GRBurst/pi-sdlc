@@ -877,7 +877,7 @@ describe("M6.24 review: report survivors (R21, R30)", () => {
 describe("AC-14: the `## Tier` section directly after `## Message`", () => {
   const LEVELS = { high_fan_in: 2, public_or_wire_contract: 0, auth_security_trust: 0, schema_serialization_migration: 0, concurrency_unsafe_ffi: 0, thin_or_missing_tests: 1, destructive_irreversible: 0 } as const;
   const wit = (i: number, over: Partial<Witness> = {}): Witness => ({ kind: "high_fan_in", level: 2, path: `src/f${i}.ts`, rule: "fan_in", detail: `${i} files`, ...over });
-  const score = (over: Partial<TierScore> = {}): TierScore => ({ levels: { ...LEVELS }, witnesses: [wit(1)], score: 4, vetoes: [], tier: "standard", undecided: null, ...over });
+  const score = (over: Partial<TierScore> = {}): TierScore => ({ levels: { ...LEVELS }, witnesses: [wit(1)], score: 4, vetoes: [], tier: "standard", undecided: null, unmeasured: [], ...over });
   const POINTS = { high_fan_in: 3, public_or_wire_contract: 0, auth_security_trust: 0, schema_serialization_migration: 0, concurrency_unsafe_ffi: 0, thin_or_missing_tests: 1, destructive_irreversible: 0 };
   const tierFacts = (sc: TierScore | null, question: TierQuestion | null = null, proposed: Tier | null = "standard", floor: Tier | null = null): ReportFacts =>
     ({ ...NONE, tier: { proposed, floor, score: sc, points: sc === null ? null : POINTS, thresholds: { standard: 2, critical: 5 }, question } });

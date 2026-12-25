@@ -21,7 +21,7 @@ const lv = (o: Partial<Levels>): Levels => ({ ...zero(), ...o });
 /** A TierScore over `levels` under `scoring`, as scoreOf would produce it. */
 function mkScore(levels: Levels, witnesses: Witness[] = [], undecided: string | null = null, scoring: ScoringConfig = DEFAULT): TierScore {
   const r = scoreTier(levels, scoring);
-  return { levels, witnesses, score: r.score, vetoes: r.vetoes, tier: undecided !== null ? "critical" : r.tier, undecided };
+  return { levels, witnesses, score: r.score, vetoes: r.vetoes, tier: undecided !== null ? "critical" : r.tier, undecided, unmeasured: [] };
 }
 
 const raise: TierAsk = { kind: "ask", recommended: "critical", previous: "standard", direction: "raise" };
