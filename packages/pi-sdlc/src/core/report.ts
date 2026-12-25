@@ -5,10 +5,11 @@ import { sliceLanguages } from "./languages.ts";
 import { driftRate, isShift } from "./ledger.ts";
 import type { AttemptFlags, RunFacts } from "./state.ts";
 import { STEP_REGISTRY } from "./steps.ts";
-import { cell, code, fenceLines, firstLine, inline, oneLine } from "./text.ts";
+import { againReason } from "./prompts.ts";
+import { cell, code, fenceLines, firstLine, inline, oneLine, span } from "./text.ts";
 import { scoreTier } from "./scoring.ts";
 import { RISK_SIGNAL_KINDS } from "./types.ts";
-import type { LedgerEntry, LedgerEvent, Requirement, RiskSignalKind, SdlcResult, StartContextItem, Tier, TierQuestion, TierScore, UsageReport, UsageRow, UsageTotals } from "./types.ts";
+import type { LedgerEntry, LedgerEvent, Requirement, Restart, RiskSignalKind, SdlcResult, StartContextItem, Tier, TierQuestion, TierScore, UsageReport, UsageRow, UsageTotals } from "./types.ts";
 
 /** One AGENT record as the usage reader hands it over (spec §11): label, physical model, accounting. The reader
  * passes agent records only: shell labels (`check:…`, `cleanup-head:…`) are not aggregated (spec §11). A missing
@@ -169,6 +170,7 @@ export interface ReportFacts {
   readonly flags: readonly AttemptFlags[];
   readonly languages: readonly string[];
   readonly tier: TierFacts;
+  readonly restarts: readonly Restart[];
 }
 
 /** The report's facts of a run: the design's requirements, the plan's slices (the last one the adjustment slice once one was
@@ -185,6 +187,7 @@ export function reportFacts(run: RunFacts, cfg: SdlcConfig): ReportFacts {
     guardian: run.guardianOn ? { consults: run.guardian.consults, generation: run.guardian.generation } : null,
     flags: run.flags,
     languages: run.languages,
+    restarts: run.restarts ?? [],
     tier: {
       proposed: run.design?.tier ?? null, floor: run.input.tierFloor ?? null, score: run.score,
       points: run.score === null ? null : scoreTier(run.score.levels, cfg.workflows.hybrid.scoring).points,
@@ -209,6 +212,15 @@ function requirementLines(result: SdlcResult, f: ReportFacts): string[] {
     const ok = covering.length > 0 && covering.every((id) => accepted.has(id));
     return [r.id, r.kind, r.text, covering.length === 0 ? "-" : covering.join(", "), ok ? "yes" : "no"];
   }));
+}
+
+/** One item per accepted slice, under it a line for each time it began again. */
+function sliceLines(result: SdlcResult, f: ReportFacts): string[] {
+  if (result.slices.length === 0) return ["none"];
+  return result.slices.flatMap((s) => [
+    `- ${code(s.id)}: ${count(s.attempts, "attempt")}, ${code(s.finalModel)}, ${s.audited ? "audited" : "not audited"}, ${s.implLines} impl lines`,
+    ...f.restarts.filter((r) => r.sliceId === s.id).map((r) => `  - attempt ${r.attempt} began again: ${againReason(r, span)}`),
+  ]);
 }
 
 /** (3) The Conceptual Shift Overview (D22, GD §8). */
@@ -311,9 +323,7 @@ export function renderReport(result: SdlcResult, startContext: readonly StartCon
     `- partial branch: ${result.partialBranch === null ? "none" : code(result.partialBranch)}`,
     ...result.worktrees.map((w) => `- kept worktree ${code(w.name)}: ${code(w.path)} (branch ${code(w.branch)})`),
     "", "## Requirements", "", ...requirementLines(result, facts),
-    "", "## Slices", "",
-    ...list(result.slices.map((s) =>
-      `${code(s.id)}: ${s.attempts} attempt${s.attempts === 1 ? "" : "s"}, ${code(s.finalModel)}, ${s.audited ? "audited" : "not audited"}, ${s.implLines} impl lines`)),
+    "", "## Slices", "", ...sliceLines(result, facts),
     "", "## Conceptual Shift Overview", "", ...shiftLines(result, facts),
     "", "## Flags", "", ...flagSection(result, facts),
     "", "## Languages", "", ...languageLines(facts),

@@ -11,7 +11,7 @@ import { roleAlias } from "./routing.ts";
 import { stepRetries, stepSchema } from "./steps.ts";
 import { utf8Bytes } from "./text.ts";
 import type {
-  CheckRecord, Design, Effect, EffectResult, LedgerEntry, LedgerEvent, Role, RunInput, SdlcResult, Status, Step, TddPlan, Tier, TierQuestion, TierScore,
+  CheckRecord, Design, Effect, EffectResult, LedgerEntry, LedgerEvent, Restart, Role, RunInput, SdlcResult, Status, Step, TddPlan, Tier, TierQuestion, TierScore,
 } from "./types.ts";
 
 /** The phase modules of spec §13, in run order. */
@@ -131,6 +131,8 @@ export interface RunFacts {
   readonly waves: number;
   /** The slices accepted so far, in the order of their acceptance, which need not be the plan's. */
   readonly slices: readonly SliceOutcome[];
+  /** Every time a slice began again, in order, for the report; absent: none did. */
+  readonly restarts?: readonly Restart[];
   /** v0.2.0 (spec §5.6, §14.3): every question of the run, one entry each, never removed (L1: a merged duplicate adds a source). */
   readonly ledger: readonly LedgerEntry[];
   /** The rotations and guardian failures, in arrival order, each with its consult number (L1). */

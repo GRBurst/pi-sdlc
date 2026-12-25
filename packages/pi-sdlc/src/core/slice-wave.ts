@@ -21,12 +21,12 @@ import { CLEAN, GIT } from "./merge-queue.ts";
 import { resumeText } from "./prompts.ts";
 import type { ToldQuestion } from "./prompts.ts";
 import {
-  advanceAttempt, capTurn, exitMessage, fixAttempt, isAskedTurn, isAttemptState, isWhere, redAttempt, resumeTurn,
+  advanceAttempt, againFor, capTurn, exitMessage, fixAttempt, isAgain, isAskedTurn, isAttemptState, isWhere, redAttempt, resumeTurn,
 } from "./slice-attempt.ts";
 import type { AskedTurn, AttemptCtx, AttemptFailure, AttemptNews, AttemptState, AttemptStep, Raised, Where } from "./slice-attempt.ts";
 import { isOutcome } from "./slice-merge.ts";
 import type { AttemptFlags, KeptEvidence, SliceOutcome } from "./state.ts";
-import type { EffectResult, ScopePath, Slice, WaveBranchFinish, WaveBranchSpec, WaveBranchStep, WaveJsonValue } from "./types.ts";
+import type { Again, EffectResult, Restart, ScopePath, Slice, WaveBranchFinish, WaveBranchSpec, WaveBranchStep, WaveJsonValue } from "./types.ts";
 import { normalizeOwnedPath, ownedPaths } from "./waves.ts";
 
 const isListOf = (x: unknown, item: (v: unknown) => boolean): boolean => Array.isArray(x) && x.every(item);
@@ -56,7 +56,7 @@ export function isBranchStart(x: unknown): x is BranchStart {
 export const whereOf = (s: BranchStart): Where => (s.kind === "resume" ? s.turn.w : s.w);
 
 /** The slice of attempt `w` begins again, through no fault of the model's: the next attempt, on the same rung, no failure recorded. */
-export const beginAgain = (w: Where): BranchStart => ({ kind: "fresh", w: { ...w, a: w.a + 1, red: false } });
+export const beginAgain = (w: Where, again: Again): BranchStart => ({ kind: "fresh", w: { ...w, a: w.a + 1, red: false, again } });
 
 // ---- the batch ----
 
@@ -82,10 +82,10 @@ export function chooseBatch(open: readonly BranchStart[], slices: readonly Slice
   return { batch, rest };
 }
 
-/** Whether a ruling's added paths touch `slice`: finished beside them, it was built on a scope that no longer holds. */
-export function meetsPaths(slice: Slice, added: readonly string[]): boolean {
+/** The paths a ruling added that touch `slice`: finished beside them, it was built on a scope that no longer holds. */
+export function metPaths(slice: Slice, added: readonly string[]): string[] {
   const owned = ownedPaths(slice);
-  return added.some((p) => owned.has(normalizeOwnedPath(p)));
+  return [...new Set(added.filter((p) => owned.has(normalizeOwnedPath(p))))];
 }
 
 // ---- the tree of the slice on the tip ----
@@ -136,6 +136,8 @@ export interface BranchNews {
   readonly raised: readonly Raised[];
   readonly evidence: readonly KeptEvidence[];
   readonly flags: readonly AttemptFlags[];
+  /** Absent: the branch did not begin its slice again. */
+  readonly restart?: Restart;
 }
 
 /** How a branch ended: the slice accepted, with the attempt that was; a turn that waits for answers, its questions the last raised;
@@ -154,6 +156,7 @@ const FAILED = "SLICE_FAILED";
 
 function add(news: BranchNews, s: AttemptNews): BranchNews {
   return {
+    ...news,
     raised: s.raised === null ? news.raised : [...news.raised, s.raised],
     evidence: [...news.evidence, ...s.evidence],
     flags: [...news.flags, ...s.flags],
@@ -164,13 +167,15 @@ function add(news: BranchNews, s: AttemptNews): BranchNews {
 const json = (x: object): WaveJsonValue => JSON.parse(JSON.stringify(x)) as WaveJsonValue;
 
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
+const isRestart = (x: unknown): boolean => isObj(x) && isStr(x.sliceId) && isCount(x.attempt) && isAgain(x);
 
 function isNews(x: unknown): x is BranchNews {
   if (!isObj(x)) return false;
   return (
     isListOf(x.raised, (r) => isObj(r) && isListOf(r.questions, (v) => questionValue(v) !== null) && isSource(r.source)) &&
     isListOf(x.evidence, (e) => isObj(e) && isStr(e.label) && isStr(e.content)) &&
-    isListOf(x.flags, (f) => isObj(f) && isStr(f.sliceId) && [f.attempt, f.hygiene, f.tamper].every(isCount) && isStrs(f.lines) && typeof f.failed === "boolean")
+    isListOf(x.flags, (f) => isObj(f) && isStr(f.sliceId) && [f.attempt, f.hygiene, f.tamper].every(isCount) && isStrs(f.lines) && typeof f.failed === "boolean") &&
+    (x.restart === undefined || isRestart(x.restart))
   );
 }
 
@@ -262,7 +267,9 @@ export function waveBranch(cfg: SdlcConfig, c: AttemptCtx, start: BranchStart, t
       }
     }
   }
-  const begin = (w: Where): Step => follow(NO_NEWS, w, redAttempt(cfg, c, w));
+  /** A red-first attempt on the tip; of a slice that begins again with it, the run is told why. */
+  const begin = (w: Where): Step =>
+    follow(w.again === undefined ? NO_NEWS : { ...NO_NEWS, restart: { sliceId: id, attempt: w.a, ...w.again } }, w, redAttempt(cfg, c, w));
 
   /** The tree is on the tip: the slice goes on. */
   function onTip(s: BranchStart): Step {
@@ -286,7 +293,8 @@ export function waveBranch(cfg: SdlcConfig, c: AttemptCtx, start: BranchStart, t
       case "conflict": {
         // the slice begins again on the tip, which the command has left; the fix that never ran leaves its number to that attempt
         const w = { ...whereOf(s), base: tip };
-        return begin(s.kind === "resume" ? whereOf(beginAgain(w)) : w);
+        const again = againFor("conflict", []); // the command names no paths
+        return begin(s.kind === "resume" ? whereOf(beginAgain(w, again)) : { ...w, again });
       }
       case "ok": {
         if (step !== "carry") return onTip(s);

@@ -19,12 +19,12 @@ import { beginConsult, blocksTurn, declinedPaths, enterAsked, isConsultState, is
 import type { AskedQuestion, ConsultState, ConsultStep } from "./consult.ts";
 import { clip, isObj, isStr, isStrs, questionValue } from "./decode.ts";
 import type { ToldQuestion } from "./prompts.ts";
-import { firstWhere, isAskedTurn, isWhere, nextAttempt } from "./slice-attempt.ts";
+import { againFor, firstWhere, isAskedTurn, isWhere, nextAttempt } from "./slice-attempt.ts";
 import type { AskedTurn, AttemptCtx, AttemptFailure, Where } from "./slice-attempt.ts";
 import { applyScope, hear, kept, look } from "./slice-facts.ts";
 import { advanceMergeQueue, isMergeQueueState, isOutcome, startMergeQueue } from "./slice-merge.ts";
 import type { MergeQueueAdvance, MergeQueueContext, MergeQueueResult, MergeQueueState } from "./slice-merge.ts";
-import { beginAgain, chooseBatch, isBranchStart, meetsPaths, readWave, waveBranch, whereOf } from "./slice-wave.ts";
+import { beginAgain, chooseBatch, isBranchStart, metPaths, readWave, waveBranch, whereOf } from "./slice-wave.ts";
 import type { BranchEnd, BranchStart } from "./slice-wave.ts";
 import type { RunFacts, SliceOutcome } from "./state.ts";
 import { oneLine } from "./text.ts";
@@ -151,6 +151,8 @@ function enter(run: RunFacts, cfg: SdlcConfig, start: BranchStart, end: BranchEn
       next = heard.run;
     } else next = enterAsked(heard.run, heard.asked, source);
   });
+  const { restart } = end.news;
+  if (restart !== undefined) next = { ...next, restarts: [...(next.restarts ?? []), restart] };
   return { run: kept(next, end.news), waiting };
 }
 
@@ -247,10 +249,11 @@ const queueContext = (run: RunFacts, cfg: SdlcConfig, plan: TddPlan, launchHead:
 function land(run: RunFacts, cfg: SdlcConfig, tally: Tally): WaveStep {
   const { plan, integration, launchHead } = run;
   if (plan === null || integration === null || launchHead === null) return lost(run, "integration worktree");
-  const holds = ({ w }: Finished): boolean => !meetsPaths(plan.slices[w.index], tally.added);
   if (tally.finished.some(({ w }) => plan.slices[w.index] === undefined)) return lost(run, "finished slice");
-  const next: Tally = { ...tally, rest: [...tally.rest, ...tally.finished.filter((f) => !holds(f)).map((f) => beginAgain(f.w))] };
-  const candidates = tally.finished.filter(holds).map(({ outcome }) => ({ outcome }));
+  const finished = tally.finished.map((f) => ({ ...f, met: metPaths(plan.slices[f.w.index], tally.added) }));
+  const overtaken = finished.filter((f) => f.met.length > 0).map((f) => beginAgain(f.w, againFor("ruling", f.met)));
+  const next: Tally = { ...tally, rest: [...tally.rest, ...overtaken] };
+  const candidates = finished.filter((f) => f.met.length === 0).map(({ outcome }) => ({ outcome }));
   return candidates.length === 0 ? goOn(run, cfg, next) : queued(run, cfg, next, startMergeQueue(candidates, integration, queueContext(run, cfg, plan, launchHead)));
 }
 
@@ -269,7 +272,7 @@ function landed(before: RunFacts, cfg: SdlcConfig, tally: Tally, q: MergeQueueRe
     const c = w === undefined ? null : look(run, w.index);
     if (w === undefined || c === null || !c.ok) return lost(run, `finished slice ${e.sliceId}`);
     if (e.why === "conflict") {
-      rest.push(beginAgain(w));
+      rest.push(beginAgain(w, againFor("conflict", e.files ?? [])));
       continue;
     }
     const fail: AttemptFailure = { kind: "regression", detail: e.detail, findings: [] };

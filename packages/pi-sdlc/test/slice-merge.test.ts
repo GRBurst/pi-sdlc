@@ -145,6 +145,14 @@ describe("the queue as a machine", () => {
     assert.equal(conflict(`${TREE}\u0000b\ny\u0000a\u0000\u0000`), 'the slice does not merge with the accepted slices:\n"a"\n"b\\ny"');
   });
 
+  test("a conflict's eviction names the conflicting paths; a state without them, as 0.4.0 made it, is taken", () => {
+    const { result, states } = script(plan([slice("a"), slice("b")]), { "merge-tree:a:0": shell(1, `${TREE}\u0000src/x.ts\u0000src/y.ts\u0000\u0000`) });
+    assert.deepEqual(result.evicted.map((e) => e.files), [["src/x.ts", "src/y.ts"]]);
+    const last = JSON.parse(JSON.stringify(states.at(-1))) as { evicted: Record<string, unknown>[] };
+    const withFiles = (files: unknown): unknown => ({ ...last, evicted: [{ ...last.evicted[0], files }] });
+    assert.deepEqual([undefined, ["a"], [1], "a"].map((files) => isMergeQueueState(withFiles(files))), [true, true, false, false]);
+  });
+
   test("a git command that fails, an answer that is no shell result and an effect that failed are infrastructure at every step", () => {
     const ctx = plan([slice("a"), slice("b")], "npm test");
     const bad: EffectResult[] = [err("SHELL_FAILED", "timed out"), { ok: true, value: null }, shell(128, `${MERGE}\n`, "fatal: x"), shell(null)];
@@ -412,6 +420,7 @@ describe("the landing on real git", () => {
         sliceId: "b",
         why: "conflict",
         detail: "the slice does not merge with the accepted slices:\nCONFLICT (content): Merge conflict in base.txt",
+        files: ["base.txt"],
         record: { ...SLICE_GATE, gateId: "merge-tree", scope: "post_merge", status: "FAIL_MERGE_CONFLICT", exitCode: 1, failureSignature: "merge-conflict:base.txt" },
       }]);
       assert.equal(readFileSync(join(w.dir, "base.txt"), "utf8"), "A\n2\n3\n4\n5\n");

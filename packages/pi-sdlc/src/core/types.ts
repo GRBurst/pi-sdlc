@@ -91,6 +91,20 @@ export const REQUIREMENT_ID = new RegExp(`^(${Object.values(REQUIREMENT_PREFIX).
 /** The most requirement ids one slice may cover (spec §14.3). */
 export const MAX_COVERS = 32;
 
+/** Why a slice began again: its work did not merge with the accepted slices, or a ruling gave another slice a path it had
+ * built on. `files`: the conflicting ones where the merge queue told them, or those paths; a bounded list, `more` counts the rest. */
+export interface Again {
+  readonly why: "conflict" | "ruling";
+  readonly files: readonly string[];
+  readonly more: number;
+}
+
+/** A slice that began again, with the number of the attempt that began it: what the report says of it. */
+export interface Restart extends Again {
+  readonly sliceId: string;
+  readonly attempt: number;
+}
+
 /** One traced requirement of the design (X2): testable, referenced by slices' `covers`. */
 export interface Requirement {
   id: string; // REQUIREMENT_ID, its prefix the kind's

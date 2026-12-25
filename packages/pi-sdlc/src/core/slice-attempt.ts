@@ -44,7 +44,7 @@ import type { EvidenceStep, GateRun, ReviewCtx, ReviewStep } from "./slice-revie
 import { stepRetries, stepSchema } from "./steps.ts";
 import { oneLine } from "./text.ts";
 import { FAILURE_KINDS } from "./types.ts";
-import type { CheckRecord, Effect, EffectResult, FailureKind, Finding, ImplReport, LedgerSource, Question, Review, RunInput, Slice } from "./types.ts";
+import type { Again, CheckRecord, Effect, EffectResult, FailureKind, Finding, ImplReport, LedgerSource, Question, Review, RunInput, Slice } from "./types.ts";
 
 /** What an attempt reads of the run it belongs to: the slice as its scope stands now, the scope its effects run in and the git
  * branch of it, and what its prompts carry. The caller builds it again for every step: a ruling may have extended the slice. */
@@ -65,7 +65,8 @@ export interface FailedAttempt extends Attempt {
  * never computed again), `red` (red is established on the tree the attempt works on: its red check failed, or it
  * is a fix, which follows an attempt whose red was established, R4) and the attempts that failed before it: at most `a`, for one
  * that ended without a failure and was begun again counts in `a` only. `base` is the commit the slice starts from; `wave` the
- * wave the attempt runs in, whose number its sessions carry (no session is used in two waves), or null in the serial run. */
+ * wave the attempt runs in, whose number its sessions carry (no session is used in two waves), or null in the serial run.
+ * `again`: why the slice began again, the last time it did (the red and green turns are told); absent: it never did. */
 export interface Where {
   readonly index: number;
   readonly a: number;
@@ -75,7 +76,18 @@ export interface Where {
   readonly history: readonly FailedAttempt[];
   readonly base: string;
   readonly wave: number | null;
+  readonly again?: Again;
 }
+
+/** How many paths of an `Again` are kept, and how much of each. */
+const AGAIN_FILES = 10;
+const AGAIN_FILE_BYTES = 200;
+
+export const againFor = (why: Again["why"], files: readonly string[]): Again => ({
+  why,
+  files: files.slice(0, AGAIN_FILES).map((f) => clip(f, AGAIN_FILE_BYTES)),
+  more: Math.max(0, files.length - AGAIN_FILES),
+});
 
 /** What a failed attempt leaves (spec §5.2): its kind, the text that identifies it (the signature's
  * detail) and the findings of the reviews that blocked it (a fix prompt carries them); after a round cap the
@@ -201,11 +213,15 @@ function isFailedAttempt(x: unknown): x is FailedAttempt {
 const climbs = (rung: number, history: readonly FailedAttempt[]): boolean =>
   history.every((h, i) => h.rung > (i === 0 ? -1 : history[i - 1].rung)) && rung > (history.at(-1)?.rung ?? -1);
 
+export const isAgain = (x: unknown): x is Again =>
+  isObj(x) && (x.why === "conflict" || x.why === "ruling") && isStrs(x.files) && isCount(x.more);
+
 export function isWhere(x: unknown): x is Where {
   if (!isObj(x) || !isCount(x.index) || !isCount(x.a) || !isCount(x.rung) || typeof x.red !== "boolean") return false;
   if (!isStr(x.base) || !COMMIT_ID.test(x.base) || !(x.wave === null || isCount(x.wave))) return false;
   if (!isStrs(x.rungs) || x.rung >= x.rungs.length) return false;
   if (!Array.isArray(x.history) || x.history.length > x.a || !x.history.every(isFailedAttempt)) return false;
+  if (x.again !== undefined && !isAgain(x.again)) return false;
   return climbs(x.rung, x.history);
 }
 
@@ -474,8 +490,8 @@ function turnAgent(c: AttemptCtx, w: Where, turn: Turn, prompt: string, guides: 
 }
 
 /** The red or the green turn's prompt; `redOutput` for a session that has not seen the red check. */
-const turnPrompt = (cfg: SdlcConfig, c: AttemptCtx, turn: "red" | "green", redOutput?: string): string =>
-  implementPrompt(c.input, c.design, c.slice, turn, c.suiteCheck, redOutput, extrasOf(cfg, c, null));
+const turnPrompt = (cfg: SdlcConfig, c: AttemptCtx, w: Where, turn: "red" | "green", redOutput?: string): string =>
+  implementPrompt(c.input, c.design, c.slice, turn, c.suiteCheck, redOutput, { ...extrasOf(cfg, c, null), again: w.again });
 
 /** The fix turn's prompt (spec §3 row 7, R4): the failure's kind and detail, the findings of every blocking chunk and the
  * staged diff (`null`: too large to read). After a `test_tamper` it carries the flags of the diff it shows: those that
@@ -534,7 +550,7 @@ export const firstWhere = (cfg: SdlcConfig, c: AttemptCtx, at: Pick<Where, "inde
 /** An attempt that starts with the red turn (R4): the first one, one after `not_red`, or one begun again. The tree is at its base. */
 export function redAttempt(cfg: SdlcConfig, c: AttemptCtx, w: Where): Unasked {
   const guides = newGuides(cfg, c, "red");
-  return effect({ step: "red", w: { ...w, red: false }, guides }, turnAgent(c, w, "red", turnPrompt(cfg, c, "red"), guides));
+  return effect({ step: "red", w: { ...w, red: false }, guides }, turnAgent(c, w, "red", turnPrompt(cfg, c, w, "red"), guides));
 }
 
 /** The fix attempt `w` for the failure `fail` (`nextAttempt` made `w` of it): the staged-diff read, then the fix turn. The tree holds
@@ -549,7 +565,7 @@ export const answerTurn = (c: AttemptCtx, t: AskedTurn, prompt: string): Unasked
  * the tree stands on now): the turn's own prompt, then `text` as it is. A fix turn's staged diff is read again first. */
 export function resumeTurn(cfg: SdlcConfig, c: AttemptCtx, t: AskedTurn, text: string): Unasked {
   if (t.turn === "fix") return askFixDiff(cfg, c, t.w, t.fail, { round: t.round, text });
-  const own = turnPrompt(cfg, c, t.turn, t.turn === "green" ? t.redOutput : undefined);
+  const own = turnPrompt(cfg, c, t.w, t.turn, t.turn === "green" ? t.redOutput : undefined);
   return answerTurn(c, { ...t, guides: newGuides(cfg, c, t.turn) }, own + text);
 }
 
@@ -746,7 +762,7 @@ export function advanceAttempt(cfg: SdlcConfig, c: AttemptCtx, s: AttemptState, 
         case "fail":
         case "timeout": {
           const next: AttemptState = { step: "green", w: { ...w, red: true }, guides: s.guides, redOutput: checkTail(outputOf(out)) };
-          return effect(next, turnAgent(c, w, "green", turnPrompt(cfg, c, "green"), s.guides));
+          return effect(next, turnAgent(c, w, "green", turnPrompt(cfg, c, w, "green"), s.guides));
         }
         default:
           return verdict satisfies never;

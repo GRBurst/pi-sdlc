@@ -28,12 +28,14 @@ export interface MergeCandidate {
   readonly outcome: SliceOutcome;
 }
 
-/** A slice that did not land: `detail` is the text for its next prompt, `record` the `post_merge` record of what failed. */
+/** A slice that did not land: `detail` is the text for its next prompt, `record` the `post_merge` record of what failed,
+ * `files` the paths of a conflict (absent for a failed gate, and in a state of 0.4.0). */
 export interface MergeEviction {
   readonly sliceId: string;
   readonly why: "conflict" | "gate";
   readonly detail: string;
   readonly record: CheckRecord;
+  readonly files?: readonly string[];
 }
 
 export interface MergeQueueContext {
@@ -99,7 +101,8 @@ export const isOutcome = (x: unknown): x is SliceOutcome =>
   isListOf(x.checks, isRecord);
 
 const isEviction = (x: unknown): boolean =>
-  isObj(x) && isStr(x.sliceId) && (x.why === "conflict" || x.why === "gate") && isStr(x.detail) && isRecord(x.record);
+  isObj(x) && isStr(x.sliceId) && (x.why === "conflict" || x.why === "gate") && isStr(x.detail) && isRecord(x.record) &&
+  (x.files === undefined || isStrs(x.files));
 
 function isTip(x: unknown): x is IntegrationTip {
   if (!isObj(x) || !isOid(x.commit) || !isObj(x.worktree)) return false;
@@ -295,7 +298,7 @@ export function advanceMergeQueue(s: MergeQueueState, r: EffectResult, ctx: Merg
         }
         case "conflict": {
           const record = recordOf(classifyMergeTreeCheck({ gateId: "merge-tree", outcome, durationMs: 0 }));
-          return afterCurrent(evict(s, { why: "conflict", detail: conflictDetail(outcome), record }), ctx);
+          return afterCurrent(evict(s, { why: "conflict", detail: conflictDetail(outcome), record, files: outcome.conflictedPaths }), ctx);
         }
         case "infra_error":
           return failed(clip(outcome.message));

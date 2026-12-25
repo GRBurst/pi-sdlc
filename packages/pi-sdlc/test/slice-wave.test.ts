@@ -11,9 +11,9 @@ import type { ShellCommand, ShellOutput } from "../src/core/commands.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { ANSWER_LINE_BYTES, QUESTION_LINE_BYTES, resumeText } from "../src/core/prompts.ts";
 import type { ToldQuestion } from "../src/core/prompts.ts";
-import { advanceAttempt, fixAttempt, redAttempt, resumeTurn } from "../src/core/slice-attempt.ts";
+import { advanceAttempt, againFor, fixAttempt, redAttempt, resumeTurn } from "../src/core/slice-attempt.ts";
 import type { AskedTurn, AttemptCtx, AttemptFailure, Where } from "../src/core/slice-attempt.ts";
-import { applyCmd, beginAgain, carryCmd, chooseBatch, isBranchStart, isBranchState, meetsPaths, readMove, readWave, resetCmd, waveBranch } from "../src/core/slice-wave.ts";
+import { applyCmd, beginAgain, carryCmd, chooseBatch, isBranchStart, isBranchState, metPaths, readMove, readWave, resetCmd, waveBranch } from "../src/core/slice-wave.ts";
 import type { BranchEnd, BranchStart } from "../src/core/slice-wave.ts";
 import { SCHEMAS } from "../src/core/schemas.ts";
 import type { Effect, EffectResult, Question, Slice, WaveBranchFinish } from "../src/core/types.ts";
@@ -63,12 +63,30 @@ describe("the batch of a wave (C4)", () => {
 
   test("a slice met by a path that a ruling added is told by its files and its tests, normalised", () => {
     const s = slice("a", { files: ["src/a.ts"], tests: ["./test/a.test.ts"] });
-    assert.deepEqual([["src/a.ts"], [".//src/a.ts"], ["test/a.test.ts"], ["src/ab.ts", "src"], []].map((paths) => meetsPaths(s, paths)), [true, true, true, false, false]);
+    const met = (paths: string[]): string[] => metPaths(s, paths);
+    assert.deepEqual([["src/a.ts"], [".//src/a.ts"], ["test/a.test.ts"], ["src/ab.ts", "src"], []].map(met), [["src/a.ts"], [".//src/a.ts"], ["test/a.test.ts"], [], []]);
+    assert.deepEqual(met(["src/a.ts", "src/b.ts", "src/a.ts"]), ["src/a.ts"], "each once, the others left out");
   });
 
-  test("a slice begun again: the next attempt number on the same rung, red first, its history as it was", () => {
+  test("a slice begun again: the next attempt number on the same rung, red first, its history as it was, and why", () => {
     const w = later(0);
-    assert.deepEqual(beginAgain(w), { kind: "fresh", w: { ...w, a: 2, red: false } });
+    const again = againFor("ruling", ["src/x.ts"]);
+    assert.deepEqual(beginAgain(w, again), { kind: "fresh", w: { ...w, a: 2, red: false, again } });
+  });
+
+  test("why a slice began again is bounded: the first ten paths, each clipped, and the count of the rest", () => {
+    const long = "p".repeat(5000);
+    const { files, more } = againFor("conflict", [long, ...Array.from({ length: 11 }, (_, i) => `f${i}`)]);
+    assert.deepEqual([files.length, more, files[1]], [10, 2, "f0"]);
+    assert.ok(Buffer.byteLength(files[0]) <= 200 && files[0].startsWith("ppp"), files[0]);
+    assert.deepEqual(againFor("conflict", []), { why: "conflict", files: [], more: 0 });
+  });
+
+  test("a start keeps why its slice began again; one without it, as 0.4.0 made it, is taken, another shape is not", () => {
+    const at = (again: unknown): unknown => ({ kind: "fresh", w: { ...where(0), again } });
+    const good = againFor("ruling", ["a"]);
+    assert.deepEqual([undefined, good].map((x) => isBranchStart(at(x))), [true, true]);
+    assert.deepEqual(["conflict", { ...good, why: "x" }, { ...good, files: [1] }, { ...good, more: -1 }].map((x) => isBranchStart(at(x))), [false, false, false, false]);
   });
 });
 
@@ -425,8 +443,25 @@ describe("the branch of one slice (C5, C10, C11)", () => {
     assert.deepEqual([end.news.raised, end.news.flags], [[], []]);
   });
 
+  test("begun again: its turns are told why, the run is told once; a first attempt is told nothing", () => {
+    const again = againFor("ruling", ["src/a b.ts", "x\ny"]);
+    const r = run(beginAgain(W0, again));
+    const note = 'This slice began again: a ruling gave another slice a path that an earlier attempt had built on ("src/a b.ts", "x\\ny"). Your tree is therefore not the one that attempt left: it holds accepted slices and none of its work. Read it before you write.';
+    const turns = r.effects.filter((e) => e.kind === "agent" && e.label === "implement:alpha:1");
+    assert.deepEqual(turns.map((e) => e.kind === "agent" && e.prompt.includes(note)), [true, true], "the red and the green turn");
+    assert.deepEqual(ends(r, "accepted").news.restart, { sliceId: "alpha", attempt: 1, ...again });
+
+    const first = run({ kind: "fresh", w: W0 });
+    assert.equal(agentOf(first, "implement:alpha:0").prompt.includes("began again"), false);
+    assert.equal("restart" in ends(first, "accepted").news, false);
+
+    const resumed = run({ ...RESUME, turn: { ...TURN, w: { ...W0, a: 1, again } } });
+    assert.ok(agentOf(resumed, "implement:alpha:1").prompt.includes(note), "a turn that goes on is told again");
+    assert.equal(ends(resumed, "accepted").news.restart, undefined, "it has not begun again once more");
+  });
+
   test("begun again: the same, on the next attempt number; the gate of the first attempt runs while nothing has failed", () => {
-    const r = run(beginAgain(W0));
+    const r = run(beginAgain(W0, againFor("conflict", [])));
     assert.deepEqual(r.labels, ["start:alpha:1", ...redFirst(1)]);
     assert.equal(agentOf(r, "implement:alpha:1").session, "alpha-a1w3");
     assert.equal(agentOf(r, "implement:alpha:1").model, "sdlc-hybrid-implement");
@@ -475,12 +510,16 @@ describe("the branch of one slice (C5, C10, C11)", () => {
   test("a carry that conflicts begins again, red first on the tip, on the same rung: a resumed slice as its next attempt, a reworked one as the attempt that was to be the fix", () => {
     const resumed = run({ ...RESUME, turn: TURN }, { "apply:alpha:0": shell(4) });
     assert.deepEqual(resumed.labels, ["carry:alpha:0", "apply:alpha:0", ...redFirst(1)]);
-    assert.deepEqual(ends(resumed, "accepted").w, { ...W0, a: 1, base: TIP, wave: 3, red: true });
+    const again = againFor("conflict", []);
+    assert.deepEqual(ends(resumed, "accepted").w, { ...W0, a: 1, base: TIP, wave: 3, red: true, again });
+    assert.deepEqual(ends(resumed, "accepted").news.restart, { sliceId: "alpha", attempt: 1, ...again });
     assert.equal(agentOf(resumed, "implement:alpha:1").prompt.includes(TEXT), false);
     const reworked = run({ kind: "rework", w: W1, fail: BOOM }, { "apply:alpha:1": shell(4) });
     assert.deepEqual(reworked.labels, ["carry:alpha:1", "apply:alpha:1", ...redFirst(1, false)]);
     assert.deepEqual([agentOf(reworked, "implement:alpha:1").model, agentOf(reworked, "implement:alpha:1").session], ["sdlc-hybrid-fix1", "alpha-a1w3"]);
     assert.deepEqual(ends(reworked, "accepted").w.history, W1.history);
+    assert.deepEqual(ends(reworked, "accepted").news.restart, { sliceId: "alpha", attempt: 1, ...againFor("conflict", []) });
+    assert.match(agentOf(reworked, "implement:alpha:1").prompt, /\nThis slice began again: the work of an earlier attempt did not merge with the accepted slices\. /);
   });
 
   test("a checkout out of bounds stops the slice at every start; any other failure of a start is the run's", () => {

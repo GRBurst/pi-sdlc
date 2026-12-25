@@ -251,7 +251,7 @@ const RESULT: SdlcResult = {
 };
 /** The facts of a run without requirements, slices, questions, flags or languages (the guardian off). */
 const NO_TIER: ReportFacts["tier"] = { proposed: null, floor: null, score: null, points: null, thresholds: { standard: 2, critical: 5 }, question: null };
-const NONE: ReportFacts = { requirements: [], slices: [], ledger: [], events: [], guardian: null, flags: [], languages: [], tier: NO_TIER };
+const NONE: ReportFacts = { requirements: [], slices: [], ledger: [], events: [], guardian: null, flags: [], languages: [], tier: NO_TIER, restarts: [] };
 const CONTEXT = [{ path: "/agent/pi-sdlc/launch/n-1/0-notes.md", bytes: 1234 }, { path: "/agent/pi-sdlc/launch/n-1/1-spec.txt", bytes: 7 }];
 const lines = (r: SdlcResult = RESULT, c = CONTEXT): string[] => renderReport(r, c, NONE).split("\n");
 const has = (text: string, part: string): boolean => text.split(part).length > 1;
@@ -298,6 +298,20 @@ describe("renderReport", () => {
     assert.ok(l.findIndex((x) => x.startsWith("- `alpha`")) < l.findIndex((x) => x.startsWith("- `beta`")));
   });
   test("no slices: none", () => assert.equal(sectionOf(lines({ ...RESULT, slices: [] }), "Slices")[0], "none"));
+  test("a slice's item says each time it began again and why, its file names as code", () => {
+    const restarts: ReportFacts["restarts"] = [
+      { sliceId: "beta", attempt: 1, why: "conflict", files: ["src/b.ts", "a`\n# b"], more: 2 },
+      { sliceId: "beta", attempt: 2, why: "ruling", files: ["src/x.ts"], more: 0 },
+      { sliceId: "alpha", attempt: 1, why: "conflict", files: [], more: 0 },
+    ];
+    assert.deepEqual(sectionOf(renderReport(RESULT, CONTEXT, { ...NONE, restarts }).split("\n"), "Slices"), [
+      "- `alpha`: 1 attempt, `local/small:high`, not audited, 42 impl lines",
+      "  - attempt 1 began again: the work of an earlier attempt did not merge with the accepted slices",
+      "- `beta`: 3 attempts, `cloud/big:high`, audited, 7 impl lines",
+      "  - attempt 1 began again: the work of an earlier attempt did not merge with the accepted slices (conflicts in `src/b.ts`, ``a` # b``, 2 more)",
+      "  - attempt 2 began again: a ruling gave another slice a path that an earlier attempt had built on (`src/x.ts`)",
+    ]);
+  });
   test("checks, in order, as code", () => assert.deepEqual(sectionOf(lines(), "Checks"), ["- `npm test`", "- `node --test a.test.ts`"]));
   test("no checks: none", () => assert.deepEqual(sectionOf(lines({ ...RESULT, checks: [] }), "Checks"), ["none"]));
   test("warnings verbatim", () => assert.deepEqual(sectionOf(lines(), "Warnings"), ["- size guidance exceeded in alpha"]));
@@ -565,6 +579,7 @@ const FACTS: ReportFacts = {
     { sliceId: "beta", attempt: 2, hygiene: 1, tamper: 0, lines: ["hygiene (1):", "- src/b.ts:4: TODO: // TODO"], failed: false },
   ],
   languages: ["nix", "typescript"],
+  restarts: [],
 };
 const V2: SdlcResult = { ...RESULT, ledger: "/agent/pi-sdlc/launch/n-1/ledger.md", proposal: "/agent/pi-sdlc/launch/n-1/proposals/q5.md" };
 const v2Lines = (r: SdlcResult = V2, f: ReportFacts = FACTS): string[] => renderReport(r, CONTEXT, f).split("\n");
@@ -736,7 +751,10 @@ describe("reportFacts (spec §11: the facts taken from the state)", () => {
       ],
       ledger: LEDGER, events: FACTS.events, guardian: { consults: 3, generation: 2 }, flags: FACTS.flags, languages: ["nix", "typescript"],
       tier: { proposed: "standard", floor: null, score: null, points: null, thresholds: { standard: 2, critical: 5 }, question: null },
+      restarts: [],
     });
+    const restarts = [{ sliceId: "alpha", attempt: 1, why: "ruling" as const, files: ["a"], more: 0 }];
+    assert.deepEqual(reportFacts({ ...run, restarts }, cfg2).restarts, restarts);
   });
   test("no adjustment slice unless one was opened (run.adjust); the guardian off: null; no design or plan: empty", () => {
     assert.deepEqual(reportFacts({ ...run, adjust: null }, cfg2).slices.map((s) => s.adjustment), [false, false]);

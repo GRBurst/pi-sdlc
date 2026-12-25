@@ -715,18 +715,23 @@ describe("a ruling extends the scope of a slice (C4, C9)", () => {
     assert.deepEqual(labels(d, 2, "beta"), freshBranch("beta", 1));
     assert.deepEqual(d.run.slices.map((s) => [s.id, s.attempts]), [["alpha", 1], ["beta", 2]]);
     assert.equal(d.trace.filter((x) => x.startsWith("merge-tree:")).join(), "merge-tree:alpha:0 @integration,merge-tree:beta:1 @integration");
+    assert.deepEqual(d.run.restarts, [{ sliceId: "beta", attempt: 1, why: "ruling", files: ["src/beta.ts"], more: 0 }]);
+    const again = innerOf(d, 2, "beta").find((e) => e.kind === "agent");
+    assert.ok(again?.kind === "agent" && again.prompt.includes('a ruling gave another slice a path that an earlier attempt had built on ("src/beta.ts")'), again?.kind === "agent" ? again.prompt : "none");
   });
 
   test("two consults in one batch: the paths that the first one added still overtake a finished sibling", () => {
     const d = drive(THREE, { "implement:alpha:0": askingFirst(scope("s")), "implement:beta:0": askingFirst(Q("b")) }, { policy: adding({ q1: ["src/gamma.ts"] }) });
     assert.deepEqual(wavesOf(d), ["0 alpha beta gamma", "1 alpha beta", "2 gamma"]);
     assert.deepEqual(d.run.slices.map((s) => [s.id, s.attempts]), [["beta", 1], ["alpha", 1], ["gamma", 2]]);
+    assert.deepEqual(d.run.restarts?.map((r) => [r.sliceId, r.files]), [["gamma", ["src/gamma.ts"]]]);
   });
 
   test("the added path is nobody's: the sibling lands", () => {
     const d = drive(TWO, { "implement:alpha:0": askingFirst(scope("s")) }, { policy: adding({ q1: ["src/new.ts"] }) });
     assert.deepEqual(wavesOf(d), ["0 alpha beta", "1 alpha"]);
     assert.deepEqual(d.run.slices.map((s) => [s.id, s.attempts]), [["beta", 1], ["alpha", 1]]);
+    assert.equal(d.run.restarts, undefined, "no slice began again");
     const resumed = innerOf(d, 1, "alpha").find((e) => e.kind === "agent");
     assert.ok(resumed?.kind === "agent" && resumed.prompt.includes("src/new.ts"));
   });
@@ -768,6 +773,9 @@ describe("a slice that does not land (C5, C6)", () => {
     assert.deepEqual(d.run.slices.map((s) => [s.id, s.attempts]), [["alpha", 1], ["beta", 2]]);
     const start = innerOf(d, 1, "beta")[0];
     assert.ok(start.kind === "shell" && start.cmd.includes(`'${[...d.repo.parents.keys()][0]}'`));
+    assert.deepEqual(d.run.restarts, [{ sliceId: "beta", attempt: 1, why: "conflict", files: ["src/shared.ts"], more: 0 }]);
+    assert.ok(again.prompt.includes('This slice began again: the work of an earlier attempt did not merge with the accepted slices (conflicts in "src/shared.ts"). '), again.prompt);
+    assert.equal(first.prompt.includes("began again"), false);
   });
 
   test("the merged tree fails its check: the work is carried to the tip and fixed on the next rung, with what the gate said", () => {
@@ -803,6 +811,7 @@ describe("a slice that does not land (C5, C6)", () => {
     const d = drive(TWO, { "implement:beta:0": askingFirst(Q("name")), "apply:beta:0": shell(4) });
     assert.deepEqual(labels(d, 1, "beta"), named("beta", ["carry:X:0", "apply:X:0", ...freshBranch("X", 1).slice(1)]));
     assert.equal(d.run.slices.find((s) => s.id === "beta")?.attempts, 2);
+    assert.deepEqual(d.run.restarts, [{ sliceId: "beta", attempt: 1, why: "conflict", files: [], more: 0 }]);
   });
 
   test("evicted again and again: every wave has new sessions and every merge its own labels", () => {

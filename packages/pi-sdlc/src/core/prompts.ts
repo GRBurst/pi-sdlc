@@ -11,6 +11,7 @@ import type { ChunkedDiff } from "./review-chunks.ts";
 import { CHECK_TAIL_BYTES, checkTail } from "./signature.ts";
 import { MAX_COVERS, REQUIREMENT_KINDS, REQUIREMENT_PREFIX, RISK_SIGNAL_KINDS } from "./types.ts";
 import type {
+  Again,
   Design,
   FailureKind,
   Finding,
@@ -76,7 +77,24 @@ export interface PromptExtras {
   inForce: readonly string[];
   flags: readonly Flag[];
   guardian: boolean;
+  /** Absent: the slice has not begun again. */
+  again?: Again;
 }
+
+/** Why a slice began again, as one clause; `path` is the reader's escape of a file name. */
+export function againReason({ why, files, more }: Again, path: (p: string) => string): string {
+  const named = [...files.map(path), ...(more > 0 ? [`${more} more`] : [])].join(", ");
+  return why === "conflict"
+    ? `the work of an earlier attempt did not merge with the accepted slices${named === "" ? "" : ` (conflicts in ${named})`}`
+    : `a ruling gave another slice a path that an earlier attempt had built on (${named})`;
+}
+
+/** A slice that began again: its worktree is not the one its earlier attempt left. */
+const againSection = (e: PromptExtras | undefined): string =>
+  e?.again === undefined
+    ? ""
+    : `This slice began again: ${againReason(e.again, quotePath)}. Your tree is therefore not the one that attempt left: it ` +
+      "holds accepted slices and none of its work. Read it before you write.";
 
 /** Every section below is "" when `extras` is undefined: the prompts of the phases that have none. */
 const coveredSection = (e: PromptExtras | undefined): string =>
@@ -530,6 +548,7 @@ export function implementPrompt(
     `${extras === undefined ? "Design (JSON)" : "Design (JSON; the requirements are listed below, for this slice only)"}: ${quoteJson(designJson)}`,
     coveredSection(extras),
     inForceSection(extras),
+    againSection(extras),
     `Slice (JSON, from the approved plan): ${json(slice)}`,
     `${SCOPE_RULE}\n${scopeOf(slice)}`,
     `Check (the machine runs it, in the worktree, with a timeout):\n  ${slice.check}`,
