@@ -51,8 +51,8 @@ export function makeOwnerQuestion() {
         else signal?.addEventListener("abort", stop, { once: true });
       });
       const ended = await Promise.race([stopped, isEnded(ctx, question).catch(() => false)]);
-      if (ended && signal?.aborted !== true) return;
-      if (signal?.aborted !== true) ctx.log(question.waiting);
+      if (ended) return;
+      ctx.log(question.waiting);
       await stopped;
     },
   };
