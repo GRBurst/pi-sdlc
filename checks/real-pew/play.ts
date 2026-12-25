@@ -13,6 +13,7 @@ export const sliceOf = (id: string, dependsOn: string[]) => slice(id, { files: [
 export const PLAN: TddPlan = { slices: [sliceOf("base", []), ...["left", "middle", "right"].map((id) => sliceOf(id, ["base"]))], suiteCheck: SUITE };
 export const ONE_SLICE: TddPlan = { slices: [sliceOf("base", [])], suiteCheck: SUITE };
 export const FEATURE = "refs/heads/sdlc/add-a-context-flag";
+export const PARTIAL = "sdlc/add-a-context-flag-partial";
 
 /** The slice a worker's or a reviewer's prompt is about. */
 export const about = (r: Request): string => (["implement", "fix", "pre_review", "final_review"].includes(r.step) ? /(?:src|test)\/([a-z]+)\.(?:txt|sh)/.exec(r.prompt)?.[1] ?? "?" : "-");
@@ -186,6 +187,12 @@ export const counted = (xs: readonly string[]): Record<string, number> => {
   return out;
 };
 export const tipOf = ({ w }: Played): string => w.box.git(w.repo)("rev-parse", FEATURE).trim();
+
+/** The slices whose code is on the partial branch, or null when there is none. */
+export function onPartial({ box, repo }: World): string[] | null {
+  const r = box.sh(`git ls-tree -r --name-only refs/heads/${PARTIAL} -- src`, repo);
+  return r.status === 0 ? r.stdout.trimEnd().split("\n").map((x) => x.replace(/^src\/(.*)\.txt$/, "$1")) : null;
+}
 
 export function nothingLeft({ box, repo }: World): void {
   const git = box.git(repo);

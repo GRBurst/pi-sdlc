@@ -1,14 +1,15 @@
 // Parallel slices under the real pew and the real pi (world.ts says what is real; only the models are scripted): a foundation slice,
 // then three that do not depend on each other. `left` lands with the first wave. `right` asks a question and `middle` breaks
-// `left`'s test once they are merged, so both go on in a second wave. First a run that nobody stops, then the same run ended six
-// times, each time resumed by a new pi: both must leave the same commits, the same result and the same usage.
+// `left`'s test once they are merged, so both go on in a second wave. First a run that nobody stops, then the same run ended seven
+// times, each time resumed by a new pi: both must leave the same commits, the same result and the same usage. While they work the
+// accepted slices are on the partial branch.
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { RESULT_MAX_BYTES } from "../../packages/pi-sdlc/src/core/state.ts";
 import type { UsageReport } from "../../packages/pi-sdlc/src/core/types.ts";
-import { FEATURE, ONE_SLICE, SUITE, about, closeAll, counted, essence, nothingLeft, pause, play, term, tipOf, told } from "./play.ts";
+import { FEATURE, ONE_SLICE, PARTIAL, SUITE, about, closeAll, counted, essence, nothingLeft, onPartial, pause, play, term, tipOf, told } from "./play.ts";
 import type { Played } from "./play.ts";
 import { TOKENS } from "./world.ts";
 
@@ -17,10 +18,13 @@ const GUARDIAN = "guardian:-:1.0";
 describe("parallel slices under the real pi and the real pew", { concurrency: true }, () => {
   let whole: Promise<Played>;
   let cut: Promise<Played>;
+  /** What the partial branch holds when a model is asked, by the life of pi and the request. */
+  const seen = { whole: new Map<string, string[] | null>(), cut: new Map<string, string[] | null>() };
   before(() => {
     // no answer to a green turn of the first wave until both slices are at theirs: they work at the same time
     const green = new Set<string>();
-    whole = play({ hold: async (r) => {
+    whole = play({ hold: async (r, w) => {
+      seen.whole.set(told(r), onPartial(w));
       const [step, id, at] = told(r).split(":");
       if (step !== "implement" || at !== "2.0" || !["left", "middle"].includes(id)) return;
       green.add(id);
@@ -31,9 +35,11 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
       { asked: [GUARDIAN] }, // the wave is over, its consult has no answer
       { when: "after", args: "*update-ref*" }, // left has landed, nobody has heard of it
       { when: "quit", args: "*checkout*--detach*" }, // SIGTERM: the merged tree of middle is about to be checked
+      { when: "after", args: `branch -f ${PARTIAL} *` }, // the partial branch has been moved to left, nobody has heard of it
       { when: "before", args: "*cherry-pick*", in: "slice-middle" }, // the second wave: middle's tree has been reset to the tip, its work is not on it yet
       { asked: ["fix:middle:1.0", "implement:right:2.0"] }, // middle's rework and right's green turn are under way
     ], hold: async (r, w, life) => {
+      seen.cut.set(`${life} ${told(r)}`, onPartial(w));
       if (life > 1 || r.step !== "implement" || r.send !== 2 || r.calls > 0) return;
       if (about(r) === "middle") await new Promise(() => undefined);
       if (about(r) === "left") while (!(w.journaled("right-a0w0/turn") && w.requests.some((x) => told(x) === "implement:middle:2.0"))) await pause();
@@ -70,11 +76,21 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
     assert.equal(r.usage?.total.input, requests[0].length * TOKENS.input);
   });
 
-  test("the same run, ended six times: the same commits and result, only what a model had not answered is asked again", async () => {
+  test("the owner finds the accepted slices on the partial branch while the waves work, and after pi was killed", async () => {
+    await Promise.all([whole, cut]);
+    const at = (x: string): (string[] | null | undefined)[] => [...new Set([seen.whole.get(x), ...[...seen.cut].flatMap(([k, v]) => (k.endsWith(` ${x}`) ? [v] : []))].map((v) => JSON.stringify(v)))].map((v) => JSON.parse(v));
+    assert.deepEqual(at("implement:base:1.0"), [null]);
+    assert.deepEqual(at("implement:middle:1.0"), [["base"]], "the first wave");
+    assert.deepEqual(at("fix:middle:1.0"), [["base", "left"]], "the second wave");
+    // the last pi, started after the second wave was killed at its work: nothing has moved the branch in between
+    assert.deepEqual([seen.cut.get("8 fix:middle:1.0"), seen.cut.get("8 implement:right:2.0")], [["base", "left"], ["base", "left"]]);
+  });
+
+  test("the same run, ended seven times: the same commits and result, only what a model had not answered is asked again", async () => {
     const [a, b] = await Promise.all([whole, cut]);
-    assert.deepEqual(b.states, ["running", "running", "running", "interrupted", "running", "running", "completed"]);
-    // the slice whose commit it was, the landing (twice), the one slice of the second wave that has work to lose
-    assert.deepEqual(b.w.kills(), ["slice-left", "integration", "integration", "slice-middle"]);
+    assert.deepEqual(b.states, ["running", "running", "running", "interrupted", "running", "running", "running", "completed"]);
+    // the slice whose commit it was, the landing (twice), the owner's checkout, the one slice of the second wave that has work to lose
+    assert.deepEqual(b.w.kills(), ["slice-left", "integration", "integration", "work", "slice-middle"]);
     assert.equal(tipOf(b), tipOf(a));
     assert.deepEqual(essence(b.w.result()), essence(a.w.result()));
     const unanswered = ["implement:middle:2.0", GUARDIAN, "fix:middle:1.0", "implement:right:2.0"];
@@ -130,17 +146,33 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
     nothingLeft(w);
   });
 
-  /** A run of one slice, ended once, right after the git command `args` of finalize; its work is on the feature branch. */
-  async function cutInFinalize(args: string): Promise<Played> {
-    const played = await play([{ when: "after", args }], () => Promise.resolve(), { slices: [sliceOf("base", [])], suiteCheck: SUITE });
-    const { w, head } = played;
-    assert.deepEqual(w.kills(), ["work"]); // the owner's checkout
+  test("a slice at the end of its ladder, pi killed as the end moves the partial branch: resumed, the run ends the same, the branch holds what landed and the result names it", async () => {
+    const { w, head } = await play({
+      cfg: (c) => void (c.workflows.hybrid.ladder.standard = c.workflows.hybrid.ladder.standard.slice(0, 1)),
+      answers: (r) => (r.step === "implement" && about(r) === "middle" ? { text: "I would rather not." } : undefined),
+      stops: [{ when: "before", args: `branch -f ${PARTIAL} *` }],
+    });
+    const r = w.result();
+    assert.deepEqual([r.status, r.partialBranch, r.featureBranch, r.warnings], ["human_stop", PARTIAL, null, []], r.message);
+    assert.deepEqual([r.slices.map((s) => s.id), onPartial(w)], [["base", "left"], ["base", "left"]]);
     const git = w.box.git(w.repo);
-    assert.equal(git("log", "--format=%s", `${head}..${FEATURE}`), "sdlc(add-a-context-flag/base): Do base");
-    assert.deepEqual(git("ls-tree", "-r", "--name-only", FEATURE).split("\n"), ["README.md", "src/base.txt", "test/base.sh"]);
-    assert.equal(git("show", `${FEATURE}:src/base.txt`), "base ok");
-    assert.equal(git("show", `${FEATURE}:test/base.sh`), "grep -q 'base ok' src/base.txt");
-    return played;
+    assert.deepEqual(git("log", "--first-parent", "--reverse", "--format=%s", `${head}..${PARTIAL}`).trimEnd().split("\n"), ["sdlc(add-a-context-flag/base): Do base", "sdlc(add-a-context-flag): merge left"]);
+    assert.deepEqual([git("symbolic-ref", "HEAD").trim(), git("rev-parse", "HEAD").trim(), git("status", "--porcelain")], ["refs/heads/main", head, ""]);
+  });
+
+  // a run of one slice, ended right after a git command whose outcome nobody has heard of
+  for (const [where, args] of [["the partial branch has just been made", `branch ${PARTIAL} *`], ["the feature branch has just been made", "branch --no-track *"], ["the partial branch has just been deleted", `branch -q -D ${PARTIAL}`], ["a worktree has just been removed", "worktree remove *"], ["its branch has just been deleted", "branch -D *"]]) {
+    test(`a run of one slice, ended when ${where}, completes`, async () => {
+      const { w, head } = await play({ stops: [{ when: "after", args }], plan: ONE_SLICE });
+      assert.deepEqual(w.kills(), ["work"]); // the owner's checkout
+      assert.equal(w.result().status, "completed", w.result().message);
+      const git = w.box.git(w.repo);
+      assert.equal(git("log", "--format=%s", `${head}..${FEATURE}`), "sdlc(add-a-context-flag/base): Do base");
+      assert.deepEqual(git("ls-tree", "-r", "--name-only", FEATURE).split("\n"), ["README.md", "src/base.txt", "test/base.sh"]);
+      assert.equal(git("show", `${FEATURE}:src/base.txt`), "base ok");
+      assert.equal(git("show", `${FEATURE}:test/base.sh`), "grep -q 'base ok' src/base.txt");
+      nothingLeft(w);
+    });
   }
 
   test("a run of one slice, ended when the feature branch has just been made, completes: the `git branch` that runs again takes it", async () => {

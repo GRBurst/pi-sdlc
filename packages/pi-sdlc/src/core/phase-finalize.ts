@@ -11,7 +11,7 @@
 // a write or a commit that fails is reset, with a warning. Then, outside every scope: (1) the caller's
 // HEAD and tree (a change, or a read that cannot be trusted, is recorded, the run goes on, nothing is removed), (2)
 // the accepted commit and the branch of every other slice of the plan ancestors of the last, (3) the feature branch, iff
-// the last still holds the commit with the accepted work (the cleanup's once committed),
+// the last still holds the commit with the accepted work (the cleanup's once committed), then the partial branch deleted,
 // (4) iff (1) held, each worktree of the run removed (`runWorktrees`: the slices', then the moved-HEAD worktree of an
 // adjustment slice that could not be opened, which is in no plan, spec §5.6 (6), then the integration worktree), then its
 // branch deleted (two effects; the branch only once its worktree is gone, and a failure of either half is named as that

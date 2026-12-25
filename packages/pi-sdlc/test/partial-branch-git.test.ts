@@ -105,6 +105,19 @@ describe("the partial branch follows the accepted slices", () => {
     }
   });
 
+  test("a shell that outlived a killed pi writes between the look and the write of the one that runs again: both did it", () => {
+    const l = new Live();
+    const twice = (cmd: string): Done => l.box.sh(`git() { [ "$1" != branch ] || command git "$@"; command git "$@"; }; ${cmd}`);
+    for (const id of ["alpha", "beta"]) {
+      const tip = l.accept(id);
+      const r = twice(l.command);
+      l.run = broughtTo(l.cfg, l.run, known(r));
+      assert.deepEqual([r.status, l.at, l.problem], [0, tip, null], r.stderr);
+    }
+    const gone = twice(String(deletePartial(l.cfg, l.run)?.cmd));
+    assert.deepEqual([gone.status, l.at], [0, null], gone.stderr);
+  });
+
   test("the owner has it checked out where it is to be: nothing to move, nothing said", () => {
     const l = new Live();
     l.accept("alpha");
@@ -183,6 +196,18 @@ describe("a partial branch that is not the run's to move stays, and the run says
       const delta = l.accept("delta");
       assert.deepEqual([l.keep().status, l.at, l.run.kept], [0, delta, { at: [delta], problem: null }], where);
     }
+  });
+
+  test("the owner checks it out between the look and the write: git refuses all the same, to move it and to delete it", () => {
+    const l = new Live();
+    const alpha = l.accept("alpha");
+    l.keep();
+    l.accept("beta");
+    const amid = (cmd: string): Done =>
+      l.box.sh(`git() { [ "$1" != branch ] || [ -e ../look ] || command git worktree add -q ../look ${NAME}; command git "$@"; }; ${cmd}`);
+    assert.deepEqual([amid(l.command).status, l.at], [128, alpha]);
+    l.git("worktree", "remove", "../look");
+    assert.deepEqual([amid(String(deletePartial(l.cfg, l.run)?.cmd)).status, l.at], [1, alpha]);
   });
 
   test("the owner moved it, on top of a slice or elsewhere", () => {
