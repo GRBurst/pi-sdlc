@@ -1,5 +1,5 @@
 // The `/sdlc-hybrid` command (spec §7, §15): the handler activates the read tools (P11), gathers the
-// facts of P0–P12 with host code and judges them with the pure `evaluatePrechecks`; any failure is one
+// facts of P0–P13 with host code and judges them with the pure `evaluatePrechecks`; any failure is one
 // error notification and nothing else (no message, no model turn, no launch dir). On success: (0)
 // START_NOTICE, (1) seed and nonce, (1b) the launch dir with the starting context, (2) the call,
 // (3) recorded as pending (call.json), (4) one TUI-only launch line (an entry) and one launch message, both only while the session is still idle.
@@ -11,13 +11,13 @@
 // config read, `contextFacts`, `createLaunchDir`, `removeLaunchDir`, the launch store, `random`). `CommandPi`/`CommandContext` are the structural parts of pi's
 // `ExtensionAPI` and `ExtensionCommandContext` it touches (pi 1.10.0, docs/extensions.md).
 import { resolve } from "node:path";
-import { launchConcurrency } from "../core/config.ts";
+import { batchWidth, launchConcurrency } from "../core/config.ts";
 import type { SdlcConfig } from "../core/config.ts";
 import { LAUNCH_ENTRY, START_NOTICE, buildLaunchCall, buildLaunchEntry, buildLaunchMessage } from "../core/launch.ts";
 import { parseCommandArgs } from "../core/launch-args.ts";
 import { featureBranchRef, slugify } from "../core/plan.ts";
 import { LOCAL_HEALTH_TIMEOUT_MS, evaluatePrechecks, formatPrecheckFailure, taskError } from "../core/precheck.ts";
-import type { BranchFact, ContextFileFact, GitFacts, PrecheckFacts } from "../core/precheck.ts";
+import type { BranchFact, ContextFileFact, GitFacts, PrecheckFacts, VersionFact } from "../core/precheck.ts";
 import { expandHome, loadConfig, message } from "./config-io.ts";
 import type { IoDeps } from "./config-io.ts";
 import { resolveContextPath } from "./launch-dir.ts";
@@ -193,13 +193,18 @@ async function branchFact(deps: FactDeps, cwd: string, ref: string): Promise<Bra
   return { ref, exists: false, error: gitFailure("git show-ref", r) };
 }
 
+async function versionFact(deps: FactDeps, cwd: string): Promise<VersionFact> {
+  const r = await git(deps, cwd, "--version");
+  return { printed: r.stdout, ...(r.code === 0 ? {} : { error: gitFailure("git --version", r) }) };
+}
+
 /** The facts and the config they were judged with (null: P2 fails), so that a launch reads the config once. */
 interface Gathered {
   readonly facts: PrecheckFacts;
   readonly cfg: SdlcConfig | null;
 }
 
-/** Activate the read tools (P11), then gather P0–P12's facts. `text` is the command's argument text. */
+/** Activate the read tools (P11), then gather P0–P13's facts. `text` is the command's argument text. */
 export async function gatherFacts(deps: FactDeps, text: string, ctx: CommandContext): Promise<PrecheckFacts> {
   return (await gather(deps, text, ctx)).facts;
 }
@@ -225,6 +230,8 @@ async function gather(deps: FactDeps, text: string, ctx: CommandContext): Promis
     branch = await branchFact(deps, ctx.cwd, featureBranchRef(cfg.featureBranchPrefix, slugify(args.task)));
   }
   const identity = await git(deps, ctx.cwd, "var", "GIT_COMMITTER_IDENT");
+  // only slices built at the same time are merged, and only merging needs a newer git than 0.3 did
+  const gitVersion = cfg !== null && batchWidth(cfg) > 1 ? await versionFact(deps, ctx.cwd) : null;
   const contextFiles = args.ok ? await deps.contextFacts(args.context, ctx.cwd) : [];
   const now = deps.pi.getActiveTools();
 
@@ -243,6 +250,7 @@ async function gather(deps: FactDeps, text: string, ctx: CommandContext): Promis
     identityOk: identity.code === 0,
     readToolsActive: READ_TOOLS.every((t) => now.includes(t)),
     contextFiles,
+    gitVersion,
   };
   return { facts, cfg };
 }

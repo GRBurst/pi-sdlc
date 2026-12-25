@@ -41,7 +41,8 @@ runtime facts: [`docs/runtime-facts.md`](docs/runtime-facts.md).
 
 Prechecks report all failures at once: pew loaded, session idle, valid config, a
 git repository at its root (not a dotfile repository) with a commit and a clean
-tree, a free feature branch, the local server answering, a git identity.
+tree, a free feature branch, the local server answering, a git identity, and git
+2.41 or newer if slices can be built in parallel.
 
 **Keep the checkout unchanged until the run ends** (no commits, no edits, no
 branch switch). The run creates its worktrees from your checkout (under pew's run
@@ -625,10 +626,10 @@ on stdout:
 ## Prerequisites
 
 pi 1.10.0 and pew 6.4.0 (this flake pins pew), `git` 2.41 or newer (merging slices
-built in parallel needs it; the launch does not check the version; at
-`slices.maxParallel = 1` nothing is merged, and pi-sdlc's own git commands also
-work with 2.36), and GNU coreutils (`timeout`, `mktemp`, `tail`, `wc`, `cat`,
-`rm`) and `/bin/sh` on the pi process's `PATH`.
+built in parallel needs it, and the launch checks it; at `slices.maxParallel = 1`
+nothing is merged, and pi-sdlc's own git commands also work with 2.36), and GNU
+coreutils (`timeout`, `mktemp`, `tail`, `wc`, `cat`, `rm`) and `/bin/sh` on the pi
+process's `PATH`.
 
 ## Limits and follow-ups
 

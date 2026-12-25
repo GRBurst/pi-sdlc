@@ -1,7 +1,7 @@
 // M2.7: a fake world for the `/sdlc-hybrid` command handler: pi (tools, messages), the command context
 // (cwd, idle, notifications), `git` through a scripted `exec`, `fetch`, `realpath`, the config file and
-// the `--context` facts. Every call is recorded. The default world passes every precheck P0–P12 in
-// `/repo` (`git` answers a clean repo with a commit and an identity, no feature branch).
+// the `--context` facts. Every call is recorded. The default world passes every precheck P0–P13 in
+// `/repo` (`git` answers a clean repo with a commit and an identity, no feature branch, version 2.41.0).
 import type { LaunchCall } from "../../src/core/launch.ts";
 import type { ContextFileFact } from "../../src/core/precheck.ts";
 import { defaultConfig } from "./config-fixture.ts";
@@ -52,13 +52,14 @@ export const REPO = "/repo";
 export const HOME = "/home/u";
 export const ALL_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", "workflow"];
 
-/** `git` in a clean repository at `top`: a commit, no feature branch, an identity. */
+/** `git` 2.41.0 in a clean repository at `top`: a commit, no feature branch, an identity. */
 export function cleanRepo(top = REPO): Record<string, ExecAnswer> {
   return {
     "rev-parse --show-toplevel --git-common-dir": { code: 0, stdout: `${top}\n.git\n` },
     "rev-parse --verify --quiet HEAD": { code: 0, stdout: "0123456789abcdef0123456789abcdef01234567\n" },
     "status --porcelain --untracked-files=normal": { code: 0, stdout: "" },
     "var GIT_COMMITTER_IDENT": { code: 0, stdout: "U <u@example.org> 1700000000 +0000\n" },
+    "--version": { code: 0, stdout: "git version 2.41.0\n" },
   };
 }
 

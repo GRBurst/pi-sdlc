@@ -1,4 +1,4 @@
-// M2.7a: the facts of `/sdlc-hybrid` (spec §7 P0–P12, the read-tools activation, §15): each failing
+// M2.7a: the facts of `/sdlc-hybrid` (spec §7 P0–P13, the read-tools activation, §15): each failing
 // fact alone → one error notification naming exactly its check, no message, no launch dir, no record.
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
@@ -58,6 +58,7 @@ const CASES: [string, string, WorldOptions, string?][] = [
   ["P10", "no identity", { git: repoWith({ "var GIT_COMMITTER_IDENT": { code: 128 } }) }],
   ["P11", "read tools cannot be activated", { active: ["read", "bash", "workflow"], ignored: ["grep", "find", "ls"] }],
   ["P12", "context file missing", { context: { "a.md": { exists: false, regular: false, readable: false, bytes: 0 } } }, `--context a.md ${TASK}`],
+  ["P13", "git older than 2.41", { git: repoWith({ "--version": { code: 0, stdout: "git version 2.40.1\n" } }) }],
 ];
 
 for (const [check, what, o, text] of CASES) {
@@ -203,6 +204,8 @@ const REVIEW_CASES: [string, string, WorldOptions, string?][] = [
   ["P8", "show-ref exited 128 (H1)", { git: repoWith({ [BRANCH_KEY]: { code: 128, stderr: "fatal: bad packed-refs" } }) }],
   ["P8", "show-ref exited 2 (H1)", { git: repoWith({ [BRANCH_KEY]: { code: 2 } }) }],
   ["P10", "var ended without an exit code", { git: repoWith({ [IDENT_KEY]: { code: null } }) }],
+  ["P13", "git --version ended without an exit code", { git: repoWith({ "--version": { code: null } }) }],
+  ["P13", "git --version exited 1", { git: repoWith({ "--version": { code: 1, stderr: "boom" } }) }],
   ["P4", "rev-parse printed one line", { git: repoWith({ [TOP_KEY]: { code: 0, stdout: `${REPO}\n` } }) }],
   ["P4", "rev-parse printed three lines", { git: repoWith({ [TOP_KEY]: { code: 0, stdout: `${REPO}\n.git\nextra\n` } }) }],
   ["P4", "rev-parse: empty first line", { git: repoWith({ [TOP_KEY]: { code: 0, stdout: "\n.git\n" } }) }],
@@ -273,8 +276,21 @@ test("L2: every git call carries the command's timeout (GIT_TIMEOUT_MS), in ctx.
   assert.ok(Number.isFinite(GIT_TIMEOUT_MS) && GIT_TIMEOUT_MS > 0);
   assert.deepEqual(
     w.log.exec.map((e) => [e.file, e.args[0], e.timeoutMs]),
-    [["git", "rev-parse", GIT_TIMEOUT_MS], ["git", "rev-parse", GIT_TIMEOUT_MS], ["git", "status", GIT_TIMEOUT_MS], ["git", "show-ref", GIT_TIMEOUT_MS], ["git", "var", GIT_TIMEOUT_MS]],
+    [["git", "rev-parse", GIT_TIMEOUT_MS], ["git", "rev-parse", GIT_TIMEOUT_MS], ["git", "status", GIT_TIMEOUT_MS], ["git", "show-ref", GIT_TIMEOUT_MS], ["git", "var", GIT_TIMEOUT_MS], ["git", "--version", GIT_TIMEOUT_MS]],
   );
+});
+
+test("P13 asks git for its version only when the config can build slices in parallel", async () => {
+  const old = repoWith({ "--version": { code: 0, stdout: "git version 2.30.0\n" } });
+  const oneAtATime: WorldOptions["config"] = (c) => void (c.slices.maxParallel = 1);
+  for (const config of [oneAtATime, { readError: "x" }]) {
+    const w = makeWorld({ git: old, config });
+    const facts = await gatherFacts(w.deps, TASK, w.ctx);
+    assert.equal(facts.gitVersion, null);
+    assert.ok(!w.log.exec.some((e) => e.args[0] === "--version"));
+  }
+  const two = makeWorld({ git: old, config: (c) => void (c.slices.maxParallel = 2) });
+  assert.deepEqual((await gatherFacts(two.deps, TASK, two.ctx)).gitVersion, { printed: "git version 2.30.0\n" });
 });
 
 test("a throwing fact source → one error notification, no START_NOTICE, no random, no launch dir; the handler resolves", async () => {

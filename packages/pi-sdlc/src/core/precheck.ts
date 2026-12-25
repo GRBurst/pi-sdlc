@@ -1,4 +1,4 @@
-// The launch prechecks P0–P12 of `/sdlc-hybrid` (spec §7). Pure: the host gathers the facts (`git` via
+// The launch prechecks P0–P13 of `/sdlc-hybrid` (spec §7). Pure: the host gathers the facts (`git` via
 // `execFile` in `ctx.cwd`, `fetch`, stat) and this module judges them; no node, pi or pew imports.
 // Every failing check is reported, not the first one (the owner fixes them in one go).
 import { clip } from "./decode.ts";
@@ -11,7 +11,9 @@ export const TASK_MAX_CHARS = 4000;
 export const LOCAL_HEALTH_TIMEOUT_MS = 3000;
 /** P12: the `--context` files together, in bytes (256 KiB). */
 export const CONTEXT_MAX_BYTES = 262144;
-/** P6–P8: the longest git error text in a message, in UTF-8 bytes (one line, then clipped). */
+/** P13: the git that knows `--attr-source`, which merging slices built in parallel needs. */
+const MIN_GIT = { major: 2, minor: 41 } as const;
+/** P6–P8, P13: the longest git error text in a message, in UTF-8 bytes (one line, then clipped). */
 export const GIT_ERROR_MAX_BYTES = 300;
 
 /** One `--context` file as `stat` saw it. `bytes` is its size (0 when it does not exist). */
@@ -47,6 +49,12 @@ export interface BranchFact {
   error?: string;
 }
 
+/** P13's fact: what `git --version` printed. `error`: it did not exit 0, with git's stderr. */
+export interface VersionFact {
+  printed: string;
+  error?: string;
+}
+
 /** Paths: the host passes `realpath` of `cwd`, `home` and every `gitDotDirs` entry (git gives `toplevel` and
  * `commonDir` real already); the checks compare them literally (trailing slashes aside), so a symlinked
  * `$HOME` or git-dot directory would otherwise pass P5, and a symlinked `ctx.cwd` would fail P4. */
@@ -65,9 +73,10 @@ export interface PrecheckFacts {
   identityOk: boolean; // P10: `git var GIT_COMMITTER_IDENT` = 0
   readToolsActive: boolean; // P11: grep, find and ls active after the handler's activation step
   contextFiles: ContextFileFact[]; // P12, in argument order
+  gitVersion: VersionFact | null; // P13: null = not asked (no two slices are built at the same time, or P2 fails)
 }
 
-export type PrecheckId = `P${0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12}`;
+export type PrecheckId = `P${0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13}`;
 export interface PrecheckError {
   check: PrecheckId;
   message: string;
@@ -149,7 +158,25 @@ export function evaluatePrechecks(f: PrecheckFacts): PrecheckVerdict {
     fail("P12", `the context files total ${total} B, over the cap of ${CONTEXT_MAX_BYTES} B (256 KiB)`);
   }
 
+  const oldGit = f.gitVersion === null ? null : gitVersionError(f.gitVersion);
+  if (oldGit !== null) fail("P13", oldGit);
+
   return { ok: errors.length === 0, errors };
+}
+
+/** P13's rule: why this git cannot merge slices built in parallel, or null. A version that cannot be read
+ * fails too: refusing is cheap before a run, a late failure is not. */
+function gitVersionError({ printed, error }: VersionFact): string | null {
+  const found = error === undefined ? /^git version (\d+)\.(\d+)/.exec(printed) : null;
+  if (found !== null) {
+    const [major, minor] = [Number(found[1]), Number(found[2])];
+    if (major > MIN_GIT.major || (major === MIN_GIT.major && minor >= MIN_GIT.minor)) return null;
+  }
+  const what =
+    found === null
+      ? `cannot read git's version (${gitText(error ?? `git --version printed: ${printed}`)})`
+      : `git is too old (${gitText(printed)})`;
+  return `${what}: slices built in parallel need git ${MIN_GIT.major}.${MIN_GIT.minor} or newer (--attr-source); update git, or set slices.maxParallel = 1`;
 }
 
 /** P12's wording for a file `stat` could not take (M2.3a review F4). */

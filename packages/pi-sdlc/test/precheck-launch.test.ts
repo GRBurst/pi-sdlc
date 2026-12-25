@@ -1,4 +1,4 @@
-// Launch prechecks P0–P12 and the launch call (spec §7, D7, D20, G1/G2). Pure: the facts are plain data
+// Launch prechecks P0–P13 and the launch call (spec §7, D7, D20, G1/G2). Pure: the facts are plain data
 // (gathered by host code in M2.7). Property tests run over a seeded PRNG: deterministic, no Math.random.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
@@ -63,6 +63,7 @@ function good(): PrecheckFacts {
     identityOk: true,
     readToolsActive: true,
     contextFiles: [],
+    gitVersion: { printed: "git version 2.41.0\n" },
   };
 }
 const file = (arg: string, over: Partial<PrecheckFacts["contextFiles"][number]> = {}): PrecheckFacts["contextFiles"][number] => ({
@@ -113,6 +114,7 @@ describe("evaluatePrechecks: each fact alone yields exactly its error", () => {
     ["P10", (f) => void (f.identityOk = false), /GIT_COMMITTER_IDENT|identity/],
     ["P11", (f) => void (f.readToolsActive = false), /grep.*find.*ls/],
     ["P12", (f) => void (f.contextFiles = [file("n.md", { exists: false })]), /n\.md/],
+    ["P13", (f) => void (f.gitVersion = { printed: "git version 2.40.1\n" }), /2\.40\.1/],
   ];
   for (const [id, mutate, re] of alone) {
     test(`${id}`, () => {
@@ -131,6 +133,48 @@ describe("evaluatePrechecks: each fact alone yields exactly its error", () => {
       assert.equal(evaluatePrechecks(f).ok, false, id);
       assert.deepEqual(evaluatePrechecks(good()), { ok: true, errors: [] }, id);
     }
+  });
+});
+
+describe("P13: git 2.41 or newer, for slices built in parallel", () => {
+  const withVersion = (gitVersion: PrecheckFacts["gitVersion"]): PrecheckFacts => ({ ...good(), gitVersion });
+  const printed = (text: string): PrecheckFacts => withVersion({ printed: `${text}\n` });
+
+  test("2.41 and newer pass, whatever follows the numbers", () => {
+    for (const v of ["2.41.0", "2.41.0.rc1", "2.41.0.windows.1", "2.56.1", "2.100.0", "3.0.0", "10.1"]) {
+      assert.deepEqual(checks(printed(`git version ${v}`)), [], v);
+    }
+  });
+  test("an older git fails: the found version, the needed one and the way on without an update", () => {
+    for (const v of ["2.39.3 (Apple Git-146)", "2.40.9", "2.9.5", "1.99.0"]) {
+      const [e, ...more] = errs(printed(`git version ${v}`));
+      assert.deepEqual([e?.check, more.length], ["P13", 0], v);
+      assert.ok(e.message.includes(`git version ${v}`), e.message);
+      assert.match(e.message, /2\.41 or newer/);
+      assert.match(e.message, /slices\.maxParallel = 1/);
+    }
+  });
+  test("a version that cannot be read fails and quotes what git said, one line and capped", () => {
+    for (const said of ["", "hub version 2.14", "git version x.y", "git version 3", "warning: x\ngit version 2.45.0"]) {
+      const [e, ...more] = errs(withVersion({ printed: said }));
+      assert.deepEqual([e?.check, more.length], ["P13", 0], said);
+      assert.match(e.message, /cannot read git's version/);
+      assert.ok(e.message.includes(said.replace("\n", " ")), e.message);
+      assert.match(e.message, /slices\.maxParallel = 1/);
+    }
+    const [long] = errs(withVersion({ printed: "x".repeat(5000) }));
+    assert.ok(Buffer.byteLength(long.message) < GIT_ERROR_MAX_BYTES + 300, String(long.message.length));
+  });
+  test("a failing `git --version` fails, naming how it failed", () => {
+    const [e] = errs(withVersion({ printed: "git version 2.56.1\n", error: "git --version exited 127: not found" }));
+    assert.equal(e?.check, "P13");
+    assert.match(e.message, /exited 127: not found/);
+  });
+  test("not asked (null): nothing is checked", () => {
+    assert.deepEqual(checks(withVersion(null)), []);
+  });
+  test("it needs no repository: reported with P4", () => {
+    assert.deepEqual(checks({ ...printed("git version 2.30.0"), git: null }), ["P4", "P13"]);
   });
 });
 
