@@ -5,27 +5,19 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ONE_SLICE, answer, closeAll, counted, essence, nothingLeft, pause, play, term, tipOf, told } from "./play.ts";
+import { ONE_SLICE, answer, asWhole, closeAll, play, term, told, until, wait } from "./play.ts";
 import type { End, Played, PlayOptions, Stop } from "./play.ts";
 import { world } from "./world.ts";
 import type { Pi, RunOnDisk, Terminal, World } from "./world.ts";
+import { ended } from "../../packages/pi-sdlc/src/core/stopped-run.ts";
 
 const RED = "implement:base:1.0";
 const GREEN = "implement:base:2.0";
 const quits = (...stops: Stop[]): PlayOptions => ({ plan: ONE_SLICE, stops });
-const until = async (holds: () => boolean): Promise<void> => {
-  while (!holds()) await pause();
-};
-const wait = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 const json = (r: RunOnDisk | null, name: string): Record<string, unknown> => JSON.parse(readFileSync(join(r?.dir ?? "", name), "utf8")) as Record<string, unknown>;
 
 /** The terminal is closed: the kernel tells pi's whole process group, pew's worker too. */
 const hangup: End = (pi) => process.kill(-(pi.child.pid ?? 0), "SIGHUP");
-/** Esc, and pew has stopped the run. */
-const cancel = async (pi: Pi, w: World): Promise<void> => {
-  await pi.ask("abort");
-  await until(() => w.run()?.state === "stopped");
-};
 /** `/workflow`, the run, Stop, out again. */
 const stopInWorkflow = async (pi: Pi, w: World): Promise<void> => {
   await pi.ask("prompt", { message: "/workflow" });
@@ -42,18 +34,6 @@ describe("quitting pi with a run in the foreground", { concurrency: true }, () =
   });
   after(closeAll);
 
-  /** The run went on to the same end, and only `again` was asked twice. */
-  async function asWhole(cut: Played, again: readonly string[]): Promise<void> {
-    const a = await whole;
-    const [one, two] = [a.w.result(), cut.w.result()];
-    assert.equal(two.status, "completed", two.message);
-    assert.deepEqual(essence(two), essence(one));
-    assert.equal(tipOf(cut), tipOf(a));
-    assert.deepEqual(counted(cut.requests.flat()), counted([...a.requests.flat(), ...again]));
-    assert.deepEqual({ ...two.usage?.total, agents: 0 }, { ...one.usage?.total, agents: 0 });
-    nothingLeft(cut.w);
-  }
-
   const cuts: Record<string, { readonly stops: readonly Stop[]; readonly again?: readonly string[] }> = {
     "while an agent works, and once more in the next life": { stops: [{ asked: [RED], end: term }, { asked: [GREEN], end: term }], again: [RED, GREEN] },
     "while a shell works": { stops: [{ when: "quit", args: "*commit -q -m *: Do base*" }] },
@@ -62,14 +42,17 @@ describe("quitting pi with a run in the foreground", { concurrency: true }, () =
     "while the last command works": { stops: [{ when: "quit", args: "*branch -D *" }] },
     "by closing the terminal": { stops: [{ asked: [RED], end: hangup }], again: [RED] },
     "by the end of the input": { stops: [{ asked: [RED], end: (pi) => pi.child.stdin?.end() }], again: [RED] },
-    "right after Esc": { stops: [{ asked: [RED], end: async (pi, w) => (await cancel(pi, w), term(pi, w)) }], again: [RED] },
+    "right after Esc": { stops: [{ asked: [RED], end: async (pi, w) => (await pi.ask("abort"), term(pi, w)) }], again: [RED] },
+    "11 s after Esc": { stops: [{ asked: [RED], end: async (pi, w) => (await pi.ask("abort"), await wait(11_000), term(pi, w)) }], again: [RED] },
+    "after Esc and a new session": { stops: [{ asked: [RED], end: async (pi, w) => (await pi.ask("abort"), await pi.ask("new_session"), term(pi, w)) }], again: [RED] },
+    "after Esc while the owner is asked": { stops: [{ question: "design", end: async (pi, w) => (await pi.ask("abort"), term(pi, w)) }] },
   };
   for (const [name, { stops, again = [] }] of Object.entries(cuts)) {
     test(`${name}: the next start offers the run, and it is the one that nobody stopped`, async () => {
       const cut = await play(quits(...stops));
       assert.deepEqual(cut.states, [...stops.map(() => "interrupted"), "completed"]);
       assert.equal(cut.w.offered().length, stops.length);
-      await asWhole(cut, again);
+      asWhole(await whole, cut, again);
     });
   }
 
@@ -111,19 +94,16 @@ describe("quitting pi with a run in the foreground", { concurrency: true }, () =
     });
   }
 
-  const finals: Record<string, PlayOptions> = {
-    "Stop in /workflow, then a quit": { ...quits({ asked: [RED], end: async (pi, w) => (await stopInWorkflow(pi, w), term(pi, w)) }), choose: inWorkflow },
-    "Esc, then a quit 11 s later": quits({ asked: [RED], end: async (pi, w) => (await cancel(pi, w), await wait(11_000), term(pi, w)) }),
-    "Esc, then a new session at once": quits({ asked: [RED], end: async (pi, w) => (await cancel(pi, w), await pi.ask("new_session"), term(pi, w)) }),
-  };
-  for (const [name, options] of Object.entries(finals)) {
-    test(`${name}: the run stays stopped`, async () => {
-      const { w, states, requests } = await play(options);
-      await w.lives[1].ask("get_state"); // its session has started
-      assert.deepEqual([states, w.run()?.state, w.offered()], [["stopped", "stopped"], "stopped", []]);
-      assert.deepEqual(requests[1], []);
+  test("Stop in /workflow, then a quit: the run stays stopped; the model was told that it has ended", async () => {
+    const { w, states, requests } = await play({
+      ...quits({ asked: [RED], end: async (pi, w) => (await stopInWorkflow(pi, w), await until(() => w.main.length > 1), term(pi, w)) }),
+      choose: inWorkflow,
     });
-  }
+    await w.lives[1].ask("get_state"); // its session has started
+    assert.deepEqual([states, w.run()?.state, w.offered()], [["stopped", "stopped"], "stopped", []]);
+    assert.deepEqual(requests[1], []);
+    assert.ok(w.main[1].includes(ended({ slug: "add-a-context-flag", runId: w.run()?.runId ?? "?" })), w.main[1]);
+  });
 
   test("a run that completed just before the quit stays as it is", async () => {
     const { w } = await play({ plan: ONE_SLICE });
@@ -147,7 +127,7 @@ describe("quitting pi with a run in the foreground", { concurrency: true }, () =
       await new Promise(() => undefined); // the call that was cut
     } });
     assert.equal(cut.w.offered().length, 1);
-    await asWhole(cut, [RED]);
+    asWhole(await whole, cut, [RED]);
   });
 
   test("the run is left as a crash leaves it: the same fields, no error, still attached", async () => {

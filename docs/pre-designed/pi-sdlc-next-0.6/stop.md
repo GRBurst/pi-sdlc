@@ -5,7 +5,7 @@ Evidence: a study of ten real runs (not published) (cause 2, section 5), probes 
 
 ## Summary for approval
 
-1. **Esc no longer ends a run.** pi-sdlc keeps it at once, then asks: `Keep it for later` (default) or `End it`.
+1. **Esc no longer ends a run.** pi-sdlc keeps it at once and asks nothing. One message says how to go on with it and how to end it.
 2. To go on in the same pi: type `/reload` and choose `Resume`. Or start pi again in that session. Both were tried and work.
 3. The main model is told that the run waits, and that it must not start it again or do its work by hand.
 4. **`/sdlc-hybrid --from <run code>`** starts a new run from an earlier one that has ended.
@@ -21,7 +21,7 @@ Evidence: a study of ten real runs (not published) (cause 2, section 5), probes 
 
 | # | Question | Recommendation |
 |---|---|---|
-| 1 | After Esc: ask, with "keep" as default? Or keep without asking? | Ask. A second Esc or Enter keeps the run, so it costs nothing. Without the question you would have to end unwanted runs in `/workflow`. |
+| 1 | After Esc: ask, with "keep" as default? Or keep without asking? | The design said: ask. **The owner chose on 2026-12-30: keep, without a question.** An unwanted run is ended in `/workflow`, after `/reload` or the next start of pi. Part A says what is built. |
 | 2 | Your branch moved on, and accepted slices are not in it. Merge them for you, or stop and show the two git commands? | Stop and show the commands. Conflicts are then solved by you, with git, before the run. No real run needed an automatic merge. |
 | 3 | You changed files that the plan names. One question, or a new plan review as well? | One question. The slices' own checks and reviews see the new files. A new review would cost $0.10 to $0.68 and could reject a plan that is half built. |
 
@@ -47,7 +47,10 @@ Measured with whole runs and scripted models. The probe changed one thing: pi-sd
 | What does the model see later? | A failed call: `"state":"stopped" … "CANCELLED"`, with pew's file paths. Nothing says that the run can go on. In run 8 it then made a relaunch bundle for 48 minutes. **[P]** |
 | Esc on a run that was resumed? | Nothing. It hangs on no call and works on. **[P]** |
 | Esc while a question is open? | It closes the question. pew asks again. (0.5, README) |
-| pi killed while our question is open? | The run is kept and completes at the next start, because it was set back before the question. **[P]** |
+| Do Stop and Delete in `/workflow` work right after Esc? | **No.** Stop answers `Cannot stop workflow …: the run is no longer available`, and Delete is not offered **[C]**. **[P]** |
+| And after `/reload` or the next start of pi? | Yes. Both offer the run; choose `Skip`. Then Stop ends it for good, and Delete removes it. **[P]** |
+| pi killed right after Esc? | The run is kept and completes at the next start. It was set back before pi had answered. **[P]** |
+| "Abort workflow" in a run that was resumed? | It ends only the agent's turn. The run goes on: pew aborts a signal that the resumed run does not use. **[P]** |
 
 ### `/workflow` → Pause for a run in the foreground
 
@@ -62,48 +65,42 @@ So: Pause if you can wait for the step. Esc if it must stop now, for example at 
 
 ### Behaviour
 
-After Esc the owner sees:
+After Esc there is no question. One message comes into the transcript, for the owner and the model. It starts no turn:
 
-```
-You stopped the run add-a-context-flag (8229785e). What it has finished is kept.
-> Keep it for later
-  End it
-```
+> The run add-a-context-flag (8229785e) waits. It is not over, and what it has finished is kept. To go on, type /reload, or start pi again in this session, and choose Resume. To end it, choose Skip there, then Stop in /workflow. Before that, neither Resume nor Stop works in /workflow.
+>
+> For the model: Do not start the run again, do not do its work, and leave its worktrees and branches alone, unless the owner asks for it.
 
-After *Keep* (also Enter, Esc, or no answer), one message in the transcript, for the owner and the model:
+After Stop in `/workflow`:
 
-> Run 8229785e waits. It has not failed and is not over. To go on, the owner types /reload and chooses Resume, or starts pi again in this session. Resume in /workflow works only after that. Do not start the run again, do not do its work, and leave its worktrees and branches alone, unless the owner asks for it.
+> The run add-a-context-flag (8229785e) has ended.
 
-After *End it*:
-
-> Run 8229785e has ended. Its approved design, its plan and its accepted slices can be used again: /sdlc-hybrid --from 8229785e
-
-The last sentence comes only if there is something to take over (`approved.json`, part B).
+With part B a line follows there, if there is something to take over (`approved.json`): `Its approved design, its plan and its accepted slices can be used again: /sdlc-hybrid --from 8229785e`. Slice E1 does not print it, because the command does not exist yet.
 
 ### Rules
 
-- **E1.** When pew reports `stopped` with the reason `CANCELLED` for a run of this session, pi-sdlc sets it back to `interrupted` at once. It waits for pew's last write first, as today (`quit.ts`, `isCut`). There is no 10-second limit any more: what counts is the owner's answer, not the age of the key press.
-- **E2.** The question comes after that, when pi is idle, and only if pi is not leaving and has a dialog. A quit therefore shows no question. (After Ctrl-C twice pi was idle 13 ms before it left. **[P]**)
-- **E3.** *End it* writes `stopped`, the error and the delivery back as pew had them. The run is then forgotten, so that a quit does not bring it back. In the probe the rule of 0.5 did just that. **[P]**
-- **E4.** `/new`, `/resume` and a fork after Esc keep the run too, without a question. In 0.5 they ended it.
-- **E5.** Stop in `/workflow` stays final and asks nothing of ours. pi-sdlc then shows the text of *End it*.
-- **E6.** "Abort workflow" in pew's dialog after a provider error is reported like Esc **[C]**, so it gets the same question.
-- **E7.** If the run cannot be set back (pew wrote something else than expected), no question comes. The text is: `The run … is over and cannot be resumed. Next time use /workflow → Pause, or quit pi.` and the `--from` line, if it holds.
+- **E1.** When pew reports `stopped` with the reason `CANCELLED` for a run of this session, pi-sdlc sets it back to `interrupted` at once. It waits for pew's last write first, as today (`quit.ts`, `isCut`). There is no 10-second limit any more. The message comes then, and the model's next request waits for it. A quit and leaving the session write the same message.
+- **E2, E3.** Dropped with the question (decision 1).
+- **E4.** `/new`, `/resume` and a fork after Esc keep the run too. In 0.5 they ended it.
+- **E5.** Stop in `/workflow` stays final. The transcript then says that the run has ended.
+- **E6.** "Abort workflow" in pew's dialog after a provider error is reported like Esc **[P]**, so the run is kept too. pew asks the model for an answer at once then; that request has our message already. The same holds for a run that was moved to the background; it hangs on no call, and its delivery is set back to `pending`.
+- **E7.** If the run cannot be set back (pew wrote something else than expected), the text is: `The run … is over and cannot be resumed. Next time use /workflow → Pause, or quit pi.` With part B the `--from` line follows, if it holds.
 - **E8.** Ctrl-C is held back only until the run is set back, no longer for 10 seconds.
 
 ### Not chosen
 
 | Alternative | Why not |
 |---|---|
-| Reload by ourselves after *Keep*, so that `/workflow` works at once | It restarts all other extensions, background agents of your session among them, without being asked. |
+| Ask after Esc: *Keep it for later* or *End it* | It was the design's first choice. The owner wants no question (decision 1). |
+| Reload by ourselves after Esc, so that `/workflow` works at once | It restarts all other extensions, background agents of your session among them, without being asked. |
 | Catch the Esc key before pi and call pew's Pause | The current step would go on and cost money. pew offers no call for it. |
 | Move the run to the background on Esc | It works on and costs money. |
 | A flag `/sdlc-hybrid --resume` | It would do what `/reload` does. Can be added if `/reload` is not found. |
 
 ### Limits
 
-- `/reload` restarts the other extensions too. If background agents work in the session, wait for them or restart pi later.
-- `/reload` exists in the terminal. How pi-web handles the question and a reload was not tried. **[U]** Try it by hand in slice E1.
+- `/reload` loads the other extensions again too. Processes that they started run on, but the extension that comes back does not know them unless it takes care of that. **[P]** pew interrupts its other workflows that work in the session, and offers them with this one. **[C]** If background agents work in the session, wait for them or start pi again later.
+- pi-web 1.202609.0 has its own `/reload` and shows an extension's lists in the browser. **[C]** It was not tried. **[U]**
 - This writes a state that pew thinks final. 0.5 does it already for a quit; `checks/real-pew` guards it for the pinned pew.
 
 ---
@@ -114,8 +111,8 @@ The last sentence comes only if there is something to take over (`approved.json`
 
 | The earlier run | Use |
 |---|---|
-| waits (quit, crash, Esc and *Keep*, Pause), same version | **Resume.** It repeats nothing, and the slice at work goes on. |
-| waits, but another version is installed | Install its version and resume. Or choose *End it*, then `--from`. |
+| waits (quit, crash, Esc, Pause), same version | **Resume.** It repeats nothing, and the slice at work goes on. |
+| waits, but another version is installed | Install its version and resume. Or choose *End it* in the question that the resume asks, then `--from`. |
 | ended `failed`, `human_stop` or `plan_rejected`; *End it*; Stop | `--from` |
 | its files in pew were deleted | `--from` |
 | `rejected` at the design approval | A new launch. Nothing was approved. |
@@ -210,7 +207,7 @@ A new precheck, P15, and a change to P8. All of it is free, before any model is 
 |---|---|
 | The code names one launch or run | no match, or the list of matches |
 | If a later run already took this one over, the newest of them is used | the launch line says so |
-| pew does not hold the run as one that can go on | `It can be resumed: open its session (pi --session <id>) and choose Resume. Or Stop it there, then use --from.` |
+| pew does not hold the run as one that can go on | `It can be resumed: open its session (pi --session <id>) and choose Resume. Or choose Skip and Stop it in /workflow, then use --from.` |
 | `approved.json` is there and readable; `format` is known | `No design was approved in it`, `was begun by 0.5.0, which keeps no plan for this`, or `install <version>` |
 | `launchHead` is a commit of this repository | `start pi in <repo>` |
 | **P8** the feature branch is free | `The run made <branch>: its work is complete there.` |
@@ -334,14 +331,14 @@ After that, opening, baseline and all later phases are the same code. The baseli
 
 **Esc** (real pi and pew, `checks/real-pew`, unless marked *unit*)
 
-- **AC-E1** Esc while an agent works, in a terminal: the question comes. Enter: the state is `interrupted`. `/reload`, Resume: `completed`, with the commit of an undisturbed run, and only the cut step asked twice.
-- **AC-E2** The same with a second Esc in place of Enter.
-- **AC-E3** *End it*: `stopped`. A quit right after leaves it `stopped`, and the next start offers nothing.
-- **AC-E4** SIGKILL while the question is open: the next start offers the run, and it completes.
-- **AC-E5** Ctrl-C twice, SIGTERM and a closed window ask nothing and leave the run `interrupted` (0.5's tests, unchanged).
+- **AC-E1** Esc while an agent works, in a terminal: the message comes, and the state is `interrupted`. `/reload`, Resume: `completed`, with the commit of an undisturbed run, and only the cut step asked twice.
+- **AC-E2** The same when Esc is pressed again and again.
+- **AC-E3** The owner ends the kept run as the message says: `/reload` (or the next start), Skip, Stop in `/workflow`: `stopped`. A quit after that leaves it `stopped`, and the next start offers nothing. Before the `/reload` neither Resume nor Stop in `/workflow` changes the run.
+- **AC-E4** SIGKILL right after Esc: the next start offers the run, and it completes.
+- **AC-E5** Ctrl-C twice, SIGTERM and a closed window leave the run `interrupted` (0.5's tests, unchanged).
 - **AC-E6** Esc, then a quit 11 seconds later, and Esc, then `/new`: `interrupted`. (Both tests say `stopped` today.)
-- **AC-E7** After *Keep* the next request to the main model holds the sentence `Do not start the run again`. Without an owner's message no request is sent.
-- **AC-E8** Stop in `/workflow`: no question, `stopped`, the `--from` line is shown.
+- **AC-E7** After Esc the next request to the main model holds the sentence `Do not start the run again`. Without an owner's message no request is sent.
+- **AC-E8** Stop in `/workflow`: `stopped`, and the model's next request says that the run has ended. (With part B: the `--from` line too.)
 - **AC-E9** (*unit*) pew's record looks different from what E1 expects: nothing is written, and the text of E7 is shown.
 - **AC-E10** Pause during an agent's step, then each of Resume, quit, Esc: the run completes, and no agent is asked twice.
 
@@ -369,7 +366,7 @@ After that, opening, baseline and all later phases are the same code. The baseli
 
 | Slice | Content | Files | Size |
 |---|---|---|---|
-| **E1** Esc | rules E1 to E8, the texts, the README part | `adapter/quit.ts`, `adapter/owner-question.ts`, `adapter/activate.ts`; `test/quit.test.ts`, `test/activate.test.ts`, `checks/real-pew/quit.test.ts`; README, `docs/runtime-facts.md` | small |
+| **E1** Esc | rules E1 to E8, the texts, the README part | new `core/stopped-run.ts`; `adapter/quit.ts`, `adapter/activate.ts`, `adapter/workflow.ts`; `test/quit.test.ts`, `test/activate.test.ts`, new `checks/real-pew/esc.test.ts`; README, `docs/runtime-facts.md` | small |
 | **S0** entry | the section above, `callerHead` | `core/types.ts`, `core/schemas.ts`, `core/launch.ts`, `core/state.ts`, `core/open-slice.ts`, `core/phase-plan.ts`, `core/phase-finalize.ts` | small |
 | **F1** keep | `approved.json`: form, decoder (the ledger's too), both writes, whole-file writes | new `core/approved.ts`; `core/decode.ts`, `core/phase-design.ts`, `core/phase-plan.ts`, `adapter/interpreter.ts` | medium |
 | **F2** launch | `--from`, finding the run, git facts, P15 and P8, the copies, the launch line | new `core/take-over.ts` (pure verdict), new `adapter/take-over.ts`; `core/launch-args.ts`, `core/precheck.ts`, `adapter/command.ts`, `adapter/launch-dir.ts`, `adapter/launch-record.ts` | large |

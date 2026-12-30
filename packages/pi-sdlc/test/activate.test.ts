@@ -33,9 +33,10 @@ import type { TurnBudgetDeps } from "../src/adapter/turn-budget.ts";
 import { usageEffectValue } from "../src/adapter/usage.ts";
 import { makeSdlcHybrid } from "../src/adapter/workflow.ts";
 import type { SdlcHybridDeps } from "../src/adapter/workflow.ts";
-import { LAUNCH_ENTRY, buildLaunchCall } from "../src/core/launch.ts";
+import { LAUNCH_ENTRY, LAUNCH_NAME, buildLaunchCall } from "../src/core/launch.ts";
 import type { Machine } from "../src/core/machine.ts";
 import { initialFacts, resultOf } from "../src/core/state.ts";
+import { over } from "../src/core/stopped-run.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
 
@@ -93,9 +94,10 @@ function fakeTui() {
 }
 
 function world(system: ActivateDeps["system"] = {}) {
-  const log = { on: [] as { event: string; handler: unknown }[], events: [] as { event: string; handler: unknown }[], commands: [] as unknown[][], renderers: [] as unknown[][], entries: [] as unknown[][], registered: [] as unknown[], running: 0, sleeps: [] as number[], reads: [] as string[], writes: [] as string[], made: [] as unknown[][] };
+  const log = { on: [] as { event: string; handler: unknown }[], events: [] as { event: string; handler: unknown }[], commands: [] as unknown[][], renderers: [] as unknown[][], entries: [] as unknown[][], messages: [] as unknown[][], registered: [] as unknown[], running: 0, sleeps: [] as number[], reads: [] as string[], writes: [] as string[], made: [] as unknown[][] };
   const pi = {
     on: (event: string, handler: unknown) => void log.on.push({ event, handler }),
+    emit: (type: string, more: object): unknown => (log.on.find((h) => h.event === type)?.handler as (e: unknown) => unknown)({ type, ...more }),
     events: { on: (event: string, handler: unknown) => void log.events.push({ event, handler }) },
     registerCommand: (...a: unknown[]) => void log.commands.push(a),
     registerEntryRenderer: (...a: unknown[]) => void log.renderers.push(a),
@@ -104,6 +106,7 @@ function world(system: ActivateDeps["system"] = {}) {
     getActiveTools: () => [],
     setActiveTools: () => undefined,
     sendUserMessage: () => undefined,
+    sendMessage: (...a: unknown[]) => void log.messages.push(a),
   };
   class Fake {
     constructor(...args: unknown[]) {
@@ -168,9 +171,9 @@ describe("activate: registration with pew and pi", () => {
     assert.equal(r.agentSetupHooks.sdlcTurns, w.one("makeTurnBudgetHook").result);
   });
 
-  test("pi: one tool_call handler (the guards), those for the session's start and end, the command sdlc-hybrid, the overview and launch renderers at load", () => {
+  test("pi: one tool_call handler (the guards), those for the session's start and end, a tool's result and a turn's start, the command sdlc-hybrid, the overview and launch renderers at load", () => {
     const w = world();
-    assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start", "session_before_switch", "session_before_fork", "session_shutdown"]);
+    assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start", "tool_result", "before_agent_start", "session_shutdown"]);
     assert.equal(w.log.on[0].handler, w.one("makeToolCallGuard").result);
     assert.deepEqual(w.log.commands, [[COMMAND_NAME, w.one("makeCommand").result]]);
     const renderer = w.one("makeOverviewRenderer");
@@ -196,7 +199,7 @@ describe("activate: one shared object each", () => {
     assert.deepEqual(event.input, CALL);
   });
 
-  test("one runs set: the workflow fills it, the guards read it (G3 blocks the retry of a run)", async () => {
+  test("one runs map: the workflow fills it, the guards read it (G3 blocks the retry of a run)", async () => {
     const w = world();
     const runs = (w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps).runs;
     assert.equal((w.one("makeToolCallGuard").args[0] as GuardDeps).runs, runs);
@@ -206,28 +209,24 @@ describe("activate: one shared object each", () => {
     assert.deepEqual((w.log.on[0].handler as (e: unknown) => unknown)({ toolName: "workflow_retry", input: { runId: "r1" } }), { block: true, reason: RETRY_REASON });
   });
 
-  test("a quit: pew's event of a run in the runs set, then pi's shutdown, reach pew's store of that run", async () => {
+  test("Esc or a quit: pew's event of a run in the runs map reaches pew's store of that run; the workflow tool's result, the model's next turn and pi's end wait for it", async () => {
     const w = world();
     const [{ event, handler }] = w.log.events;
     assert.deepEqual([w.log.events.length, event], [1, RUN_STATE_EVENT]);
-    const stopped = { runId: "r1", cwd: "/repo", sessionId: "sess", state: "stopped", reason: "CANCELLED" };
-    const pi = async (type: string, more = {}): Promise<unknown> => (w.log.on.find((h) => h.event === type)?.handler as (e: unknown) => unknown)({ type, ...more });
-    const quit = async (): Promise<number> => {
-      (handler as (e: unknown) => void)(stopped);
-      await pi("session_shutdown", { reason: "quit" });
-      return w.log.made.length;
-    };
-    assert.equal(await quit(), 0, "no run of ours");
-    (w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps).runs.add("r1");
-    assert.equal(await quit(), 1);
-    assert.deepEqual(w.log.made, [["/repo", "sess", "r1"]]);
-    assert.ok(w.log.sleeps.length > 0, "the injected sleep: this store never shows the stop");
-    for (const type of ["session_before_switch", "session_before_fork"]) {
-      (handler as (e: unknown) => void)(stopped);
-      assert.equal(await pi(type), undefined, "it cancels nothing");
-      await pi("session_shutdown", { reason: "new" });
-      assert.equal(w.log.made.length, 1, `${type}: what was stopped before is the owner's`);
+    const stop = (): void => (handler as (e: unknown) => void)({ runId: "r1", cwd: "/repo", sessionId: "sess", state: "stopped", reason: "CANCELLED" });
+    stop();
+    assert.deepEqual(w.log.made, [], "no run of ours");
+    (w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps).runs.set("r1", "a-flag");
+    const message = [{ customType: LAUNCH_NAME, content: over({ slug: "a-flag", runId: "r1" }), display: true }, { triggerTurn: false }];
+    const ends: [string, object][] = [["session_shutdown", { reason: "quit" }], ["tool_result", { toolName: "workflow" }], ["before_agent_start", {}]];
+    for (const [n, [type, more]] of ends.entries()) {
+      stop();
+      assert.equal(w.pi.emit("tool_result", { toolName: "read" }), undefined, "another tool's result does not wait");
+      assert.equal(await w.pi.emit(type, more), undefined, "pi's result stays");
+      assert.deepEqual(w.log.made, Array(n + 1).fill(["/repo", "sess", "r1"]));
+      assert.deepEqual(w.log.messages, Array(n + 1).fill(message), "in the transcript, and it starts no turn");
     }
+    assert.equal(w.log.sleeps.length, 3 * 10, "the injected sleep: this store never shows the stop");
   });
 
   test("one budgetMarks: the setup hook's and the run's interpreter's", async () => {
@@ -268,7 +267,7 @@ describe("activate: one shared object each", () => {
     const b = world();
     for (const w of [a, b]) {
       assert.equal(w.log.registered.length, 1, "no process-global 'registered' guard");
-      assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start", "session_before_switch", "session_before_fork", "session_shutdown"]);
+      assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start", "tool_result", "before_agent_start", "session_shutdown"]);
       assert.equal(w.log.commands.length, 1);
       assert.equal(w.log.renderers.length, 2); // the overview's and the launch line's
     }
@@ -464,7 +463,7 @@ describe("activate: production I/O made from injectable defaults", () => {
       const agent = join(base, "agent");
       const storeOf = () => {
         const s = seams();
-        const pi = { on: () => undefined, registerCommand: () => undefined, registerEntryRenderer: () => undefined, appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };
+        const pi = { on: () => undefined, registerCommand: () => undefined, registerEntryRenderer: () => undefined, appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined, sendMessage: () => undefined };
         activate(pi, { register: () => undefined, RunStore: class { async loadStatus() { return {}; } }, source: SOURCE, tui: fakeTui(), factories: s.factories, system: { env: { PI_CODING_AGENT_DIR: agent }, home: base } });
         return s.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result;
       };
@@ -487,7 +486,7 @@ describe("activate: production I/O made from injectable defaults", () => {
 
   test("without system overrides: process.env, the home dir, and the agent dir from them", () => {
     const s = seams();
-    const pi = { on: () => undefined, registerCommand: () => undefined, registerEntryRenderer: () => undefined, appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };
+    const pi = { on: () => undefined, registerCommand: () => undefined, registerEntryRenderer: () => undefined, appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined, sendMessage: () => undefined };
     activate(pi, { register: () => undefined, RunStore: class { async loadStatus() { return {}; } }, source: SOURCE, tui: fakeTui(), factories: s.factories });
     const io = (s.one("makeCommand").args[0] as CommandDeps).io;
     assert.equal(io.env, process.env);
@@ -499,7 +498,7 @@ describe("activate: production I/O made from injectable defaults", () => {
 describe("activate: the production default path (no factories override)", () => {
   test("registers the real factories' shapes: sdlcStep is the step hook, sdlcTurns the turn-budget hook, one guard, the command, the two renderers", () => {
     const log = { registered: [] as Record<string, Record<string, any>>[], on: [] as { event: string; handler: (e: unknown) => unknown }[], commands: [] as unknown[][], renderers: [] as unknown[][] };
-    const pi = { on: (event: string, handler: (e: unknown) => unknown) => void log.on.push({ event, handler }), registerCommand: (...a: unknown[]) => void log.commands.push(a), registerEntryRenderer: (...a: unknown[]) => void log.renderers.push(a), appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };
+    const pi = { on: (event: string, handler: (e: unknown) => unknown) => void log.on.push({ event, handler }), registerCommand: (...a: unknown[]) => void log.commands.push(a), registerEntryRenderer: (...a: unknown[]) => void log.renderers.push(a), appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined, sendMessage: () => undefined };
     activate(pi as never, { register: (r) => void log.registered.push(r as never), RunStore: class { async loadStatus() { return {}; } }, source: SOURCE, tui: fakeTui(), system: { env: {}, home: HOME } });
     const r = log.registered[0];
     assert.deepEqual(Object.keys(r.functions.sdlcHybrid).sort(), ["description", "input", "output", "run"]);
@@ -510,7 +509,7 @@ describe("activate: the production default path (no factories override)", () => 
     assert.equal(typeof turns.setup, "function");
     assert.equal("prepare" in turns, false);
     assert.equal("optionsSchema" in turns, false);
-    assert.deepEqual(log.on.map((h) => h.event), ["tool_call", "session_start", "session_before_switch", "session_before_fork", "session_shutdown"]);
+    assert.deepEqual(log.on.map((h) => h.event), ["tool_call", "session_start", "tool_result", "before_agent_start", "session_shutdown"]);
     assert.equal(log.on[0].handler({ toolName: "read", input: {} }), undefined);
     assert.equal(log.commands[0][0], COMMAND_NAME);
     assert.equal(typeof (log.commands[0][1] as { handler: unknown }).handler, "function");
@@ -519,7 +518,7 @@ describe("activate: the production default path (no factories override)", () => 
     assert.match(String(line.children[1].children[0].args[0]), /^sdlc-hybrid ▸ t · .* · run code abcdefgh · pi-sdlc \?$/);
     // a runtime replacement (P6b: /resume reloads the extensions in the same process) activates again on a new pi: it registers again
     const again = { registered: [] as Record<string, Record<string, any>>[], on: [] as unknown[], commands: [] as unknown[], renderers: [] as unknown[] };
-    const pi2 = { on: (...a: unknown[]) => void again.on.push(a), registerCommand: (...a: unknown[]) => void again.commands.push(a), registerEntryRenderer: (...a: unknown[]) => void again.renderers.push(a), appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };
+    const pi2 = { on: (...a: unknown[]) => void again.on.push(a), registerCommand: (...a: unknown[]) => void again.commands.push(a), registerEntryRenderer: (...a: unknown[]) => void again.renderers.push(a), appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined, sendMessage: () => undefined };
     activate(pi2 as never, { register: (x) => void again.registered.push(x as never), RunStore: class { async loadStatus() { return {}; } }, source: SOURCE, tui: fakeTui(), system: { env: {}, home: HOME } });
     assert.deepEqual([again.registered.length, again.on.length, again.commands.length, again.renderers.length], [1, 5, 1, 2]);
     assert.notEqual(again.registered[0].agentSetupHooks.sdlcTurns, turns);

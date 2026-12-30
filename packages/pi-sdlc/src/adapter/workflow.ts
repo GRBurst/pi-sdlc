@@ -74,8 +74,8 @@ export interface SdlcHybridDeps {
   configs: Pick<RunConfigs, "keep">;
   /** G2's store (M2.3); its `agentDir` is the one source of the run's launch dir (M2.5 review L5). */
   launches: Pick<LaunchStore, "consume" | "agentDir">;
-  /** G3's runIds of this session's runs (spec §8): every run that passes the name check joins it. */
-  runs: Set<string>;
+  /** G3's runIds of this session's runs (spec §8), each with its slug: every run that passes the name check joins it. */
+  runs: Map<string, string>;
   /** The record of the effects, whose function `activate` registers beside this one. */
   record: EffectRecord;
   budgetMarks: BudgetMarks;
@@ -130,7 +130,7 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
       throw Object.assign(new Error(said ?? "Workflow cancelled"), { code: "CANCELLED" });
     };
     if (workflow.name !== LAUNCH_NAME) return refuse(g2(`this run is the workflow ${JSON.stringify(workflow.name)}, not ${LAUNCH_NAME}`));
-    deps.runs.add(runId); // before consume: G3 blocks a retry of a run that G2 fails
+    deps.runs.set(runId, slugify((input as RunInput).slug)); // before consume: G3 blocks a retry of a run that G2 fails
     if (!safeRunId(runId)) return refuse(`the run id ${JSON.stringify(runId)} is not a single path segment of [A-Za-z0-9._-]+: pew's worktree branches would not carry it as it is`);
     if (!sameCall(input, ctx.run.args)) return refuse(g2("the function's input is not the run's args"));
     const verdict = await deps.launches.consume(input, runId);

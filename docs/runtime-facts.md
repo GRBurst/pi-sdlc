@@ -202,7 +202,7 @@ worktree and launch writes; `session_shutdown` during a shell, then a new proces
   `interrupted`. The resume then answers with it and never runs the function: a `failed` made of the shutdown's `CANCELLED`
   came back as the result of a `completed` run.
 - **A function that rejects stores nothing.** The run stays `interrupted` (`stopped` after `workflow_stop` or an abort of the
-  foreground tool call; see "Quitting pi"), and the resume runs the function again: finished steps replay, the one in flight runs again. So the
+  foreground tool call; see "Quitting pi, and Esc"), and the resume runs the function again: finished steps replay, the one in flight runs again. So the
   run loop rejects with `CANCELLED` once a stop shows, by the signal or a `CANCELLED` (`src/adapter/workflow.ts`).
 - **pew marks the run before it aborts `ctx.run.signal`** (`pew:host.ts:878-879,1613-1614`). In between, its calls are
   `CANCELLED` already, with two exceptions. A checkpoint is `RESUME_INCOMPATIBLE` "Cannot await input for interrupted run"
@@ -224,9 +224,9 @@ worktree and launch writes; `session_shutdown` during a shell, then a new proces
   entry. A stop between the two **and** a change that puts another step there: the resumed run takes the answer for the new step's.
   The same holds for the shell of "End it": killed right after its entry, the next "End it" at that step names what it found then.
 
-## Quitting pi
+## Quitting pi, and Esc
 
-pi 1.10.0, pew 6.4.0; `checks/real-pew/quit.test.ts` holds what is measured. `src/adapter/quit.ts` builds on it.
+pi 1.10.0, pew 6.4.0; `checks/real-pew/quit.test.ts` and `esc.test.ts` hold what is measured. `src/adapter/quit.ts` builds on it.
 
 - **pi aborts first.** Every way out calls `session.abort()`, waits until the session is idle, so until the `workflow` call has
   ended, and only then emits `session_shutdown` (`agent-session-runtime.js`: `dispose` with the reason `quit`, `teardownCurrent`
@@ -243,17 +243,30 @@ pi 1.10.0, pew 6.4.0; `checks/real-pew/quit.test.ts` holds what is measured. `sr
   pew writes, in this order: the state, the error, `delivery.state: "delivered"`; a cut shell's end in between
   (`activeShells`). A write is safe after the last of them. 60 runs with parallel slices, each quit at a random moment on a busy machine: all
   `interrupted`; in 24 more the write took 65 to 226 ms of pi's end and never had to wait for pew.
-- **What is written**: `state: "interrupted"`, `delivery.state: "attached"`, no `error`, no `failedAt`. With that the run is what a
+- **What is written**: `state: "interrupted"`, `delivery.state: "attached"` (`"pending"` for a run in the background), no `error`, no `failedAt`. With that the run is what a
   SIGKILL and pew's next start leave, but for two things. The agent that was cut is `cancelled` with its error, as after an
   interruption by pew, where the crash leaves `running`. And `summary.json` keeps the quit as `terminalAt`, also when the resumed run
   has ended (`pew:store.ts:33`): it only sorts lists (`pew:host-view.ts:592`), and pew's own late refresh would write it back. pew's
   shutdown gives the session's lease back in either case.
 - **A further signal while pi ends.** After Ctrl-C twice pi gives the terminal back first and has no listener for SIGINT, so a third
-  Ctrl-C ended it on the spot, often with the run `stopped`. pi-sdlc holds SIGINT from the stop until the run is dealt with, for at most
-  10 s. 60 runs in a terminal, a SIGINT every 15 ms from 40 to 512 ms after the first two on: 52 `interrupted`, 8 `running` (pi was gone
+  Ctrl-C ended it on the spot, often with the run `stopped`. pi-sdlc holds SIGINT from the stop until the run is set back, and no
+  longer, because after Esc pi goes on. 60 runs in a terminal, a SIGINT every 15 ms from 40 to 512 ms after the first two on: 52 `interrupted`, 8 `running` (pi was gone
   before pew's stop, as in a crash), none `stopped`. Not cured: a second SIGTERM in RPC mode, at which pi exits at once.
-- **Leaving the session** (`/new`, `/resume`, a fork): pi emits `session_before_switch` or `session_before_fork` before it aborts. A run
-  that is stopped by then was stopped by the owner, however short ago, and stays so.
+- **After Esc pi goes on, and pew has forgotten the run** (`cleanupTerminalRun`). `/workflow` lists it from the disk as `interrupted`, but Resume
+  answers `Unknown workflow run …` (`pew:host-recovery.ts:212`) and Stop `Cannot stop workflow …: the run is no longer available.`
+  (`pew:workflow-actions.ts:316`); Delete is not offered (by reading). pew reads its runs again at `session_start`, so after `/reload` or in a new pi.
+  Then all of it works (measured).
+- **The word to the model**: `sendMessage` with `triggerTurn: false` starts no turn. While pi works, pi holds the message until the turn's tool results
+  are in, so the next request has it. pi-sdlc keeps back the result of `workflow` (`tool_result`) and a new turn (`before_agent_start`) until the
+  run is dealt with; without the latter the turn that pew starts for a run in the background came first (measured).
+- **"Abort workflow"** after a provider error: any end of that dialog but Retry and Change model, Escape too, aborts the run with the reason
+  `CANCELLED`. In a run resumed at `session_start` it aborts a controller that the resume has replaced (`pew:host.ts:1285`,
+  `pew:host-recovery.ts:121`): only the agent's turn fails, and the run goes on (measured).
+- **`/reload` and other extensions**: each gets `session_shutdown` with the reason `reload` and is loaded again in the same process. A child process and
+  a timer that the old instance does not end run on beside the new one (measured with an extension made for it). pew interrupts all of its runs
+  that work in the session (by reading, `pew:host.ts:1605-1613`).
+- **pi-web** 1.202609.0, by reading only: it runs pi in RPC mode with its own dialogs in the browser and has a `/reload` of its own; it refuses that
+  while the session works.
 - **At an open question** in the terminal Ctrl-C goes to the dialog, and pew asks again (`pew:host.ts:959-964`): it does not end pi.
 
 ## A command that takes minutes

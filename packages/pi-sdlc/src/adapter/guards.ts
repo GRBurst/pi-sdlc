@@ -15,7 +15,7 @@ export type ToolCallVerdict = { block: true; reason: string } | undefined;
 export interface GuardDeps {
   store: Pick<LaunchStore, "pending" | "hasPending">;
   /** The runIds of this session's sdlc-hybrid runs (filled by `sdlcHybrid` from `ctx.run.runId`), read live. */
-  runs: ReadonlySet<string>;
+  runs: Pick<ReadonlySet<string>, "has">;
 }
 
 export const LAUNCH_REASON = "sdlcHybrid runs only from a pending launch: start it with /sdlc-hybrid";

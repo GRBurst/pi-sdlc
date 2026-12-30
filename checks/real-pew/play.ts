@@ -6,7 +6,7 @@ import { overviewOf } from "../../packages/pi-sdlc/test/support/overview-fixture
 import { designOf, s1Ruling, slice } from "../../packages/pi-sdlc/test/support/sim.ts";
 import type { SdlcConfig } from "../../packages/pi-sdlc/src/core/config.ts";
 import type { SdlcResult, TddPlan } from "../../packages/pi-sdlc/src/core/types.ts";
-import { world } from "./world.ts";
+import { LOOKS_MS, world } from "./world.ts";
 import type { Answer, GitStop, Pi, Request, World } from "./world.ts";
 
 export const SUITE = 'for t in test/*.sh; do [ -e "$t" ] || continue; sh "$t" || exit 1; done';
@@ -99,6 +99,10 @@ export interface PlayOptions {
 
 /** Between two looks at something; it keeps no process alive. */
 export const pause = (): Promise<void> => new Promise((done) => void setTimeout(done, 20).unref());
+export const until = async (holds: () => boolean): Promise<void> => {
+  for (const begun = Date.now(); !holds(); await pause()) if (Date.now() - begun > 2 * LOOKS_MS) throw new Error(`still waiting for: ${String(holds)}`);
+};
+export const wait = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
 const worlds: World[] = [];
 export const closeAll = async (): Promise<void> => void (await Promise.all(worlds.splice(0).map((w) => w.close())));
@@ -195,7 +199,18 @@ export const counted = (xs: readonly string[]): Record<string, number> => {
   for (const x of [...xs].sort()) out[x] = (out[x] ?? 0) + 1;
   return out;
 };
-export const tipOf = ({ w }: Played): string => w.box.git(w.repo)("rev-parse", FEATURE).trim();
+export const tipOf = ({ w }: Pick<Played, "w">): string => w.box.git(w.repo)("rev-parse", FEATURE).trim();
+
+/** The run was cut and went on to the end of `whole`, which nobody stopped, and only `again` was asked twice. */
+export function asWhole(whole: Played, cut: Pick<Played, "w" | "requests">, again: readonly string[]): void {
+  const [one, two] = [whole.w.result(), cut.w.result()];
+  assert.equal(two.status, "completed", two.message);
+  assert.deepEqual(essence(two), essence(one));
+  assert.equal(tipOf(cut), tipOf(whole));
+  assert.deepEqual(counted(cut.requests.flat()), counted([...whole.requests.flat(), ...again]));
+  assert.deepEqual({ ...two.usage?.total, agents: 0 }, { ...one.usage?.total, agents: 0 });
+  nothingLeft(cut.w);
+}
 
 /** The slices whose code is on the partial branch, or null when there is none. */
 export function onPartial({ box, repo }: World): string[] | null {

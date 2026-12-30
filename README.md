@@ -546,7 +546,7 @@ again is not listed.
   a task that begins the same, or the feature branch of a task whose name ends in
   "partial". Let a run that works end. Resume one that `/workflow` offers to
   resume, an interrupted one for example (below): it goes on with the branch. A
-  run that was stopped (Stop in `/workflow`, or Esc) or that ended cannot be
+  run that was stopped (Stop in `/workflow`) or that ended cannot be
   resumed: its branch is yours to keep, rename (`git branch -m`) or delete (`git
   branch -d` refuses work that is not merged; `-D` deletes it even so, and that
   work is then on no branch of yours). To run a task beside it, begin its text
@@ -578,15 +578,37 @@ again is not listed.
 - **Quitting pi leaves the run resumable**, in the foreground too: Ctrl-C twice,
   Ctrl-D, `/quit`, a closed terminal, a `kill`. So does leaving the session with
   `/new`, `/resume`, `/fork` or `/clone`: the run waits in the session that it was
-  started in. (Pew stops a foreground run then, for good; pi-sdlc sets a run that
-  was cut in the last 10 seconds back to interrupted.)
-- **To end a run for good**, choose Stop in `/workflow`. Esc ends it for good too,
-  but not a run that was resumed or moved to the background: that one works on, and
-  only Stop ends it. If you quit pi within 10 seconds of Esc, the quit counts as
-  the reason, and the next start offers the run. Choose `Skip` there, then Stop
-  and Delete in `/workflow`. The same holds for "Abort workflow" in pew's dialog
-  after a provider error. While a run asks you something, Ctrl-C only closes the
-  question, and pew asks it again: answer it, or close the terminal.
+  started in. (Pew stops a foreground run then, for good; pi-sdlc sets it back to
+  interrupted at once.)
+- **Esc stops a foreground run at once and keeps it**, without a question. The
+  agents at work are cut, and their steps start again later; what had ended is
+  kept. One message in the transcript says so to you and, with your next message,
+  to the main model, which is told to leave the run and its work alone.
+  - *To go on*: type `/reload`, or start pi again in this session, and choose
+    `Resume`.
+  - *To end it*: do the same, but choose `Skip`, then Stop in `/workflow`.
+  - Before that, `/workflow` still lists the run, but Resume and Stop only answer
+    that they do not find it: pew forgets a run that Esc has cut until the session
+    is loaded again.
+  - `/reload` loads every extension again, not only pi-sdlc. What becomes of
+    agents that another extension runs in the background is up to that extension:
+    their processes may run on without their results reaching you. Other workflows of
+    pew that work in the session are interrupted and offered beside this run. So let
+    them end first, or start pi again later: the run waits.
+  - If you can wait for the steps at work, choose Pause in `/workflow` instead.
+    Their answers are kept, and Resume there works without `/reload`.
+  - Esc does not reach a run that was resumed or moved to the background: it works
+    on. Use Pause or Stop in `/workflow`, or quit pi.
+  - "Abort workflow" (or Escape) in pew's dialog after a provider error keeps the
+    run like Esc. In a run that was resumed it ends only that agent's turn, and the
+    run goes on (pew 6.4.0): use Stop there.
+  - `/reload` is a command of the terminal. pi-web has one of its own, but this was
+    not tried there. In RPC mode, open the session in the terminal to go on.
+  - If the transcript says that the run is over and cannot be resumed, pew had
+    recorded something that pi-sdlc does not know, and it left the run as it was.
+- **To end a run for good**, choose Stop in `/workflow`; Delete removes it then. While
+  a run asks you something, Escape and Ctrl-C only close the question, and pew asks it
+  again: answer it, or close the terminal.
 - **A failed run is relaunched** with `/sdlc-hybrid`, never retried
   (`workflow_retry` is blocked), and so is one that was stopped. Pew's per-run
   branches and worktrees never collide with a new run's, but the feature branch
@@ -595,7 +617,7 @@ again is not listed.
   stopped in finalize. `/workflow` can delete a run's kept worktrees. Do not move
   a run's worktrees; copy what you need: finalize takes one that was moved with
   `mv` for removed, and deletes its branch and git's record of it.
-- **After a quit or a crash** the run is interrupted: pi offers
+- **After a quit, a crash or Esc** the run is interrupted: pi offers
   `Resume: sdlc-hybrid` at the next start of the session and `/workflow` lists it
   as interrupted. Resume continues it under the same run id and replays every step
   that had ended, a failed one too, without new model requests or commands; the
@@ -720,6 +742,12 @@ question has the two lines for it, and so has "Recovery" above.
 
 And go back only for a run that the older version began: 0.4 refuses one that a later
 version began (`call.json is not exactly {call, runId}`), and that run is then over.
+
+## Upgrading from 0.5
+
+- **Esc no longer ends a run.** It waits, and pi offers it again after `/reload` or at
+  the next start. To end it, choose `Skip` there, then Stop in `/workflow` (see
+  "Recovery").
 
 ## Upgrading from 0.4
 

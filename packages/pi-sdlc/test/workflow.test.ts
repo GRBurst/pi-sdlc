@@ -103,7 +103,7 @@ function setup(o: SetupOptions = {}) {
   const home = o.home ?? "/home/u";
   const cfg = o.cfg ?? defaultConfig();
   const ctx: FakeCtx = makeFakeCtx({ ...o.ctx, run: { args: structuredClone(input), ...o.ctx?.run } });
-  const runs = new Set<string>();
+  const runs = new Map<string, string>();
   const consumed: { input: unknown; runId: string; runsHad: boolean }[] = [];
   const store = runStore(o.status ?? ATTACHED, () => ctx.scope);
   const deps: SdlcHybridDeps = {
@@ -189,13 +189,13 @@ describe("G2: the launch is checked before any agent (spec §7, §15)", () => {
     assert.deepEqual(s.consumed, []);
   });
 
-  test("the runId joins runs right after the name check, before consume (G3 blocks a retry of a run G2 fails)", async () => {
+  test("the runId joins runs, with the slug, right after the name check, before consume (G3 blocks a retry of a run G2 fails)", async () => {
     const m = scripted([]);
     const s = setup({ consume: { status: "reused" }, deps: { machine: m.machine } });
     const r = await s.run();
     refusedBeforeAnyAgent(r, s.ctx, m.starts());
     assert.deepEqual(s.consumed.map((c) => [c.runId, c.runsHad]), [["r1", true]]);
-    assert.deepEqual([...s.runs], ["r1"]);
+    assert.deepEqual([...s.runs], [["r1", INPUT.slug]]);
   });
 
   for (const status of ["altered", "reused", "unknown", "unpersisted"] as const) {
@@ -232,7 +232,7 @@ describe("G2: the launch is checked before any agent (spec §7, §15)", () => {
     const s = setup({ ctx: { run: { args: { ...INPUT, task: "something else" } } }, deps: { machine: m.machine } });
     refusedBeforeAnyAgent(await s.run(), s.ctx, m.starts());
     assert.deepEqual(s.consumed, []);
-    assert.deepEqual([...s.runs], ["r1"]);
+    assert.deepEqual([...s.runs], [["r1", INPUT.slug]]);
   });
 
   test("an altered startContext fails before any agent (the real launch store)", async () => {
@@ -280,7 +280,7 @@ describe("G2: the launch is checked before any agent (spec §7, §15)", () => {
       assert.deepEqual(s.ctx.calls, [], "no agent, shell or other pew call");
       assert.equal(m.starts(), 0, "the machine never started");
       assert.deepEqual(s.consumed, [], "the launch is not consumed");
-      assert.deepEqual([...s.runs], [runId], "G3 still sees the run");
+      assert.deepEqual([...s.runs.keys()], [runId], "G3 still sees the run");
       assertStrict(r);
     });
   }

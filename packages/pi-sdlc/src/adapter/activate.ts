@@ -1,14 +1,14 @@
 // `activate(pi, deps)` (spec §13): the extension's one wiring point, called by `index.ts` at load. It makes the shared
 // state once: one `io` and, by config-io's rule, one agent dir, which the one launch store holds (the command and the
-// workflow take their launch dirs from it: M2.5 review L5, M2.7 review L4); one `runs` set (the workflow fills it, G3
-// reads it); one budget-marks store and one contextTokens store (the setup hook writes them, the run's interpreter takes
+// workflow take their launch dirs from it: M2.5 review L5, M2.7 review L4); one `runs` map (the workflow fills it, G3
+// and `quit.ts` read it); one budget-marks store and one contextTokens store (the setup hook writes them, the run's interpreter takes
 // from them; M6.28); one store of the working runs' configurations (the workflow keeps each run's there, both hooks ask it);
 // one record of the effects, asked by the workflow and registered beside it. Every call makes its own: pi
 // activates again in each runtime instance (a `/resume` or a session switch reloads the extensions in the same process, P6b), so
 // there is no process-global guard and no module-level state. Then it registers with pew (the functions `sdlcHybrid` and
 // `sdlcEffect`, the preparation hook `sdlcStep`, the setup hook `sdlcTurns`) and with pi (one `tool_call` handler for G1–G3, one for the
-// session's start (`owner-question.ts`), those for its end with a listener for pew's event (`quit.ts`), the command `/sdlc-hybrid`, and
-// at load the overview's entry renderer, U15).
+// session's start (`owner-question.ts`), those for a tool's result, a turn's start and the session's end with a listener for
+// pew's event (`quit.ts`), the command `/sdlc-hybrid`, and at load the overview's entry renderer, U15).
 // The production I/O (fs, child_process, crypto, fetch, timers) is made here from defaults that a test replaces.
 // Adapter: no pew, typebox, pi or pi-tui import; `index.ts` injects pew's `register` and `RunStore`, pi-tui's
 // constructors and pi's markdown theme. `ActivatePi` is the structural part of pi's `ExtensionAPI` it touches.
@@ -18,7 +18,7 @@ import { readFile, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { env as processEnv } from "node:process";
 import { setTimeout as delay } from "node:timers/promises";
-import { LAUNCH_ENTRY } from "../core/launch.ts";
+import { LAUNCH_ENTRY, LAUNCH_NAME } from "../core/launch.ts";
 import { COMMAND_NAME, makeCommand } from "./command.ts";
 import type { CommandContext, CommandPi, ExecResult, FactDeps, LaunchDeps } from "./command.ts";
 import { agentDir, makeRunConfigs, message } from "./config-io.ts";
@@ -56,13 +56,14 @@ export const EXEC_MAX_BUFFER = 16 * 1024 * 1024;
 export interface ActivatePi extends CommandPi {
   on(event: "tool_call", handler: (event: ToolCallEvent) => ToolCallVerdict): void;
   on(event: "session_start", handler: (event: unknown, ctx: SessionContext) => void): void;
-  on(event: "session_before_switch" | "session_before_fork", handler: () => void): void;
-  on(event: "session_shutdown", handler: ReturnType<typeof makeQuit>["shutdown"]): void;
+  on(event: "tool_result", handler: (event: { toolName: string }) => Promise<void> | undefined): void;
+  on(event: "before_agent_start" | "session_shutdown", handler: () => Promise<void>): void;
   /** The bus between extensions; pew tells there how a run goes on. */
   events?: { on(channel: string, handler: (data: unknown) => void): unknown };
   registerCommand(name: string, options: { description: string; handler(args: string, ctx: CommandContext): Promise<void> }): void;
   registerEntryRenderer(customType: string, renderer: ReturnType<typeof makeOverviewRenderer>): void;
   appendEntry(customType: string, data: unknown): void;
+  sendMessage(message: { customType: string; content: string; display: boolean }, options: { triggerTurn: boolean }): void;
 }
 
 /** What pew's `registerWorkflowExtension` gets (pew 6.4.0 `registry.ts:38`: an unknown key is `INVALID_METADATA`). */
@@ -201,7 +202,7 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
   const make: ActivateFactories = { ...FACTORIES, ...deps.factories };
   const io: IoDeps = { env: sys.env, home: sys.home, readFile: sys.readFile };
   const launches = make.createLaunchStore({ agentDir: agentDir(io.env, io.home), version: VERSION, writeFile: sys.writeFile });
-  const runs = new Set<string>();
+  const runs = new Map<string, string>();
   const budgetMarks = make.makeBudgetMarks();
   const contextTokens = make.makeContextTokenEntries();
   const configs = makeRunConfigs(io);
@@ -235,10 +236,15 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
 
   pi.on("tool_call", make.makeToolCallGuard({ store: launches, runs }));
   pi.on("session_start", (_event, ctx) => owner.started(ctx));
-  const quit = makeQuit({ RunStore: deps.RunStore, runs, sleep: sys.sleep });
+  const quit = makeQuit({
+    RunStore: deps.RunStore,
+    runs,
+    tell: (content) => pi.sendMessage({ customType: LAUNCH_NAME, content, display: true }, { triggerTurn: false }),
+    sleep: sys.sleep,
+  });
   pi.events?.on(RUN_STATE_EVENT, quit.stateChanged);
-  pi.on("session_before_switch", quit.beforeLeave);
-  pi.on("session_before_fork", quit.beforeLeave);
+  pi.on("tool_result", (event) => (event.toolName === "workflow" ? quit.callEnded() : undefined));
+  pi.on("before_agent_start", quit.callEnded);
   const command = make.makeCommand({
     pi,
     io,
@@ -255,7 +261,7 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
     tierNotice: () => readTierNotice(launches.agentDir),
     random: sys.random,
   });
-  pi.on("session_shutdown", async (event) => void (await Promise.all([quit.shutdown(event), command.close()])));
+  pi.on("session_shutdown", async () => void (await Promise.all([quit.callEnded(), command.close()])));
   pi.registerCommand(COMMAND_NAME, command);
   pi.registerEntryRenderer(OVERVIEW_ENTRY, make.makeOverviewRenderer(deps.tui));
   pi.registerEntryRenderer(LAUNCH_ENTRY, make.makeLaunchRenderer(deps.tui));

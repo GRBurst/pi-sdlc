@@ -29,7 +29,7 @@ interface Run {
 
 /** Enough of pew's run id, a UUID, to tell a run's branches. The commands have to fit the 78 columns that pi's dialog has in a terminal of
  * 80: where it breaks a line, a paste runs two commands. */
-const short = (runId: string): string => runId.slice(0, 8);
+export const short = (runId: string): string => runId.slice(0, 8);
 
 /** Lists the feature branch, the partial branch and the run's own ones, under whatever prefix. */
 export const whereCommand = ({ slug, runId }: Run): string => `git branch -lv '*/${slug}*' '*/${short(runId)}*'`;

@@ -221,7 +221,7 @@ async function scenario(o: Options = {}): Promise<Scenario> {
       io: { env: {}, home: box.home, readFile: (p) => readFile(p, "utf8") },
       configs: { keep: () => () => undefined },
       launches,
-      runs: new Set(),
+      runs: new Map(),
       record: makeEffectRecord(),
       budgetMarks: { take: () => undefined },
       contextTokens: tokens,

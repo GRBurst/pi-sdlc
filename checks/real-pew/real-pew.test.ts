@@ -9,8 +9,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { RESULT_MAX_BYTES } from "../../packages/pi-sdlc/src/core/state.ts";
 import type { UsageReport } from "../../packages/pi-sdlc/src/core/types.ts";
-import { FEATURE, ONE_SLICE, PARTIAL, SUITE, about, closeAll, counted, essence, nothingLeft, onPartial, pause, play, term, tipOf, told } from "./play.ts";
-import type { Played } from "./play.ts";
+import { FEATURE, ONE_SLICE, PARTIAL, SUITE, about, asWhole, closeAll, counted, essence, nothingLeft, onPartial, pause, play, term, tipOf, told } from "./play.ts";
+import type { End, Played } from "./play.ts";
 import { TOKENS } from "./world.ts";
 
 const GUARDIAN = "guardian:-:1.0";
@@ -106,15 +106,15 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
     assert.deepEqual(agents(two), Object.fromEntries(Object.entries(agents(one)).map(([name, n]) => [name, (n as number) + (name === "total" ? unanswered.length : more[name] ?? 0)])));
   });
 
-  test("pi is quit in a wave, all three branches at work: the next start goes on, and only what had no answer is asked again", async () => {
-    const working = ["implement:left:1.0", "implement:middle:1.0", "implement:right:1.0"];
-    const [a, b] = await Promise.all([whole, play({ stops: [{ asked: working, end: term }] })]);
-    assert.deepEqual([b.states, b.w.offered().length], [["interrupted", "completed"], 1]);
-    assert.equal(tipOf(b), tipOf(a));
-    assert.deepEqual(essence(b.w.result()), essence(a.w.result()));
-    assert.deepEqual(counted(b.requests.flat()), counted([...a.requests.flat(), ...working]));
-    nothingLeft(b.w);
-  });
+  const cutShort: Record<string, End> = { "pi is quit": term, "Esc": async (pi, w) => (await pi.ask("abort"), term(pi, w)) };
+  for (const [name, end] of Object.entries(cutShort)) {
+    test(`${name} in a wave, all three branches at work: the next start goes on, and only what had no answer is asked again`, async () => {
+      const working = ["implement:left:1.0", "implement:middle:1.0", "implement:right:1.0"];
+      const [a, b] = await Promise.all([whole, play({ stops: [{ asked: working, end }] })]);
+      assert.deepEqual([b.states, b.w.offered().length], [["interrupted", "completed"], 1]);
+      asWhole(a, b, working);
+    });
+  }
 
   for (const [name, which] of [["the whole run", () => whole], ["the resumed run", () => cut]] as const) {
     test(`${name} leaves the owner's checkout as it was, no worktree and no branch of its own`, async () => {

@@ -301,7 +301,7 @@ export function makeWorld(o: WorldOptions): World {
     configs: { keep: () => () => undefined },
     version,
     owner,
-    runs: new Set(),
+    runs: new Map(),
     record: watched,
     budgetMarks,
     contextTokens: entries,

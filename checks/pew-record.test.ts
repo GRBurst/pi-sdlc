@@ -164,7 +164,7 @@ async function life({ repo, home }: Installation, effects: readonly Effect[], ou
   const deps = {
     io: { env: {}, home, readFile: async () => JSON.stringify(defaultConfig()) },
     launches: { agentDir: join(home, ".pi", "agent"), consume: async () => ({ status: "ok", version: "1.0.0", resumed: false }) },
-    configs: { keep: () => () => undefined }, runs: new Set<string>(), version: "1.0.0", owner: { end: async (_run: unknown, q: Question) => void live.push(`owner ${q.dialog}`) }, budgetMarks: { take: () => undefined }, contextTokens: makeContextTokenEntries(),
+    configs: { keep: () => () => undefined }, runs: new Map<string, string>(), version: "1.0.0", owner: { end: async (_run: unknown, q: Question) => void live.push(`owner ${q.dialog}`) }, budgetMarks: { take: () => undefined }, contextTokens: makeContextTokenEntries(),
     RunStore, sleep: async () => undefined, machine, record,
   } as unknown as SdlcHybridDeps;
   const registry = new WorkflowRegistry();

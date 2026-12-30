@@ -73,30 +73,34 @@ function send(res: ServerResponse, model: string, a: Answer): void {
 }
 
 /** pew offers the interrupted runs while the session starts. pi's RPC mode reads its input only after that (1.10.0) and would end; so
- * this extension gives the owner's answer in its place, resume it, or all, and keeps what pew has on disk by then in a new directory under
- * `offered`. Every other dialog goes to the client. At pi's end it takes `endsIn` ms before the next extension hears of it. */
-const owner = (workflows: string, offered: string, endsIn: number): string => `import { cpSync, existsSync } from "node:fs";
+ * this extension gives the owner's answer in its place, resume it, or all, or skip it, and keeps what pew has on disk by then in a new
+ * directory under `offered`. In a terminal it answers the checkpoints, too. Every other dialog goes to the client. At pi's end it takes `endsIn` ms before the next extension hears of it. */
+const owner = (workflows: string, offered: string, endsIn: number, skips: boolean): string => `import { cpSync, existsSync } from "node:fs";
 const next = (n) => (existsSync(${JSON.stringify(offered)} + "/" + n) ? next(n + 1) : ${JSON.stringify(offered)} + "/" + n);
-export default (pi) => (pi.on("session_shutdown", () => new Promise((done) => setTimeout(done, ${endsIn}))), pi.on("session_start", (_event, { ui }) => {
+export default (pi) => (pi.on("session_shutdown", () => new Promise((done) => setTimeout(done, ${endsIn}))), pi.on("session_start", (_event, { ui, mode }) => {
   const select = ui.select.bind(ui);
   ui.select = (title, options, ...rest) => {
+    if (mode === "tui" && options[0] === "Approve") return Promise.resolve(title.includes("critical") ? "Reject" : "Approve");
     if (!options[0].startsWith("Resume: ")) return select(title, options, ...rest);
     cpSync(${JSON.stringify(workflows)}, next(1), { recursive: true, filter: (path) => !path.endsWith("/worktrees") });
-    return Promise.resolve(options.includes("Resume all") ? "Resume all" : options[0]);
+    return Promise.resolve(${skips} ? "Skip" : options.includes("Resume all") ? "Resume all" : options[0]);
   };
 }));
 `;
 
 const MARK = "SCRIPTED-STEP ";
 
-async function modelServer(script: Script): Promise<Server> {
+async function modelServer(script: Script, main: string[]): Promise<Server> {
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const parts: Buffer[] = [];
     for await (const c of req) parts.push(c as Buffer);
     const body = JSON.parse(Buffer.concat(parts).toString("utf8")) as { model: string; messages: Message[] };
     const system = body.messages.filter((m) => m.role === "system" || m.role === "developer").map((m) => textOf(m.content)).join("\n");
     const step = new RegExp(`${MARK}(\\w+)`).exec(system)?.[1];
-    if (step === undefined) return send(res, body.model, mainAnswer(body.messages));
+    if (step === undefined) {
+      main.push(JSON.stringify(body.messages));
+      return send(res, body.model, mainAnswer(body.messages));
+    }
     const talk = body.messages.filter((m) => m.role !== "system" && m.role !== "developer");
     const at = talk.findLastIndex((m) => m.role === "user");
     const request: Request = {
@@ -143,8 +147,10 @@ export interface Pi {
 /** pi as a person has it: its own interface in a terminal. */
 export interface Terminal {
   type(keys: string): void;
-  /** Until pi has drawn a text that holds this; fails when the terminal ends before. */
-  sees(text: string): Promise<void>;
+  /** Until pi has drawn a text that holds this, after the first `from` characters; fails when the terminal ends before, and after LOOKS_MS. */
+  sees(text: string, from?: number): Promise<void>;
+  /** How many characters pi has drawn. */
+  drawn(): number;
   /** Closes the window: the kernel hangs up on pi. */
   close(): void;
   /** pi itself has ended. */
@@ -163,6 +169,8 @@ export interface World {
   readonly box: GitSandbox;
   readonly repo: string;
   readonly requests: Request[];
+  /** What the main model was shown, as JSON, by request. */
+  readonly main: readonly string[];
   /** Every pi started so far; the last one is the one that runs, if one does. */
   readonly lives: readonly Pi[];
   stopAt(stop: GitStop): void;
@@ -208,6 +216,8 @@ export interface WorldOptions {
   readonly choose?: (options: readonly string[]) => string;
   /** How long pi's end lasts at least, in ms, before pi-sdlc hears of it: on a busy machine pi takes its time too. */
   readonly endsIn?: number;
+  /** The owner does not resume the runs that pew offers. */
+  readonly skips?: boolean;
 }
 
 /** A way to end pi: at the next git command whose arguments match the shell pattern. */
@@ -225,6 +235,8 @@ export interface GitStop {
 const DATES = { GIT_AUTHOR_DATE: "2001-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2001-01-01T00:00:00Z" };
 /** The longest wait. It measures nothing: a run takes seconds, or minutes on a busy machine. */
 const HANGS_MS = 900_000;
+/** The same for one thing that is to be seen, on a screen or on disk. */
+export const LOOKS_MS = 300_000;
 export const SESSION = "0196f0a0-0000-7000-8000-000000000001";
 /** How the dialog about a run that cannot go on begins. */
 const QUESTION = "pi-sdlc cannot continue the run ";
@@ -238,10 +250,11 @@ export async function world(o: WorldOptions): Promise<World> {
     writeFileSync(path, text);
   };
   const requests: Request[] = [];
+  const main: string[] = [];
   const server = await modelServer((r) => {
     requests.push(r);
     return o.script(r);
-  });
+  }, main);
 
   const git = box.git(repo, DATES);
   git("init", "-q", "-b", "main");
@@ -278,7 +291,7 @@ export async function world(o: WorldOptions): Promise<World> {
   symlinkSync(join(MODULES, "pi-extensible-workflows"), pewLink);
   put(join(agentDir, "pi-extensible-workflows", "settings.json"), JSON.stringify({ concurrency: local + cloud, modelAliases: cfg.aliases }));
   put(join(agentDir, "models.json"), JSON.stringify({ providers: { local: providerOf("local"), cloud: providerOf("cloud") } }));
-  put(at("owner.js"), owner(join(home, ".pi", "workflows"), at("offered"), o.endsIn ?? 0));
+  put(at("owner.js"), owner(join(home, ".pi", "workflows"), at("offered"), o.endsIn ?? 0, o.skips ?? false));
   put(join(agentDir, "settings.json"), JSON.stringify({
     extensions: [at("owner.js"), at("ext", "index.ts")],
     packages: [{ source: pewLink, extensions: ["-dist/starter/index.js", "-dist/subagents/index.js", "-dist/trajectory/index.js"], prompts: [], skills: [] }],
@@ -393,9 +406,11 @@ exec ${realGit} "$@"
     const look = (): Promise<void> => new Promise((done) => setTimeout(done, 20));
     return {
       type: (keys) => void child.stdin.write(keys),
-      async sees(what) {
-        while (!text().includes(what)) {
-          if (closed) throw new Error(`the terminal ended before it showed ${what}:\n${text().slice(-2000)}`);
+      drawn: () => text().length,
+      async sees(what, from = 0) {
+        const begun = Date.now();
+        while (!text().includes(what, from)) {
+          if (closed || Date.now() - begun > LOOKS_MS) throw new Error(`the terminal ${closed ? "ended before it showed" : "does not show"} ${what}:\n${text().slice(-2000)}`);
           await look();
         }
       },
@@ -438,7 +453,7 @@ exec ${realGit} "$@"
   ].join("\n");
 
   return {
-    box, repo, requests, lives, start, terminal, run, log,
+    box, repo, requests, main, lives, start, terminal, run, log,
     runs: () => runs(),
     logged: (of = run()) => {
       const { events = [] } = JSON.parse(readFileSync(join(of?.dir ?? "", "state.json"), "utf8")) as { events?: { type: string; message: string }[] };
