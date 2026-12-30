@@ -47,7 +47,8 @@ runtime facts: [`docs/runtime-facts.md`](docs/runtime-facts.md).
 Prechecks report all failures at once: pew loaded, session idle, valid config, a
 git repository at its root (not a dotfile repository) with a commit and a clean
 tree, a free feature branch and partial branch, the local server answering, a
-git identity, and git 2.41 or newer if slices can be built in parallel.
+git identity, git 2.41 or newer if slices can be built in parallel, and a valid
+`.pi-sdlc/checks.json` if there is one.
 
 **Keep the checkout unchanged until the first slice has begun** (no commits, no
 edits, no branch switch), and best until the run ends. The run creates its
@@ -65,6 +66,53 @@ it or merge it. The run never modifies your checkout or branch.
 It also activates `grep`, `find`, `ls` in the main session if inactive: one
 tool-set change, a prompt-cache miss for providers that cannot patch a prompt
 mid-conversation.
+
+### The repository's own check
+
+A repository can name the one command that checks it, in a committed file
+`.pi-sdlc/checks.json`:
+
+```json
+{ "version": 1, "suiteCheck": "nix flake check" }
+```
+
+`/sdlc-hybrid` then runs it before any model is called, so a repository that is
+red already costs nothing. The command must end with an exit code other than 0
+when something is wrong (a loop that ends in `|| echo failed` is always green).
+It runs with `/bin/sh -c`, pi's environment and no input, at the top level of a
+fresh worktree of `HEAD`, so it must prepare what git ignores (`node_modules`).
+It is ended after `timeouts.checkMs` (15 min by default). The run uses the same
+command after each slice, also for several slices at once: if the whole suite is
+slow or needs something only one process can have, name its fast part.
+
+| The check | What happens |
+|---|---|
+| is green | The run starts. The command is its suite check, whatever the planner proposes, and the check before the first slice is left out. |
+| is red, or over its time | You see the end of its output and choose. **Do not start** (also Esc, and where pi has no dialogs): nothing was paid. **Start anyway**, when the task is to repair it: the run has no suite check, the design and the plan are told of the red one, and the result warns. |
+| cannot run (exit 125 to 127, or git makes no worktree) | The launch ends with the reason. |
+| is not named | The run starts as before, with a line that shows how to add the file. If the plan's suite check is then red before the first slice, the result has the ready file for you to copy: look at the command first, a model wrote it. |
+
+While it runs, a dialog names the command, and the footer of the terminal counts
+the time. Esc, or **Stop the check, do not start**, ends it at once. **Keep
+checking, close this dialog** gives you the input line back; what you send then
+waits until the launch is done, and only the time limit or the end of pi ends the
+check. In pi-web the dialog closes by itself after a while and the check goes on;
+there is no footer line there, and a prompt that you send meanwhile is answered at
+once: the launch waits for its end. After the check all prechecks run once more; if
+`HEAD` has moved or the tree is no longer clean, the launch ends and says so.
+
+A stop, a quit (Ctrl-C twice, a closed window) and a new session end the command
+with all it has started, and remove the worktree and the launch directory. Two
+launches in two sessions do not touch each other; a second one in the same session
+is refused, or waits in the terminal's queue. Limits:
+
+- If pi is killed, the command goes on until its time limit, and its worktree
+  stays in the launch directory: `git worktree remove --force
+  <agentDir>/pi-sdlc/launch/<nonce>/suite`. It blocks no later launch.
+- A program that the command starts in a session of its own (a daemon) is not
+  ended.
+- As in the run's worktrees, submodules are empty. pew's own setting
+  `worktreeSetup`, if you use it, prepares the run's worktrees but not this one.
 
 ## Phases
 
@@ -106,7 +154,8 @@ mid-conversation.
 4. **Slices**, each in its own worktree, in waves that follow the plan's
    `dependsOn`. Before the first one the plan's suite check runs once in the
    fresh worktree of the slice that is built first; if it is already red the run
-   fails instead of blaming the slices. Per slice: a **red** turn (its check must
+   fails instead of blaming the slices. (A repository that names its own check has
+   had it run at launch: it is not repeated.) Per slice: a **red** turn (its check must
    fail), a **green** turn, then the gates in order: scope (only the slice's
    files changed), the slice's check, the suite check, the tier's review gates.
    The machine commits, never an agent. A worker may end its turn with questions

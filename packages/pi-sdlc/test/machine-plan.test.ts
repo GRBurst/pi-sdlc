@@ -859,6 +859,57 @@ describe("the suite baseline (spec §9)", () => {
     });
   });
 
+  describe("the repository's own check, run at launch (0.6)", () => {
+    const COMMAND = "nix flake check";
+    const withSuite = (suite: RunInput["suite"]): RunInput => ({ ...INPUT, suite });
+    const green = withSuite({ command: COMMAND, head: HEAD, verdict: "green" });
+    const red = withSuite({ command: COMMAND, head: HEAD, verdict: "red", output: `${LAUNCH_DIR}/suite.txt` });
+    const planned = (suiteCheck: string | null): Answers => ({ ...happy(), plan: () => ok({ ...structuredClone(PLAN), suiteCheck }) });
+
+    test("AC-A9: green at the launch commit: no baseline, and the command is the suite check whatever the planner said", () => {
+      for (const said of ["npm test", null, "", "-x"]) {
+        const { trace, run, effects } = handedOver(planned(said), defaultConfig(), green);
+        assert.equal(trace.at(-1), "shell slice-head:beta:0 @slice-beta");
+        assert.deepEqual([run.plan?.suiteCheck, run.baseline], [COMMAND, "green"]);
+        assert.ok(agentOf(effects, "plan_review").prompt.includes(`- suiteCheck: ${COMMAND}\n`));
+        const kept = effects.find((e) => e.kind === "evidence" && e.label === "plan");
+        assert.ok(kept?.kind === "evidence" && kept.content.includes(`- suiteCheck: ${COMMAND}\n`));
+      }
+    });
+
+    test("green at another commit: the baseline runs it, as without the file", () => {
+      const moved = withSuite({ command: COMMAND, head: OTHER_HEAD, verdict: "green" });
+      const { effects, run } = handedOver(planned(null), defaultConfig(), moved);
+      const last = effects.at(-1);
+      assert.ok(last?.kind === "shell" && last.label === "baseline:alpha:0" && last.bare === COMMAND, JSON.stringify(last));
+      assert.equal(run.baseline, "green");
+      const { result } = drive({ ...planned(null), baseline: shell(1, "red\n") }, defaultConfig(), moved);
+      assert.equal(result.message, "suiteCheck red at launch HEAD (exited 1)\nred", "the file is there already");
+    });
+
+    test("AC-A10: red: no suite check whatever the planner said, so no baseline either", () => {
+      for (const said of ["npm test", null, COMMAND]) {
+        const { trace, run } = handedOver(planned(said), defaultConfig(), red);
+        assert.equal(trace.at(-1), "shell slice-head:beta:0 @slice-beta");
+        assert.deepEqual([run.plan?.suiteCheck, run.baseline], [null, "skipped"]);
+      }
+    });
+
+    test("a rejected plan goes back to the planner with the command, not with its own answer", () => {
+      const { effects } = drive({ ...planned("npm test"), review: (round) => ok(structuredClone(round === 0 ? FAIL : PASS)) }, defaultConfig(), green);
+      assert.ok(agentOf(effects, "plan", 1).prompt.includes(`"suiteCheck":"${COMMAND}"`));
+    });
+
+    test("AC-A11: a late red baseline without the file: the message ends with the ready file", () => {
+      for (const answer of [shell(1, "red\n"), shell(124, "red\n")]) {
+        const { result } = drive({ ...happy(), baseline: answer });
+        assert.ok(result.message.endsWith('\nred\nTo run this check before anything is paid, commit .pi-sdlc/checks.json: {"version":1,"suiteCheck":"npm test"} (look at the command first: a model wrote it)'), result.message);
+      }
+      const { result } = drive({ ...happy(), baseline: shell(127, "npm: not found\n") });
+      assert.ok(!result.message.includes("checks.json"), "a command that does not run is no advice");
+    });
+  });
+
   test("a suiteCheck is quoted, never run as a shell fragment of ours", () => {
     const cmd = "npm test -- --grep 'it''s'; rm -rf /";
     const { effects } = handedOver({ ...happy(), plan: () => ok({ ...structuredClone(PLAN), suiteCheck: cmd }) });

@@ -11,6 +11,7 @@ import type { SdlcConfig } from "./config.ts";
 import { guidesFor, lsFiles, repoLanguages } from "./languages.ts";
 import { designPrompt, reconPrompt } from "./prompts.ts";
 import { COMMIT_ID, briefValue, checkpointValue, clip, designValue, isStrs, shellValue, textValue, writeValue } from "./decode.ts";
+import { suiteWarning } from "./repo-checks.ts";
 import { oneLine } from "./text.ts";
 import { effectiveTier, raiseOffered } from "./routing.ts";
 import { failedEffect, finish, freshAgent, handOver, proceed, withEvidence } from "./state.ts";
@@ -143,7 +144,8 @@ function writeOverview(run: RunFacts, design: Design, tier: Tier, { overview, pr
 
 function start(run: RunFacts): PhaseAdvance {
   const cmd = gitCmd("git rev-parse HEAD");
-  return proceed(at(run, { step: "head" }), { kind: "shell", label: "launch-head", worktree: null, ...cmd });
+  const warned = withWarning(run, suiteWarning(run.input.suite));
+  return proceed(at(warned, { step: "head" }), { kind: "shell", label: "launch-head", worktree: null, ...cmd });
 }
 
 function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseAdvance {

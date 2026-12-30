@@ -432,6 +432,40 @@ describe("every prompt carries its inputs", () => {
     assert.ok(!/acceptance/i.test(p));
   });
 
+  describe("the repository's own check (0.6)", () => {
+    const COMMAND = "nix flake check\nnpm test";
+    const at = "a".repeat(40);
+    const withSuite = (suite: RunInput["suite"]) => ({ ...INPUT, suite });
+    const green = withSuite({ command: COMMAND, head: at, verdict: "green" });
+    const red = withSuite({ command: COMMAND, head: at, verdict: "red", output: "/l/suite.txt" });
+
+    test("AC-A10: red: design and plan are told the command, the file with its output, and what a repair needs", () => {
+      for (const p of [designPrompt(red, RECON), planPrompt(red, DESIGN, cfg, "standard")]) {
+        assert.ok(p.includes("  nix flake check\n  npm test\n"), p);
+        assert.ok(p.includes("/l/suite.txt"));
+        assert.ok(p.includes("If the task repairs this, the slice that repairs it has this command as its check."));
+      }
+      assert.ok(designPrompt(red, RECON).includes("If not, say so in the assumptions."));
+    });
+
+    test("green and red: the planner is told that its suiteCheck is not read; green: what the machine runs in its place", () => {
+      for (const input of [green, red]) assert.ok(planPrompt(input, DESIGN, cfg, "standard").includes("`suiteCheck` is not read"));
+      const p = planPrompt(green, DESIGN, cfg, "standard");
+      assert.ok(p.includes("  nix flake check\n  npm test\n") && p.includes("into the `check` of a slice"), p);
+      assert.equal(designPrompt(green, RECON), designPrompt(INPUT, RECON), "a green check is nothing the design has to know");
+    });
+
+    test("the plan reviewer is told that the suite check is not the planner's; a red one, that there is none", () => {
+      assert.match(planReviewPrompt(green, DESIGN, PLAN, [], cfg), /suite check is the repository's own.*report nothing about it/);
+      assert.match(planReviewPrompt(red, DESIGN, { ...PLAN, suiteCheck: null }, [], cfg), /red at launch.*no suite check.*report nothing about that/s);
+    });
+
+    test("no other prompt changes", () => {
+      const [plain, told] = [allPrompts(INPUT), allPrompts(red)];
+      assert.deepEqual(Object.keys(plain).filter((k) => plain[k] !== told[k]), ["design", "plan", "planReview"]);
+    });
+  });
+
   test("plan review: a rejection means re-plan, not a blocked slice or attempt (F4a)", () => {
     const p = planReviewPrompt(INPUT, DESIGN, PLAN, [], cfg);
     assert.ok(/re-plan/i.test(p));

@@ -125,6 +125,19 @@ It can still happen without the file. The run ends `failed` as today. The messag
 - pi-sdlc does not cancel the check on a key press. It ends at the time limit.
 - How pi and pi-web behave while a command of an extension takes minutes has not been tried. Test it by hand in slice S-A1, before the rest is built.
 
+### As built
+
+The trial is in `docs/runtime-facts.md`, "A command that takes minutes". Running the check inside the command holds. What differs from the text above, or was open:
+
+- **The check can be cancelled.** A dialog shows that it runs; Esc, or its second entry, ends the check. The footer counts the time.
+- **The call has one more field.** A red `suite` also has `output`, the path of `suite.txt`: the prompts have no other way to know the launch directory. The file has the last 64 KiB, without control characters.
+- **P14** allows for the command what the plan's `suiteCheck` allows: not blank, no NUL, no `-` or `+` at its start. A file that is a symbolic link, or that git cannot read, stops the launch.
+- **The command runs directly under `timeout`**, not in the wrapper of `userCheckCmd`: then its process group is known and can be ended, also what the command has left behind. Shell, limit, environment and exit codes are the same. The marking of new files is left out, because a fresh worktree has none.
+- **A second launch in the same session** is refused while the first one is not done.
+- **The hint for a repository without the file** is part of the start notice: of two notices in a row the terminal shows only the last.
+- **The plan reviewer is told too** that the suite check is not the planner's choice, or it would report it.
+- **The line for a late red baseline** comes only when the check was red or over its time, not when it could not run, and not for a file of more than 2 KiB.
+
 ### Work
 
 | Slice | Content | Files |

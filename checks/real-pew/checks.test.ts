@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { LaunchCall } from "../../packages/pi-sdlc/src/core/launch.ts";
-import { pause, term } from "./play.ts";
+import { ONE_SLICE, answer, pause, term } from "./play.ts";
 import { world } from "./world.ts";
 import type { Terminal, World } from "./world.ts";
 
@@ -44,6 +44,23 @@ describe("the repository's check at launch", { concurrency: true }, () => {
       const { call } = JSON.parse(readFileSync(join(launches, nonce, "call.json"), "utf8")) as { call: LaunchCall };
       assert.deepEqual([call.args.suite?.verdict, call.args.suite?.head], ["green", w.box.git(w.repo)("rev-parse", "HEAD")]);
       assert.deepEqual([pids().length, existsSync(join(launches, nonce, "suite"))], [1, false]);
+    } finally {
+      await w.close();
+    }
+  });
+
+  test("green: a whole run: no baseline, the command after the slice, and never the planner's own suite check", async () => {
+    const files = { ".pi-sdlc/checks.json": JSON.stringify({ version: 1, suiteCheck: 'pwd >>"$TMPDIR/ran"' }) };
+    const w = await world({ files, approve: (prompt) => !prompt.includes("critical"), script: (r) => answer(r, { ...ONE_SLICE, suiteCheck: "false" }) });
+    try {
+      const pi = w.start();
+      w.launch(pi, "Add a context flag");
+      await w.until("the end of the run", pi, () => ["completed", "failed", "stopped"].includes(w.run()?.state ?? ""));
+      assert.equal(w.result().status, "completed", w.result().message);
+      assert.deepEqual(w.kept().match(/(?:baseline|suite):base:0/g), ["suite:base:0"]);
+      const [first, ...later] = readFileSync(join(w.box.base, "tmp", "ran"), "utf8").trimEnd().split("\n");
+      assert.match(first, /\/pi-sdlc\/launch\/[^/]+\/suite$/);
+      assert.ok(later.length === 1 && later[0].includes("/worktrees/"), later.join(" ")); // a baseline would be one more
     } finally {
       await w.close();
     }

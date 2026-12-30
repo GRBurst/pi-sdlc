@@ -20,7 +20,7 @@ import { contextListing } from "../src/core/prompts.ts";
 import { raiseOffered } from "../src/core/routing.ts";
 import { GATE_STEPS, TIERS } from "../src/core/types.ts";
 import { packWaves } from "../src/core/waves.ts";
-import type { Effect, EffectResult, Finding, LedgerEntry, LedgerSource, Question, ReviewGate, RunWaveEffect, ScopePath, Slice, Status, TddPlan, Tier, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../src/core/types.ts";
+import type { Effect, EffectResult, Finding, LedgerEntry, LedgerSource, Question, ReviewGate, RunInput, RunWaveEffect, ScopePath, Slice, Status, TddPlan, Tier, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../src/core/types.ts";
 import type { RunState } from "../src/core/state.ts";
 import { CONSULT_PROPERTIES, END_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, WAVE_SCRIPTS, describe as tag, fieldsOf, isPartialWarning, traceWaveEffect } from "./support/ac4-properties.ts";
 import type { WaveAnswer } from "./support/ac4-properties.ts";
@@ -417,6 +417,14 @@ interface Listed {
   kind: ListingKind | null;
 }
 
+const OWN = "nix flake check";
+/** What the launch says of the repository's own check. */
+const OWN_SUITES: readonly RunInput["suite"][] = [
+  { command: OWN, head: sim.HEAD, verdict: "green" },
+  { command: OWN, head: "9".repeat(40), verdict: "green" },
+  { command: OWN, head: sim.HEAD, verdict: "red", output: "/l/suite.txt" },
+];
+
 /** The plans of the generated runs: each slice depends on the one before it (serial), or on any of those before it (waves). */
 type Graph = "chain" | "any";
 
@@ -448,7 +456,7 @@ function genRun(rng: Rng, n: number, graph: Graph = "chain"): { info: RunInfo; p
       files: rng.chance(0.3) ? [`src/${id}.ts`, `src/${id}-more.ts`] : [`src/${id}.ts`],
     }),
   );
-  const plan: TddPlan = { slices, suiteCheck: rng.chance(0.6) ? "npm test" : null };
+  const answered: TddPlan = { slices, suiteCheck: rng.chance(0.6) ? "npm test" : null };
   // which of the planned files exist already, and which plan forgets to mark its new ones, from a stream of its own, as above
   const files = new Rng(SEED ^ Math.imul(n + 1, 0x9fb21c65));
   const some = files.chance(0.3);
@@ -456,10 +464,15 @@ function genRun(rng: Rng, n: number, graph: Graph = "chain"): { info: RunInfo; p
   for (const s of slices) s.creates = s.creates?.filter((p) => !existing.includes(p));
   const forgets = { plan: files.chance(0.15), adjustment: files.chance(0.2) };
   const forgetful = (p: TddPlan): EffectResult => ok({ ...p, slices: p.slices.map(({ creates: _, ...s }) => s) });
+  // the repository's own check (0.6), from a stream of its own: in half of the runs, green at the launch commit or at an earlier one, or red
+  const own = new Rng(SEED ^ Math.imul(n + 1, 0x2545f491));
+  const suite = own.pick([undefined, undefined, undefined, ...OWN_SUITES]);
+  const plan: TddPlan = suite === undefined ? answered : { slices, suiteCheck: suite.verdict === "green" ? suite.command : null };
   const input = sim.baseInput({
     seed: rng.int(0, 0xffffff).toString(16).padStart(8, "0"),
     tierFloor: rng.chance(0.3) ? rng.pick(TIERS) : undefined,
     startContext: rng.chance(0.7) ? [SENTINEL] : [],
+    ...(suite === undefined ? {} : { suite }),
   });
   const rate = [0, 0.4, 1, 2][n % 4];
   const design = { ...sim.designOf(tier, sim.randomRiskSignals(risk)), title: nastyText(rng).slice(0, rng.int(1, 600)).trim() || "T" };
@@ -522,10 +535,12 @@ function genRun(rng: Rng, n: number, graph: Graph = "chain"): { info: RunInfo; p
       const id = e.label.split(":")[1];
       return chaos(e, k, nth) ?? shell(0, [`src/${id}.ts`, asked.extra, `test/${id}.test.ts`].map((p) => `?? ${p}\u0000`).join(""));
     }
-    const answered = chaos(e, k, nth) ?? asking(e, k, nth);
-    if (k === "plan:-:0" && forgets.plan) return answered ?? forgetful(plan);
-    if (k === "plan:-:adj" && forgets.adjustment && answered?.ok === true) return forgetful(answered.value as TddPlan);
-    if (answered !== undefined || e.kind !== "agent" || !(GATE_STEPS as readonly string[]).includes(e.step)) return answered;
+    const other = chaos(e, k, nth) ?? asking(e, k, nth);
+    if (k === "plan:-:0" && forgets.plan) return other ?? forgetful(answered);
+    if (k === "plan:-:adj" && forgets.adjustment && other?.ok === true) return forgetful(other.value as TddPlan);
+    if (other !== undefined || e.kind !== "agent") return other;
+    if (/^plan:-:\d+$/.test(e.label)) return ok(structuredClone(answered));
+    if (!(GATE_STEPS as readonly string[]).includes(e.step)) return undefined;
     return left.chance(0.3) ? ok(sim.leavingReview(left, `src/${e.label.split(":")[1]}.ts`)) : undefined;
   };
   return { info: { input, cfg, design, plan }, policy, listed, asked };
@@ -594,6 +609,23 @@ function resumeViolations(t: Trace): string[] {
     if (failed.has(e.session)) out.push(`#${i} ${e.label} goes on in ${e.session} after a failed send`);
     if (!result.ok) failed.add(e.session);
   });
+  return out;
+}
+
+/** The repository's own check, run at launch (0.6): green at the launch commit, the run has no baseline; red, the run warns, and runs the
+ * command only as the check of a slice. Whatever the planner answered, an accepted plan has the launch's command, or none after a red one. */
+function suiteViolations(t: Trace): string[] {
+  const suite = t.info.input.suite;
+  if (suite === undefined) return [];
+  const out: string[] = [];
+  const shells = t.effects.flatMap((e) => (e.kind === "shell" ? [e] : []));
+  const want = suite.verdict === "green" ? suite.command : null;
+  if (t.run.plan !== null && t.run.plan.suiteCheck !== want) out.push(`the plan's suite check is ${t.run.plan.suiteCheck}, not ${want}`);
+  if (suite.verdict === "green" && suite.head === sim.HEAD && shells.some((e) => e.label.startsWith("baseline:"))) out.push("a baseline after a green check of the launch commit");
+  if (suite.verdict === "red") {
+    if (!t.result.warnings.some((w) => w.includes(suite.command))) out.push("no warning about the red check");
+    if (!t.info.plan.slices.some((s) => s.check === suite.command) && shells.some((e) => e.bare === suite.command)) out.push("the red check is run");
+  }
   return out;
 }
 
@@ -1028,6 +1060,24 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
     assert.ok(found.some((v) => v.includes("the adjustment slice names")), "the adjust phase without the rule is caught");
   });
 
+  test("the repository's own check (0.6): its laws hold on every run, and the generator reaches each kind of it", () => {
+    for (const { n, trace } of runs) assert.deepEqual(suiteViolations(trace), [], report(trace, `run #${n}`));
+    const planned = runs.filter(({ trace: t }) => t.run.baseline !== null);
+    for (const suite of OWN_SUITES) assert.ok(planned.filter(({ trace: t }) => t.info.input.suite === suite).length > 20, JSON.stringify(suite));
+    assert.ok(planned.some(({ trace: t }) => t.info.input.suite === OWN_SUITES[1] && t.effects.some((e) => e.kind === "shell" && e.label.startsWith("baseline:"))));
+  });
+
+  test("the laws of the repository's own check catch planted mutations", () => {
+    const base = (at: number): Trace => runs.find(({ trace: t }) => t.info.input.suite === OWN_SUITES[at] && t.result.status === "completed")!.trace;
+    const caught = (t: Trace, why: RegExp): void => assert.ok(suiteViolations(t).some((v) => why.test(v)), JSON.stringify(suiteViolations(t)));
+    const [green, moved, red] = [base(0), base(1), base(2)];
+    caught({ ...moved, info: { ...moved.info, input: green.info.input } }, /a baseline after a green check/);
+    caught({ ...red, result: { ...red.result, warnings: [] } }, /no warning about the red check/);
+    caught(withEffects(red, (es) => es.map((e) => (e.kind === "shell" && e.label.startsWith("check:") ? { ...e, bare: OWN } : e))), /the red check is run/);
+    caught({ ...red, run: { ...red.run, plan: green.run.plan } }, /the plan's suite check is nix flake check, not null/);
+    caught({ ...green, run: { ...green.run, plan: red.run.plan } }, /the plan's suite check is null, not nix flake check/);
+  });
+
   test("AC-10, AC-11, NEG-1, NEG-2: the score reads, the score evidence and at most one sdlc-confirm-tier come in the plan phase, before the first worktree; the tier is never below the floor", () => {
     const rank = (t: Tier): number => TIERS.indexOf(t);
     const bad = runs.flatMap(({ n, trace: t }) => {
@@ -1289,7 +1339,7 @@ describe(`generated runs with waves (${WAVE_RUNS}, seeded: the same generator, s
   test("every property holds on every run, inside its branches too, and every run replays", () => {
     const bad = runs.flatMap(({ n, trace }) => {
       const each = flat(trace);
-      const v = [...violations(trace), ...tierViolations(trace), ...guideViolations(each), ...sessionViolations(each), ...resumeViolations(each), ...consultViolations(each)];
+      const v = [...violations(trace), ...tierViolations(trace), ...suiteViolations(each), ...guideViolations(each), ...sessionViolations(each), ...resumeViolations(each), ...consultViolations(each)];
       return v.length === 0 ? [] : [report(trace, `run #${n} (seed ${trace.info.input.seed}): ${v.join("; ")}`)];
     });
     assert.deepEqual(bad.slice(0, 3), []);

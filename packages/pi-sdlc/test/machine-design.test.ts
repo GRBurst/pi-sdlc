@@ -672,6 +672,25 @@ describe("the language listing (spec §6, §14.3, M6.19)", () => {
     });
   }
 
+  describe("the repository's own check, run at launch (0.6)", () => {
+    const suite = { command: "nix flake check", head: "a".repeat(40) };
+    const RED: RunInput = { ...INPUT, suite: { ...suite, verdict: "red", output: "/l/suite.txt" } };
+    const WARNING = "The repository's check was red at launch and was not used in this run: nix flake check";
+
+    test("AC-A10: red: every result warns, whatever ends the run, and the design is told", () => {
+      const { effects, result } = drive(RED, defaultConfig(), happy(), withPlan());
+      assert.deepEqual(result.warnings, [WARNING]);
+      assert.ok(agentOf(effects, "design").prompt.includes("/l/suite.txt"));
+      assert.deepEqual(drive(RED, defaultConfig(), { ...happy(), head: gitHead("", 128, "x") }, withPlan()).result.warnings, [WARNING]);
+    });
+
+    test("green: the design phase is that of a run without the file", () => {
+      const [with_, without] = [{ ...INPUT, suite: { ...suite, verdict: "green" as const } }, INPUT].map((input) => drive(input, defaultConfig(), happy(), withPlan()));
+      assert.deepEqual(with_.effects, without.effects);
+      assert.deepEqual(with_.result, without.result);
+    });
+  });
+
   test("a failing listing is never a failure: the run completes, and its result carries the warning", () => {
     const a = { ...happy(), languages: gitHead("", 128, "boom") };
     const { result } = drive(INPUT, defaultConfig(), a, withPlan());

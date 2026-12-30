@@ -1,9 +1,10 @@
 // The repository's own check, named in the committed `.pi-sdlc/checks.json` and run at launch, before any model is
-// called: a strict parser and the texts the owner reads. Pure.
+// called: a strict parser, the texts the owner reads, and what the run makes of the verdict. Pure.
 import { clip } from "./decode.ts";
 import { commandProblem } from "./plan.ts";
 import { ANSI, checkTail } from "./signature.ts";
-import { oneLine, rawLines } from "./text.ts";
+import { oneLine, rawLines, utf8Bytes } from "./text.ts";
+import type { LaunchSuite, TddPlan } from "./types.ts";
 
 /** The file's path in the repository, and the prefix every parse error carries. */
 export const CHECKS_PATH = ".pi-sdlc/checks.json";
@@ -12,6 +13,8 @@ const SHOWN_OUTPUT_BYTES = 1024;
 /** The longest command in a line of text (pi-web refuses a dialog text over 1000 characters). */
 const SHOWN_COMMAND_BYTES = 300;
 const SHOWN_KEY_BYTES = 100;
+/** The longest file content a result's message offers to copy: a cut one is no file. */
+const READY_FILE_BYTES = 2048;
 
 export type ChecksFile = { ok: true; suiteCheck: string } | { ok: false; errors: string[] };
 
@@ -75,3 +78,44 @@ export const redNotice = (command: string, head: string, why: string, output: st
 
 export const redQuestion = (command: string, head: string, why: string): string =>
   `The repository's check is red at ${shortId(head)} (${why}): ${shownCommand(command)}. The end of its output is shown above. Start the run?`;
+
+/** The plan with the suite check of the run: the repository's own when it was green at launch, none when it was red (no slice fails
+ * because of an old error), else the planner's. */
+export function withLaunchSuite(plan: TddPlan, suite: LaunchSuite | undefined): TddPlan {
+  return suite === undefined ? plan : { ...plan, suiteCheck: suite.verdict === "green" ? suite.command : null };
+}
+
+export const suiteWarning = (suite: LaunchSuite | undefined): string | null =>
+  suite?.verdict === "red" ? `The repository's check was red at launch and was not used in this run: ${shownCommand(suite.command)}` : null;
+
+/** For a check that was red only after the plan, in a repository without the file; null when the file is too long to show whole. */
+export function lateRedHint(command: string): string | null {
+  const file = checksFileText(command);
+  return utf8Bytes(file) > READY_FILE_BYTES ? null
+    : `To run this check before anything is paid, commit ${CHECKS_PATH}: ${file} (look at the command first: a model wrote it)`;
+}
+
+const indented = (command: string): string => command.split("\n").map((l) => `  ${l}`).join("\n");
+const redFacts = (command: string, output: string): string =>
+  `The repository's own check was red at the launch commit, before this run changed anything:\n${indented(command)}\n` +
+  `The end of its output is in ${output}. If the task repairs this, the slice that repairs it has this command as its check.`;
+
+/** What the design is told; "" for nothing: a green check is no fact it needs. */
+export const designSuiteNote = (suite: LaunchSuite | undefined): string =>
+  suite?.verdict === "red" ? `${redFacts(suite.command, suite.output)} If not, say so in the assumptions.` : "";
+
+export function planSuiteNote(suite: LaunchSuite | undefined): string {
+  if (suite === undefined) return "";
+  return suite.verdict === "red"
+    ? `${redFacts(suite.command, suite.output)} \`suiteCheck\` is not read: this run has no suite check. Answer null.`
+    : `\`suiteCheck\` is not read: the machine takes the repository's own check, which is green at the launch commit:\n${indented(suite.command)}\n` +
+      "Answer null. What the plan needs beyond it goes into the `check` of a slice.";
+}
+
+export function reviewSuiteNote(suite: LaunchSuite | undefined): string {
+  if (suite === undefined) return "";
+  return suite.verdict === "red"
+    ? "The repository's own check was red at launch, and the owner started the run all the same: so it has no suite check. The planner did " +
+        `not decide that; report nothing about that. The command:\n${indented(suite.command)}`
+    : "The suite check is the repository's own, green at launch. The planner did not choose it; report nothing about it.";
+}

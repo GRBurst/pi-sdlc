@@ -1,7 +1,9 @@
 // `.pi-sdlc/checks.json` (0.6, part A): the strict parser, and what the owner reads about the check at launch.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { NO_CHECKS_HINT, checkingNotice, checksFileText, parseChecksFile, plainOutput, redNotice, redQuestion, runningStatus, runningTitle } from "../src/core/repo-checks.ts";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { NO_CHECKS_HINT, checkingNotice, checksFileText, lateRedHint, parseChecksFile, plainOutput, redNotice, redQuestion, runningStatus, runningTitle, suiteWarning } from "../src/core/repo-checks.ts";
 
 const HEAD = "c9d54b1000000000000000000000000000000000";
 const err = (path: string, message: string): string => `.pi-sdlc/checks.json: ${path}: ${message}`;
@@ -43,6 +45,12 @@ describe("parseChecksFile", () => {
   });
 });
 
+const README = join(import.meta.dirname, "..", "..", "..", "README.md"); // not beside the package in its own nix build
+test("the file the README shows is one the parser accepts", { skip: !existsSync(README) }, () => {
+  const section = readFileSync(README, "utf8").split("### The repository's own check")[1] ?? "";
+  assert.deepEqual(parseChecksFile(/```json\n(.*?)```/s.exec(section)?.[1] ?? ""), { ok: true, suiteCheck: "nix flake check" });
+});
+
 describe("what the owner reads", () => {
   test("the ready file's content is read back as the same command", () => {
     const command = `sh -c "a && b" # ü`;
@@ -82,6 +90,23 @@ describe("what the owner reads", () => {
     assert.ok(text.endsWith("x\nleaks: spec.md:93"));
     assert.ok(text.length < 1300);
     assert.ok(redNotice("npm test", HEAD, "exited 1", "").endsWith("It printed nothing."));
+  });
+
+  test("a run without its suite check says so", () => {
+    assert.equal(suiteWarning(undefined), null);
+    assert.equal(suiteWarning({ command: "npm test", head: HEAD, verdict: "green" }), null);
+    assert.equal(
+      suiteWarning({ command: "npm\ntest", head: HEAD, verdict: "red", output: "/l/suite.txt" }),
+      "The repository's check was red at launch and was not used in this run: npm test",
+    );
+  });
+
+  test("AC-A11: a check that was red only after the plan: the ready file, unless it is no line to copy", () => {
+    assert.equal(
+      lateRedHint('sh -c "x"'),
+      'To run this check before anything is paid, commit .pi-sdlc/checks.json: {"version":1,"suiteCheck":"sh -c \\"x\\""} (look at the command first: a model wrote it)',
+    );
+    assert.equal(lateRedHint("x".repeat(3000)), null);
   });
 
   test("an output's control characters do not reach the terminal; its lines and indentation stay", () => {

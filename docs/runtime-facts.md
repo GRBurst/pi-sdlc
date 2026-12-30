@@ -256,6 +256,24 @@ pi 1.10.0, pew 6.4.0; `checks/real-pew/quit.test.ts` holds what is measured. `sr
   that is stopped by then was stopped by the owner, however short ago, and stays so.
 - **At an open question** in the terminal Ctrl-C goes to the dialog, and pew asks again (`pew:host.ts:959-964`): it does not end pi.
 
+## A command that takes minutes
+
+pi 1.10.0, and by hand 1.11.0 with the same results; `checks/real-pew/checks.test.ts` holds what `src/adapter/suite-launch.ts` builds
+on. The handler of an extension's command awaits a program for minutes.
+
+- **pi stays alive.** The screen is drawn, `ctx.ui.setStatus` and `setWidget` show at once, and the owner can type. But nothing tells
+  that a command works, and Esc does not reach it. In the terminal a text or a command that is sent meanwhile waits in pi's queue until
+  the handler has returned. In RPC mode, so in pi-web, it does not wait: a prompt or a second command runs at the same time.
+- **A dialog is the cheap way to cancel**: `ctx.ui.select(title, options, {signal})` works in the terminal, in RPC mode and in pi-web, where
+  `ctx.ui.custom` works only in the terminal. Esc and Ctrl-C answer `undefined` at once; an abort of the signal closes it, with `undefined`
+  too. While it is open the input line is hidden. pi-web closes a dialog by itself after 5 min (its default), also with `undefined`, and
+  refuses a title of more than 1000 characters; it drops `setStatus`.
+- **The end of pi** (Ctrl-C twice, a closed window, SIGTERM) and `/new` wait for the `session_shutdown` handlers and for nothing else. A
+  program in a process group of its own outlives pi unless such a handler ends it.
+- **After `session_shutdown` pi still begins the command that waited in its queue.** So a closed command must start nothing.
+- **After `/new` the old `ctx` throws** ("This extension ctx is stale after session replacement"), also from a handler that still runs.
+- Two info notifications in a row: the terminal shows only the second.
+
 ## Overview display (U15)
 
 - **Mechanism** (candidate (a), chosen). At extension load:

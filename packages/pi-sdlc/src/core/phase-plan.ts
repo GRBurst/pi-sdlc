@@ -1,6 +1,7 @@
 // The plan phase (spec §3 phases 3 and 4, §5.3, §9, R2): the plan, its review, up to `planReviewRounds`
 // rounds of both, then — only once a plan is approved — every slice's worktree opened in plan order
-// with its HEAD checked against the launch HEAD, and the suite baseline in that of the slice built first. Between the plan and the
+// with its HEAD checked against the launch HEAD, and the suite baseline in that of the slice built first (none when
+// the launch has had the repository's own check green at that commit: repo-checks.ts). Between the plan and the
 // first worktree it scores the planned files, settles the tier and writes the decision's record (F4). It ends by handing over to
 // the slices phase, or ends the run: `plan_rejected` when the rounds are spent (an invalid plan counts
 // as a failed round and is never reviewed), `failed` for a failed effect, a malformed result, a moved
@@ -19,6 +20,7 @@ import { openEffect, openedWorktree, readHead } from "./open-slice.ts";
 import { scheduleOf } from "./phase-slices.ts";
 import { validatePlan } from "./plan.ts";
 import { findingLine, planPrompt, planReviewPrompt, planSubject } from "./prompts.ts";
+import { lateRedHint, withLaunchSuite } from "./repo-checks.ts";
 import { approvedDesign, failedEffect, finish, freshAgent, handOver, proceed, sliceWorktreeName, trackedFiles, withEvidence } from "./state.ts";
 import type { Finished, Phase, PhaseAdvance, RunFacts, RunState, SliceWorktree } from "./state.ts";
 import { checkTail } from "./signature.ts";
@@ -309,6 +311,8 @@ function firstBuilt(run: RunFacts, cfg: SdlcConfig): SliceWorktree | undefined {
 function afterOpening(run: RunFacts, cfg: SdlcConfig): PhaseAdvance {
   const suite = run.plan?.suiteCheck ?? null;
   if (suite === null) return handOver(at({ ...run, baseline: "skipped" }, { step: "opened" }));
+  const early = run.input.suite;
+  if (early?.verdict === "green" && early.head === run.launchHead) return handOver(at({ ...run, baseline: "green" }, { step: "opened" }));
   const first = firstBuilt(run, cfg);
   const state = at(run, { step: "baseline" });
   if (first === undefined) return lost(state, "worktree for the first slice");
@@ -321,11 +325,11 @@ function afterOpening(run: RunFacts, cfg: SdlcConfig): PhaseAdvance {
   }
 }
 
-/** The baseline's failure: the headline and the last kilobyte of the check's output. */
-function baselineFailure(state: RunState<Sub>, headline: string, out: { stdout: string; stderr: string }): Finished {
+/** The baseline's failure: the headline, the last kilobyte of the check's output, and `hint`. */
+function baselineFailure(state: RunState<Sub>, headline: string, out: { stdout: string; stderr: string }, hint: string | null = null): Finished {
   const text = [out.stdout, out.stderr].filter((s) => s.trim() !== "").join("\n");
   const tail = checkTail(text, CLIP_BYTES).trimEnd();
-  return finish(state, "failed", tail === "" ? headline : `${headline}\n${tail}`);
+  return finish(state, "failed", [headline, tail, hint].filter((s) => s !== null && s !== "").join("\n"));
 }
 
 function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseAdvance {
@@ -347,8 +351,9 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       return askPlan(run, cfg, 0, null);
     case "plan": {
       if (approved === null) return lost(state, "approved design");
-      const plan = planValue(r.value);
-      if (plan === null) return unexpected(state, "a TddPlan");
+      const answered = planValue(r.value);
+      if (answered === null) return unexpected(state, "a TddPlan");
+      const plan = withLaunchSuite(answered, run.input.suite);
       const tracked = trackedFiles(run);
       const verdict = validatePlan(plan, cfg, approved.tier, approved.design.requirements.map((q) => q.id), tracked);
       if (!verdict.ok) {
@@ -453,13 +458,15 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
         if (!(e instanceof RangeError)) throw e;
         return finish(state, "failed", `${what(run, sub)}: ${clip(e.message)}`);
       }
+      // a launch that named its check has the file
+      const hint = run.input.suite === undefined && run.plan.suiteCheck !== null ? lateRedHint(run.plan.suiteCheck) : null;
       switch (verdict.outcome) {
         case "pass":
           return handOver(at({ ...run, baseline: "green" }, { step: "opened" }));
         case "fail":
-          return baselineFailure(state, `suiteCheck red at launch HEAD (${exited(out.exitCode)})`, out);
+          return baselineFailure(state, `suiteCheck red at launch HEAD (${exited(out.exitCode)})`, out, hint);
         case "timeout":
-          return baselineFailure(state, `suiteCheck red at launch HEAD: ${verdict.detail}`, out);
+          return baselineFailure(state, `suiteCheck red at launch HEAD: ${verdict.detail}`, out, hint);
         case "error":
           return baselineFailure(state, `suiteCheck could not run at launch HEAD (exit ${out.exitCode})`, out);
         default:
