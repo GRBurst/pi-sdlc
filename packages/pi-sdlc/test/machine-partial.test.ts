@@ -191,7 +191,6 @@ describe("after finalize's branch step the feature branch holds the work: no par
     ["a worktree cannot be removed", { "remove:alpha:0": failed }],
     ["a worktree's branch cannot be deleted", { "delete-branch:alpha:0": failed }],
     ["the integration worktree cannot be removed", { "remove:@integration:0": failed }, { plan: WIDE }],
-    ["the caller's checkout changed", { "caller:-:0": shell(0, `${MOVED}\n`) }],
     ["the archive cannot be written", { "write archive": err("INTERNAL_ERROR", "disk full") }],
     ["a removal's answer has no shape", { "remove:alpha:0": ok("x") }],
   ];

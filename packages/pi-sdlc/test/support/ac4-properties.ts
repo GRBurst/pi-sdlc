@@ -14,7 +14,7 @@ import type { Effect, EffectResult, Review, ReviewGate, RunWaveEffect, WaveBranc
 import { PARTS } from "./overview-fixture.ts";
 import { PewValidationError, jsonValue, pewInput, validateCheckpoint } from "./pew-validation.ts";
 import type { Trace } from "./sim.ts";
-import { SENTINEL, allEffects, branchSteps, deepFreeze, designOf, err, happyWorld, ok, replay } from "./sim.ts";
+import { SENTINEL, allEffects, branchSteps, deepFreeze, designOf, err, happyWorld, ok, replay, shell } from "./sim.ts";
 import { isDeepStrictEqual } from "node:util";
 
 export type Check = (t: Trace) => string[];
@@ -684,7 +684,36 @@ export const findingsTold: Check = ({ steps, result }) => {
   return out;
 };
 
-export const END_PROPERTIES: Record<string, Check> = { "the accepted slices of a run that does not complete are on a branch": acceptedSlicesInSight };
+/** What the owner did to his checkout while the run worked is his affair (majors.md §6, P5): the run on the same answers, but for another
+ * one to the read of the checkout, asks for the same effects and ends in the same way; only that one warning differs, which is there iff
+ * the checkout is not as it was. */
+export const checkoutOnlyWarns: Check = (t) => {
+  const i = t.steps.findIndex((s) => labelOf(s.effect) === "caller:-:0");
+  if (i === -1 || (!t.steps[i].result.ok && t.steps[i].result.code === "CANCELLED")) return []; // a run that is stopped there ends there
+  const head = t.run.launchHead ?? "";
+  const mine = (w: string): boolean => w.startsWith("your checkout ");
+  const same = (v: unknown): boolean => isDeepStrictEqual(v, { exitCode: 0, stdout: `${head}\n`, stderr: "" });
+  const states: EffectResult[] = [
+    shell(0, `${"d".repeat(40)}\n`), shell(0, `${head}\n?? notes.md\0`), shell(0, `${"d".repeat(40)}\n M a\0`), shell(128, "", "fatal\n"), err("SHELL_FAILED", "timed out"), ok(null),
+  ];
+  const before = t.steps[i].result;
+  const answer = before.ok && same(before.value) ? states[t.effects.length % states.length] : shell(0, `${head}\n`);
+  const other = replay({ ...t, steps: t.steps.map((s, k) => (k === i ? { ...s, result: answer } : s)) });
+  const out: string[] = [];
+  const effectsOf = (x: Trace): string[] => x.effects.map((e) => JSON.stringify(e.kind === "runWave" ? describe(e) : fieldsOf(e)));
+  if (!isDeepStrictEqual(effectsOf(other), effectsOf(t))) out.push(`after ${JSON.stringify(answer)} the run asks for other effects than after ${JSON.stringify(before)}`);
+  const without = (x: Trace): unknown => ({ ...x.result, warnings: x.result.warnings.filter((w) => !mine(w)) });
+  if (!isDeepStrictEqual(without(other), without(t))) out.push(`after ${JSON.stringify(answer)} the run ends ${other.result.status}: ${other.result.message}, after ${JSON.stringify(before)} ${t.result.status}: ${t.result.message}`);
+  for (const [x, r] of [[t, before], [other, answer]] as const) {
+    if (x.result.warnings.filter(mine).length !== (r.ok && same(r.value) ? 0 : 1)) out.push(`after ${JSON.stringify(r)} the warnings are ${JSON.stringify(x.result.warnings)}`);
+  }
+  return out;
+};
+
+export const END_PROPERTIES: Record<string, Check> = {
+  "the accepted slices of a run that does not complete are on a branch": acceptedSlicesInSight,
+  "another state of the owner's checkout changes the warnings only": checkoutOnlyWarns,
+};
 
 export const WAVE_PROPERTIES: Record<string, Check> = {
   "nothing but landings in the integration worktree": integrationScope,

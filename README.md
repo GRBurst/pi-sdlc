@@ -49,15 +49,18 @@ git repository at its root (not a dotfile repository) with a commit and a clean
 tree, a free feature branch and partial branch, the local server answering, a
 git identity, and git 2.41 or newer if slices can be built in parallel.
 
-**Keep the checkout unchanged until the run ends** (no commits, no edits, no
-branch switch). The run creates its worktrees from your checkout (under pew's run
-directory, not in `<repo>/.worktrees`): one per planned slice once the plan review
-has passed; then, if slices are built in parallel, one on which they are merged;
-and one for an adjustment slice, after the planned ones. Finalize compares the
-checkout with the commit the run started from. A run takes hours and checks your
-checkout only when it opens a worktree and in finalize: a moved checkout fails
-the run instead of stacking work on a moved base. The run never modifies your
-checkout or branch.
+**Keep the checkout unchanged until the first slice has begun** (no commits, no
+edits, no branch switch), and best until the run ends. The run creates its
+worktrees from your checkout (under pew's run directory, not in
+`<repo>/.worktrees`): one per planned slice once the plan review has passed; then,
+if slices are built in parallel, one on which they are merged; and one for an
+adjustment slice, after the planned ones. A checkout that is not as it was when the
+planned ones are opened fails the run, instead of stacking work on a moved base.
+Later it costs the adjustment slice, if there would be one: its items go to the
+backlog. The rest of the run needs only its own worktrees, so it goes on and may
+end `completed`. Finalize compares the checkout with the commit the run started
+from and warns of a difference: the feature branch starts at that commit, so rebase
+it or merge it. The run never modifies your checkout or branch.
 
 It also activates `grep`, `find`, `ls` in the main session if inactive: one
 tool-set change, a prompt-cache miss for providers that cannot patch a prompt

@@ -1136,107 +1136,70 @@ describe("artifacts.commit (spec §9, OQ6, §19 A2)", () => {
   });
 });
 
-describe("finalize (1): the caller's checkout (spec §9; a mismatch is recorded, not fatal yet)", () => {
+/** The warnings of a run whose caller's checkout is not as it was. */
+const movedHead = (from: string, to: string): string => `moved during the run: HEAD from ${from} to ${to}. The feature branch starts at ${from}: rebase it or merge it.`;
+const otherFiles = (paths: string): string => `has changes that were not there at the start: ${paths}. The run did not need them; look whether they are yours.`;
+const unread = (why: string, from = HEAD): string => `your checkout could not be read at the end of the run: ${why}. The feature branch starts at ${from}: if your HEAD has moved, rebase it or merge it.`;
+
+describe("finalize (1): the caller's checkout (majors.md §5, AC-18: a change is a warning)", () => {
   test("the read: the caller's HEAD and its status, outside every scope", () => {
     const { effects } = drive();
     assert.deepEqual(shellOf(effects, "caller:-:0"), { kind: "shell", label: "caller:-:0", worktree: null, ...CALLER });
   });
 
-  const mismatch = (script: Script, message: string, o: Options = {}) => {
-    const { result, trace } = drive(script, o);
-    assert.equal(result.status, "failed");
-    assert.equal(result.message, message);
-    assert.equal(result.featureBranch, "sdlc/context-flag", "the feature branch is still created");
-    assert.deepEqual(result.worktrees, KEPT, "every worktree is kept");
-    assert.equal(trace.some((t) => t.startsWith("shell remove")), false, "nothing is removed");
-    return { result, trace };
+  /** The run is the happy one but for one more warning. */
+  const warns = (answer: EffectResult, warning: string): void => {
+    const { result, trace } = drive({ "caller:-:0": answer });
+    assert.deepEqual(result, { ...HAPPY_RESULT, warnings: [...HAPPY_RESULT.warnings, warning] });
+    assert.deepEqual(trace, drive().trace);
   };
 
-  test("HEAD moved: failed, naming the change; the branch is created, no worktree removed, the usage read", () => {
-    const { trace, result } = mismatch(
-      { "caller:-:0": shell(0, `${MOVED}\n`) },
-      `the caller's checkout changed during the run: HEAD moved from ${HEAD} to ${MOVED}; every worktree is kept\nfeature branch sdlc/context-flag created`,
-    );
-    assert.deepEqual(trace, ["phase finalize", ...CLEANUP_TRACE, "shell caller:-:0 @-", "shell ancestry:alpha:0 @-", "shell branch:-:0 @-", "usage"]);
-    assert.deepEqual(result.usage, USAGE);
-    assert.equal(result.cleanup, "committed");
+  test("HEAD moved: one warning with both commits and what to do", () => {
+    warns(shell(0, `${MOVED}\n`), `your checkout ${movedHead(HEAD, MOVED)}`);
   });
 
-  test("uncommitted changes: failed, naming the paths", () => {
-    mismatch(
-      { "caller:-:0": shell(0, `${HEAD}\n${porcelain(" M README.md", "?? notes.txt")}`) },
-      "the caller's checkout changed during the run: uncommitted changes: \"README.md\", \"notes.txt\"; every worktree is kept\nfeature branch sdlc/context-flag created",
-    );
+  test("uncommitted changes: one warning with the paths", () => {
+    warns(shell(0, `${HEAD}\n${porcelain(" M README.md", "?? notes.txt")}`), `your checkout ${otherFiles('"README.md", "notes.txt"')}`);
   });
 
-  test("both: HEAD first, then the changes", () => {
-    mismatch(
-      { "caller:-:0": shell(0, `${MOVED}\n${porcelain(" M README.md")}`) },
-      `the caller's checkout changed during the run: HEAD moved from ${HEAD} to ${MOVED}; uncommitted changes: "README.md"; every worktree is kept\n` +
-        "feature branch sdlc/context-flag created",
-    );
+  test("both: one warning, HEAD first", () => {
+    warns(shell(0, `${MOVED}\n${porcelain(" M README.md")}`), `your checkout ${movedHead(HEAD, MOVED)} It ${otherFiles('"README.md"')}`);
   });
 
   test("many changes: the first ten paths, sorted, then how many more", () => {
     const entries = Array.from({ length: 13 }, (_, i) => `?? f${String(i).padStart(2, "0")}.txt`);
-    const { result } = drive({ "caller:-:0": shell(0, `${HEAD}\n${porcelain(...entries.reverse())}`) });
     const names = Array.from({ length: 10 }, (_, i) => `"f${String(i).padStart(2, "0")}.txt"`).join(", ");
-    assert.equal(result.message.split("\n")[0], `the caller's checkout changed during the run: uncommitted changes: ${names} and 3 more; every worktree is kept`);
+    warns(shell(0, `${HEAD}\n${porcelain(...entries.reverse())}`), `your checkout ${otherFiles(`${names} and 3 more`)}`);
+  });
+
+  test("long paths are cut, not what to do about them", () => {
+    const { result } = drive({ "caller:-:0": shell(0, `${MOVED}\n${porcelain(...Array.from({ length: 10 }, (_, i) => `?? ${i}${"p".repeat(900)}`))}`) });
+    const warning = result.warnings.at(-1) ?? "";
+    assert.ok(utf8Bytes(warning) <= 1024 && warning.includes(movedHead(HEAD, MOVED)) && warning.endsWith("…. The run did not need them; look whether they are yours."), warning);
   });
 
   test("v0.2.2 review L2: a caller's path with a newline, line separator, C1 or bidi character is named as quotePath writes it", () => {
-    const evil = "a\u2028- forged\u0085\u202e\nb.txt";
-    const { result } = drive({ "caller:-:0": shell(0, `${HEAD}\n${porcelain(`?? ${evil}`)}`) });
-    assert.equal(
-      result.message.split("\n")[0],
-      'the caller\'s checkout changed during the run: uncommitted changes: "a\\u2028- forged\\u0085\\u202e\\nb.txt"; every worktree is kept',
-    );
+    warns(shell(0, `${HEAD}\n${porcelain("?? a\u2028- forged\u0085\u202e\nb.txt")}`), `your checkout ${otherFiles('"a\\u2028- forged\\u0085\\u202e\\nb.txt"')}`);
   });
 
-  test("a read that fails: the checkout cannot be verified, which counts as a mismatch (nothing removed)", () => {
-    mismatch(
-      { "caller:-:0": shell(128, "", "fatal: not a git repository\n") },
-      "the caller's checkout could not be verified: its read exited 128: fatal: not a git repository; every worktree is kept\n" +
-        "feature branch sdlc/context-flag created",
-    );
+  test("a read that cannot be trusted is a warning too", () => {
+    const answers: [EffectResult, string][] = [
+      [shell(128, "", "fatal: not a git repository\n"), "it exited 128: fatal: not a git repository"],
+      [shell(null), "it was ended by a signal"],
+      [shell(125), "its status lists more than 1048576 bytes"],
+      [shell(0, ""), "unexpected output"], // no HEAD line
+      [shell(0, "HEAD\n"), "unexpected output"], // no commit id
+      [shell(0, `${HEAD}\n M x`), "unexpected output"], // no -z listing
+      [ok(null), "unexpected result"],
+      [err("SHELL_FAILED", "timed out"), "SHELL_FAILED: timed out"],
+    ];
+    for (const [answer, why] of answers) warns(answer, unread(why));
   });
 
-  test("an oversized status (read exit 125) counts as a mismatch", () => {
-    mismatch(
-      { "caller:-:0": shell(125) },
-      "the caller's checkout could not be verified: its status lists more than 1048576 bytes; every worktree is kept\nfeature branch sdlc/context-flag created",
-    );
-  });
-
-  for (const [name, stdout] of [["no HEAD line", ""], ["no commit id", "HEAD\n"], ["a status that is no -z listing", `${HEAD}\n M x`]]) {
-    test(`an unreadable answer (${name}) counts as a mismatch`, () => {
-      mismatch(
-        { "caller:-:0": shell(0, stdout) },
-        "the caller's checkout could not be verified: unexpected output; every worktree is kept\nfeature branch sdlc/context-flag created",
-      );
-    });
-  }
-
-  test("a caller read that is no shell result cannot be verified either: a mismatch, the branch is created (M1.14 review F4)", () => {
-    mismatch(
-      { "caller:-:0": ok(null) },
-      "the caller's checkout could not be verified: unexpected result; every worktree is kept\nfeature branch sdlc/context-flag created",
-    );
-  });
-
-  test("a caller read whose effect fails (SHELL_FAILED, a timeout) cannot be verified: a mismatch, nothing removed", () => {
-    const { trace } = mismatch(
-      { "caller:-:0": err("SHELL_FAILED", "timed out") },
-      "the caller's checkout could not be verified: SHELL_FAILED: timed out; every worktree is kept\nfeature branch sdlc/context-flag created",
-    );
-    assert.deepEqual(trace.slice(-3), ["shell ancestry:alpha:0 @-", "shell branch:-:0 @-", "usage"]);
-  });
-
-  test("the effect's failure message is clipped in the mismatch", () => {
+  test("a long failure message is cut, not what to do", () => {
     const { result } = drive({ "caller:-:0": err("SHELL_FAILED", "m".repeat(5000)) });
-    const line = result.message.split("\n")[0];
-    assert.ok(utf8Bytes(line) <= 1024 + "; every worktree is kept".length);
-    assert.ok(line.startsWith("the caller's checkout could not be verified: SHELL_FAILED: mmm"));
+    const warning = result.warnings.at(-1) ?? "";
+    assert.ok(utf8Bytes(warning) <= 1024 && warning.startsWith("your checkout could not be read at the end of the run: SHELL_FAILED: mmm") && warning.endsWith("rebase it or merge it."), warning);
   });
 
   test("a caller read that is CANCELLED fails the run, listing the steps it skips", () => {
@@ -1245,13 +1208,6 @@ describe("finalize (1): the caller's checkout (spec §9; a mismatch is recorded,
     assert.equal(result.message, "the caller's checkout: CANCELLED: stopped\nskipped: the ancestry checks, the feature branch sdlc/context-flag, removing the worktrees");
     assert.deepEqual(trace.slice(-3), ["shell caller:-:0 @-", PARTIAL, "usage"]);
     assert.equal(result.featureBranch, null);
-  });
-
-  test("with an archive configured, a mismatch still writes the archive", () => {
-    const { trace, result } = drive({ "caller:-:0": shell(0, `${MOVED}\n`) }, { cfg: ARCHIVE() });
-    assert.deepEqual(trace.slice(-2), ["usage", "writeFiles archive @-"]);
-    assert.equal(result.archive, ARCHIVE_DIR);
-    assert.equal(result.status, "failed");
   });
 
   test("a real repository: the read prints HEAD and a -z status the phase understands", () => {
@@ -1269,7 +1225,7 @@ describe("finalize (1): the caller's checkout (spec §9; a mismatch is recorded,
       const dirty = run();
       assert.equal(dirty.status, 0);
       const { result } = drive({ "caller:-:0": shell(0, dirty.stdout) }, { facts: { launchHead: head } });
-      assert.equal(result.message.split("\n")[0], "the caller's checkout changed during the run: uncommitted changes: \"new file.txt\"; every worktree is kept");
+      assert.equal(result.warnings.at(-1), `your checkout ${otherFiles('"new file.txt"')}`);
     } finally {
       box.remove();
     }
@@ -1341,12 +1297,12 @@ describe("finalize (2): every slice branch is an ancestor of the last (spec §9)
     assert.equal(result.archive, null);
   });
 
-  test("after a (1) mismatch, a failing (2) names both and does not list the removal (it would not have run)", () => {
+  test("a checkout that moved changes nothing of a failing (2): its warning is there, the message is the same", () => {
     const { result } = drive({ "caller:-:0": shell(0, `${MOVED}\n`), "ancestry:alpha:0": lacks(branchOf("alpha")) });
+    assert.equal(result.warnings.at(-1), `your checkout ${movedHead(HEAD, MOVED)}`);
     assert.equal(result.message, [
-      `the caller's checkout changed during the run: HEAD moved from ${HEAD} to ${MOVED}; every worktree is kept`,
       `the branch ${branchOf("alpha")} of slice alpha is not an ancestor of ${branchOf("beta")} (slice beta)`,
-      "skipped: the feature branch sdlc/context-flag",
+      "skipped: the feature branch sdlc/context-flag, removing the worktrees",
     ].join("\n"));
   });
 
@@ -1398,11 +1354,6 @@ describe("finalize (3): the feature branch (spec §9)", () => {
       assert.equal(trace.at(-3), "shell branch:-:0 @-");
       assert.deepEqual(result.worktrees, KEPT);
     }
-  });
-
-  test("a failing (3) after a (1) mismatch lists only the archive (the removal would not have run)", () => {
-    const { result } = drive({ "caller:-:0": shell(0, `${MOVED}\n`), "branch:-:0": shell(128) }, { cfg: ARCHIVE() });
-    assert.equal(result.message.split("\n").slice(1).join("\n"), "the feature branch sdlc/context-flag was not created: git branch exited 128\nskipped: the archive");
   });
 
   test("no answer, or one that does not tell: the run fails, listing the rest, and claims neither a branch nor none", () => {
@@ -1834,14 +1785,13 @@ describe("destructive git only ever targets the run's own worktrees and branches
     });
   }
 
-  test("removals happen only after the feature branch was created and only when (1) held", () => {
+  test("removals happen only after the feature branch was created", () => {
     for (const [name, script, cfg] of MATRIX) {
       const { trace, result } = drive(script, { cfg });
       const firstRemove = trace.findIndex((t) => t.startsWith("shell remove"));
       if (firstRemove === -1) continue;
       assert.ok(trace.indexOf("shell branch:-:0 @-") < firstRemove, name);
       assert.equal(result.featureBranch, "sdlc/context-flag", name);
-      assert.notEqual(script["caller:-:0"]?.ok === true && JSON.stringify(script["caller:-:0"]).includes(MOVED), true, name);
     }
   });
 
@@ -2035,27 +1985,20 @@ describe("every git effect of the phase against a real repository (the commands,
     }
   });
 
-  test("a dirty caller: the feature branch exists, both worktrees and both slice branches stay, the owner's file is untouched", () => {
+  test("a dirty caller: completed with a warning, the worktrees and the slice branches are gone, the owner's file is untouched", () => {
     const box = gitSandbox("sdlc-finalize-dirty-");
     try {
       const r = realRepo(box, "dirty");
       writeFileSync(join(r.repo, "mine.txt"), "the owner's note\n");
-      const { result, trace } = (() => {
-        const d = driveReal(r, defaultConfig());
-        return { result: d.result, trace: d.effects.map(tag) };
-      })();
-      assert.equal(result.status, "failed");
-      assert.equal(result.message.split("\n")[0], "the caller's checkout changed during the run: uncommitted changes: \"mine.txt\"; every worktree is kept");
-      assert.equal(trace.some((t) => t.startsWith("shell remove")), false);
-      assert.equal(r.git("rev-parse", "sdlc/context-flag"), r.git("rev-parse", branchOf("beta")));
-      assert.deepEqual(branches(r, "pi-extensible-workflows/*").sort(), [branchOf("alpha"), branchOf("beta")]);
-      assert.equal(existsSync(r.wt("alpha")) && existsSync(r.wt("beta")), true);
+      const { result } = driveReal(r, defaultConfig());
+      assert.equal(result.status, "completed", result.message);
+      assert.equal(result.warnings.at(-1), `your checkout ${otherFiles('"mine.txt"')}`);
+      assert.equal(r.git("log", "--format=%s", "sdlc/context-flag"), "sdlc(context-flag): cleanup\nbeta\nalpha\nlaunch");
+      assert.deepEqual(branches(r, "pi-extensible-workflows/*"), []);
+      assert.equal(existsSync(r.wt("alpha")) || existsSync(r.wt("beta")), false);
       assert.equal(readFileSync(join(r.repo, "mine.txt"), "utf8"), "the owner's note\n");
       assert.equal(r.git("symbolic-ref", "HEAD"), "refs/heads/main");
-      assert.deepEqual(result.worktrees, [
-        { name: "slice-alpha", path: r.wt("alpha"), branch: branchOf("alpha") },
-        { name: "slice-beta", path: r.wt("beta"), branch: branchOf("beta") },
-      ]);
+      assert.deepEqual(result.worktrees, []);
     } finally {
       box.remove();
     }
@@ -2350,8 +2293,8 @@ describe("M6.25 the archive adds ledger.json, ledger.md and proposals/*.md (spec
     assert.ok(report.includes(`- ledger: \`${LEDGER_PATH}\`\n`), report);
   });
 
-  test("a failed run (the caller moved) archives the ledger and the proposals as well", () => {
-    const files = archiveOf({ "caller:-:0": shell(0, `${MOVED}\n`) }, { facts: { ...WITH_LEDGER, proposals: PROPOSALS } });
+  test("a failed run (a removal that git refuses) archives the ledger and the proposals as well", () => {
+    const files = archiveOf({ "remove:alpha:0": shell(1) }, { facts: { ...WITH_LEDGER, proposals: PROPOSALS } });
     assert.ok("ledger.json" in files && "ledger.md" in files && "proposals/q1.md" in files);
     assert.ok(files["report.md"].includes("- status: failed\n"));
   });
@@ -2459,11 +2402,11 @@ describe("M6.25 an adjustment slice that could not be opened: its moved-HEAD wor
     assert.deepEqual(shellOf(effects, "branch:-:0"), { kind: "shell", label: "branch:-:0", worktree: null, ...BRANCH("sdlc/context-flag", branchOf("beta")) });
   });
 
-  test("the caller moved or dirty (1): nothing is removed, the three worktrees are kept and listed", () => {
+  test("the caller is still where gamma found it: the three worktrees are removed all the same", () => {
     const { trace, result } = drive({ "caller:-:0": shell(0, `${MOVED}\n`) }, moved());
-    assert.equal(trace.some((t) => t.startsWith("shell remove") || t.startsWith("shell delete-branch")), false);
-    assert.equal(result.status, "failed");
-    assert.deepEqual(result.worktrees, [...KEPT, GAMMA_KEPT]);
+    assert.deepEqual(trace, drive({}, moved()).trace);
+    assert.deepEqual([result.status, result.worktrees], ["completed", []]);
+    assert.deepEqual(result.warnings.slice(-2), [NOT_OPENED, `your checkout ${movedHead(HEAD, MOVED)}`]);
   });
 
   test("a removal the guard refuses (its worktree is not on the branch): kept, listed, no branch -D, the others removed; failed", () => {
@@ -2563,7 +2506,7 @@ describe("M6.25 an adjustment slice that could not be opened: its moved-HEAD wor
   test("the sub-states of the removal index the run's worktrees, the plan's slices stay the index of the cleanup and the ancestry (a replayed state)", () => {
     const cfg = defaultConfig();
     const m = machineFor();
-    const FIN = { cleanup: "committed", tip: CLEAN, mismatch: null, featureBranch: "sdlc/context-flag", removed: [], problems: [], usage: null };
+    const FIN = { cleanup: "committed", tip: CLEAN, featureBranch: "sdlc/context-flag", removed: [], problems: [], usage: null };
     const run: RunFacts = { ...initialFacts(INPUT, true), ...accepted(), ...moved().facts } as RunFacts;
     const next = (sub: unknown, r: EffectResult = shell(0)): Advance => m.advance({ phase: "finalize", run, sub } as RunState, r, cfg);
     assert.equal(tag(next({ step: "remove", fin: FIN, index: 1 }).effect as Effect), "shell delete-branch:beta:0 @-");
@@ -2744,10 +2687,10 @@ describe("a run with an integration worktree: it holds every slice (2B-2 amendme
     assert.equal(result.status, "completed", result.message);
   });
 
-  test("the caller moved: every worktree is kept and listed, the integration's last", () => {
+  test("the caller moved: the same run, one more warning", () => {
     const { trace, result } = drive({ "caller:-:0": shell(0, `${MOVED}\n`) }, integrated());
-    assert.equal(trace.some((t) => t.startsWith("shell remove") || t.startsWith("shell delete-branch")), false);
-    assert.deepEqual(result.worktrees, [...KEPT, INTEGRATION_KEPT]);
+    assert.deepEqual(trace, drive({}, integrated()).trace);
+    assert.deepEqual([result.status, result.worktrees, result.warnings.at(-1)], ["completed", [], `your checkout ${movedHead(HEAD, MOVED)}`]);
   });
 
   const NOT_REMOVED = "feature branch sdlc/context-flag created";
@@ -2831,7 +2774,7 @@ describe("a run with an integration worktree: it holds every slice (2B-2 amendme
 
   test("a sub-state's removal index past the integration worktree fails with the missing fact (a replayed state)", () => {
     const m = machineFor();
-    const FIN = { cleanup: "committed", tip: CLEAN, mismatch: null, featureBranch: "sdlc/context-flag", removed: [], problems: [], usage: null };
+    const FIN = { cleanup: "committed", tip: CLEAN, featureBranch: "sdlc/context-flag", removed: [], problems: [], usage: null };
     const run: RunFacts = { ...initialFacts(INPUT, true), ...accepted(), ...integrated().facts } as RunFacts;
     const next = (index: number): Advance => m.advance({ phase: "finalize", run, sub: { step: "remove", fin: FIN, index } } as RunState, shell(0), defaultConfig());
     assert.equal(tag(next(2).effect as Effect), "shell delete-branch:@integration:0 @-");
@@ -3705,7 +3648,7 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
   const cfg = defaultConfig();
   const m = machineFor();
   const facts: RunFacts = { ...initialFacts(INPUT, true), ...accepted() } as RunFacts;
-  const FIN = { cleanup: null, tip: shaOf("beta"), mismatch: null, featureBranch: null, removed: [], problems: [], usage: null };
+  const FIN = { cleanup: null, tip: shaOf("beta"), featureBranch: null, removed: [], problems: [], usage: null };
   const end = (sub: unknown, r: EffectResult = shell(0)): SdlcResult => {
     let adv: Advance = m.advance({ phase: "finalize", run: facts, sub } as RunState, r, cfg);
     let n = 0;
@@ -3727,7 +3670,6 @@ describe("a malformed sub-state fails the run instead of throwing (the state is 
     ["an unknown cleanup outcome", { step: "caller", fin: { ...FIN, cleanup: "maybe" } }],
     ["removed that is no list of strings", { step: "caller", fin: { ...FIN, removed: [1] } }],
     ["problems that is no list", { step: "caller", fin: { ...FIN, problems: "x" } }],
-    ["a mismatch that is no string", { step: "caller", fin: { ...FIN, mismatch: 1 } }],
     ["a usage read of the wrong shape", { step: "caller", fin: { ...FIN, usage: { usage: 1 } } }],
     ["a stored usage report with a negative agent count", { step: "caller", fin: { ...FIN, usage: { usage: { ...USAGE, total: { ...USAGE.total, agents: -1 } }, usageError: null } } }],
     ["a stored usage report with an extra key", { step: "caller", fin: { ...FIN, usage: { usage: { ...USAGE, extra: 1 }, usageError: null } } }],

@@ -346,14 +346,14 @@ const SCENARIOS: Scenario[] = [
     script: { "implement:beta:0": (n) => (n === 0 ? asksQ(false) : IMPLEMENTED), "pre_review:gamma:0:1": ok({ verdict: "pass", findings: [], questions: [{ id: "r", blocking: false, kind: "gap", question: "Why?", evidence: "", proposedDefault: "as is" }] }) },
     has: ["phase adjust", "evidence guardian:queue:1"], hasNot: ["runWave 1"],
   },
-  { name: "the caller's checkout changed during a wave: failed, worktrees kept", status: "failed", plan: WIDE, script: { "caller:-:0": shell(0, `${MOVED}\n`) }, hasNot: ["remove:beta:0", "remove:@integration:0"] },
+  { name: "the caller's checkout changed during a wave: a warning, worktrees removed", status: "completed", plan: WIDE, script: { "caller:-:0": shell(0, `${MOVED}\n`) }, has: ["remove:beta:0", "remove:@integration:0"] },
   // finalize
   { name: "the cleanup's check is red: discarded", status: "completed", script: { "cleanup-check:alpha:0": shell(1, "FAIL\n") }, has: ["cleanup-reset:-:0"] },
   { name: "the cleanup commit fails: discarded, with a warning", status: "completed", script: { "cleanup-commit:-:0": shell(1, "", "fatal\n") }, has: ["cleanup-reset:-:0"] },
   { name: "finalizeCleanup off", status: "completed", cfg: (c) => { c.workflows.hybrid.finalizeCleanup = false; }, hasNot: ["cleanup:-:0"] },
   { name: "artifacts off, no archive", status: "completed", cfg: (c) => { c.artifacts.commit = false; c.artifacts.archiveDir = null; }, hasNot: ["write archive", "artifacts-commit:-:0"] },
   { name: "the artifacts commit fails: a warning", status: "completed", script: { "artifacts-commit:-:0": shell(1, "", "fatal\n") } },
-  { name: "the caller's checkout changed: failed, worktrees kept", status: "failed", script: { "caller:-:0": shell(0, `${MOVED}\n`) }, hasNot: ["remove:alpha:0", "delete-branch:alpha:0"] },
+  { name: "the caller's checkout changed: a warning, worktrees removed", status: "completed", script: { "caller:-:0": shell(0, `${MOVED}\n`) }, has: ["remove:alpha:0", "delete-branch:alpha:0"] },
   { name: "an ancestry check fails", status: "failed", script: { "ancestry:alpha:0": shell(1, "", "fatal\n") } },
   { name: "the usage cannot be read", status: "completed", script: { usage: err("USAGE", "the meter is unreadable") } },
 ];
@@ -1345,6 +1345,8 @@ const rich = (): Trace =>
     infoOf({ name: "rich", status: "completed", tier: "standard", cfg: (c) => twoFinals(c, ["standard"]) }),
     { "final2:alpha:0:1": blocker("a swallowed error") },
   );
+/** The owner committed on his branch while the run worked. */
+const visited = (): Trace => sim.runScripted(infoOf({ name: "visited", status: "completed" }), { "caller:-:0": shell(0, `${MOVED}\n`) });
 /** Both attempts of alpha leave a major behind, the first one beside a blocker. */
 const leaving = (): Trace =>
   sim.runScripted(infoOf({ name: "leaving", status: "completed" }), {
@@ -1514,6 +1516,22 @@ const MUTATIONS: Mutation[] = [
     },
   },
 ];
+
+describe("RED: the property of the owner's checkout (P5), which replays the run, so it is asked of real traces only", () => {
+  const check = END_PROPERTIES["another state of the owner's checkout changes the warnings only"];
+  const faults: [string, (t: Trace) => Trace][] = [
+    ["a checkout that moved keeps the worktrees", (t) => withEffects(t, (es) => es.filter((e) => !(e.kind === "shell" && /^(remove|delete-branch):/.test(e.label))))],
+    ["a checkout that moved ends the run failed", (t) => ({ ...t, result: { ...t.result, status: "failed" } })],
+    ["nothing is said of a checkout that moved", (t) => ({ ...t, result: { ...t.result, warnings: t.result.warnings.filter((w) => !w.startsWith("your checkout ")) } })],
+  ];
+  for (const [name, plant] of faults) {
+    test(name, () => {
+      const base = visited();
+      assert.deepEqual(check(base), [], report(base, "the base trace violates the property"));
+      assert.ok(check(plant(base)).length > 0, "the property did not catch the fault");
+    });
+  }
+});
 
 describe("RED: each property fails on a planted mutation and holds on its base trace", () => {
   for (const m of MUTATIONS) {

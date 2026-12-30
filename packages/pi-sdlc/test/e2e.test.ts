@@ -405,9 +405,10 @@ describe("AC7: a whole run on a real repository", () => {
     }, async (s) => {
       const r = await s.run();
       assert.notEqual(owner, "");
-      assert.equal(r.status, "failed");
-      assert.ok(r.message.includes(`the caller's checkout changed during the run: HEAD moved from ${s.launchHead} to ${owner}; every worktree is kept`), r.message);
-      assert.ok(r.message.includes(`feature branch ${FEATURE} created`), r.message);
+      assert.equal(r.status, "completed", r.message);
+      assert.deepEqual(r.warnings.filter((w) => w.startsWith("your checkout ")), [
+        `your checkout moved during the run: HEAD from ${s.launchHead} to ${owner}. The feature branch starts at ${s.launchHead}: rebase it or merge it.`,
+      ]);
       assertStrict(r);
       // both slices were accepted on the stack all the same: beta's check needs alpha's file, the ancestry holds
       assert.deepEqual(r.slices.map((x) => x.id), ["alpha", "beta"]);
@@ -417,16 +418,9 @@ describe("AC7: a whole run on a real repository", () => {
         "sdlc(add-a-context-flag/beta): Do beta",
       ]);
       assert.equal(s.git("merge-base", FEATURE, "main"), s.launchHead);
-      assert.equal(s.git("rev-parse", FEATURE), s.git("rev-parse", r.worktrees[r.worktrees.length - 1].branch), "the feature branch is the last slice's tip");
       assert.equal(s.box.sh(`git merge-base --is-ancestor ${owner} ${FEATURE}`, s.repo).status, 1, "the owner's commit is not on the feature branch");
       assert.equal(s.box.sh(`git cat-file -e ${FEATURE}:OWNER.md`, s.repo).status !== 0, true);
-      // the worktrees and their branches are kept, listed by the result, on disk
-      assert.deepEqual(r.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta"]);
-      for (const w of r.worktrees) {
-        assert.equal(existsSync(w.path), true, w.path);
-        assert.equal(s.box.git(w.path)("symbolic-ref", "HEAD"), `refs/heads/${w.branch}`);
-      }
-      assert.deepEqual(worktreePaths(s.git).slice(1).sort(), r.worktrees.map((w) => w.path).sort());
+      assert.deepEqual([r.worktrees, worktreePaths(s.git).slice(1)], [[], []], "no worktree is kept");
       assert.equal(s.git("rev-parse", "main"), owner, "the caller's branch is the owner's");
       assert.equal(s.git("status", "--porcelain"), "");
     });
@@ -1943,7 +1937,7 @@ describe("M6.31: an adjustment slice end to end (spec §5.6 Queue resolution (4)
 });
 
 describe("M6.31: a commit in the launch checkout before the adjustment slice opens (spec §5.6 (6), H2; AC17)", () => {
-  test("the slice's worktree is made from the moved HEAD: no adjustment slice, the item goes to the backlog with a warning, the planned slices are finalized, and the moved worktree is listed with the others (finalize (1) found the caller's change)", async () => {
+  test("the slice's worktree is made from the moved HEAD: no adjustment slice, the item goes to the backlog with a warning, the planned slices are finalized with a warning, and the moved worktree is removed with the others", async () => {
     const o = adjusting();
     const inner = o.agent;
     let owner = "";
@@ -1961,20 +1955,18 @@ describe("M6.31: a commit in the launch checkout before the adjustment slice ope
     }, async (s) => {
       const r = await s.run();
       assert.notEqual(owner, "");
-      assert.equal(r.status, "failed", r.message);
+      assert.equal(r.status, "completed", r.message);
       assertStrict(r);
-      const moved = (what: string): string => `adjustment slice not opened: the checkout changed during the run: slice-gamma opened at ${owner}, the run started at ${s.launchHead}; q1 go to the backlog${what}`;
-      assert.deepEqual(r.warnings, [moved(""), "cleanup made no change"]);
-      assert.ok(r.message.includes(`HEAD moved from ${s.launchHead} to ${owner}; every worktree is kept`), r.message);
+      assert.deepEqual(r.warnings, [
+        `adjustment slice not opened: the checkout changed during the run: slice-gamma opened at ${owner}, the run started at ${s.launchHead}; q1 go to the backlog`,
+        "cleanup made no change",
+        `your checkout moved during the run: HEAD from ${s.launchHead} to ${owner}. The feature branch starts at ${s.launchHead}: rebase it or merge it.`,
+      ]);
       assert.deepEqual(r.slices.map((x) => x.id), ["alpha", "beta"], "the planned slices are finalized, no gamma slice ran");
       assert.deepEqual(lines(s.git("log", "--reverse", "--format=%s", `${s.launchHead}..${FEATURE}`)), [`sdlc(${SLUG}/alpha): Do alpha`, `sdlc(${SLUG}/beta): Do beta`]);
       assert.deepEqual(ledgerOf(launchDirOf(s)).entries.map((e) => [e.qid, e.decision]), [["q1", "backlog"]]);
-      // finalize (1) found the owner's commit: nothing is removed, the moved worktree is listed after the slices', on the owner's commit
-      assert.deepEqual(r.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta", "slice-gamma"]);
-      for (const w of r.worktrees) assert.equal(existsSync(w.path), true, w.path);
-      assert.equal(s.box.git(r.worktrees[2].path)("rev-parse", "HEAD"), owner);
-      assert.equal(existsSync(join(r.worktrees[2].path, "src", "gamma.txt")), false);
-      assert.deepEqual(worktreePaths(s.git).slice(1).sort(), r.worktrees.map((w) => w.path).sort());
+      assert.deepEqual([r.worktrees, worktreePaths(s.git).slice(1)], [[], []], "no worktree is kept, the moved one neither");
+      assert.equal(s.git("rev-parse", "main"), owner, "the owner's commit is where he made it");
     });
   });
 });

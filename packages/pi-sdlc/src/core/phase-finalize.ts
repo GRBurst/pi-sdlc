@@ -9,10 +9,10 @@
 // S2 scope deltas left them, the adjustment slice's among them. Then the artifacts (iff `artifacts.commit`):
 // overview.md, design.md and plan.md, and ledger.md iff the ledger is non-empty, written into the worktree and committed;
 // a write or a commit that fails is reset, with a warning. Then, outside every scope: (1) the caller's
-// HEAD and tree (a change, or a read that cannot be trusted, is recorded, the run goes on, nothing is removed), (2)
+// HEAD and tree (a change, or a read that cannot be trusted, is a warning, no more: the run needs nothing of that checkout), (2)
 // the accepted commit and the branch of every other slice of the plan ancestors of the last, (3) the feature branch, iff
 // the last still holds the commit with the accepted work (the cleanup's once committed), then the partial branch deleted,
-// (4) iff (1) held, each worktree of the run removed (`runWorktrees`: the slices', then the moved-HEAD worktree of an
+// (4) each worktree of the run removed (`runWorktrees`: the slices', then the moved-HEAD worktree of an
 // adjustment slice that could not be opened, which is in no plan, spec §5.6 (6), then the integration worktree), then its
 // branch deleted (two effects; the branch only once its worktree is gone, and a failure of either half is named as that
 // half), (5) the usage, (6) the archive iff `archiveDir`. A failing (2) or (3) ends the run `failed` with the rest listed; the machine
@@ -49,13 +49,11 @@ import { CLEANUP_OUTCOMES } from "./types.ts";
 import type { CleanupOutcome, Design, Effect, EffectResult, SdlcResult, Status, TddPlan, Tier, UsageReport } from "./types.ts";
 
 /** What finalize has decided so far, carried from step to step: the cleanup's outcome, the commit the last worktree's
- * branch is at (the one that holds every slice, or the cleanup's once committed), the caller's change found by (1), the feature
- * branch once created, the ids of the worktrees whose directory is gone (its branch may still be there), the failed steps'
- * lines and the usage read (5). */
+ * branch is at (the one that holds every slice, or the cleanup's once committed), the feature branch once created, the ids of
+ * the worktrees whose directory is gone (its branch may still be there), the failed steps' lines and the usage read (5). */
 interface Fin {
   readonly cleanup: CleanupOutcome | null;
   readonly tip: string;
-  readonly mismatch: string | null;
   readonly featureBranch: string | null;
   readonly removed: readonly string[];
   readonly problems: readonly string[];
@@ -110,7 +108,7 @@ const isUsageRead = (u: unknown): u is UsageRead =>
 
 function isFin(x: unknown): x is Fin {
   if (!isObj(x) || !orNull(x.cleanup, (c) => CLEANUP_OUTCOMES.some((o) => o === c)) || !isStr(x.tip) || !COMMIT_ID.test(x.tip)) return false;
-  if (!orNull(x.mismatch, isStr) || !orNull(x.featureBranch, isStr) || !isStrs(x.removed) || !isStrs(x.problems)) return false;
+  if (!orNull(x.featureBranch, isStr) || !isStrs(x.removed) || !isStrs(x.problems)) return false;
   return orNull(x.usage, isUsageRead);
 }
 
@@ -225,11 +223,9 @@ function ended(state: RunState<Sub>, c: Ctx, fin: Fin, status: Status, message: 
   return { state, effect: null, result };
 }
 
-/** The message of a run that finalize ends `failed`: the caller's change, the failed steps, the steps skipped, and the
- * feature branch when it exists. */
+/** The message of a run that finalize ends `failed`: the failed steps, the steps skipped, and the feature branch when it exists. */
 function failMessage(fin: Fin, skipped: readonly string[]): string {
   return [
-    ...(fin.mismatch === null ? [] : [`${fin.mismatch}; every worktree is kept`]),
     ...fin.problems,
     ...(skipped.length === 0 ? [] : [`skipped: ${skipped.join(", ")}`]),
     ...(fin.featureBranch === null ? [] : [`feature branch ${fin.featureBranch} created`]),
@@ -255,13 +251,13 @@ const REMOVAL_STDERR_BYTES = 200;
 
 /** The steps (2)–(6) that a failure at finalize step `from` (the ancestry check of slice `index`, for `ancestry`) skips
  * (spec §9: a failing (2) or (3) lists the rest); the usage is never among them (the machine reads it). */
-function skippedAfter(from: "caller" | "ancestry" | "branch", c: Ctx, cfg: SdlcConfig, run: RunFacts, fin: Fin, index = 0): string[] {
+function skippedAfter(from: "caller" | "ancestry" | "branch", c: Ctx, cfg: SdlcConfig, run: RunFacts, index = 0): string[] {
   const later = from === "ancestry" ? c.held.filter((h) => h.index > index).map((h) => h.worktree.id) : [];
   return [
     ...(from === "caller" && c.held.length > 0 ? ["the ancestry checks"] : []),
     ...(later.length === 0 ? [] : [later.length === 1 ? `the ancestry check of slice ${later[0]}` : `the ancestry checks of slices ${later.join(", ")}`]),
     ...(from === "branch" ? [] : [`the feature branch ${featureName(cfg, run)}`]),
-    ...(from === "caller" || fin.mismatch === null ? ["removing the worktrees"] : []),
+    "removing the worktrees",
     ...(cfg.artifacts.archiveDir === null ? [] : ["the archive"]),
   ];
 }
@@ -467,23 +463,25 @@ function listed(paths: readonly string[]): string {
   return all.length > 10 ? `${shown} and ${all.length - 10} more` : shown;
 }
 
-const UNVERIFIED = "the caller's checkout could not be verified";
+/** The room of what a warning about the caller's checkout quotes, so that what to do about it is never cut. */
+const CALLER_BYTES = 500;
 
-/** What finalize (1) found: null when the caller's HEAD is the launch HEAD and its tree is clean, else the change. A
- * read that cannot be trusted is a change too (a non-zero exit, an oversized or garbled answer, an effect that failed
- * other than by cancellation, an answer of no shape): nothing is removed on a checkout no one verified. */
-function callerChange(out: ShellOutput, launchHead: string): string | null {
-  if (out.exitCode === 125) return `${UNVERIFIED}: its status lists more than ${READ_CAP} bytes`;
-  if (out.exitCode !== 0) return clip(exitLine(`${UNVERIFIED}: its read`, out));
+const unread = (launchHead: string, why: string): string =>
+  `your checkout could not be read at the end of the run: ${clip(why, CALLER_BYTES)}. The feature branch starts at ${launchHead}: if your HEAD has moved, rebase it or merge it.`;
+
+/** What finalize (1) says: null when the caller's HEAD is the launch HEAD and its tree is clean. */
+function callerWarning(out: ShellOutput, launchHead: string): string | null {
+  if (out.exitCode === 125) return unread(launchHead, `its status lists more than ${READ_CAP} bytes`);
+  if (out.exitCode !== 0) return unread(launchHead, exitLine("it", out));
   const nl = out.stdout.indexOf("\n");
   const head = nl === -1 ? "" : out.stdout.slice(0, nl);
   const paths = nl === -1 ? null : parseStatus(out.stdout.slice(nl + 1));
-  if (!COMMIT_ID.test(head) || paths === null) return `${UNVERIFIED}: unexpected output`;
+  if (!COMMIT_ID.test(head) || paths === null) return unread(launchHead, "unexpected output");
   const changes = [
-    ...(head === launchHead ? [] : [`HEAD moved from ${launchHead} to ${head}`]),
-    ...(paths.length === 0 ? [] : [`uncommitted changes: ${listed(paths)}`]),
+    ...(head === launchHead ? [] : [`moved during the run: HEAD from ${launchHead} to ${head}. The feature branch starts at ${launchHead}: rebase it or merge it.`]),
+    ...(paths.length === 0 ? [] : [`has changes that were not there at the start: ${clip(listed(paths), CALLER_BYTES)}. The run did not need them; look whether they are yours.`]),
   ];
-  return changes.length === 0 ? null : clip(`the caller's checkout changed during the run: ${changes.join("; ")}`);
+  return changes.length === 0 ? null : `your checkout ${changes.join(" It ")}`;
 }
 
 /** Whether `into` holds the slice: its accepted commit, and its branch, which may have been moved since. Exit 1 when one of the
@@ -614,14 +612,10 @@ function askDeletePartial(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): Pha
   // A run that never made the branch has none to speak of: what an earlier look said of the name is old news once the feature branch is there.
   if (command === null) {
     const { kept: _kept, ...without } = run;
-    return afterBranches(without, cfg, c, fin);
+    return askRemove(without, cfg, c, fin, 0);
   }
   return proceed(at(run, { step: "delete_partial", fin }), { kind: "shell", label: "delete-partial:-:0", worktree: null, ...command });
 }
-
-/** Step (4), or step (5) when the caller's checkout changed: then every worktree is kept. */
-const afterBranches = (run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance =>
-  fin.mismatch === null ? askRemove(run, cfg, c, fin, 0) : proceed(at(run, { step: "usage", fin }), { kind: "usage" });
 
 /** The deletion of the branch of the run's worktree `index`, which was removed. */
 function askDeleteBranch(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin, index: number): PhaseAdvance {
@@ -645,7 +639,7 @@ function afterUsage(state: RunState<Sub>, cfg: SdlcConfig, c: Ctx, fin: Fin): Ph
 
 /** The end of a run that went through every step: `completed` iff each held (spec §9). */
 function conclude(state: RunState<Sub>, cfg: SdlcConfig, c: Ctx, fin: Fin, archive: string | null): Finished {
-  if (fin.mismatch !== null || fin.problems.length > 0 || fin.featureBranch === null) {
+  if (fin.problems.length > 0 || fin.featureBranch === null) {
     return ended(state, c, fin, "failed", failMessage(fin, []), archive);
   }
   const n = state.run.slices.length;
@@ -660,7 +654,7 @@ function start(run: RunFacts): PhaseAdvance {
     const why = c.missing === "opened plan" ? "started without an opened plan" : "started before every slice of the plan was accepted";
     return finish(state, "failed", `finalize phase: ${why}`);
   }
-  const fin: Fin = { cleanup: null, tip: c.tip, mismatch: null, featureBranch: null, removed: [], problems: [], usage: null };
+  const fin: Fin = { cleanup: null, tip: c.tip, featureBranch: null, removed: [], problems: [], usage: null };
   return proceed(at(run, { step: "phase", fin }), { kind: "phase", name: "finalize" });
 }
 
@@ -684,7 +678,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
   const fail = (line: string): Finished => failed(state, c, fin, line);
 
   if (sub.step === "usage") return afterUsage(state, cfg, c, { ...fin, usage: usageRead(r) });
-  if (sub.step === "delete_partial") return afterBranches(partialDeleted(cfg, run, featureName(cfg, run), r), cfg, c, fin);
+  if (sub.step === "delete_partial") return askRemove(partialDeleted(cfg, run, featureName(cfg, run), r), cfg, c, fin, 0);
   if (!r.ok) {
     const line = `${what}: ${clip(`${r.code}: ${r.message}`)}`;
     switch (sub.step) {
@@ -695,13 +689,13 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       case "artifacts_write":
         return r.code === "CANCELLED" ? fail(line) : askArtifactsReset(run, cfg, c, fin, `the write failed: ${clip(`${r.code}: ${r.message}`)}`);
       case "caller":
-        // A read that failed otherwise (a timeout, a spawn error) is a read nobody can trust: the mismatch, as for exit ≠ 0.
-        if (r.code !== "CANCELLED") return askAncestry(run, cfg, c, { ...fin, mismatch: clip(`${UNVERIFIED}: ${r.code}: ${r.message}`) }, 0);
-        return failed(state, c, fin, line, skippedAfter("caller", c, cfg, run, fin));
+        // A read that failed otherwise (a timeout, a spawn error) is one that cannot be trusted, as for exit ≠ 0.
+        if (r.code !== "CANCELLED") return askAncestry(withWarning(run, unread(c.opened.launchHead, `${r.code}: ${r.message}`)), cfg, c, fin, 0);
+        return failed(state, c, fin, line, skippedAfter("caller", c, cfg, run));
       case "ancestry":
-        return failed(state, c, fin, line, skippedAfter("ancestry", c, cfg, run, fin, sub.index));
+        return failed(state, c, fin, line, skippedAfter("ancestry", c, cfg, run, sub.index));
       case "branch":
-        return failed(state, c, fin, line, skippedAfter("branch", c, cfg, run, fin));
+        return failed(state, c, fin, line, skippedAfter("branch", c, cfg, run));
       case "remove":
       case "delete_branch":
         return failed(state, c, fin, line, skippedRemovals(run, cfg, sub.index));
@@ -732,11 +726,11 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
     const line = unexpected("a shell result");
     switch (sub.step) {
       case "caller":
-        return askAncestry(run, cfg, c, { ...fin, mismatch: `${UNVERIFIED}: unexpected result` }, 0);
+        return askAncestry(withWarning(run, unread(c.opened.launchHead, "unexpected result")), cfg, c, fin, 0);
       case "ancestry":
-        return failed(state, c, fin, line, skippedAfter("ancestry", c, cfg, run, fin, sub.index));
+        return failed(state, c, fin, line, skippedAfter("ancestry", c, cfg, run, sub.index));
       case "branch":
-        return failed(state, c, fin, line, skippedAfter("branch", c, cfg, run, fin));
+        return failed(state, c, fin, line, skippedAfter("branch", c, cfg, run));
       case "remove":
       case "delete_branch":
         return failed(state, c, fin, line, skippedRemovals(run, cfg, sub.index));
@@ -822,8 +816,8 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       if (out.exitCode !== 0) return fail(exitLine(what, out));
       return askCaller(withWarning(run, `artifacts were not committed: ${sub.reason}`), cfg, c, fin);
     case "caller": {
-      const launchHead = c.opened.launchHead;
-      return askAncestry(run, cfg, c, { ...fin, mismatch: callerChange(out, launchHead) }, 0);
+      const warning = callerWarning(out, c.opened.launchHead);
+      return askAncestry(warning === null ? run : withWarning(run, warning), cfg, c, fin, 0);
     }
     case "ancestry": {
       if (out.exitCode === 0) return askAncestry(run, cfg, c, fin, sub.index + 1);
@@ -831,7 +825,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       const line = out.exitCode === 1 && asked !== undefined
         ? `${missingOf(asked, out.stdout)} of slice ${asked.worktree.id} is not an ancestor of ${c.last.branch} (${ownerOf(c.last)})`
         : exitLine(what, out);
-      return failed(state, c, fin, line, skippedAfter("ancestry", c, cfg, run, fin, sub.index));
+      return failed(state, c, fin, line, skippedAfter("ancestry", c, cfg, run, sub.index));
     }
     case "branch": {
       const name = featureName(cfg, run);
@@ -839,7 +833,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
         const line = out.exitCode === null ? `${what}: ${exitLine("git branch", out)}` : out.exitCode === 1 && out.stdout.trim() === fin.tip
           ? `the feature branch ${name} was not created: the commit ${fin.tip} with the accepted work is not an ancestor of ${c.last.branch} (${ownerOf(c.last)})`
           : exitLine(`the feature branch ${name} was not created: git branch`, out);
-        return failed(state, c, fin, line, skippedAfter("branch", c, cfg, run, fin));
+        return failed(state, c, fin, line, skippedAfter("branch", c, cfg, run));
       }
       return askDeletePartial(run, cfg, c, { ...fin, featureBranch: name });
     }

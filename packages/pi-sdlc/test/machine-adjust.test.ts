@@ -1313,27 +1313,27 @@ describe("runs of the real phase table (PHASES): the adjust phase in the order o
     check(t);
   });
 
-  test("H2, a moved HEAD: no adjustment; finalize of the planned slices records the moved HEAD: failed, the feature branch created, every worktree kept and listed", () => {
+  test("H2, a moved HEAD: no adjustment; finalize of the planned slices warns of the moved HEAD: completed, no worktree kept", () => {
     const moved = "fedcba9876543210fedcba9876543210fedcba98";
     const t = adjustingRun({ "slice-head:gamma:0": shell(0, `${moved}\n`), "caller:-:0": shell(0, `${moved}\n`) });
     assert.ok(t.effects.some((e) => e.kind === "phase" && e.name === "finalize"));
-    assert.equal(t.result.status, "failed");
+    assert.equal(t.result.status, "completed", t.result.message);
     assert.equal(t.result.featureBranch, PARTIAL.replace(/-partial$/, ""));
-    assert.match(t.result.message, /HEAD moved from 0123456789abcdef0123456789abcdef01234567 to fedcba98/);
-    assert.deepEqual(t.result.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta", "slice-gamma"]);
+    assert.match(t.result.warnings.at(-1) ?? "", /^your checkout moved during the run: HEAD from 0123456789abcdef0123456789abcdef01234567 to fedcba98/);
+    assert.deepEqual(t.result.worktrees, []);
     assert.deepEqual(t.result.slices.map((s) => s.id), ["alpha", "beta"]);
     assert.ok(t.result.warnings.some((w) => w.startsWith("adjustment slice not opened: the checkout changed during the run")), t.result.warnings.join("\n"));
     assert.deepEqual(t.run.ledger.map((e) => [e.qid, e.decision]), [["q1", "backlog"]]);
     check(t);
   });
 
-  test("H2, a dirty caller (WORKTREE_FAILED): no adjustment; finalize of the planned slices records the dirty tree: failed, the feature branch created", () => {
+  test("H2, a dirty caller (WORKTREE_FAILED): no adjustment; finalize of the planned slices warns of the dirty tree: completed", () => {
     const t = adjustingRun({ "open slice-gamma": err("WORKTREE_FAILED", "uncommitted changes"), "caller:-:0": shell(0, `${HEAD}\n?? notes.md\u0000`) });
     assert.ok(t.effects.some((e) => e.kind === "phase" && e.name === "finalize"));
-    assert.equal(t.result.status, "failed");
+    assert.equal(t.result.status, "completed", t.result.message);
     assert.equal(t.result.featureBranch, PARTIAL.replace(/-partial$/, ""));
-    assert.match(t.result.message, /uncommitted changes: "notes\.md"/);
-    assert.deepEqual(t.result.worktrees.map((w) => w.name), ["slice-alpha", "slice-beta"]);
+    assert.match(t.result.warnings.at(-1) ?? "", /^your checkout has changes that were not there at the start: "notes\.md"\./);
+    assert.deepEqual(t.result.worktrees, []);
     assert.ok(t.result.warnings.includes("adjustment slice not opened: WORKTREE_FAILED: uncommitted changes; q1 go to the backlog"), t.result.warnings.join("\n"));
     check(t);
   });
