@@ -59,7 +59,7 @@ describe("the verdict", () => {
       "Checking the repository first: nix flake check at 0123456 (at most 15 min). No model is called before it ends.", START_NOTICE,
     ]);
     assert.deepEqual(w.log.suites, [{ repo: REPO, dir: DIR, command: COMMAND, head: HEAD, ms: 900_000 }]);
-    assert.deepEqual(sent(w), [buildLaunchCall({ task: TASK, seed: "deadbeef", nonce: NONCE, startContext: [], suite: { command: COMMAND, head: HEAD, verdict: "green" } }, 4)]);
+    assert.deepEqual(sent(w), [buildLaunchCall({ task: TASK, seed: "deadbeef", nonce: NONCE, startContext: [], repo: REPO, suite: { command: COMMAND, head: HEAD, verdict: "green" } }, 4)]);
     assert.deepEqual(w.log.records, sent(w));
     assert.deepEqual([w.log.removed, w.log.outputs], [[], []]);
   });
@@ -100,7 +100,7 @@ describe("the verdict", () => {
     const w = await launch({});
     assert.deepEqual(w.log.events, ["notify:info", "launchDir", "record", "entry", "send"]);
     assert.ok(lastNote(w).message.startsWith(`${START_NOTICE}\nThis repository names no check`));
-    assert.equal(JSON.stringify(sent(w)[0]), JSON.stringify(buildLaunchCall({ task: TASK, seed: "deadbeef", nonce: NONCE, startContext: [] }, 4)));
+    assert.equal(JSON.stringify(sent(w)[0]), JSON.stringify(buildLaunchCall({ task: TASK, seed: "deadbeef", nonce: NONCE, startContext: [], repo: REPO }, 4)));
     assert.deepEqual([w.log.suites, w.log.asked, w.log.status], [[], [], []]);
   });
 
