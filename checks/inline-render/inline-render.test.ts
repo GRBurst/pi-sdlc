@@ -18,7 +18,7 @@ import { makeOverviewRenderer } from "../../packages/pi-sdlc/src/adapter/overvie
 import { appendOverviewSection, askedDesign, c1Checkpoint, overviewParts, overviewSection, tidyBrief } from "../../packages/pi-sdlc/src/core/brief.ts";
 import { overviewFooter } from "../../packages/pi-sdlc/src/core/overview-footer.ts";
 import { adjustProposal, proposalMarkdown } from "../../packages/pi-sdlc/src/core/proposal.ts";
-import { cutLine, inline, oneLine, span } from "../../packages/pi-sdlc/src/core/text.ts";
+import { cell, cutLine, inline, oneLine, span } from "../../packages/pi-sdlc/src/core/text.ts";
 import type { Design, Question, Ruling, Slice } from "../../packages/pi-sdlc/src/core/types.ts";
 import { defaultConfig } from "../../packages/pi-sdlc/test/support/config-fixture.ts";
 import { BRACKET, CORE_LINES, hostileMarkdown, hostileText, POSITIONS, shortTexts } from "../../packages/pi-sdlc/test/support/hostile-text.ts";
@@ -216,6 +216,21 @@ describe("pi's Markdown component", () => {
     noneOf(wrong, some.length);
   });
 
+  test("a table cell (cell: ledger.md, report.md): its text is plain, no style shows, and the cell holds all of it", () => {
+    const wrong: string[] = [];
+    for (const p of without(tried, undefined)) {
+      const shown = shownByPi(`| x | y |\n| --- | --- |\n| ${cell(p[0])} | ${cell(p[1])} |\n`);
+      const rows = shown.text.split("\n").filter((l) => l.startsWith("│"));
+      const body = rows[rows.length - 1] ?? "";
+      const cells = body.split("│").slice(1, -1).map((c) => c.trim());
+      const styled = shown.styles.some((s) => s !== "" && s !== "bold");
+      if (styled || body === "" || cells.length !== 2 || cells[0] !== oneLine(p[0]) || cells[1] !== oneLine(p[1])) {
+        wrong.push(`${JSON.stringify(p)} shows ${JSON.stringify(body)}${styled ? " with a style" : ""}`);
+      }
+    }
+    noneOf(wrong, tried.length);
+  });
+
   test(CUTS, () => {
     const some = tried.slice(-Math.ceil(TEXTS / 20));
     const wrong: string[] = [];
@@ -337,6 +352,17 @@ describe("cmark-gfm, GitHub's parser", () => {
       }
     }
     noneOf(wrong, lines.length);
+  });
+
+  test("a table cell (cell: ledger.md, report.md): each cell holds its text, as the escaped text is shown", () => {
+    const rows = tried.map((p) => `| ${cell(p[0])} | ${cell(p[1])} |`).join("\n");
+    const [got] = shownByGitHub([`| x | y |\n| --- | --- |\n${rows}\n`]);
+    const shown = [...got.matchAll(/<td>([\s\S]*?)<\/td>/g)].map((m) => m[1]);
+    const want = tried.flatMap((p) => [html(oneLine(p[0])), html(oneLine(p[1]))]);
+    const wrong: string[] = [];
+    want.forEach((w, i) => { if (shown[i] !== w) wrong.push(`${JSON.stringify(tried[i >> 1])} shows ${shown[i]}\nnot ${w}`); });
+    assert.equal(shown.length, want.length, "one td per cell");
+    noneOf(wrong, tried.length);
   });
 
   test("the core's section in the file, after a brief that leaves a fence open", () => {

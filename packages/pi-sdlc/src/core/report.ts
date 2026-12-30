@@ -129,7 +129,7 @@ function usageTable(title: string, rows: readonly UsageRow[]): string[] {
 }
 
 function usageLines(result: SdlcResult): string[] {
-  if (result.usage === null) return [`Usage unavailable: ${oneLine(result.usageError ?? "no usage was read")}`];
+  if (result.usage === null) return [`Usage unavailable: ${inline(result.usageError ?? "no usage was read")}`];
   const u = result.usage;
   return [
     ...usageTable("step", u.keys), "",

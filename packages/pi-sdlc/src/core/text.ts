@@ -33,7 +33,7 @@ export const oneLine = (s: string): string => s.replace(/[\s\p{Cc}\u2028\u2029\u
 
 /** What in a line of prose could begin or end markup, for pi's Markdown view (marked and pi's own math) and for GitHub. What needs two
  * ends is stopped at one of them, the one that prose has less often. "(" and "[" stay: pi reads "\(" and "\[" as math. */
-const MARKUP = new RegExp([
+const INLINE_MARKUP = [
   /\\(?=[!-/:-@[-`{-~]|$)/, // an escape, also of what the caller writes next
   /[`\]$]/, // code; the end of the label of every link, image, definition, footnote and task; math
   // emphasis, both ends: the caller may have opened it (an option's title is bold), and marked pairs some that CommonMark does not
@@ -44,13 +44,18 @@ const MARKUP = new RegExp([
   /(?<=<)!/, // a comment, also in html that is open around the text, where an escape does not count
   /&(?=#?[A-Za-z0-9]+;)/, // an entity
   /:(?=\/\/)|(?<=www)\.|(?<=[\w.+-])@(?=[\w-]*\.)/, // a bare address: a URL, www, a mail address
-  // at the start of the line
   /(?<=^\[)\^/, // a footnote's text: GitHub takes "\]" for the end of its label too
+  /(?<![^ ])#(?=#*$)/, // the end of a heading, which is not shown
+];
+/** What only a line of prose starts with: a heading, a quote, a list item, a rule or what makes a heading or a table's head of the line above. */
+const LINE_START_MARKUP = [
   /^#(?=#{0,5} )|^>|^[-+](?= |$)|(?<=^\d{1,9})[.)](?= |$)/, // a heading, a quote, a list item
   /^=(?==*$)|^[-:|](?=[-:| ]*$)/, // the whole line: a rule, or what makes the line above a heading or a table's head
-  // at its end
-  /(?<![^ ])#(?=#*$)/, // the end of a heading, which is not shown
-].map((r) => r.source).join("|"), "g");
+];
+const escapeWith = (rules: readonly RegExp[]): RegExp => new RegExp(rules.map((r) => r.source).join("|"), "g");
+const MARKUP = escapeWith([...INLINE_MARKUP, ...LINE_START_MARKUP]);
+/** A table cell is never at the start of a line: only the rules of the text inside it. */
+const CELL_MARKUP = escapeWith(INLINE_MARKUP);
 
 /** Free text as one line of prose that no renderer reads as markup, wherever it stands in a line: `oneLine`, then a backslash before
  * each character that could begin or end some (`MARKUP`), and before no other, so that the text stays readable. A text that starts with
@@ -68,9 +73,9 @@ export function code(s: string): string {
   return t.startsWith("`") || t.endsWith("`") ? `${fence} ${t} ${fence}` : `${fence}${t}${fence}`;
 }
 
-/** A markdown table cell: one line (`oneLine`), then `\` and `|` escaped (so a trailing backslash cannot escape the closing pipe).
- * The core's one table cell (`ledger.md`, `report.md`). */
-export const cell = (s: string): string => oneLine(s).replaceAll("\\", "\\\\").replaceAll("|", "\\|");
+/** A markdown table cell: the text escaped as `inline` does, but for the rules of a line's start (a cell is never at one), then each `|`
+ * escaped, so that it does not end the cell. The core's one table cell (`ledger.md`, `report.md`). */
+export const cell = (s: string): string => oneLine(s).replace(CELL_MARKUP, "\\$&").replaceAll("|", "\\|");
 
 /** A code span; an empty text is `-` (an empty span is no span). The core's one rendering of identifiers and paths. */
 export const span = (s: string): string => (oneLine(s) === "" ? "-" : code(s));

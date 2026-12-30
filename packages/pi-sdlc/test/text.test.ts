@@ -265,6 +265,12 @@ describe("cell (M6.12 review decision 7, M6.24): the one table cell of the core"
     assert.equal(cell(""), "");
   });
 
+  test("model text is escaped as in prose: no link, bold or html in a cell; a plain sentence gets no backslash", () => {
+    assert.equal(cell("**b** a|b"), "\\*\\*b\\*\\* a\\|b");
+    assert.equal(cell("Use the core, then a - b (c)."), "Use the core, then a - b (c).");
+    assert.equal(cell("see [x](y) <i>z</i>"), inline("see [x](y) <i>z</i>"));
+  });
+
   test("one copy: ledger.ts and report.ts define no cell, code or oneLine of their own (they import text.ts')", () => {
     const dir = new URL("../src/core/", import.meta.url);
     for (const f of ["ledger.ts", "report.ts"]) {

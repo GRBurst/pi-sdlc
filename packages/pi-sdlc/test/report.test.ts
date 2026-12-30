@@ -3,6 +3,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { clip, usageValue } from "../src/core/decode.ts";
+import { inline } from "../src/core/text.ts";
 import { isUsageReport, labelKey, renderReport, reportFacts, summarizeUsage } from "../src/core/report.ts";
 import type { ReportFacts, UsageRecord } from "../src/core/report.ts";
 import { initialFacts, resultOf, RESULT_MAX_BYTES, WARNINGS_MAX_BYTES } from "../src/core/state.ts";
@@ -363,6 +364,10 @@ describe("renderReport: the usage table", () => {
   });
   test("every table row has the header's column count", () => {
     for (const row of l.filter((x) => x.startsWith("|"))) assert.equal(row.split(/(?<!\\)\|/).length, 9, row);
+  });
+  test("a usage error is model text: escaped as prose, so no link or bold shows", () => {
+    const t = renderReport({ ...RESULT, usage: null, usageError: "**x** [y](z)" }, [], NONE);
+    assert.ok(t.split("\n").includes(`Usage unavailable: ${inline("**x** [y](z)")}`), t);
   });
   test("usage null: the usage error instead of tables", () => {
     const t = renderReport({ ...RESULT, usage: null, usageError: "usage: agent x is still running" }, [], NONE);

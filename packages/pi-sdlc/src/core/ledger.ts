@@ -1,7 +1,7 @@
 // The decision ledger (spec §5.6 Ledger and Decisions in force, §11, §14.3; GD §7): one entry per question, never removed.
 // Pure and deterministic: the digest lines the guardian's seed and the later prompts carry, `ledger.json`, `ledger.md`,
 // the shift counts of `SdlcResult.shifts` and the report's drift rate. No clock, no node, pi or pew imports.
-import { cell, code, oneLine, utf8Bytes } from "./text.ts";
+import { cell, code, inline, oneLine, utf8Bytes } from "./text.ts";
 import type { Effect, LedgerEntry, LedgerEvent, LedgerSource, ShiftCounts } from "./types.ts";
 
 /** The decisions that changed what the run ships (§11: the shifts; §5.6: the decisions in force). */
@@ -59,8 +59,8 @@ const asker = (s: LedgerSource): string => `${s.sliceId}:${s.step}#${s.attempt}`
 
 const eventLine = (v: LedgerEvent): string => {
   switch (v.event) {
-    case "rotation": return `- consult ${v.consult}: rotation to generation ${v.generation} (${oneLine(v.reason)})`;
-    case "guardian_failed": return `- consult ${v.consult}: guardian failed ${code(v.code)}: ${oneLine(v.message)}`;
+    case "rotation": return `- consult ${v.consult}: rotation to generation ${v.generation} (${inline(v.reason)})`;
+    case "guardian_failed": return `- consult ${v.consult}: guardian failed ${code(v.code)}: ${inline(v.message)}`;
     case "tier_question":
       return `- tier question: recommended ${v.recommended} (${v.direction} from ${v.previous}): ${v.approved
         ? `approved, the run continued at ${v.recommended}` : `rejected, the run continued at ${v.previous}`}`;

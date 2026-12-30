@@ -3,7 +3,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { digestLine, driftRate, inForce, ledgerJson, ledgerMarkdown, seedDigest, shiftCounts } from "../src/core/ledger.ts";
-import { utf8Bytes } from "../src/core/text.ts";
+import { cell, inline, utf8Bytes } from "../src/core/text.ts";
 import type { LedgerDecision, LedgerEntry, LedgerEvent, Question, Ruling } from "../src/core/types.ts";
 
 const question = (over: Partial<Question> = {}): Question => ({
@@ -224,6 +224,15 @@ describe("ledgerMarkdown", () => {
     const table = md.split("\n").filter((l) => l.startsWith("|"));
     const widths = new Set(table.map(unescapedPipes));
     assert.equal(widths.size, 1, table.join("\n"));
+  });
+  test("model text in a row and in an event is escaped: no link, bold or html shows", () => {
+    const text = "see [the docs](http://x) **now** <b>x</b>";
+    const md = ledgerMarkdown([entry(1, { question: question({ question: text }) })], [{ event: "guardian_failed", consult: 1, code: "c", message: text }]);
+    const row = md.split("\n").find((l) => l.startsWith("| q1 ")) as string;
+    assert.ok(row.includes(cell(text)), row);
+    const failed = md.split("\n").find((l) => l.includes("guardian failed")) as string;
+    assert.ok(failed.endsWith(`: ${inline(text)}`), failed);
+    assert.ok(!md.includes("**now**") && !/(?<!\\)<b>/.test(md), md);
   });
   test("a backslash before a pipe is doubled, so the pipe stays escaped", () => {
     const md = ledgerMarkdown([entry(1, { question: question({ question: "a\\|b" }) })], []);
