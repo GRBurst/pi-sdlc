@@ -102,9 +102,11 @@ mid-conversation.
    fail), a **green** turn, then the gates in order: scope (only the slice's
    files changed), the slice's check, the suite check, the tier's review gates.
    The machine commits, never an agent. A worker may end its turn with questions
-   (see "Questions and the guardian"). A failing attempt moves up the
-   **escalation ladder**: fast local model, deep local model, then the cloud rungs
-   (mid, top, top with more thinking), never back to local. `localRetryCap`
+   (see "Questions and the guardian"). Only a blocker fails a review gate; the fix
+   is then told the gate's majors too. A major that is still there when the slice
+   is accepted is an open finding (see "The ledger and the report"). A failing
+   attempt moves up the **escalation ladder**: fast local model, deep local model,
+   then the cloud rungs (mid, top, top with more thinking), never back to local. `localRetryCap`
    (default 2) is how many local attempts a slice gets, the first included. A
    regression, a false "tests pass" claim or a repeated failure skips the
    remaining local attempts. When the ladder ends the run stops for a human.
@@ -449,6 +451,15 @@ per-slice impact, the backlog, the drift rate (shifts per accepted slice) and
 the guardian's consults, generations and rotations (its cost has a usage row of
 its own). The run result names the ledger file and a rejected
 proposal's path, and counts questions by shift and those the owner decided.
+
+**Open findings.** A slice is accepted with the majors its last reviews found:
+they do not stop the run, and nobody has worked on them. However the run ends,
+its message says how many there are and shows up to ten, one line each. **Read them
+before you merge.** The result lists up to 30 in `findings`, long texts cut, each
+with an id (`F1`), its file and the review it comes from. The report has all of
+them under `## Findings`, with the number of minors, which are told nowhere else.
+A finding of a failed attempt that the accepted attempt's reviews did not name
+again is not listed.
 
 ## Recovery
 

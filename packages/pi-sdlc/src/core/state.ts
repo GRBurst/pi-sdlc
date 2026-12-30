@@ -4,6 +4,7 @@
 // Pure: no node, pi or pew imports.
 import type { SdlcConfig } from "./config.ts";
 import { clip } from "./decode.ts";
+import { findingsNote, listedFindings, openFindings } from "./findings.ts";
 import { firstGeneration } from "./guardian.ts";
 import type { GuardianGen } from "./guardian.ts";
 import { shiftCounts } from "./ledger.ts";
@@ -361,20 +362,21 @@ export const RESULT_MAX_BYTES = 96 * 1024;
  * in count (a ruling's out-of-bound paths, a queue that was full, a decode warning: one clipped line each, 1 KiB at most),
  * so it gets a fixed share of the 98304 bytes and every other field the rest. The others are bounded by the plan and the
  * config (at most 50 slices and the adjustment slice, ids of 24 bytes: `SLICE_ID`) and by `clip` (1024 bytes) or by their own
- * line caps (a removal's stderr, 200); the allowances (JSON bytes, 51 slices; the records, usage and message ones are design
- * limits, `AC22`'s test builds a result at each):
+ * line caps (a removal's stderr, 200); the allowances (JSON bytes, 51 slices; the usage and message ones are design limits,
+ * `AC22`'s test builds a result at each):
  *   slices      51 × 185            9435   (id 24, finalModel 64, two 9-digit counts, `checks` 12 bytes)
- *   records     51 × 866           44166   (in `checks`: `slice_gate` BLOCKED_UPSTREAM and `post_merge` FAIL_MERGE_CONFLICT)
+ *   records     51 × 351           17901   (in `checks`: `slice_gate` and `post_merge`; an accepted slice has passed both)
  *   worktrees   52 × 208           10816   (name 30, path 96, branch 48; kept: a run that does not complete, a removal that failed)
  *   message                         6144   (a finalize failure lists one clipped line per slice that failed)
+ *   findings                       24576   (`FINDINGS_MAX_BYTES`, findings.ts; at most 30)
+ *   their lines                     5120   (in the message: a line of counts, ten of at most 200 characters, how many more)
  *   usage                           6656   (26 rows of 212 bytes and three totals; `usageError` ≤ 1024 excludes it)
  *   checks                          3072   (51 plan checks of 56 bytes)
  *   evidence                        2048   (51 labels of 37 bytes)
  *   the paths, branches, the rest   3072   (status, tier, shifts, 5 paths of 300 bytes, 2 branches of 100)
- *                                  85409
- * and 85409 + 8192 = 93601 ≤ 98304 leaves 4703 bytes of headroom. A record's allowance is a `gateId` of 64 and a
- * `failureSignature` of 128 bytes, a 64-hex `artifactSha256`, a 9-digit `durationMs`, a 3-digit `exitCode`, `command` and
- * `skipReason` null; the core does not enforce it, so whoever writes a record into the result bounds it. The bytes of a
+ *                                  88840
+ * and 88840 + 8192 = 97032 ≤ 98304 leaves 1272 bytes of headroom. A record's allowance is a `gateId` of at most 10 bytes, a 9-digit
+ * `durationMs` and every text null; whoever writes another record into the result gives it room here. The bytes of a
  * warning are those of its JSON string (an escape costs its bytes: a control character 6) and a comma. The caller that
  * appends a warning to an ended result (the end flush) builds the list again with `capWarnings`. */
 export const WARNINGS_MAX_BYTES = 8192;
@@ -406,8 +408,9 @@ export const warningsOf = (run: RunFacts): readonly string[] => (typeof run.kept
  * JSON: no `undefined`). A later phase overrides what it knows more of. The slices accepted so far are
  * listed whatever the status (accepted work is never thrown away). A run that does not complete
  * leaves every worktree it opened in place and lists them (spec §9, §15); a completed run lists none
- * (finalize overrides the list with the worktrees it did not remove). */
+ * (finalize overrides the list with the worktrees it did not remove). The open findings follow the message, whatever the status. */
 export function resultOf(run: RunFacts, status: Status, message: string): SdlcResult {
+  const findings = openFindings(run);
   return {
     status,
     tier: run.tier,
@@ -416,6 +419,7 @@ export function resultOf(run: RunFacts, status: Status, message: string): SdlcRe
     checks: [],
     slices: inPlanOrder(run).map(({ id, attempts, finalModel, audited, implLines, checks }) => ({ id, attempts, finalModel, audited, implLines, checks: [...checks] })),
     worktrees: status === "completed" ? [] : runWorktrees(run).map(({ name, path, branch }) => ({ name, path, branch })),
+    findings: listedFindings(findings),
     warnings: capWarnings(warningsOf(run)),
     cleanup: null,
     usage: null,
@@ -424,7 +428,7 @@ export function resultOf(run: RunFacts, status: Status, message: string): SdlcRe
     archive: null,
     overview: run.overview === null ? null : run.overview.path,
     launchDir: run.launchDir,
-    message,
+    message: [message, ...findingsNote(findings)].join("\n"),
     ledger: run.ledgerFile,
     proposal: run.proposal,
     shifts: run.guardianOn ? shiftCounts(run.ledger, { consults: run.guardian.consults, adjustment: adjustmentSlice(run) }) : null,

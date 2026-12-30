@@ -295,6 +295,7 @@ const HAPPY_RESULT: SdlcResult = {
     { id: "beta", attempts: 1, finalModel: "local/fast:high", audited: false, implLines: 3, checks: [] },
   ],
   worktrees: [],
+  findings: [],
   warnings: [DISPLAY_WARNING, SIZE_WARNING],
   cleanup: "committed",
   usage: USAGE,

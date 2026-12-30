@@ -10,7 +10,7 @@ import { QUEUE_BATCH_MAX } from "../../src/core/guardian.ts";
 import { roleAlias } from "../../src/core/routing.ts";
 import { contextListing } from "../../src/core/prompts.ts";
 import { GATE_STEPS } from "../../src/core/types.ts";
-import type { Effect, EffectResult, ReviewGate, RunWaveEffect, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../../src/core/types.ts";
+import type { Effect, EffectResult, Review, ReviewGate, RunWaveEffect, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../../src/core/types.ts";
 import { PARTS } from "./overview-fixture.ts";
 import { PewValidationError, jsonValue, pewInput, validateCheckpoint } from "./pew-validation.ts";
 import type { Trace } from "./sim.ts";
@@ -665,6 +665,25 @@ export const acceptedSlicesInSight: Check = ({ info, steps, result, run }) => {
   return out;
 };
 
+/** The run tells what the reviews of its accepted attempts found (majors.md §6, P3), read from the reviewers' own answers: every blocker and
+ * major of theirs, in the plan's order, no other one, in the result (30 at most) and in the message (ten lines at most). */
+export const findingsTold: Check = ({ steps, result }) => {
+  const answers = steps.flatMap((s) => [{ effect: s.effect, result: s.result }, ...(s.inner ?? [])]);
+  const want = result.slices.flatMap((s) => answers.flatMap(({ effect: e, result: r }) => {
+    if (e.kind !== "agent" || !(GATE_STEPS as readonly string[]).includes(e.step) || !r.ok) return [];
+    const [, id, attempt] = e.label.split(":");
+    return id === s.id && Number(attempt) === s.attempts - 1 ? (r.value as Review).findings.filter((f) => f.severity !== "minor") : [];
+  }));
+  const out: string[] = [];
+  const told = result.findings.map(({ severity, file, message }) => ({ severity, file, message }));
+  if (!isDeepStrictEqual(told, want.slice(0, 30))) out.push(`the result lists ${JSON.stringify(told)}, the reviews of the accepted attempts found ${JSON.stringify(want)}`);
+  const lines = result.message.split("\n");
+  if (lines.filter((l) => l.startsWith("OPEN: ")).length !== (want.length === 0 ? 0 : 1) || lines.filter((l) => /^- F\d+ /.test(l)).length !== Math.min(10, want.length)) {
+    out.push(`${want.length} open findings, and the message says: ${result.message}`);
+  }
+  return out;
+};
+
 export const END_PROPERTIES: Record<string, Check> = { "the accepted slices of a run that does not complete are on a branch": acceptedSlicesInSight };
 
 export const WAVE_PROPERTIES: Record<string, Check> = {
@@ -690,6 +709,7 @@ export const SYNC_PROPERTIES: Record<string, Check> = {
   "the context listing only in recon, design, brief and plan": listingOnlyInFourPrompts,
   "every checkpoint passes the validateCheckpoint mirror": checkpointsValid,
   "gate agents: active gates, list order, gate names": gateAgents,
+  "the findings of the accepted attempts, and no others, are told": findingsTold,
 };
 
 // --- the consult properties of every run (spec §16 AC15 "∀ runs", §5.6 Consult count and limit, Queue resolution; plan M6.26) ---

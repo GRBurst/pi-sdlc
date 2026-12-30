@@ -357,6 +357,12 @@ const blockerReview = (rng: Rng, file: string): Review => {
   return { verdict: rng.chance(0.5) ? "fail" : "pass", findings };
 };
 
+/** A review that passes and leaves one to three findings behind, at least one of them a major. */
+export function leavingReview(rng: Rng, file: string): Review {
+  const more = Array.from({ length: rng.int(0, 2) }, () => rng.pick(["major", "minor"] as const));
+  return { verdict: "pass", findings: [...more, "major" as const].map((severity) => ({ severity, file, message: rng.pick(MESSAGES) })) };
+}
+
 /** A random policy: reviews, checks and commits fail now and then, an owner may reject, any effect may fail outright.
  * `rate` scales every probability. */
 export function chaosPolicy(rng: Rng, rate = 1): Policy {

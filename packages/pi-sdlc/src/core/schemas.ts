@@ -321,7 +321,7 @@ const sdlcResult = {
   type: "object",
   additionalProperties: false,
   required: [
-    "status", "tier", "featureBranch", "partialBranch", "checks", "slices", "worktrees", "warnings",
+    "status", "tier", "featureBranch", "partialBranch", "checks", "slices", "worktrees", "findings", "warnings",
     "cleanup", "usage", "usageError", "evidence", "archive", "overview", "launchDir", "message", "ledger", "proposal", "shifts",
   ],
   properties: {
@@ -353,6 +353,23 @@ const sdlcResult = {
         additionalProperties: false,
         required: ["name", "path", "branch"],
         properties: { name: str, path: str, branch: str },
+      },
+    },
+    findings: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "severity", "state", "from", "file", "message", "why"],
+        properties: {
+          id: str,
+          severity: { type: "string", enum: ["blocker", "major"] },
+          state: { type: "string", enum: ["open", "wrong"] },
+          from: str,
+          file: str,
+          message: str,
+          why: nullableStr,
+        },
       },
     },
     warnings: strs,

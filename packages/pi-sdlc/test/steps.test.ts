@@ -286,6 +286,10 @@ describe("steps/*.md", () => {
     });
   }
 
+  for (const s of ["pre_review", "final_review", "audit"] as const) {
+    duty1(s, /answer `pass` when you have no blocker/, /a major on a `pass` is told to the owner; a minor is only recorded/); // majors.md §2.5
+  }
+
   for (const s of ["final_review", "audit"] as const) {
     describe(`${s}.md: no invitation to invent a finding (M6.33)`, () => {
       duty1(s, /each requirement that no test shows/i, /every one is shown/i);

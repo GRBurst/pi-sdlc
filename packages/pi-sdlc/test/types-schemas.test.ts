@@ -240,7 +240,7 @@ test("runInput: startContext required, items {path, bytes} closed, may be empty"
 test("sdlcResult: required fields, overview and launchDir, enums from the consts", () => {
   const s = SCHEMAS.sdlcResult as Json;
   assert.deepEqual(s.required, [
-    "status", "tier", "featureBranch", "partialBranch", "checks", "slices", "worktrees", "warnings",
+    "status", "tier", "featureBranch", "partialBranch", "checks", "slices", "worktrees", "findings", "warnings",
     "cleanup", "usage", "usageError", "evidence", "archive", "overview", "launchDir", "message", "ledger", "proposal", "shifts",
   ]);
   assert.equal(s.additionalProperties, false);
@@ -274,7 +274,7 @@ test("sdlcResult (v0.2.0, spec §11, §14.3): ledger and proposal nullable strin
   for (const k of keys.filter((k) => k !== "adjustment")) assert.deepEqual(sh.properties[k], { type: "integer", minimum: 0 }, k);
   assert.deepEqual(sh.properties.adjustment.type, ["string", "null"]);
   const base = {
-    status: "human_stop", tier: "standard", featureBranch: null, partialBranch: null, checks: [], slices: [], worktrees: [], warnings: [],
+    status: "human_stop", tier: "standard", featureBranch: null, partialBranch: null, checks: [], slices: [], worktrees: [], findings: [], warnings: [],
     cleanup: null, usage: null, usageError: "x", evidence: [], archive: null, overview: null, launchDir: null, message: "m",
     ledger: "/l/ledger.md", proposal: null,
     shifts: { questions: 2, blocking: 1, consults: 1, s1: 1, s2: 0, s3: 0, owner: 0, adjustment: null, backlog: 1 },
@@ -294,6 +294,18 @@ test("sdlcResult (v0.2.0, spec §11, §14.3): ledger and proposal nullable strin
   ] as [string, unknown][]) {
     assert.notDeepEqual(schemaErrors(SCHEMAS.sdlcResult, bad), [], what);
   }
+});
+
+test("sdlcResult: findings is a closed array of blockers and majors, open or wrong (majors.md §2.5)", () => {
+  const f = { id: "F1", severity: "major", state: "open", from: "review:final_review:alpha:0", file: "README.md", message: "m", why: null };
+  const base = {
+    status: "completed", tier: "critical", featureBranch: "b", partialBranch: null, checks: [], slices: [], worktrees: [], findings: [f], warnings: [],
+    cleanup: null, usage: null, usageError: null, evidence: [], archive: null, overview: null, launchDir: null, message: "m", ledger: null, proposal: null, shifts: null,
+  };
+  const errors = (findings: unknown): string[] => schemaErrors(SCHEMAS.sdlcResult, { ...base, findings });
+  assert.deepEqual(errors([f, { ...f, severity: "blocker", state: "wrong", why: "the file says so" }]), []);
+  for (const bad of [{ ...f, severity: "minor" }, { ...f, state: "closed" }, { ...f, extra: 1 }, { ...f, why: 1 }, (({ from: _, ...r }) => r)(f)]) assert.notDeepEqual(errors([bad]), [], JSON.stringify(bad));
+  assert.notDeepEqual(schemaErrors(SCHEMAS.sdlcResult, (({ findings: _, ...r }) => r)(base)), []);
 });
 
 test("sdlcResult (Package 1): slices[].checks is a closed checkRecord array (CT-5, AC-22 result side)", () => {
@@ -319,7 +331,7 @@ test("sdlcResult (Package 1): slices[].checks is a closed checkRecord array (CT-
 
   const base = {
     status: "human_stop", tier: "standard", featureBranch: null, partialBranch: null, checks: [],
-    worktrees: [], warnings: [], cleanup: null, usage: null, usageError: null, evidence: [], archive: null,
+    worktrees: [], findings: [], warnings: [], cleanup: null, usage: null, usageError: null, evidence: [], archive: null,
     overview: null, launchDir: null, message: "m", ledger: null, proposal: null,
     shifts: { questions: 2, blocking: 1, consults: 1, s1: 1, s2: 0, s3: 0, owner: 0, adjustment: null, backlog: 1 },
   };

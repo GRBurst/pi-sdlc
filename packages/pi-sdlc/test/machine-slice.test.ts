@@ -1222,7 +1222,7 @@ describe("the review gates (spec §3 R3 (d), §5.4)", () => {
     const bad = drive({ ...happy(), review: () => ok(failing) });
     assert.equal(bad.result.message, "slice alpha: attempt 0 failed with pre_review_blocked; the ladder ends here\npre_review: wrong shape");
     const minor: Review = { verdict: "pass", findings: [{ severity: "major", file: "src/alpha.ts", message: "could be nicer" }] };
-    assert.equal(drive({ ...happy(), review: () => ok(minor) }).result.message, "finalize stub");
+    assert.match(drive({ ...happy(), review: () => ok(minor) }).result.message, /^finalize stub\nOPEN: 4 major findings\. /);
     const blockerInPass: Review = { verdict: "pass", findings: [{ severity: "blocker", file: "src/alpha.ts", message: "hidden" }] };
     assert.match(drive({ ...happy(), review: () => ok(blockerInPass) }).result.message, /pre_review_blocked; the ladder ends here\npre_review: hidden$/);
   });

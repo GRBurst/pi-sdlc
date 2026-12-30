@@ -546,7 +546,7 @@ describe("rejection", () => {
     assert.deepEqual(checkpoints(effects).map((c) => c.name), ["sdlc-approve-design"]);
     assert.deepEqual(result, {
       status: "rejected", tier: "standard", featureBranch: null, partialBranch: null, checks: [], slices: [],
-      worktrees: [], warnings: [], cleanup: null, usage: USAGE, usageError: null, evidence: ["design", "overview-gate:0", "overview"],
+      worktrees: [], findings: [], warnings: [], cleanup: null, usage: USAGE, usageError: null, evidence: ["design", "overview-gate:0", "overview"],
       archive: null, overview: OVERVIEW_PATH, launchDir: LAUNCH_DIR, message: result.message,
       ledger: null, proposal: null, shifts: { questions: 0, blocking: 0, consults: 0, s1: 0, s2: 0, s3: 0, owner: 0, adjustment: null, backlog: 0 },
     });

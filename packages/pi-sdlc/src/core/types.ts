@@ -581,6 +581,18 @@ export interface KeptWorktree {
   branch: string;
 }
 
+/** A blocker or major that the review of an accepted attempt left behind (majors.md §2.2). `from` is the label of the evidence that
+ * holds it; `why` is the reason of whoever judged it again, null when nobody did. */
+export interface RunFinding {
+  id: string; // F1, F2, …
+  severity: Exclude<Finding["severity"], "minor">;
+  state: "open" | "wrong";
+  from: string;
+  file: string;
+  message: string;
+  why: string | null;
+}
+
 export interface SdlcResult {
   status: Status;
   tier: Tier | null;
@@ -589,6 +601,8 @@ export interface SdlcResult {
   checks: string[];
   slices: SliceResult[];
   worktrees: KeptWorktree[]; // opened by the run and left in place (spec §9, §15)
+  /** The first ones, their texts cut (`listedFindings`); `report.md` has all. */
+  findings: RunFinding[];
   warnings: string[];
   cleanup: CleanupOutcome | null;
   usage: UsageReport | null;

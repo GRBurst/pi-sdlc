@@ -1,6 +1,7 @@
 // The run report (spec §11, §9): the usage summary over pew's agent records and the markdown rendering of a
 // result. Pure and deterministic: no clock, no node, pi or pew imports.
 import type { SdlcConfig } from "./config.ts";
+import { findingsNote, minorFindings, openFindings } from "./findings.ts";
 import { sliceLanguages } from "./languages.ts";
 import { driftRate, isShift } from "./ledger.ts";
 import type { AttemptFlags, RunFacts } from "./state.ts";
@@ -9,7 +10,7 @@ import { againReason } from "./prompts.ts";
 import { cell, code, fenceLines, firstLine, inline, oneLine, span } from "./text.ts";
 import { scoreTier } from "./scoring.ts";
 import { RISK_SIGNAL_KINDS } from "./types.ts";
-import type { LedgerEntry, LedgerEvent, Requirement, Restart, RiskSignalKind, SdlcResult, StartContextItem, Tier, TierQuestion, TierScore, UsageReport, UsageRow, UsageTotals } from "./types.ts";
+import type { LedgerEntry, LedgerEvent, Requirement, Restart, RiskSignalKind, RunFinding, SdlcResult, StartContextItem, Tier, TierQuestion, TierScore, UsageReport, UsageRow, UsageTotals } from "./types.ts";
 
 /** One AGENT record as the usage reader hands it over (spec §11): label, physical model, accounting. The reader
  * passes agent records only: shell labels (`check:…`, `cleanup-head:…`) are not aggregated (spec §11). A missing
@@ -171,6 +172,8 @@ export interface ReportFacts {
   readonly languages: readonly string[];
   readonly tier: TierFacts;
   readonly restarts: readonly Restart[];
+  readonly findings: readonly RunFinding[]; // all, uncut
+  readonly minors: number;
 }
 
 /** The report's facts of a run: the design's requirements, the plan's slices (the last one the adjustment slice once one was
@@ -188,6 +191,8 @@ export function reportFacts(run: RunFacts, cfg: SdlcConfig): ReportFacts {
     flags: run.flags,
     languages: run.languages,
     restarts: run.restarts ?? [],
+    findings: openFindings(run),
+    minors: minorFindings(run),
     tier: {
       proposed: run.design?.tier ?? null, floor: run.input.tierFloor ?? null, score: run.score,
       points: run.score === null ? null : scoreTier(run.score.levels, cfg.workflows.hybrid.scoring).points,
@@ -221,6 +226,22 @@ function sliceLines(result: SdlcResult, f: ReportFacts): string[] {
     `- ${code(s.id)}: ${count(s.attempts, "attempt")}, ${code(s.finalModel)}, ${s.audited ? "audited" : "not audited"}, ${s.implLines} impl lines`,
     ...f.restarts.filter((r) => r.sliceId === s.id).map((r) => `  - began again as attempt ${r.attempt}: ${againReason(r, span)}`),
   ]);
+}
+
+/** The message; of its findings only how many are open: the rest is in `## Findings`. */
+function messageLines(result: SdlcResult, f: ReportFacts): string[] {
+  const listed = new Set(findingsNote(f.findings).slice(1));
+  return result.message.split(/\r\n|\r|\n/).filter((l) => !listed.has(l)).map((l) => `> ${inline(l)}`.trimEnd());
+}
+
+/** The blockers and majors of the accepted attempts, and how many minors there are. */
+function findingLines(f: ReportFacts): string[] {
+  const lines = f.findings.flatMap((x) => [
+    `- ${x.id} ${x.severity}, ${x.state}, ${span(x.file)}: ${inline(x.message)} (${code(x.from)})`,
+    ...(x.why === null ? [] : [`  - reason: ${inline(x.why)}`]),
+  ]);
+  const minors = f.minors === 0 ? [] : [`- ${count(f.minors, "minor finding")}, in the evidence only`];
+  return lines.length + minors.length === 0 ? ["none"] : [...lines, ...minors];
 }
 
 /** (3) The Conceptual Shift Overview (D22, GD §8). */
@@ -317,12 +338,13 @@ export function renderReport(result: SdlcResult, startContext: readonly StartCon
     `- overview: ${result.overview === null ? "none" : code(result.overview)}`,
     ...(result.ledger === null ? [] : [`- ledger: ${code(result.ledger)}`]),
     ...(result.proposal === null ? [] : [`- proposal: ${code(result.proposal)}`]),
-    "", "## Message", "", ...result.message.split(/\r\n|\r|\n/).map((l) => `> ${inline(l)}`).map((l) => l.trimEnd()),
+    "", "## Message", "", ...messageLines(result, facts),
     "", "## Tier", "", ...tierLines(facts.tier),
     "", "## Branches", "",
     `- feature branch: ${result.featureBranch === null ? "none" : code(result.featureBranch)}`,
     `- partial branch: ${result.partialBranch === null ? "none" : code(result.partialBranch)}`,
     ...result.worktrees.map((w) => `- kept worktree ${code(w.name)}: ${code(w.path)} (branch ${code(w.branch)})`),
+    "", "## Findings", "", ...findingLines(facts),
     "", "## Requirements", "", ...requirementLines(result, facts),
     "", "## Slices", "", ...sliceLines(result, facts),
     "", "## Conceptual Shift Overview", "", ...shiftLines(result, facts),

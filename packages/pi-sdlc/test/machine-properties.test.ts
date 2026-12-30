@@ -20,7 +20,7 @@ import { contextListing } from "../src/core/prompts.ts";
 import { raiseOffered } from "../src/core/routing.ts";
 import { GATE_STEPS, TIERS } from "../src/core/types.ts";
 import { packWaves } from "../src/core/waves.ts";
-import type { Effect, EffectResult, LedgerEntry, LedgerSource, Question, ReviewGate, RunWaveEffect, ScopePath, Slice, Status, TddPlan, Tier, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../src/core/types.ts";
+import type { Effect, EffectResult, Finding, LedgerEntry, LedgerSource, Question, ReviewGate, RunWaveEffect, ScopePath, Slice, Status, TddPlan, Tier, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../src/core/types.ts";
 import type { RunState } from "../src/core/state.ts";
 import { CONSULT_PROPERTIES, END_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, WAVE_SCRIPTS, describe as tag, fieldsOf, isPartialWarning, traceWaveEffect } from "./support/ac4-properties.ts";
 import type { WaveAnswer } from "./support/ac4-properties.ts";
@@ -488,6 +488,7 @@ function genRun(rng: Rng, n: number, graph: Graph = "chain"): { info: RunInfo; p
   // the language listing (spec §6, M6.19) comes from a stream of its own, and the chaos policy is asked as before: the draws of the rest of a run stay what they were
   const lang = new Rng(SEED ^ Math.imul(n + 1, 0xc2b2ae35));
   const listed: Listed = { kind: null };
+  const left = new Rng(SEED ^ Math.imul(n + 1, 0x38495ab5)); // a stream of its own: what a passing review leaves behind
   const policy: sim.Policy = (e, k, nth) => {
     if (e.kind === "shell" && e.label === "languages:-:0") {
       const failed = chaos(e, k, nth);
@@ -513,7 +514,9 @@ function genRun(rng: Rng, n: number, graph: Graph = "chain"): { info: RunInfo; p
       const id = e.label.split(":")[1];
       return chaos(e, k, nth) ?? shell(0, [`src/${id}.ts`, asked.extra, `test/${id}.test.ts`].map((p) => `?? ${p}\u0000`).join(""));
     }
-    return chaos(e, k, nth) ?? asking(e, k, nth);
+    const answer = chaos(e, k, nth) ?? asking(e, k, nth);
+    if (answer !== undefined || e.kind !== "agent" || !(GATE_STEPS as readonly string[]).includes(e.step)) return answer;
+    return left.chance(0.3) ? ok(sim.leavingReview(left, `src/${e.label.split(":")[1]}.ts`)) : undefined;
   };
   return { info: { input, cfg, design, plan }, policy, listed, asked };
 }
@@ -1045,6 +1048,8 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
     const c1 = runs.flatMap((r) => r.trace.effects.flatMap((e) => (e.kind === "checkpoint" && e.name === "sdlc-approve-design" ? [e] : [])));
     assert.ok(c1.some((e) => Buffer.byteLength(JSON.stringify(e.context)) > 3500), "a C1 whose context is cut at the cap");
     assert.ok(c1.some((e) => e.context.some((l) => l.includes("\u2028") || l.includes("😀"))), "a C1 with non-ASCII lines");
+    const open = (r: { trace: Trace }, s: Status): boolean => r.trace.result.status === s && r.trace.result.findings.length > 0;
+    for (const s of ["completed", "failed", "human_stop"] as const) assert.ok(runs.filter((r) => open(r, s)).length >= 10, `${runs.filter((r) => open(r, s)).length} runs that ended ${s} with an open finding`);
     for (const k of [0, 1, 2, 3]) assert.ok(runs.some((r) => TIERS.some((t) => r.trace.info.cfg.workflows.hybrid.reviews[t].length === k)), `a list of ${k} gates`);
   });
 
@@ -1314,6 +1319,8 @@ describe(`generated runs with waves (${WAVE_RUNS}, seeded: the same generator, s
       ["failed", having(status("failed")), 18],
       ["a slice inline before the wave", having((t) => t.effects.some(labelled(/^sync:/))), 9],
       ["a resumed slice", having((t) => inBranch(t, isResume)), 13],
+      ["an open finding", having((t) => t.result.findings.length > 0), 20],
+      ["an open finding of a slice that began again", having((t) => t.result.findings.some((f) => t.run.restarts?.some((r) => f.from.split(":")[2] === r.sliceId) ?? false)), 3],
       ["a slice that begins again", having((t) => inBranch(t, labelled(/^start:\w+:[1-9]/))), 12],
       ["a scope extended for a slice of a wave", having((t) => t.run.ledger.some((e) => e.scopeDelta.length > 0 && inBranch(t, labelled(new RegExp(`^start:${e.sources[0].sliceId}:`))))), 1],
       ["a gate of two or more chunks in a branch", having((t) => inBranch(t, (e) => e.kind === "agent" && (GATE_STEPS as readonly string[]).includes(e.step) && Number(e.label.split(":")[3]) >= 2)), 23],
@@ -1338,6 +1345,13 @@ const rich = (): Trace =>
     infoOf({ name: "rich", status: "completed", tier: "standard", cfg: (c) => twoFinals(c, ["standard"]) }),
     { "final2:alpha:0:1": blocker("a swallowed error") },
   );
+/** Both attempts of alpha leave a major behind, the first one beside a blocker. */
+const leaving = (): Trace =>
+  sim.runScripted(infoOf({ name: "leaving", status: "completed" }), {
+    "final_review:alpha:0:1": ok({ verdict: "fail", findings: [MAJOR("of the attempt that failed"), { severity: "blocker", file: "src/alpha.ts", message: "a swallowed error" }] }),
+    "final_review:alpha:1:1": ok({ verdict: "pass", findings: [MAJOR("not documented")] }),
+  });
+const MAJOR = (message: string): Finding => ({ severity: "major", file: "src/alpha.ts", message });
 /** A run that stops inside a slice scope: the ladder ends at the first slice's check. */
 const stopped = (): Trace => sim.runScripted(infoOf({ name: "stopped", status: "human_stop" }), {}, failing("check"));
 /** Three slices; beta's ladder is exhausted, so the run ends with beta's `partial` branch, then `usage`. */
@@ -1414,6 +1428,7 @@ const C1_AFTER = P("every C1 after the brief agent and the launch write");
 const LISTING = P("the context listing only in recon, design, brief and plan");
 const CP_VALID = P("every checkpoint passes the validateCheckpoint mirror");
 const GATES = P("gate agents: active gates, list order, gate names");
+const FINDINGS = P("the findings of the accepted attempts, and no others, are told");
 const OVERVIEW_GATE = P("the overview gate: checks, one correction, a warning, the core's section");
 
 const listing = contextListing([SENTINEL]);
@@ -1484,6 +1499,9 @@ const MUTATIONS: Mutation[] = [
   { name: "no gate agent at all (every gate agent removed from a committed run)", property: GATES, base: rich, mutate: (t) => withEffects(t, (es) => es.filter((e) => !(e.kind === "agent" && (GATE_STEPS as readonly string[]).includes(e.step)))) },
   { name: "the partial branch in the middle of beta's work (before its status)", property: CONTIGUOUS, base: exhausted, mutate: (t) => withEffects(t, (es) => move(es, find(es, isPartial, "beta's partial branch"), find(es, key("status:beta:0"), "beta's status"), "before")) },
   { name: "slice work after the partial branch of beta", property: CONTIGUOUS, base: exhausted, mutate: (t) => withEffects(t, (es) => { es.splice(find(es, isPartial, "beta's partial branch") + 1, 0, { kind: "shell", label: "slice-work:beta:4", cmd: "true", bare: "true", worktree: "slice-beta", timeoutMs: 1000 }); return es; }) },
+  { name: "a major is not in the result", property: FINDINGS, base: leaving, mutate: (t) => ({ ...t, result: { ...t.result, findings: [] } }) },
+  { name: "the major of the attempt that failed is in the result too", property: FINDINGS, base: leaving, mutate: (t) => ({ ...t, result: { ...t.result, findings: [{ ...t.result.findings[0], message: "of the attempt that failed" }, ...t.result.findings] } }) },
+  { name: "the message does not say that a finding is open", property: FINDINGS, base: leaving, mutate: (t) => ({ ...t, result: { ...t.result, message: t.result.message.split("\n")[0] } }) },
   {
     name: "a sample-0.5 gate ran on a seed whose sampling says no",
     property: GATES,
