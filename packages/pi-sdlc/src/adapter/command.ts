@@ -300,10 +300,11 @@ export function makeCommand(deps: CommandDeps) {
       return;
     }
     const tier = args.tier === undefined ? {} : { tierFloor: args.tier };
+    const repo = facts.git === null ? {} : { repo: facts.git.toplevel };
     let recorded = false;
     let why: string;
     try {
-      const call = buildLaunchCall({ task: args.task, ...tier, seed, nonce, startContext: dir.startContext }, launchConcurrency(cfg));
+      const call = buildLaunchCall({ task: args.task, ...tier, seed, nonce, startContext: dir.startContext, ...repo }, launchConcurrency(cfg));
       const r = await deps.launches.record(call);
       recorded = r.ok;
       if (!r.ok) why = r.reason;

@@ -300,6 +300,7 @@ describe("the happy path", () => {
       proposal: null,
       proposals: [],
       languages: [],
+      tracked: ["README.md", "docs/design.md"],
       adjust: null,
       ledgerFile: null,
       integration: null,

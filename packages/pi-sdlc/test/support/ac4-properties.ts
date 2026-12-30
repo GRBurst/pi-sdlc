@@ -10,7 +10,7 @@ import { QUEUE_BATCH_MAX } from "../../src/core/guardian.ts";
 import { roleAlias } from "../../src/core/routing.ts";
 import { contextListing } from "../../src/core/prompts.ts";
 import { GATE_STEPS } from "../../src/core/types.ts";
-import type { Effect, EffectResult, Review, ReviewGate, RunWaveEffect, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../../src/core/types.ts";
+import type { Effect, EffectResult, Review, ReviewGate, RunWaveEffect, Slice, TddPlan, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../../src/core/types.ts";
 import { PARTS } from "./overview-fixture.ts";
 import { PewValidationError, jsonValue, pewInput, validateCheckpoint } from "./pew-validation.ts";
 import type { Trace } from "./sim.ts";
@@ -254,6 +254,30 @@ export const languagesAfterLaunchHead: Check = ({ effects }) => {
   const lang = indexWhere(effects, (e) => e.kind === "shell" && e.label === "languages:-:0");
   if (recon !== -1 && (lang === -1 || lang > recon)) out.push(`${at(recon, effects[recon])}: the recon agent runs before the language listing`);
   return out;
+};
+
+/** Every path of an accepted plan was in the listing of the launch commit, or a slice of the plan marks it as new. For an adjustment slice
+ * that was opened, the paths of the slices accepted before it exist as well. A listing that failed says nothing. */
+export const plannedPathsExist: Check = ({ steps, run }) => {
+  const answerOf = (label: string, before = steps.length): unknown => {
+    const r = steps.slice(0, before).findLast((s) => s.result.ok && labelOf(s.effect).startsWith(label))?.result;
+    return r?.ok === true ? r.value : undefined;
+  };
+  const listed = answerOf("languages:-:0") as { exitCode: number | null; stdout: string } | undefined;
+  if (listed?.exitCode !== 0) return [];
+  const pathsOf = (slices: readonly Slice[]): string[] => slices.flatMap((s) => [...s.files, ...s.tests]);
+  const unknown = (plan: TddPlan, more: readonly string[] = []): string[] => {
+    const known = new Set([...listed.stdout.split("\0"), ...plan.slices.flatMap((s) => s.creates ?? []), ...more]);
+    return pathsOf(plan.slices).filter((p) => !known.has(p));
+  };
+  const accepted = indexWhere(steps.map((s) => s.effect), (e) => e.kind === "evidence" && e.label === "plan");
+  if (accepted === -1) return [];
+  const out = unknown(answerOf("plan:-:", accepted) as TddPlan).map((p) => `the accepted plan names ${p}, which is neither tracked nor in creates`);
+  const adjustment = answerOf("plan:-:adj") as TddPlan | undefined;
+  const id = adjustment?.slices[0]?.id;
+  if (adjustment === undefined || !steps.some((s) => s.effect.kind === "openWorktree" && s.effect.worktree === `slice-${id}`)) return out;
+  const others = run.plan?.slices.filter((s) => s.id !== id) ?? [];
+  return [...out, ...unknown(adjustment, pathsOf(others)).map((p) => `the adjustment slice names ${p}, which is neither there nor in creates`)];
 };
 
 /** Every C1 is preceded by the `brief` agent and the `launch` `writeFiles`, in that order. */
@@ -733,6 +757,7 @@ export const SYNC_PROPERTIES: Record<string, Check> = {
   "one usage, only the archive write after it, the run ends outside every scope": usageEndsTheRun,
   "every checkpoint before the first openWorktree": checkpointsBeforeOpen,
   "the language listing directly after the launch HEAD read, before recon": languagesAfterLaunchHead,
+  "every path of an accepted plan is tracked or marked as new": plannedPathsExist,
   "every C1 after the brief agent and the launch write": c1AfterBriefAndLaunch,
   "the overview gate: checks, one correction, a warning, the core's section": overviewGate,
   "the context listing only in recon, design, brief and plan": listingOnlyInFourPrompts,

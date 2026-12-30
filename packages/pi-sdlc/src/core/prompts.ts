@@ -6,6 +6,7 @@ import { clip } from "./decode.ts";
 import { batchWidth } from "./config.ts";
 import type { SdlcConfig } from "./config.ts";
 import { SLICE_ID, quoteJson, quotePath } from "./plan.ts";
+import type { TrackedFiles } from "./plan.ts";
 import { flagsBlock } from "./review-flags.ts";
 import type { ChunkedDiff } from "./review-chunks.ts";
 import { CHECK_TAIL_BYTES, checkTail } from "./signature.ts";
@@ -284,6 +285,12 @@ const PATH_RULE =
   "U+007F–U+009F, U+2028, U+2029, U+202A–U+202E, U+2066–U+2069: a path is one line of plain text); a path is listed " +
   "once within one slice's `files` or `tests`.";
 const LISTS_RULE = "`files` holds the non-test files and `tests` the test files; each list is non-empty and the two are disjoint.";
+/** `existing`: which paths exist besides the tracked ones, a clause or "". */
+const createsRule = (existing = ""): string =>
+  "`creates` lists those of the slice's `files` and `tests` that do not exist yet and that this slice makes. Every other path must be " +
+  `one that \`git ls-files\` lists here${existing}, or stand in \`creates\` of the slice that makes it: a plan with any other path is not valid. ` +
+  "For a file that moves, list both paths, and the new one in `creates`. Never mark a file as new that the design treats as existing: when " +
+  "you cannot find it, it may belong to another repository; list it without the mark, and the owner is told.";
 /** What no check of slices that are built at the same time may need: one machine runs them all. */
 const EXCLUSIVE = "something that only one process on the machine can have (a fixed port, one database, a lock or a file outside the worktree that it writes)";
 /** Whether the run builds one slice at a time (`slices.maxParallel` 1), and what the plan prompts then say of it, up to a verb. */
@@ -319,6 +326,7 @@ function planRules(cfg: SdlcConfig, tier: Tier, design: Design): string {
     PATH_RULE,
     dependsRule(cfg),
     LISTS_RULE,
+    createsRule(),
     CHECK_RULE,
     "`suiteCheck` is the whole-suite command, or null (never an empty string); like `check`, it prepares whatever it needs that git ignores" +
       (serial(cfg) ? "." : ", and independent slices run it at the same time."),
@@ -361,7 +369,8 @@ export function planPrompt(
           `That plan was rejected; fix these findings:\n${bullets(rejected.findings.map(findingLine))}`,
         ]),
     'Answer with the plan JSON: {"slices": [{"id", "goal", "files", "tests", "check", "estImplLines", "covers" ' +
-      '(the ids of the requirements that the slice\'s tests cover), "dependsOn" (optional array of slice ids), ' +
+      '(the ids of the requirements that the slice\'s tests cover), "creates" (optional array of its new files), ' +
+      '"dependsOn" (optional array of slice ids), ' +
       '"mechanical" (optional boolean)' +
       (startAtCloudInvited(cfg, tier) ? ', "startAtCloud" (optional boolean)' : "") + '}], "suiteCheck"}.',
   );
@@ -369,6 +378,18 @@ export function planPrompt(
 
 /** What both plan reviews ask of a check: the worktree it runs in may hold no agent's leftovers (`CHECK_RULE`). */
 const UNPREPARED = "relies on something git ignores (`node_modules`) and does not prepare it";
+
+/** The files that `slices` mark as new, for a reviewer: code cannot tell a file that the design wants from one that the planner did not
+ * find. */
+function newFiles(slices: readonly Slice[], tracked: TrackedFiles | null): string {
+  const marked = [...new Set(slices.flatMap((s) => s.creates ?? []))];
+  if (marked.length === 0) return "Files this plan makes: none";
+  const there = new Set(tracked?.paths);
+  return (
+    `Files this plan makes (a slice marks each as new):\n${bullets(marked.map((p) => (there.has(p) ? `${p} (it exists already: a wrong mark, but no finding)` : p)))}\n\n` +
+    "Is one of them a file that the design treats as existing? That is a blocker: it may be in another repository."
+  );
+}
 
 /** What a plan review stands for besides the plan, which is a recorded answer: the limits the plan is over, and whether its checks may
  * need the machine for themselves. */
@@ -383,6 +404,7 @@ export function planReviewPrompt(
   plan: TddPlan,
   warnings: readonly string[],
   cfg: SdlcConfig,
+  tracked: TrackedFiles | null = null,
 ): string {
   return prompt(
     "# Plan review",
@@ -391,6 +413,7 @@ export function planReviewPrompt(
     `Plan (JSON): ${json(plan)}`,
     "Check commands the machine will run (none has run yet; judge whether each one really runs the slice's tests):\n" +
       bullets([...plan.slices.map((s) => `slice ${s.id}: ${s.check}`), `suiteCheck: ${plan.suiteCheck ?? "none"}`]),
+    newFiles(plan.slices, tracked),
     warnings.length === 0 ? "Size warnings: none" : `Size warnings:\n${bullets(warnings)}`,
     sizeGuidance(cfg),
     "Review the plan against the design: does it cover every requirement of the design, is each slice cohesive and " +
@@ -458,6 +481,7 @@ export function adjustmentPlanPrompt(input: TaskOnly, design: Design, cfg: SdlcC
       PATH_RULE,
       "The adjustment slice may list paths of the accepted slices: it runs after all of them.",
       LISTS_RULE,
+      createsRule(" (the paths of the accepted slices exist too)"),
       CHECK_RULE,
       EST_RULE,
       `Its \`covers\` lists 1 to ${MAX_COVERS} requirement ids of the design, each of ${ids} and each at most once.`,
@@ -465,14 +489,17 @@ export function adjustmentPlanPrompt(input: TaskOnly, design: Design, cfg: SdlcC
       startAtCloudRule(cfg, tier),
     ])}`,
     'Answer with the plan JSON: {"slices": [{"id", "goal", "files", "tests", "check", "estImplLines", "covers" ' +
-      '(the ids of the requirements that the slice\'s tests cover), "mechanical" (optional boolean)' +
+      '(the ids of the requirements that the slice\'s tests cover), "creates" (optional array of its new files), ' +
+      '"mechanical" (optional boolean)' +
       (startAtCloudInvited(cfg, tier) ? ', "startAtCloud" (optional boolean)' : "") + '}], "suiteCheck"}.',
   );
 }
 
 /** The adjustment slice's review prompt (spec §5.6 (5), label `plan_review:-:adj`, one round): the design, the adjustment,
  * the accepted slices, the adjustment slice with the check commands the machine will run for it, and its size warnings. */
-export function adjustmentReviewPrompt(input: TaskOnly, design: Design, slice: Slice, warnings: readonly string[], cfg: SdlcConfig, a: AdjustmentFacts): string {
+export function adjustmentReviewPrompt(
+  input: TaskOnly, design: Design, slice: Slice, warnings: readonly string[], cfg: SdlcConfig, a: AdjustmentFacts, tracked: TrackedFiles | null = null,
+): string {
   return prompt(
     "# Adjustment slice review",
     `Task: ${input.task}`,
@@ -483,6 +510,7 @@ export function adjustmentReviewPrompt(input: TaskOnly, design: Design, slice: S
     `Adjustment slice (JSON): ${json(slice)}`,
     "Check commands the machine will run (none has run yet; judge whether each one really runs the slice's tests):\n" +
       bullets([`slice ${slice.id}: ${slice.check}`, `suiteCheck: ${a.plan.suiteCheck ?? "none"}`]),
+    newFiles([slice], tracked),
     warnings.length === 0 ? "Size warnings: none" : `Size warnings:\n${bullets(warnings)}`,
     sizeGuidance(cfg),
     "Review the adjustment slice against its goal and the design: does it do the adjustment and nothing the accepted " +

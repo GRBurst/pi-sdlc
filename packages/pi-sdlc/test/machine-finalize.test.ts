@@ -3773,6 +3773,7 @@ function fullAnswer(e: Effect, turns: Map<string, number>): EffectResult {
     case "shell":
       if (e.label === "launch-head" || e.label.startsWith("slice-head:")) return shell(0, `${HEAD}\n`);
       if (e.label.startsWith("baseline:")) return shell(0, "ok\n");
+      if (e.label === "languages:-:0") return shell(0, PLAN.slices.flatMap((s) => [...s.files, ...s.tests]).map((p) => `${p}\0`).join(""));
       return sliceAnswer(e, turns);
     default: return sliceAnswer(e, turns);
   }

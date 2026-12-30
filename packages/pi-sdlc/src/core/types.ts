@@ -75,6 +75,7 @@ export interface RunInput {
   seed: string;
   nonce: string;
   startContext: StartContextItem[]; // D20 snapshot; [] without context
+  repo?: string; // the top level of the checkout; absent in a call of a version before 0.6
 }
 
 /** The kinds of a requirement (spec §14.3, X2): acceptance criterion, invariant, forbidden behaviour, contract. */
@@ -156,6 +157,8 @@ export interface Slice {
   check: string;
   estImplLines: number;
   covers: string[]; // 1..32 requirement ids of the design (validatePlan: known, every id covered)
+  /** Those of its `files` and `tests` that do not exist yet and that it makes. */
+  creates?: string[];
   mechanical?: boolean;
   startAtCloud?: boolean;
   /** Slice ids this slice runs after (spec §2.1); omitted or `[]` means no dependencies. */

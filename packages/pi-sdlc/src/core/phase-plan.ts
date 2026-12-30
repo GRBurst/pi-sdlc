@@ -19,7 +19,7 @@ import { openEffect, openedWorktree, readHead } from "./open-slice.ts";
 import { scheduleOf } from "./phase-slices.ts";
 import { validatePlan } from "./plan.ts";
 import { findingLine, planPrompt, planReviewPrompt, planSubject } from "./prompts.ts";
-import { approvedDesign, failedEffect, finish, freshAgent, handOver, proceed, sliceWorktreeName, withEvidence } from "./state.ts";
+import { approvedDesign, failedEffect, finish, freshAgent, handOver, proceed, sliceWorktreeName, trackedFiles, withEvidence } from "./state.ts";
 import type { Finished, Phase, PhaseAdvance, RunFacts, RunState, SliceWorktree } from "./state.ts";
 import { checkTail } from "./signature.ts";
 import { TIER_FILE, tierRecord } from "./tier-audit.ts";
@@ -349,7 +349,8 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       if (approved === null) return lost(state, "approved design");
       const plan = planValue(r.value);
       if (plan === null) return unexpected(state, "a TddPlan");
-      const verdict = validatePlan(plan, cfg, approved.tier, approved.design.requirements.map((q) => q.id));
+      const tracked = trackedFiles(run);
+      const verdict = validatePlan(plan, cfg, approved.tier, approved.design.requirements.map((q) => q.id), tracked);
       if (!verdict.ok) {
         const content = JSON.stringify({ round: sub.round + 1, plan, errors: verdict.errors }, null, 2);
         return proceed(
@@ -357,7 +358,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
           { kind: "evidence", label: invalidLabel(sub.round), content },
         );
       }
-      const prompt = planReviewPrompt(run.input, approved.design, plan, verdict.warnings, cfg);
+      const prompt = planReviewPrompt(run.input, approved.design, plan, verdict.warnings, cfg, tracked);
       return proceed(
         at(run, { step: "review", round: sub.round, plan, warnings: verdict.warnings }),
         reviewAgent(run, cfg, approved.tier, sub.round, prompt, verdict.warnings),

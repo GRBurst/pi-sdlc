@@ -25,9 +25,13 @@ export const ok = (value: unknown): EffectResult => ({ ok: true, value });
 export const err = (code: string, message: string): EffectResult => ({ ok: false, code, message });
 export const shell = (exitCode: number | null, stdout = "", stderr = ""): EffectResult => ok({ exitCode, stdout, stderr });
 
-export const slice = (id: string, over: Partial<Slice> = {}): Slice => ({
-  id, goal: `Do ${id}`, files: [`src/${id}.ts`], tests: [`test/${id}.test.ts`], check: `node --test test/${id}.test.ts`, estImplLines: 40, covers: ["AC-1", "AC-2"], ...over,
-});
+/** A slice of the simulated world, whose files are all new unless `over` says otherwise: its listing holds none and its status calls them `??`. */
+export function slice(id: string, over: Partial<Slice> = {}): Slice {
+  const { files = [`src/${id}.ts`], tests = [`test/${id}.test.ts`] } = over;
+  return {
+    id, goal: `Do ${id}`, files, tests, check: `node --test test/${id}.test.ts`, estImplLines: 40, covers: ["AC-1", "AC-2"], creates: [...files, ...tests], ...over,
+  };
+}
 
 export const branchOf = (id: string): string => `pi-extensible-workflows/r1/slice-${id}`;
 const shaOf = (id: string): string => id.charCodeAt(0).toString(16).repeat(20);

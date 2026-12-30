@@ -553,6 +553,7 @@ describe("AC7 [v0.1.1]: the checks see the files the agents just created (intent
     await e2e({
       plan: (plan, base) => {
         plan.slices[1].files.push("docs/notes.txt");
+        plan.slices[1].creates?.push("docs/notes.txt");
         plan.suiteCheck = flakeLike(
           'for t in test/*.sh; do [ -e "$t" ] || continue; sh "$t" || exit 1; done; [ ! -e "$OLDPWD/docs/notes.txt" ] || [ -f docs/notes.txt ]',
           { file: join(base, "checks.log"), label: "suite" },

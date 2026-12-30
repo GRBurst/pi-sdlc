@@ -95,13 +95,29 @@ function coverProblems(at: string, covers: readonly string[], ids: readonly stri
   return out;
 }
 
+/** The files a plan is judged against, and where they are, as a message says it. */
+export interface TrackedFiles {
+  readonly at: string;
+  readonly paths: readonly string[];
+}
+
+/** What follows the paths that do not exist, once. */
+const ABSENT_HINT =
+  "Correct each such path, or list it in `creates` of the slice that makes it. If you expected to find it, it may belong to another " +
+  "repository: then leave it as it is. The plan is then rejected and the owner is told.";
+
+/** Whether `path` can be a scope path once its spelling is corrected. */
+const correctable = (path: string): boolean => !path.startsWith("/") && pathProblem(normPath(path)) === null;
+
 /** Spec §5.3 / R2: the structural rules are errors; the size limits (`files.length ≤ maxFiles`, ×
  * `mechanicalFactor` for a `mechanical` slice, `tests` not counted; `estImplLines ≤ maxImplLines`,
  * never relaxed; no lower bound) are warnings under `onExceed = warn` and errors under `reject`.
  * Every message names the slice id and the field. When the slice ids are pairwise distinct, the errors
  * of `validateSliceGraph` (spec §3.2) are appended after them, errors and never warnings; a duplicate
- * slice id suppresses them, so plan.ts's own duplicate-id messages stand alone (NEG-2). */
-export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: readonly string[]): PlanVerdict {
+ * slice id suppresses them, so plan.ts's own duplicate-id messages stand alone (NEG-2).
+ * Each planned path must be one of `tracked`, or stand in `creates` of a slice of the plan: a plan for another repository is otherwise
+ * found out by its first worker. `tracked` null: the listing failed, nothing is known. */
+export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: readonly string[], tracked: TrackedFiles | null = null): PlanVerdict {
   const errors: string[] = [];
   const warnings: string[] = [];
   const { maxFiles, maxImplLines, mechanicalFactor, onExceed } = cfg.slices;
@@ -117,6 +133,9 @@ export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: reado
     const why = commandProblem(plan.suiteCheck);
     if (why !== null) errors.push(`suiteCheck: ${why}`);
   }
+
+  const known = new Set([...(tracked?.paths ?? []), ...plan.slices.flatMap((s) => (s.creates ?? []).map(normPath))]);
+  const absent: string[] = [];
 
   const seen = new Set<string>();
   let sawDuplicateId = false;
@@ -140,11 +159,18 @@ export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: reado
         const n = normPath(p);
         if (listed.has(n)) errors.push(`${at}: ${field}: path ${quotePath(p)} is listed twice`);
         listed.add(n);
+        if (tracked !== null && !known.has(n) && correctable(p)) {
+          absent.push(`${at}: ${field}: ${quotePath(p)} does not exist in this repository (${tracked.at}) and no slice lists it in \`creates\``);
+        }
       }
     }
     const testSet = new Set(s.tests.map(normPath));
     for (const p of new Set(s.files.map(normPath))) {
       if (testSet.has(p)) errors.push(`${at}: files and tests: path ${quotePath(p)} is in both`);
+    }
+    const own = new Set([...s.files, ...s.tests].map(normPath));
+    for (const p of s.creates ?? []) {
+      if (!own.has(normPath(p))) errors.push(`${at}: creates: ${quotePath(p)} is in neither \`files\` nor \`tests\` of this slice`);
     }
 
     if (blank(s.check)) errors.push(`${at}: check: is empty`);
@@ -172,6 +198,7 @@ export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: reado
       );
     }
   }
+  if (absent.length > 0) errors.push(...absent, ABSENT_HINT);
   const covered = new Set(plan.slices.flatMap((s) => s.covers));
   for (const id of ids) {
     if (!covered.has(id)) errors.push(`slices: requirement ${quoteJson(id)} is covered by no slice`);

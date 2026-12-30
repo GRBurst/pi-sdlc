@@ -987,7 +987,9 @@ describe("the real design phase into the plan phase (PHASES)", () => {
     const m = createMachine({ ...PHASES, slices: recordingSlices(seen) });
     const reply = (e: Effect): EffectResult => {
       switch (e.kind) {
-        case "shell": return e.label === "launch-head" ? shell(0, `${HEAD}\n`) : respond(happy(), e);
+        case "shell":
+          if (e.label === "languages:-:0") return shell(0, PLAN.slices.flatMap((s) => [...s.files, ...s.tests]).map((p) => `${p}\0`).join(""));
+          return e.label === "launch-head" ? shell(0, `${HEAD}\n`) : respond(happy(), e);
         case "agent":
           if (e.step === "recon") return ok("recon text");
           if (e.step === "design") return ok({ ...DESIGN });

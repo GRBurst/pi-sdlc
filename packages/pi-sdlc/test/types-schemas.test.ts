@@ -192,8 +192,9 @@ test("plan: slices, Slice fields, files and tests ≥ 1, id pattern", () => {
   assert.equal(slice.additionalProperties, false);
   assert.deepEqual(slice.required, ["id", "goal", "files", "tests", "check", "estImplLines", "covers"]);
   assert.deepEqual(Object.keys(slice.properties).sort(), [
-    "check", "covers", "dependsOn", "estImplLines", "files", "goal", "id", "mechanical", "startAtCloud", "tests",
+    "check", "covers", "creates", "dependsOn", "estImplLines", "files", "goal", "id", "mechanical", "startAtCloud", "tests",
   ]);
+  assert.deepEqual(slice.properties.creates, { type: "array", items: { type: "string" } });
   // CT-4: optional dependsOn, the slice-id pattern, unique items; `required` and `additionalProperties` stay as above
   assert.deepEqual(slice.properties.dependsOn, {
     type: "array", items: { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,23}$" }, uniqueItems: true,
@@ -235,6 +236,13 @@ test("runInput: startContext required, items {path, bytes} closed, may be empty"
   assert.equal(sc.items.additionalProperties, false);
   assert.deepEqual(sc.items.required, ["path", "bytes"]);
   assert.deepEqual(Object.keys(sc.items.properties).sort(), ["bytes", "path"]);
+});
+
+test("runInput: `repo` is a string and optional: a call of an older version has none", () => {
+  const input = { task: "t", slug: "t", seed: "00000000", nonce: "n", startContext: [] };
+  assert.deepEqual(schemaErrors(SCHEMAS.runInput, input), []);
+  assert.deepEqual(schemaErrors(SCHEMAS.runInput, { ...input, repo: "/a b/c" }), []);
+  assert.notDeepEqual(schemaErrors(SCHEMAS.runInput, { ...input, repo: null }), []);
 });
 
 test("sdlcResult: required fields, overview and launchDir, enums from the consts", () => {
@@ -510,6 +518,13 @@ describe("the schema mirror of the tests covers every keyword of SCHEMAS", () =>
     ] as [string, unknown][]) {
       assert.notDeepEqual(schemaErrors(SCHEMAS.plan, planOf({ ...s, dependsOn })), [], name);
     }
+  });
+
+  test("plan: creates omitted, [] or strings pass; another type fails", () => {
+    const s = { id: "a", goal: "g", files: ["a.ts"], tests: ["a.test.ts"], check: "npm test", estImplLines: 1, covers: ["AC-1"] };
+    const errors = (slice: Record<string, unknown>) => schemaErrors(SCHEMAS.plan, { slices: [slice], suiteCheck: null });
+    for (const good of [s, { ...s, creates: [] }, { ...s, creates: ["a.ts", "a.test.ts"] }]) assert.deepEqual(errors(good), []);
+    for (const creates of ["a.ts", [1], null]) assert.notDeepEqual(errors({ ...s, creates }), []);
   });
 
   test("plan: a slice needs covers, 1..32 strings", () => {

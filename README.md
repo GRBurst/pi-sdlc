@@ -91,6 +91,11 @@ mid-conversation.
    a guardian proposal (below) can add a checkpoint.
 3. **Plan and plan review.** Slices, each with files, a test, a check command and
    a size estimate, reviewed by a fresh agent (two rounds at most by default).
+   Every planned path is a file that git tracks at the launch, or a slice marks it
+   as new (`creates`). Any other path sends the plan back; when it stays, the run
+   ends before a slice begins and names the path and your repository: it may be a
+   task for another one. The plan review is asked whether a file marked as new is
+   one that the design treats as existing.
    The check commands run unseen by you; the review records and the report list
    them. Once the plan is accepted, and before the first worktree opens, the
    planned files are scored (see "Requirements, tier scoring and flags") and the
@@ -350,11 +355,11 @@ Limits:
 `languages.guides` maps a language to a short guide file (shipped: rust, nix,
 typescript). A language counts as present when a tracked file of the repository
 has one of its manifest names or extensions (detected once at run start with
-`git ls-files`; a failure means no guides and a warning). Design, plan and plan
-review get the repository's languages; implement, fix and the review gates get
-those of the slice's own files (by extension). Recon, brief and the guardian get
-none. At most `languages.max` (default 3; 0 turns guides off). Each guide's
-`steps` say where it applies. A new language is one list entry and one file; a
+`git ls-files`; a failure means no guides, no check of the planned paths, and a
+warning). Design, plan and plan review get the repository's languages;
+implement, fix and the review gates get those of the slice's own files (by
+extension). Recon, brief and the guardian get none. At most `languages.max`
+(default 3; 0 turns guides off). Each guide's `steps` say where it applies. A new language is one list entry and one file; a
 list replaces the defaults.
 
 ## Questions and the guardian
@@ -431,15 +436,15 @@ After the slices, the queue consult gives every queued question a disposition:
 applies) or `as_built` (the code already does it). If any is `adjustment`, the
 guardian proposes **one** slice (at most one per run; it counts toward
 `maxSlices`, so a full plan gets none; `guardian.adjustment = false` turns it
-off). The plan and plan-review agents draft it; it must keep the plan valid and
-the approved suite check, otherwise its items go to the backlog. Rulings routed
-to you are bundled in `proposals/adjust.md` behind one checkpoint,
-`sdlc-adjust`; No stops the run (partial branch of the accepted slices, as
-above). The slice then runs like any other, on the same ladder; if it exhausts
-the ladder the run stops with the partial branch. Questions that come up inside
-it get a consult of their own: `proposals/adjust-assess.md`, behind
-`sdlc-adjust-assess`. The backlog (every `backlog`
-and unassessed item) is listed in the ledger and the report.
+off). The plan and plan-review agents draft it; it must keep the plan valid (the
+files of the accepted slices count as existing) and the approved suite check,
+otherwise its items go to the backlog. Rulings routed to you are bundled in
+`proposals/adjust.md` behind one checkpoint, `sdlc-adjust`; No stops the run
+(partial branch of the accepted slices, as above). The slice then runs like any
+other, on the same ladder; if it exhausts the ladder the run stops with the
+partial branch. Questions that come up inside it get a consult of their own:
+`proposals/adjust-assess.md`, behind `sdlc-adjust-assess`. The backlog (every
+`backlog` and unassessed item) is listed in the ledger and the report.
 
 ## The ledger and the report
 

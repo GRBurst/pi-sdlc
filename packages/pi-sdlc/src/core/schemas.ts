@@ -83,6 +83,8 @@ const slice = {
     estImplLines: { type: "integer", minimum: 0 },
     // requirement ids of the design; an unknown one is `validatePlan`'s error (it feeds the re-plan, R2)
     covers: { type: "array", minItems: 1, maxItems: MAX_COVERS, items: str },
+    // optional: a forgotten one is `validatePlan`'s error, which names the paths
+    creates: strs,
     mechanical: { type: "boolean" },
     startAtCloud: { type: "boolean" },
     // optional ordering edge to another slice's id; `validateSliceGraph` checks uniqueness, integrity and acyclicity
@@ -257,6 +259,7 @@ const runInput = {
         properties: { path: str, bytes: { type: "integer", minimum: 0 } },
       },
     },
+    repo: str,
   },
 };
 

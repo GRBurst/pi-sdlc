@@ -45,6 +45,7 @@ test("success: START_NOTICE, the launch dir, the record, then exactly one launch
       { path: `${DIR}/context/1-a.md`, bytes: 10 },
       { path: `${DIR}/context/2-b c.md`, bytes: 20 },
     ],
+    repo: REPO,
   }, 4);
   assert.deepEqual(w.log.records, [call]);
   assert.deepEqual(w.log.sent, [buildLaunchMessage(call)]);
@@ -76,8 +77,8 @@ test("success without --tier and --context: no tierFloor key, startContext [], t
   const w = await launch("fix the bug", { env: { PI_CODING_AGENT_DIR: "/elsewhere" }, agentDir: "/agent" });
   assert.deepEqual(w.log.launchDirs, [{ agentDir: "/agent", nonce: NONCE, paths: [] }]);
   const call = sentCall(w.log.sent[0]);
-  assert.deepEqual(Object.keys(call.args), ["task", "slug", "seed", "nonce", "startContext"]);
-  assert.deepEqual(call.args.startContext, []);
+  assert.deepEqual(Object.keys(call.args), ["task", "slug", "seed", "nonce", "startContext", "repo"]);
+  assert.deepEqual([call.args.startContext, call.args.repo], [[], REPO]);
   assert.deepEqual(w.log.records, [call]);
 });
 
@@ -275,7 +276,7 @@ test("v0.2.2: without --tier the entry has no tierFloor key; the message is byte
   const w = await launch("fix the bug");
   assert.deepEqual(w.log.entries, [{ type: LAUNCH_ENTRY, data: { version: WORLD_VERSION, task: "fix the bug", contextFiles: 0, nonce: NONCE } }]);
   assert.equal("tierFloor" in (w.log.entries[0].data as object), false);
-  const call = buildLaunchCall({ task: "fix the bug", seed: "deadbeef", nonce: NONCE, startContext: [] }, 4);
+  const call = buildLaunchCall({ task: "fix the bug", seed: "deadbeef", nonce: NONCE, startContext: [], repo: REPO }, 4);
   assert.deepEqual(w.log.sent, [buildLaunchMessage(call)]);
 });
 

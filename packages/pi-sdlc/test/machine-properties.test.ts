@@ -449,6 +449,13 @@ function genRun(rng: Rng, n: number, graph: Graph = "chain"): { info: RunInfo; p
     }),
   );
   const plan: TddPlan = { slices, suiteCheck: rng.chance(0.6) ? "npm test" : null };
+  // which of the planned files exist already, and which plan forgets to mark its new ones, from a stream of its own, as above
+  const files = new Rng(SEED ^ Math.imul(n + 1, 0x9fb21c65));
+  const some = files.chance(0.3);
+  const existing = slices.flatMap((s) => [...s.files, ...s.tests]).filter(() => some && files.chance(0.4));
+  for (const s of slices) s.creates = s.creates?.filter((p) => !existing.includes(p));
+  const forgets = { plan: files.chance(0.15), adjustment: files.chance(0.2) };
+  const forgetful = (p: TddPlan): EffectResult => ok({ ...p, slices: p.slices.map(({ creates: _, ...s }) => s) });
   const input = sim.baseInput({
     seed: rng.int(0, 0xffffff).toString(16).padStart(8, "0"),
     tierFloor: rng.chance(0.3) ? rng.pick(TIERS) : undefined,
@@ -495,7 +502,8 @@ function genRun(rng: Rng, n: number, graph: Graph = "chain"): { info: RunInfo; p
       if (failed !== undefined) return failed;
       const answer = sim.randomLanguageListing(lang);
       listed.kind = answer.kind;
-      return answer.result;
+      if (!["empty", "unknown", "languages"].includes(answer.kind)) return answer.result;
+      return shell(0, `${answerField(answer.result, "stdout")}${existing.map((p) => `${p}\0`).join("")}`);
     }
     // the overview gate: about one brief in six is not in the form (a correction follows; a second miss is a warning)
     if (e.kind === "agent" && e.step === "brief" && !rng.chance(0.05)) {
@@ -514,8 +522,10 @@ function genRun(rng: Rng, n: number, graph: Graph = "chain"): { info: RunInfo; p
       const id = e.label.split(":")[1];
       return chaos(e, k, nth) ?? shell(0, [`src/${id}.ts`, asked.extra, `test/${id}.test.ts`].map((p) => `?? ${p}\u0000`).join(""));
     }
-    const answer = chaos(e, k, nth) ?? asking(e, k, nth);
-    if (answer !== undefined || e.kind !== "agent" || !(GATE_STEPS as readonly string[]).includes(e.step)) return answer;
+    const answered = chaos(e, k, nth) ?? asking(e, k, nth);
+    if (k === "plan:-:0" && forgets.plan) return answered ?? forgetful(plan);
+    if (k === "plan:-:adj" && forgets.adjustment && answered?.ok === true) return forgetful(answered.value as TddPlan);
+    if (answered !== undefined || e.kind !== "agent" || !(GATE_STEPS as readonly string[]).includes(e.step)) return answered;
     return left.chance(0.3) ? ok(sim.leavingReview(left, `src/${e.label.split(":")[1]}.ts`)) : undefined;
   };
   return { info: { input, cfg, design, plan }, policy, listed, asked };
@@ -994,6 +1004,30 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
     assert.deepEqual(bad.slice(0, 3), []);
   });
 
+  test("planned files that exist, that are new and that a plan forgot to mark: the generator reaches each, and a machine that forgets the listing breaks the law", () => {
+    const having = (p: (t: Trace) => boolean): number => runs.filter((r) => p(r.trace)).length;
+    const marks = (t: Trace): number => t.run.plan?.slices.reduce((n, s) => n + (s.creates?.length ?? 0), 0) ?? -1;
+    const paths = (t: Trace): number => t.run.plan?.slices.reduce((n, s) => n + s.files.length + s.tests.length, 0) ?? 0;
+    const warned = (t: Trace, what: string): boolean => t.result.warnings.some((w) => w.includes(what));
+    const reached: [string, number, number][] = [
+      ["an accepted plan with files that exist", having((t) => marks(t) >= 0 && marks(t) < paths(t)), 150],
+      ["a second round because of a forgotten mark, then accepted", having((t) => marks(t) >= 0 && t.effects.some((e) => e.kind === "agent" && e.label === "plan:-:1" && e.prompt.includes("no slice lists it in `creates`"))), 20],
+      ["a plan rejected for it", having((t) => t.result.status === "plan_rejected" && t.result.message.includes("no slice lists it in `creates`")), 10],
+      ["an unmarked plan accepted, the listing failed", having((t) => marks(t) === 0 && warned(t, "language listing:")), 5],
+      ["an adjustment slice refused for it", having((t) => warned(t, "no slice lists it in `creates`")), 5],
+    ];
+    assert.deepEqual(reached.filter(([, n, min]) => n < min), [], JSON.stringify(reached));
+    const planPhase = PHASES.plan;
+    assert.ok(planPhase !== undefined);
+    const forgetting = createMachine({ ...PHASES, plan: { ...planPhase, start: (run, cfg) => planPhase.start({ ...run, tracked: null }, cfg) } });
+    const found = Array.from({ length: 400 }, (_, n) => {
+      const { info, policy } = genRun(runRng(n), n);
+      return SYNC_PROPERTIES[PATHS_EXIST](sim.runScripted(info, {}, policy, 1, undefined, forgetting)).join("; ");
+    });
+    assert.ok(found.filter((v) => v.includes("the accepted plan names")).length >= 10, "the plan phase without the rule is caught");
+    assert.ok(found.some((v) => v.includes("the adjustment slice names")), "the adjust phase without the rule is caught");
+  });
+
   test("AC-10, AC-11, NEG-1, NEG-2: the score reads, the score evidence and at most one sdlc-confirm-tier come in the plan phase, before the first worktree; the tier is never below the floor", () => {
     const rank = (t: Tier): number => TIERS.indexOf(t);
     const bad = runs.flatMap(({ n, trace: t }) => {
@@ -1369,6 +1403,20 @@ const uncorrected = (): Trace =>
   sim.runScripted(infoOf({ name: "uncorrected", status: "completed" }), { "brief:-:0": ok({ overview: "# T\n\nonly words\n" }), "brief:-:1": err("AGENT_FAILED", "no brief") });
 const isPartial = (e: Effect): boolean => e.kind === "shell" && e.label.startsWith("partial:");
 
+/** `t` with another value answered to the effect `k`. */
+const withAnswer = (t: Trace, k: string, f: (value: unknown) => unknown): Trace => {
+  assert.ok(t.steps.some((s) => key(k)(s.effect)), report(t, `no ${k}`));
+  return { ...t, steps: t.steps.map((s) => (key(k)(s.effect) && s.result.ok ? { ...s, result: ok(f(s.result.value)) } : s)) };
+};
+const unmark = (plan: unknown): TddPlan => ({ ...(plan as TddPlan), slices: (plan as TddPlan).slices.map(({ creates: _, ...s }) => s) });
+/** Alpha changes a tracked file and makes its test. */
+const changing = (): Trace =>
+  sim.runScripted(infoOf({ name: "changing", status: "completed", plan: { slices: [slice("alpha", { creates: ["test/alpha.test.ts"] })], suiteCheck: null } }), { "languages:-:0": shell(0, "src/alpha.ts\0") });
+/** Alpha asks in passing, and an adjustment slice comes of it. */
+const adjusted = (): Trace =>
+  sim.runScripted(infoOf({ name: "adjusted", status: "completed" }), { "implement:alpha:0": (n) => (n === 0 ? asksQ(false) : IMPLEMENTED), "plan:-:adj": ok({ slices: [slice("omega")], suiteCheck: null }) },
+    (e) => (e.kind === "agent" && e.schema === "queueRuling" ? sim.queueRulingAnswer(e.prompt, () => "adjustment") : undefined));
+
 type Es = Effect[];
 /** `t` with other files in the launch write of the overview. */
 const editLaunch = (t: Trace, f: (files: Record<string, string>) => Record<string, string>): Trace =>
@@ -1426,6 +1474,7 @@ const AFTER_USAGE = P("no effect naming a slice after the usage");
 const USAGE_ENDS = P("one usage, only the archive write after it, the run ends outside every scope");
 const CP_BEFORE_OPEN = P("every checkpoint before the first openWorktree");
 const LANGUAGES_FIRST = P("the language listing directly after the launch HEAD read, before recon");
+const PATHS_EXIST = P("every path of an accepted plan is tracked or marked as new");
 const C1_AFTER = P("every C1 after the brief agent and the launch write");
 const LISTING = P("the context listing only in recon, design, brief and plan");
 const CP_VALID = P("every checkpoint passes the validateCheckpoint mirror");
@@ -1475,6 +1524,9 @@ const MUTATIONS: Mutation[] = [
   { name: "a warning after a correction that passed", property: OVERVIEW_GATE, base: gated, mutate: (t) => ({ ...t, result: { ...t.result, warnings: missed().result.warnings } }) },
   { name: "a second miss, and the overview is not written", property: OVERVIEW_GATE, base: missed, mutate: (t) => withEffects(t, (es) => es.filter((e) => !key("write launch")(e))) },
   { name: "the language listing comes after recon", property: LANGUAGES_FIRST, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("languages:-:0")), find(es, key("recon:-:0")), "after")) },
+  { name: "the accepted plan marks nothing as new", property: PATHS_EXIST, base: rich, mutate: (t) => withAnswer(t, "plan:-:0", unmark) },
+  { name: "a file that the plan changes is not in the listing", property: PATHS_EXIST, base: () => changing(), mutate: (t) => withAnswer(t, "languages:-:0", () => ({ exitCode: 0, stdout: "README.md\0", stderr: "" })) },
+  { name: "the adjustment slice that was opened marks nothing as new", property: PATHS_EXIST, base: () => adjusted(), mutate: (t) => withAnswer(t, "plan:-:adj", unmark) },
   { name: "C1 emitted before the brief agent", property: C1_AFTER, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("checkpoint sdlc-approve-design")), find(es, key("brief:-:0")), "before")) },
   { name: "C1 emitted before the launch write", property: C1_AFTER, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("checkpoint sdlc-approve-design")), find(es, key("write launch")), "before")) },
   { name: "no launch write at all", property: C1_AFTER, base: rich, mutate: (t) => withEffects(t, (es) => es.filter((e) => !key("write launch")(e))) },
@@ -2502,7 +2554,9 @@ const askOnFailure = (first: Effect, onFailure: Effect): WaveBranchSpec<number> 
   start: () => ({ done: false, state: 0, effect: first }),
   advance: (n, r) => (n === 0 && answerFailed(r) ? { done: false, state: 1, effect: onFailure } : { done: true, outcome: DONE }),
 });
-const answerField = (r: EffectResult, key: string): unknown => (r.ok && typeof r.value === "object" && r.value !== null ? Reflect.get(r.value, key) : undefined);
+function answerField(r: EffectResult, key: string): unknown {
+  return r.ok && typeof r.value === "object" && r.value !== null ? Reflect.get(r.value, key) : undefined;
+}
 const answerFailed = (r: EffectResult): boolean => !r.ok || (answerField(r, "exitCode") !== undefined && answerField(r, "exitCode") !== 0);
 /** A branch that asks for each effect in turn, and goes on only while each answer is the one its predicate expects; else it fails. */
 const expecting = (id: string, steps: readonly [Effect, (r: EffectResult) => boolean][]): WaveBranchSpec<number> => {

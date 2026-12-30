@@ -28,7 +28,7 @@ export interface LaunchCall {
   concurrency: number;
 }
 
-/** `{task, slug, tierFloor?, seed, nonce, startContext}` in this key order; `slug = slugify(task)`;
+/** `{task, slug, tierFloor?, seed, nonce, startContext, repo?}` in this key order; `slug = slugify(task)`;
  * `startContext` always present (`[]` without context) and copied item by item. Throws a RangeError for a
  * `concurrency` outside the integers 1..MAX_CONCURRENCY: the parsed config never gives one. */
 export function buildLaunchCall(p: LaunchParams, concurrency = 1): LaunchCall {
@@ -36,10 +36,10 @@ export function buildLaunchCall(p: LaunchParams, concurrency = 1): LaunchCall {
     throw new RangeError(`concurrency must be an integer in 1..${MAX_CONCURRENCY} (is ${String(concurrency)})`);
   }
   const startContext: StartContextItem[] = p.startContext.map((c) => ({ path: c.path, bytes: c.bytes }));
-  const args: RunInput =
-    p.tierFloor === undefined
-      ? { task: p.task, slug: slugify(p.task), seed: p.seed, nonce: p.nonce, startContext }
-      : { task: p.task, slug: slugify(p.task), tierFloor: p.tierFloor, seed: p.seed, nonce: p.nonce, startContext };
+  const args: RunInput = {
+    task: p.task, slug: slugify(p.task), ...(p.tierFloor === undefined ? {} : { tierFloor: p.tierFloor }), seed: p.seed, nonce: p.nonce, startContext,
+    ...(p.repo === undefined ? {} : { repo: p.repo }),
+  };
   return { name: LAUNCH_NAME, script: LAUNCH_SCRIPT, args, foreground: true, concurrency };
 }
 

@@ -178,8 +178,10 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
       if (out === null) return unexpected(state, "a shell result");
       const read = classifyRead(out);
       switch (read) {
-        case "ok":
-          return proceed(at({ ...run, languages: repoLanguages(lsFiles(out.stdout), cfg) }, { step: "phase" }), { kind: "phase", name: "design" });
+        case "ok": {
+          const tracked = lsFiles(out.stdout);
+          return proceed(at({ ...run, tracked, languages: repoLanguages(tracked, cfg) }, { step: "phase" }), { kind: "phase", name: "design" });
+        }
         case "oversized":
           return withoutGuides(run, `git ls-files output is over ${READ_CAP / (1024 * 1024)} MiB`);
         case "error": {

@@ -720,6 +720,12 @@ describe("buildLaunchCall", () => {
       assert.equal(a.tierFloor, t);
     }
   });
+  test("repo comes last and is kept as given; without one the key is absent", () => {
+    const a = buildLaunchCall({ ...params, tierFloor: "low", repo: "/work/a \"b\"" }).args;
+    assert.deepEqual(Object.keys(a), ["task", "slug", "tierFloor", "seed", "nonce", "startContext", "repo"]);
+    assert.equal(a.repo, "/work/a \"b\"");
+    assert.equal("repo" in buildLaunchCall({ ...params, repo: undefined }).args, false);
+  });
   test("slug = slugify(task)", () => {
     assert.equal(call().args.slug, "add-the-thing");
     for (const task of ["", "!!!", "Ünïcode 😀", "x".repeat(100), "A  b\nc"]) assert.equal(call({ task }).args.slug, slugify(task));

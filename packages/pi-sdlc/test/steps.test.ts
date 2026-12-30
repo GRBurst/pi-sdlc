@@ -202,6 +202,7 @@ describe("steps/*.md", () => {
   describe("plan.md (M6.32)", () => {
     duty1("plan", /`covers`/, /only ids the design gives/i, /covered by at least one slice/i);
     duty1("plan", /each at most once/i);
+    duty1("plan", /`creates`/, /do not exist yet/i, /never mark a file as new that the design treats as existing/i, /another repository/i);
     duty1("plan", /real test tooling/i, /`suiteCheck`/);
     duty1("plan", /oracles/i, /strongest first/i, /types/i, /properties/i, /examples/i);
     duty1("plan", /contract types/i, /slice 1/);
@@ -316,6 +317,7 @@ describe("steps/*.md", () => {
     duty1("recon", /pruned/i, /the reason you pruned it/i);
     duty1("recon", /did not inspect/i, /pruned/i, /the reason/i);
     duty1("plan_review", /traceability/i, /every requirement id/i, /`covers`/);
+    duty1("plan_review", /`creates`/, /design treats as existing/i, /blocker/i);
     duty1("plan_review", /would already pass/i, /is a blocker/i);
     duty1("plan_review", /plan rules the prompt states/i);
     duty1("plan_review", /test oracles, strongest first/i, /types/i, /properties/i, /examples/i);

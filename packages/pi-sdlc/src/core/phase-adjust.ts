@@ -39,7 +39,7 @@ import { adjustCheckpoint, adjustName, adjustProposal } from "./proposal.ts";
 import type { AdjustItem } from "./proposal.ts";
 import { adjustmentPlanPrompt, adjustmentReviewPrompt, findingLine, planSubject } from "./prompts.ts";
 import type { AdjustmentFacts } from "./prompts.ts";
-import { failedEffect, finish, freshAgent, handOver, openedPlan, proceed, sliceWorktreeName, tipWorktree, withEvidence } from "./state.ts";
+import { failedEffect, finish, freshAgent, handOver, openedPlan, proceed, sliceWorktreeName, tipWorktree, trackedFiles, withEvidence } from "./state.ts";
 import type { OpenedPlan, Phase, PhaseAdvance, RunFacts, RunState } from "./state.ts";
 import { DISPOSITION_KINDS } from "./types.ts";
 import type { Adjustment, DispositionKind, EffectResult, LedgerEntry, Slice, TddPlan } from "./types.ts";
@@ -266,12 +266,13 @@ function planned(state: RunState<Sub>, cfg: SdlcConfig, adjustment: Adjustment, 
   const plan: TddPlan = { slices: [...approved.slices, ...proposal.slices], suiteCheck: approved.suiteCheck };
   const n = proposal.slices.length;
   const slice = proposal.slices[0];
+  const tracked = trackedFiles(state.run, approved.slices);
   // The stored `plan`, `proposed` and the prompts keep every slice exactly as the planner wrote it.
   const verdict = n !== 1 || slice === undefined
     ? { ok: false, errors: [`the adjustment plan has ${n} slices (need exactly 1)`], warnings: [] }
     : validatePlan(
         { slices: inSequence(state.run, approved.slices, slice), suiteCheck: approved.suiteCheck },
-        cfg, f.opened.tier, f.opened.design.requirements.map((q) => q.id),
+        cfg, f.opened.tier, f.opened.design.requirements.map((q) => q.id), tracked,
       );
   if (!verdict.ok || slice === undefined) {
     const content = JSON.stringify({ adjustment, plan: proposal, errors: verdict.errors }, null, 2);
@@ -279,7 +280,7 @@ function planned(state: RunState<Sub>, cfg: SdlcConfig, adjustment: Adjustment, 
   }
   const own = `slice #${plan.slices.length} (${slice.id}): `;
   const warnings = verdict.warnings.filter((w) => w.startsWith(own));
-  const prompt = adjustmentReviewPrompt(state.run.input, f.opened.design, slice, warnings, cfg, f.facts);
+  const prompt = adjustmentReviewPrompt(state.run.input, f.opened.design, slice, warnings, cfg, f.facts, tracked);
   return proceed(
     at(state.run, { step: "review", adjustment, proposed: proposal, plan, warnings }),
     freshAgent(cfg, "planReview", "plan_review", f.opened.tier, "adj", prompt, guidesFor("plan_review", state.run.languages, cfg), planSubject(cfg, warnings)),

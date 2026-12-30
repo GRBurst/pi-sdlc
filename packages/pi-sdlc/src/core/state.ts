@@ -8,11 +8,12 @@ import { findingsNote, listedFindings, openFindings } from "./findings.ts";
 import { firstGeneration } from "./guardian.ts";
 import type { GuardianGen } from "./guardian.ts";
 import { shiftCounts } from "./ledger.ts";
+import type { TrackedFiles } from "./plan.ts";
 import { roleAlias } from "./routing.ts";
 import { stepRetries, stepSchema } from "./steps.ts";
-import { utf8Bytes } from "./text.ts";
+import { oneLine, utf8Bytes } from "./text.ts";
 import type {
-  CheckRecord, Design, Effect, EffectResult, LedgerEntry, LedgerEvent, Restart, Role, RunInput, SdlcResult, Status, Step, TddPlan, Tier, TierQuestion, TierScore,
+  CheckRecord, Design, Effect, EffectResult, LedgerEntry, LedgerEvent, Restart, Role, RunInput, SdlcResult, Slice, Status, Step, TddPlan, Tier, TierQuestion, TierScore,
 } from "./types.ts";
 
 /** The phase modules of spec §13, in run order. */
@@ -169,6 +170,8 @@ export interface RunFacts {
   readonly proposals: readonly ProposalFile[];
   /** The repository's languages, by name, as the design phase read them (`languages:-:0`); [] until then. */
   readonly languages: readonly string[];
+  /** The files that git tracked at the launch, of the same listing; null: it has not been read, or it failed. */
+  readonly tracked: readonly string[] | null;
   /** Owned by M6.21b–M6.23: they may change the values of `AdjustStage` and the use of this field. */
   readonly adjust: AdjustStage | null;
   /** Where the ledger stands on disk (spec §5.6 Ledger, M7): the absolute path of `ledger.md` as the last ledger write answered
@@ -187,7 +190,7 @@ export function initialFacts(input: RunInput, guardianOn: boolean): RunFacts {
     input, launchHead: null, launchDir: null, overview: null, design: null, tier: null, warnings: [], evidence: [],
     plan: null, worktrees: [], baseline: null, integration: null, schedule: null, waves: 0, slices: [],
     ledger: [], ledgerEvents: [], score: null, tierQuestion: null, queue: [], questions: 0, guardian: { ...firstGeneration(), consults: 0 }, proposal: null, proposals: [],
-    languages: [], adjust: null, ledgerFile: null, guardianOn, flags: [],
+    languages: [], tracked: null, adjust: null, ledgerFile: null, guardianOn, flags: [],
   };
 }
 
@@ -224,6 +227,14 @@ export function approvedDesign(run: RunFacts): ApprovedDesign | null {
   const { launchHead, launchDir, overview, design, tier } = run;
   if (launchHead === null || launchDir === null || overview === null || design === null || tier === null) return null;
   return { launchHead, launchDir, overview, design, tier };
+}
+
+/** What a plan's paths are held against (`validatePlan`): the files tracked at the launch and those of the `accepted` slices, whose work
+ * the tree holds too, scope that a ruling added among them. */
+export function trackedFiles(run: RunFacts, accepted: readonly Slice[] = []): TrackedFiles | null {
+  if (run.tracked === null || run.launchHead === null) return null;
+  const repo = run.input.repo === undefined ? "" : `${oneLine(run.input.repo)} `;
+  return { at: `${repo}at ${run.launchHead.slice(0, 7)}`, paths: [...run.tracked, ...accepted.flatMap((s) => [...s.files, ...s.tests])] };
 }
 
 /** What the slices phase may rely on: the approved design, and the plan with one opened worktree per

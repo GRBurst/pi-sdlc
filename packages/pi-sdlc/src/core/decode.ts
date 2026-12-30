@@ -147,6 +147,7 @@ function sliceValue(v: unknown): Slice | null {
   if (mechanical !== undefined && typeof mechanical !== "boolean") return null;
   if (startAtCloud !== undefined && typeof startAtCloud !== "boolean") return null;
   if (v.dependsOn !== undefined && !isStrs(v.dependsOn)) return null;
+  if (v.creates !== undefined && !isStrs(v.creates)) return null;
   return {
     id: v.id,
     goal: v.goal,
@@ -155,6 +156,7 @@ function sliceValue(v: unknown): Slice | null {
     check: v.check,
     estImplLines: v.estImplLines,
     covers: [...v.covers],
+    ...(v.creates === undefined ? {} : { creates: [...v.creates] }),
     ...(mechanical === undefined ? {} : { mechanical }),
     ...(startAtCloud === undefined ? {} : { startAtCloud }),
     ...(v.dependsOn === undefined ? {} : { dependsOn: [...v.dependsOn] }),
