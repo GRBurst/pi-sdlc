@@ -165,7 +165,8 @@ export function isWorse(correction: CheckedOverview, first: CheckedOverview): bo
   // a length problem the first draft had too is not new: the note of the faults can push a short correction over the cap
   const firstTooLong = first.problems.some(isTooLong);
   const news = correction.problems.filter((p) => !(firstTooLong && isTooLong(p)));
-  return news.length > first.problems.length ||
+  const faults = first.problems.filter((p) => !isTooLong(p)).length;
+  return news.length > Math.max(firstTooLong ? 1 : 0, faults) ||
     scanForm(correction.overview.split("\n")).lacking.some((x) => !lacked.includes(x.part));
 }
 
@@ -228,7 +229,7 @@ function lengthProblem(overview: string, design: Design): string[] {
 }
 
 function codeProblem(lines: readonly string[]): string[] {
-  const at = lines.findIndex((l) => opensFence(l, true) !== null);
+  const at = lines.findIndex((l) => opensFence(l, 0) !== null);
   return at === -1 ? [] : [`a code block instead of words: ${quoted(lines.slice(at, at + 2).join(" "))}`];
 }
 
@@ -334,12 +335,16 @@ const columns = (start: string): number => start.replace(/[^\t]{0,3}\t/g, "    "
 /** The start of a list item: its blanks and marker, and the blanks after the marker. */
 const ITEM_START = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+/;
 
+/** Whether a line that starts with `prefix` is in the list item whose text starts at column `item` (null: no item): a list marker
+ * on it, or indent to the item's text. `0` is any line. */
+const belongs = (prefix: string, item: number | null): boolean => item !== null && (prefix.trim() !== "" || columns(prefix) >= item);
+
 /** What opens a code fence, or null: the match of `FENCE_OPEN`, unless it is code within a line, or indented four columns or more
- * outside a list (then it is code by indentation). `inList` says whether the line is in a list item. */
-function opensFence(line: string, inList: boolean): RegExpExecArray | null {
+ * outside its list item (then it is code by indentation). */
+function opensFence(line: string, item: number | null): RegExpExecArray | null {
   const m = FENCE_OPEN.exec(line);
   if (m === null || (m[2][0] === "`" && m[3].includes("`"))) return null;
-  return !inList && m[1].trim() === "" && columns(m[1]) >= 4 ? null : m;
+  return m[1].trim() === "" && columns(m[1]) >= 4 && !belongs(m[1], item) ? null : m;
 }
 
 /** Markdown a model wrote (the brief's overview; the design's texts in design.md), made safe for the text the core writes after it and for
@@ -356,8 +361,12 @@ export function tidyBrief(overview: string): string {
   let item: number | null = null; // the column where the text of the open list item starts
   for (const [i, line] of lines.entries()) {
     const indent = columns(/^[ \t]*/.exec(line)?.[0] ?? "");
-    if (line.trim() !== "" && item !== null && indent < item) item = null; // the list item has ended
-    if (open?.inItem && indent < open.width && line.trim() !== "") open = null; // the list item has ended, and the fence with it
+    const afterBlank = i === 0 || (lines[i - 1] ?? "").trim() === ""; // a line that follows text may be a lazy line of the item
+    if (open?.inItem && item !== null && indent < item && line.trim() !== "") {
+      open = null; // the list item has ended, and the fence with it
+      item = null;
+    }
+    if (line.trim() !== "" && item !== null && indent < item && afterBlank) item = null; // the list item has ended
     if (open !== null) {
       const run = FENCE_CLOSE.exec(line)?.[1];
       if (run?.[0] === open.run[0] && run.length >= open.run.length && indent <= open.width + 3) open = null;
@@ -365,8 +374,8 @@ export function tidyBrief(overview: string): string {
     }
     const start = ITEM_START.exec(line);
     if (start !== null) item = columns(start[0]);
-    const m = opensFence(line, item !== null);
-    if (m !== null) open = { run: m[2], width: columns(m[1]), inItem: m[1].trim() !== "" };
+    const m = opensFence(line, item);
+    if (m !== null) open = { run: m[2], width: columns(m[1]), inItem: belongs(m[1], item) };
     else lines[i] = line.replaceAll("<!--", "&lt;!--").replace(ID_LABEL, "$&\\");
   }
   if (open !== null) {

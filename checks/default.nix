@@ -323,7 +323,7 @@ in {
       # a run of 0.4 begins again under the owner's old Yes, unless a record without a version is another version's
       real-pew-old-run = realPew (planted "real-pew-old-run" "sed -i 's/|| verdict.version !== deps.version)/|| (verdict.version !== null \\&\\& verdict.version !== deps.version))/' packages/pi-sdlc/src/adapter/workflow.ts");
       # the escape: one that pi reads as math (\(…\)), one that GitHub reads as a footnote's text, one that lets bold through
-      inline-render-round-bracket = inlineRender (planted "inline-render-round-bracket" "sed -i 's|^const MARKUP = new RegExp(\\[|&/[(]/,|' packages/pi-sdlc/src/core/text.ts");
+      inline-render-round-bracket = inlineRender (planted "inline-render-round-bracket" "sed -i 's|^const INLINE_MARKUP = \\[|&/[(]/,|' packages/pi-sdlc/src/core/text.ts");
       inline-render-footnote = inlineRender (planted "inline-render-footnote" "sed -i '/ a footnote.s text/d' packages/pi-sdlc/src/core/text.ts");
       inline-render-asterisk = inlineRender (planted "inline-render-asterisk" "sed -i '/ but not one between blanks$/d' packages/pi-sdlc/src/core/text.ts");
       # around the escape: a text taken for the core's own line, the overview in one component, a terminal's control characters, a cut code span left open

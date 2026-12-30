@@ -329,7 +329,7 @@ export function renderReport(result: SdlcResult, startContext: readonly StartCon
     "", "## Flags", "", ...flagSection(result, facts),
     "", "## Languages", "", ...languageLines(facts),
     "", "## Checks", "", ...list(result.checks.map(code)),
-    "", "## Warnings", "", ...list(result.warnings),
+    "", "## Warnings", "", ...list(result.warnings.map(inline)),
     "", "## Cleanup", "", result.cleanup ?? "none",
     "", "## Evidence", "", ...list(result.evidence.map(code)),
     "", "## Context files", "", ...list(startContext.map((c) => `${code(c.path)} (${c.bytes} bytes)`)),

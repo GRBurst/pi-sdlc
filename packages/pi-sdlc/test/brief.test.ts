@@ -809,6 +809,14 @@ describe("isWorse: whether a correction is worse than the overview it corrects",
     assert.equal(isWorse(checked(ID), checked({ Architecture: "AC-1" })), false, "as many");
     assert.equal(isWorse(checked({}), checked(ID)), false);
   });
+  test("a correction with one fault more than the first draft is worse; a length problem both have counts for neither", () => {
+    const tooLong = "the whole text is too long: 4000 words, and only about 3000 can be shown; 20 bullets or sentences have to go";
+    const heading = 'the heading "## A" is not in the form';
+    assert.equal(isWorse({ overview: "c", problems: [tooLong, "b", "c"] }, { overview: "f", problems: [tooLong, "a"] }), true, "two faults against one");
+    assert.equal(isWorse({ overview: "c", problems: [tooLong, "a", "b"] }, { overview: "f", problems: [tooLong, "a"] }), true, "one fault more");
+    assert.equal(isWorse({ overview: "c", problems: [tooLong, "a"] }, { overview: "f", problems: [tooLong, "a"] }), false, "as many");
+    assert.equal(isWorse({ overview: "c", problems: [heading] }, { overview: "f", problems: [tooLong] }), false, "a short correction with one fault against a long draft");
+  });
   test("a length problem the first draft had too is not new: a correction under the cap with one fault is not worse", () => {
     const tooLong = "the whole text is too long: 4000 words, and only about 3000 can be shown; 20 bullets or sentences have to go";
     const fault = 'the heading "## Extra" is not in the form';
@@ -966,6 +974,11 @@ describe("tidyBrief: what the owner sees is what the gate counts and what the co
     assert.equal(tidyBrief("Text.\n\n    ```\n    code\n\n<!-- shown"), "Text.\n\n    ```\n    code\n\n&lt;!-- shown");
     assert.equal(tidyBrief("Text.\n\n\t```\n<!-- shown"), "Text.\n\n\t```\n&lt;!-- shown", "a tab is four columns");
     assert.equal(tidyBrief("Text.\n\n   ```\n<!-- hidden\n   ```"), "Text.\n\n   ```\n<!-- hidden\n   ```", "three blanks are still a fence");
+  });
+
+  test("a fence in a list item stays one after a lazy line, and ends with its item: a comment after it is shown", () => {
+    assert.equal(tidyBrief("- a\nlazy\n\n    ```\n    <!-- x\n    ```"), "- a\nlazy\n\n    ```\n    <!-- x\n    ```", "code in the item");
+    assert.equal(tidyBrief("- a\n\n  ```\n<!-- x"), "- a\n\n  ```\n&lt;!-- x", "the item ends and with it the fence");
   });
 
   test("a text without a comment opener or an open fence is returned as it is", () => {

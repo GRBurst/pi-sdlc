@@ -321,6 +321,11 @@ describe("renderReport", () => {
   test("checks, in order, as code", () => assert.deepEqual(sectionOf(lines(), "Checks"), ["- `npm test`", "- `node --test a.test.ts`"]));
   test("no checks: none", () => assert.deepEqual(sectionOf(lines({ ...RESULT, checks: [] }), "Checks"), ["none"]));
   test("warnings verbatim", () => assert.deepEqual(sectionOf(lines(), "Warnings"), ["- size guidance exceeded in alpha"]));
+  test("a warning is model text: escaped as prose, once", () => {
+    const text = "see [y](http://z) **bold** <b> and \\|";
+    assert.deepEqual(sectionOf(lines({ ...RESULT, warnings: [text] }), "Warnings"), [`- ${inline(text)}`]);
+    assert.deepEqual(sectionOf(lines({ ...RESULT, warnings: ["plain words, a - b"] }), "Warnings"), ["- plain words, a - b"]);
+  });
   test("no warnings: none", () => assert.deepEqual(sectionOf(lines({ ...RESULT, warnings: [] }), "Warnings"), ["none"]));
   test("cleanup outcome", () => assert.deepEqual(sectionOf(lines(), "Cleanup"), ["committed"]));
   test("cleanup null: none", () => assert.deepEqual(sectionOf(lines({ ...RESULT, cleanup: null }), "Cleanup"), ["none"]));

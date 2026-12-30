@@ -174,10 +174,16 @@ function withCommandWitness(all: readonly Witness[], w: Witness): Witness[] {
   return w.level > all[same].level ? all.with(same, w) : [...all];
 }
 
-/** A colour or cursor code (CSI), and the lines a failed Node program ends with (its stack frames, its version): neither says why it failed. */
+/** A colour or cursor code (CSI). What a failed Node program prints after its message says nothing of why: its stack frames, the
+ * list of its require stack, and its properties and version. */
 const CSI = /\u001b\[[0-?]*[ -/]*[@-~]/g;
-const NODE_NOISE = /^\s+at |^Node\.js v\d/;
-const noise = (stderr: string): string => stderr.replace(CSI, "").split("\n").filter((l) => !NODE_NOISE.test(l)).join("\n");
+const NODE_AFTER = /^\s+at |^Require stack:/;
+const NODE_VERSION = /^Node\.js v\d/;
+const noise = (stderr: string): string => {
+  const lines = stderr.replace(CSI, "").split("\n");
+  const at = lines.findIndex((l) => NODE_AFTER.test(l));
+  return (at < 0 ? lines : lines.slice(0, at)).filter((l) => !NODE_VERSION.test(l)).join("\n");
+};
 
 /** The output of the configured witness command `name`: its witnesses on planned paths join the score, those on other paths are
  * dropped. A command that failed, or a document with any error, undecides the score and adds none. */
