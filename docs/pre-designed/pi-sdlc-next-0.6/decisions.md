@@ -5,6 +5,9 @@
 - Review of the whole branch: yes, at `critical` only (`majors.md`, decision 1).
 - A finished run with an open blocker ends `human_stop`, with its feature branch (decision 2).
 - The guardian may allow edits of test files outside a slice at `critical`; the owner is told afterwards (decision 3).
+- After Esc the run is kept without a question (`stop.md`, decision 1; the record had recommended one).
+- `--from`, when the branch and the partial branch have both moved: stop and show the two git commands (decision 2).
+- `--from`, when files of the plan have changed: one question, no new plan review (decision 3).
 
 ## The trial of the branch review (`majors.md`, section 8, step 0): passed
 
