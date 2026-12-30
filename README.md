@@ -574,7 +574,8 @@ A run reads `config.json` when it is started and again when it is resumed after 
 stop, never in between: a change that you make while it works, or a file that is
 broken or gone for a while, does not touch it (Pause and Resume in `/workflow` are no
 stop). After a resume, what the run has recorded stands, and the new values hold for
-the steps still to come. If a new value would have led to another step than the
+the steps still to come; an agent session that had begun keeps its instructions,
+model, skills and extensions. If a new value would have led to another step than the
 recorded one, or a recorded answer was given for something else than the run would
 show now (a review of other lines, say), the run asks you before anything new runs,
 and names both steps: put the setting back, or end the run (see "Recovery"). So
