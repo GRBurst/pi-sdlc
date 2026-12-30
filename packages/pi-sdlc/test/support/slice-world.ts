@@ -100,6 +100,10 @@ export interface WorldOptions {
   readonly pew?: { readonly disk: PewDisk; readonly name: string };
 }
 
+/** All that a disk holds, to be compared. */
+export const keptOn = (disk: PewDisk): string =>
+  JSON.stringify([[...disk.record], [...disk.journal], [...disk.prepared], [...disk.shells], disk.completed, [...disk.repository.removed]]);
+
 export interface World {
   readonly input: RunInput;
   readonly refs: Record<string, WorktreeRef>;

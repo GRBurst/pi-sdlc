@@ -1,7 +1,8 @@
 // What a change of the configuration between a stop and the resume does to a run (the README's table in "Changing settings of a stopped
 // run"). Every key of the configuration is changed, at several stops of two runs that between them ask for nearly every
-// step. A resumed run may be refused; if it goes on, it ends as one of the two runs ends that nobody stopped (all of it under the old
-// configuration, or all of it under the new one), and every recorded answer was given for what the run would show now.
+// step. A resumed run may ask its owner, and has changed nothing by then; if it goes on, it ends as one of the two runs ends that nobody
+// stopped (all of it under the old configuration, or all of it under the new one), and every recorded answer was given for what the run
+// would show now.
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
@@ -17,12 +18,12 @@ import { pewDisk } from "./support/fake-pew.ts";
 import type { PewDisk } from "./support/fake-pew.ts";
 import { askedIds, designOf, fileDiff, keyOf, ok, queueRulingAnswer, s1Ruling, shell, slice, staged } from "./support/sim.ts";
 import type { Policy } from "./support/sim.ts";
-import { Killed, copyOf, makeWorld } from "./support/slice-world.ts";
-import type { World } from "./support/slice-world.ts";
+import { Killed, copyOf, keptOn, makeWorld } from "./support/slice-world.ts";
+import type { World, WorldOptions } from "./support/slice-world.ts";
 
 type Change = (c: SdlcConfig) => void;
-/** `stands`: every recorded step stands and the run goes on. `steps`: the run is refused once it has passed a step that the setting
- * decides. `told`: the steps whose answer is kept although the setting changes their prompt: advice to a worker, how much of the
+/** `stands`: every recorded step stands and the run goes on. `steps`: the run asks its owner once it has passed a step that the
+ * setting decides. `told`: the steps whose answer is kept although the setting changes their prompt: advice to a worker, how much of the
  * decided questions is repeated, whether questions may be asked. */
 interface Setting {
   readonly after: "stands" | "steps";
@@ -105,8 +106,8 @@ const SETTINGS: Readonly<Record<string, Setting>> = {
   "timeouts": { after: "stands", changes: { "longer": (c) => Object.keys(c.timeouts).forEach((k) => (c.timeouts[k as "agentMs"] *= 2)), "shorter": (c) => Object.keys(c.timeouts).forEach((k) => (c.timeouts[k as "agentMs"] /= 2)) } },
 };
 
-/** The settings after whose change a run was refused. */
-const refused = new Set<string>();
+/** The settings after whose change a run asked its owner. */
+const questioned = new Set<string>();
 
 // ---- the two runs ----
 
@@ -196,7 +197,6 @@ test("every key of the configuration is changed by its entry", () => {
 
 // ---- the comparison ----
 
-const REFUSED = /^the run cannot go on from its record: /;
 /** What an answer was given for, as far as the effect tells. What the run only reports (evidence, the archive, the committed files) is
  * written anew from the answers. */
 function shown(e: Effect): string {
@@ -227,7 +227,7 @@ for (const [name, scenario] of Object.entries(SCENARIOS)) {
       change?.(cfg);
       return cfg;
     };
-    const worldOf = (cfg: SdlcConfig, disk: PewDisk, stop?: (e: Effect, n: number) => boolean): World => makeWorld({ tmp, plan, policy, cfg, pew: { disk, name: "p" }, killRecorded: stop });
+    const worldOf = (cfg: SdlcConfig, disk: PewDisk, o: Pick<WorldOptions, "killRecorded" | "owner"> = {}): World => makeWorld({ tmp, plan, policy, cfg, pew: { disk, name: "p" }, ...o });
 
     before(async () => {
       tmp = await mkdtemp(join(tmpdir(), "sdlc-config-"));
@@ -238,7 +238,7 @@ for (const [name, scenario] of Object.entries(SCENARIOS)) {
         const [key, nth = "0"] = at.split(" #");
         const disk = pewDisk();
         let n = 0;
-        const w = worldOf(cfgOf(), disk, (e) => keyOf(e) === key && String(n++) === nth);
+        const w = worldOf(cfgOf(), disk, { killRecorded: (e) => keyOf(e) === key && String(n++) === nth });
         await assert.rejects(w.run(), Killed, at);
         cuts.push({ at, disk, w });
       }
@@ -253,12 +253,13 @@ for (const [name, scenario] of Object.entries(SCENARIOS)) {
           assert.ok(parsed.ok, JSON.stringify(parsed));
           const other = JSON.stringify(await worldOf(cfg, pewDisk()).run());
           for (const { at, disk, w: first } of cuts) {
-            const w = worldOf(cfg, copyOf(disk));
-            const r = await w.run();
-            if (REFUSED.test(r.message)) {
-              assert.equal(r.status, "failed");
-              assert.equal(then, "steps", `after ${at}: ${r.message}`);
-              refused.add(key);
+            const mine = copyOf(disk);
+            const w = worldOf(cfg, mine, { owner: "keep" });
+            const r = await w.run().catch((err: unknown) => (w.questions.length > 0 ? null : Promise.reject(err)));
+            if (r === null) {
+              assert.equal(then, "steps", `after ${at}: ${w.questions[0]}`);
+              assert.equal(keptOn(mine), keptOn(disk), `after ${at} the run had changed something when it asked`);
+              questioned.add(key);
               continue;
             }
             assert.ok([whole, other].includes(JSON.stringify(r)), `after ${at} the run ends as neither of the two: ${JSON.stringify(r)}`);
@@ -278,12 +279,12 @@ for (const [name, scenario] of Object.entries(SCENARIOS)) {
 }
 
 const README = join(import.meta.dirname, "..", "..", "..", "README.md"); // not beside the package in its own nix build
-test("the README's table names every setting, and calls free those whose change is never refused", { skip: !existsSync(README) }, () => {
+test("the README's table names every setting, and calls free those after whose change nobody is asked", { skip: !existsSync(README) }, () => {
   const table = readFileSync(README, "utf8").split("### Changing settings of a stopped run")[1].split("\n## ")[0].matchAll(/^\| (`.*?) \| (.*) \|$/gm);
   const rows = [...table].flatMap(([, names, then]) => [...names.matchAll(/`([^`]+)`/g)].map(([, name]) => `${name}: ${then.startsWith("Free.") ? "stands" : "steps"}`));
   assert.deepEqual(rows.sort(), Object.entries(SETTINGS).map(([k, s]) => `${k.replace("workflows.hybrid.", "")}: ${s.after}`).sort());
 });
 
 test("the settings that are said to decide steps do", () => {
-  assert.deepEqual([...refused].sort(), Object.keys(SETTINGS).filter((k) => SETTINGS[k].after === "steps").sort());
+  assert.deepEqual([...questioned].sort(), Object.keys(SETTINGS).filter((k) => SETTINGS[k].after === "steps").sort());
 });

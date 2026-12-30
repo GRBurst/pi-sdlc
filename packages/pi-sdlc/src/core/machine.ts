@@ -72,10 +72,10 @@ function ending(done: Finished, cfg: SdlcConfig): Advance {
   return kept.effect === null ? sealing(kept) : kept;
 }
 
-/** The end `failed` of a run that the adapter cannot carry on, from whatever `state` it had come to: as every end, it keeps the accepted
- * slices and reads its usage. */
+/** The end `failed` of a run that the adapter cannot carry on, from whatever `state` its replay had come to: as every end, it keeps the
+ * accepted slices and reads its usage. */
 export function endFailed({ phase, run, sub }: RunState, message: string, cfg: SdlcConfig): Advance {
-  return ending(finish({ phase, run, sub }, "failed", message), cfg);
+  return ending(finish({ phase, run: { ...run, behind: true }, sub }, "failed", message), cfg);
 }
 
 /** An advance of a state that has ended: the usage answer completes the result (an unreadable usage

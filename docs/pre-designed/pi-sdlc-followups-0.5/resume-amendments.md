@@ -52,7 +52,8 @@ and `resume.md` differ, this file holds.
   It is built only if the owner agrees (question 1).
   (Changed while building: pew's own event tells an aborted call from Stop, not the state read at the abort, which is still
   `running` while a Stop is being written. The 10 s count from that event, which follows the abort at once. `/new`, `/resume` and a
-  fork lose the run as a quit does, so they are treated as one; `/reload` cannot cut a run.)
+  fork lose the run as a quit does, so they are treated as one, but for a run that Esc stopped before: pi says that it will leave
+  before it aborts, so no clock is needed there. `/reload` cannot cut a run.)
 - **A11 (M5) A stale `index.lock` or `HEAD.lock`** in a worktree of the run (never the owner's checkout) is removed before the
   first live effect that uses that worktree after a replay.
 - **A12 (M6) `remove`** half done: `rm -rf` of the registered path, then `git worktree remove --force`. Never

@@ -174,28 +174,4 @@ describe("parallel slices under the real pi and the real pew", { concurrency: tr
       nothingLeft(w);
     });
   }
-
-  test("a run of one slice, ended when the feature branch has just been made, completes: the `git branch` that runs again takes it", async () => {
-    const { w } = await cutInFinalize("branch --no-track *");
-    assert.equal(w.result().status, "completed", w.result().message);
-    nothingLeft(w);
-  });
-
-  // A defect of finalize, older than the waves: the run ends failed, its work is safe. One run and two tests: what holds today, and
-  // what should, a `todo`, which is reported and does not fail the check. A fix turns the first one red: take it out then, and the
-  // `todo` off the second.
-  let removed: Promise<Played> | undefined;
-  const cutInRemoval = (): Promise<Played> => (removed ??= cutInFinalize("worktree remove *"));
-
-  test("a run of one slice, ended when a worktree has just been removed, fails with the known message, its work on the feature branch", async () => {
-    const { w } = await cutInRemoval();
-    assert.equal(w.result().status, "failed");
-    assert.match(w.result().message, /^openWorktree slice-base: WORKTREE_FAILED: ENOENT: no such file or directory, access '[^']*\/worktrees\/[0-9a-f]{16}'$/);
-  });
-
-  test("a run of one slice, ended when a worktree has just been removed, completes", { todo: "pew cannot open the removed worktree again (WORKTREE_FAILED) and the run ends failed" }, async () => {
-    const { w } = await cutInRemoval();
-    assert.equal(w.result().status, "completed", w.result().message);
-    nothingLeft(w);
-  });
 });

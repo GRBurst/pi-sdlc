@@ -17,7 +17,7 @@ import { pewDisk } from "./support/fake-pew.ts";
 import type { PewDisk } from "./support/fake-pew.ts";
 import { fileDiff, keyOf, shell, slice, staged } from "./support/sim.ts";
 import type { Policy } from "./support/sim.ts";
-import { Killed, asking, makeWorld } from "./support/slice-world.ts";
+import { Killed, asking, keptOn, makeWorld } from "./support/slice-world.ts";
 import type { World, WorldOptions } from "./support/slice-world.ts";
 
 async function scratch(use: (tmp: string) => Promise<void>): Promise<void> {
@@ -59,7 +59,7 @@ async function lives(o: Partial<WorldOptions>, stops: readonly Partial<WorldOpti
       await assert.rejects(w.run(), (e) => e instanceof Killed || (e as { code?: unknown }).code === "CANCELLED");
       for (let i = 0; i < 5; i++) await new Promise((go) => setImmediate(go)); // what another branch had in flight is on the disk
       between(disk, worlds.length);
-      kept.push(JSON.stringify([[...disk.record], [...disk.journal], [...disk.prepared], [...disk.shells], disk.completed, [...disk.repository.removed]]));
+      kept.push(keptOn(disk));
     }
     const last = makeWorld({ tmp, pew: { disk, name: "last" }, ...o, ...change });
     worlds.push(last);
@@ -204,6 +204,19 @@ describe("a configuration that was changed while the run was ended", () => {
     assert.deepEqual(resultOf(cut).slices.map((s) => [s.id, s.attempts]), resultOf(whole).slices.map((s) => [s.id, s.attempts]));
     assert.deepEqual(turns(cut), turns(whole));
   });
+
+  // Three chunks at 100 lines each. Under another number of lines the chunk `k` of the record is not the chunk `k` of the diff.
+  for (const chunkLines of [120, 150]) {
+    test(`${String(chunkLines)} lines a chunk, not 100, after two of three chunks of a slice were reviewed: no review stands for lines that it was not shown`, async () => {
+      const big: Policy = (e, key) => (key.startsWith("diff:alpha:") ? shell(0, staged(fileDiff("src/alpha.ts", 300))) : undefined);
+      const lines = (c: SdlcConfig, n: number): void => void (c.review.chunkLines = n);
+      const cut = await lives({ plan: SERIAL, policy: big, cfg: changed((c) => lines(c, 100)) }, [stopAt("pre_review:alpha:0:2")], { cfg: changed((c) => lines(c, chunkLines)), owner: "end" });
+      const r = resultOf(cut);
+      assert.equal(r.status, "failed");
+      assert.match(r.message, /The record has agent pre_review:alpha:0:1 where the run now asks for the same step with another/);
+      assert.deepEqual(turns({ ...cut, worlds: cut.worlds.slice(1) }), []);
+    });
+  }
 });
 
 const withoutPreReview = changed((c) => {

@@ -167,7 +167,7 @@ describe("activate: registration with pew and pi", () => {
     assert.equal(r.agentSetupHooks.sdlcTurns, w.one("makeTurnBudgetHook").result);
   });
 
-  test("pi: one tool_call handler (the guards), those for the session's end, the command sdlc-hybrid, the overview and launch renderers at load", () => {
+  test("pi: one tool_call handler (the guards), those for the session's start and end, the command sdlc-hybrid, the overview and launch renderers at load", () => {
     const w = world();
     assert.deepEqual(w.log.on.map((h) => h.event), ["tool_call", "session_start", "session_before_switch", "session_before_fork", "session_shutdown"]);
     assert.equal(w.log.on[0].handler, w.one("makeToolCallGuard").result);
@@ -491,7 +491,7 @@ describe("activate: the production default path (no factories override)", () => 
     const again = { registered: [] as Record<string, Record<string, any>>[], on: [] as unknown[], commands: [] as unknown[], renderers: [] as unknown[] };
     const pi2 = { on: (...a: unknown[]) => void again.on.push(a), registerCommand: (...a: unknown[]) => void again.commands.push(a), registerEntryRenderer: (...a: unknown[]) => void again.renderers.push(a), appendEntry: () => undefined, getAllTools: () => [], getActiveTools: () => [], setActiveTools: () => undefined, sendUserMessage: () => undefined };
     activate(pi2 as never, { register: (x) => void again.registered.push(x as never), RunStore: class { async loadStatus() { return {}; } }, source: SOURCE, tui: fakeTui(), system: { env: {}, home: HOME } });
-    assert.deepEqual([again.registered.length, again.on.length, again.commands.length, again.renderers.length], [1, 4, 1, 2]);
+    assert.deepEqual([again.registered.length, again.on.length, again.commands.length, again.renderers.length], [1, 5, 1, 2]);
     assert.notEqual(again.registered[0].agentSetupHooks.sdlcTurns, turns);
     assert.notEqual(again.registered[0].functions.sdlcHybrid, r.functions.sdlcHybrid);
     const box = (log.renderers[0][1] as (e: unknown, o: unknown, t: unknown) => { children: { constructor: { name: string } }[] })({ data: { path: "/o/overview.md", text: "# O" } }, { expanded: false }, {});

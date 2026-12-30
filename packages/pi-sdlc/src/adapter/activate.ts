@@ -5,8 +5,9 @@
 // from them; M6.28); one record of the effects, asked by the workflow and registered beside it. Every call makes its own: pi
 // activates again in each runtime instance (a `/resume` or a session switch reloads the extensions in the same process, P6b), so
 // there is no process-global guard and no module-level state. Then it registers with pew (the functions `sdlcHybrid` and
-// `sdlcEffect`, the preparation hook `sdlcStep`, the setup hook `sdlcTurns`) and with pi (one `tool_call` handler for G1–G3, those for
-// the session's end with a listener for pew's event (`quit.ts`), the command `/sdlc-hybrid`, and at load the overview's entry renderer, U15).
+// `sdlcEffect`, the preparation hook `sdlcStep`, the setup hook `sdlcTurns`) and with pi (one `tool_call` handler for G1–G3, one for the
+// session's start (`owner-question.ts`), those for its end with a listener for pew's event (`quit.ts`), the command `/sdlc-hybrid`, and
+// at load the overview's entry renderer, U15).
 // The production I/O (fs, child_process, crypto, fetch, timers) is made here from defaults that a test replaces.
 // Adapter: no pew, typebox, pi or pi-tui import; `index.ts` injects pew's `register` and `RunStore`, pi-tui's
 // constructors and pi's markdown theme. `ActivatePi` is the structural part of pi's `ExtensionAPI` it touches.

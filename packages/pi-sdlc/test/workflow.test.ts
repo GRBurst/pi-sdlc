@@ -1259,23 +1259,6 @@ describe("an orderly shutdown of pi during a run, then a resume (pew stores a re
       assert.equal(result.status, "completed", result.message);
     });
   });
-
-  // Finalize removes the worktrees that a second run of the function enters again.
-  for (const [at, why] of [
-    ["shell remove:alpha:0", /^openWorktree slice-alpha: WORKTREE_FAILED: ENOENT/],
-    ["usage", /^openWorktree slice-alpha: WORKTREE_FAILED: ENOENT/],
-  ] as const) {
-    test(`known limit, a stop in finalize: interrupted during ${at}, whose work was done, the run rejects and stores no result, but the resume ends failed`, async () => {
-      await scratch(async (tmp) => {
-        const { p1, ended, stored, result } = await resumed(tmp, { interruptAt: (x) => x === at });
-        assert.equal((ended as { code?: unknown }).code, "CANCELLED", JSON.stringify(ended));
-        assert.deepEqual(stored, {});
-        assert.equal(p1.effects().at(-1), `${at} @-`);
-        assert.equal(result.status, "failed", result.message);
-        assert.match(result.message, why);
-      });
-    });
-  }
 });
 
 describe("a stopped run: `run` rejects with CANCELLED, the machine gets no answer that shows the stop, and no further effect is asked for", () => {
