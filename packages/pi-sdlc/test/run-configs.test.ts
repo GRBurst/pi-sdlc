@@ -45,7 +45,7 @@ function installation(file: string) {
   const at = { file };
   let registered: Registration | undefined;
   const nothing = (): void => undefined;
-  const pi = { on: nothing, registerCommand: nothing, registerEntryRenderer: nothing, appendEntry: nothing, getAllTools: () => [], getActiveTools: () => [], setActiveTools: nothing, sendUserMessage: nothing };
+  const pi = { on: nothing, registerCommand: nothing, registerEntryRenderer: nothing, appendEntry: nothing, getAllTools: () => [], getActiveTools: () => [], setActiveTools: nothing, sendUserMessage: nothing, sendMessage: nothing };
   const Node = class { addChild = nothing; };
   activate(pi, {
     register: (r) => void (registered = r),
