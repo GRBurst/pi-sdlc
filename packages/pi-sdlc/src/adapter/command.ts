@@ -1,10 +1,12 @@
 // The `/sdlc-hybrid` command (spec §7, §15): the handler activates the read tools (P11), gathers the
-// facts of P0–P13 with host code and judges them with the pure `evaluatePrechecks`; any failure is one
+// facts of P0–P14 with host code and judges them with the pure `evaluatePrechecks`; any failure is one
 // error notification and nothing else (no message, no model turn, no launch dir). On success: (0)
 // START_NOTICE and, at times, the tier audit's notice, (1) seed and nonce, (1b) the launch dir with the starting context, (2) the call,
 // (3) recorded as pending (call.json), (4) one TUI-only launch line (an entry) and one launch message, both only while the session is still idle.
 // A failing step after (0) is one error notification and no message; after (1b) it also removes the launch
 // dir this call created and discards the nonce if it was recorded (M2.7 review H2, M1).
+// A repository that names its check (P14) has it run between (1b) and (2): suite-launch.ts. Then START_NOTICE comes after it, and the
+// prechecks run once more.
 // Every git fact fails closed: an exit code other than the expected ones, a signal, a timeout or a spawn
 // error fails its check, naming git's stderr (M2.7 review H1, L5).
 // Adapter: no pew or typebox import; every I/O is injected (`exec` for git, `fetch`, `realpath`, the
@@ -14,15 +16,21 @@ import { resolve } from "node:path";
 import { batchWidth, launchConcurrency } from "../core/config.ts";
 import type { SdlcConfig } from "../core/config.ts";
 import { LAUNCH_ENTRY, START_NOTICE, buildLaunchCall, buildLaunchEntry, buildLaunchMessage } from "../core/launch.ts";
+import type { LaunchParams } from "../core/launch.ts";
 import { parseCommandArgs } from "../core/launch-args.ts";
 import { featureBranchRef, partialBranchRef, slugify } from "../core/plan.ts";
-import { LOCAL_HEALTH_TIMEOUT_MS, evaluatePrechecks, formatPrecheckFailure, taskError } from "../core/precheck.ts";
+import { LOCAL_HEALTH_TIMEOUT_MS, checksUnreadable, evaluatePrechecks, formatPrecheckFailure, taskError } from "../core/precheck.ts";
 import type { BranchFact, ContextFileFact, GitFacts, PrecheckFacts, VersionFact } from "../core/precheck.ts";
+import { CHECKS_PATH, NO_CHECKS_HINT, parseChecksFile, shortId } from "../core/repo-checks.ts";
+import type { ChecksFile } from "../core/repo-checks.ts";
 import { expandHome, loadConfig, message } from "./config-io.ts";
 import type { IoDeps } from "./config-io.ts";
 import { resolveContextPath } from "./launch-dir.ts";
 import type { LaunchDirResult } from "./launch-dir.ts";
 import type { LaunchStore } from "./launch-store.ts";
+import { QUIT, checkFirst } from "./suite-launch.ts";
+import type { CheckContext, CheckDeps, Checked } from "./suite-launch.ts";
+import type { SuiteWork } from "./suite-check.ts";
 
 export const COMMAND_NAME = "sdlc-hybrid";
 export const COMMAND_DESCRIPTION =
@@ -50,10 +58,10 @@ export interface CommandPi {
 }
 
 /** The part of pi's `ExtensionCommandContext` the command touches. */
-export interface CommandContext {
+export interface CommandContext extends CheckContext {
   readonly cwd: string;
   isIdle(): boolean;
-  readonly ui: { notify(message: string, type?: NotifyType): void };
+  waitForIdle(): Promise<void>;
 }
 
 /** A finished process: `code` is its exit code, `null` when a signal or the timeout ended it or it did not start. */
@@ -84,7 +92,7 @@ export interface HealthAnswer {
   body?: { cancel(): Promise<void> } | null;
 }
 
-export interface LaunchDeps {
+export interface LaunchDeps extends CheckDeps {
   /** Step (1b) (M2.3a's `createLaunchDir`): `paths` absolute, in argument order. */
   createLaunchDir(agentDir: string, nonce: string, paths: readonly string[]): Promise<LaunchDirResult>;
   /** Removes a launch dir recursively (M2.9: `rm(dir, {recursive: true, force: true})`). Called only with the
@@ -106,6 +114,7 @@ export type CommandDeps = FactDeps & LaunchDeps & { pi: CommandPi };
 const SEED_BYTES = 4;
 const hex = (bytes: Uint8Array): string => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 const cannotStart = (why: string): string => `${COMMAND_NAME}: cannot start: ${why}`;
+const notStarted = (why: string): string => `${COMMAND_NAME}: not started: ${why}`;
 
 const realOr = async (deps: FactDeps, path: string): Promise<string> => {
   try {
@@ -182,6 +191,7 @@ async function gitFacts(deps: FactDeps, cwd: string): Promise<GitFacts | null> {
     toplevel,
     commonDir,
     hasHead: head.code === 0,
+    head: head.code === 0 ? head.stdout.trim() : null,
     // 1 = no HEAD (git's verdict, silent under --quiet); anything else is unknown: P6 fails naming it
     ...(head.code === 0 || head.code === 1 ? {} : { headError: gitFailure("git rev-parse --verify HEAD", head) }),
     porcelain: status.stdout,
@@ -197,6 +207,17 @@ async function branchFact(deps: FactDeps, cwd: string, ref: string): Promise<Bra
   return { ref, exists: false, error: gitFailure("git show-ref", r) };
 }
 
+/** P14: the file as the checked commit holds it. git lists nothing for a path that is not there. */
+async function checksFact(deps: FactDeps, cwd: string, head: string): Promise<ChecksFile | null> {
+  const listed = await git(deps, cwd, "ls-tree", "-z", "--full-tree", head, "--", CHECKS_PATH);
+  if (listed.code !== 0) return checksUnreadable(gitFailure("git ls-tree", listed));
+  if (listed.stdout === "") return null;
+  const blob = /^100\d{3} blob ([0-9a-f]+)\t/.exec(listed.stdout)?.[1];
+  if (blob === undefined) return checksUnreadable("it is not a regular file");
+  const file = await git(deps, cwd, "cat-file", "blob", blob);
+  return file.code === 0 ? parseChecksFile(file.stdout) : checksUnreadable(gitFailure("git cat-file", file));
+}
+
 async function versionFact(deps: FactDeps, cwd: string): Promise<VersionFact> {
   const r = await git(deps, cwd, "--version");
   return { printed: r.stdout, ...(r.code === 0 ? {} : { error: gitFailure("git --version", r) }) };
@@ -208,7 +229,7 @@ interface Gathered {
   readonly cfg: SdlcConfig | null;
 }
 
-/** Activate the read tools (P11), then gather P0–P13's facts. `text` is the command's argument text. */
+/** Activate the read tools (P11), then gather P0–P14's facts. `text` is the command's argument text. */
 export async function gather(deps: FactDeps, text: string, ctx: CommandContext): Promise<Gathered> {
   activateReadTools(deps, ctx);
   const idle = ctx.isIdle();
@@ -235,6 +256,7 @@ export async function gather(deps: FactDeps, text: string, ctx: CommandContext):
   const identity = await git(deps, ctx.cwd, "var", "GIT_COMMITTER_IDENT");
   // only slices built at the same time are merged, and only merging needs a newer git than 0.3 did
   const gitVersion = cfg !== null && batchWidth(cfg) > 1 ? await versionFact(deps, ctx.cwd) : null;
+  const checks = repo === null || repo.head === null ? null : await checksFact(deps, ctx.cwd, repo.head);
   const contextFiles = args.ok ? await deps.contextFacts(args.context, ctx.cwd) : [];
   const now = deps.pi.getActiveTools();
 
@@ -255,6 +277,7 @@ export async function gather(deps: FactDeps, text: string, ctx: CommandContext):
     readToolsActive: READ_TOOLS.every((t) => now.includes(t)),
     contextFiles,
     gitVersion,
+    checks,
   };
   return { facts, cfg };
 }
@@ -279,18 +302,52 @@ async function showTierNotice(deps: LaunchDeps, ctx: CommandContext): Promise<vo
   }
 }
 
-/** The command `{description, handler}` for `pi.registerCommand(COMMAND_NAME, …)`. */
+/** The check that the facts name, for a commit they name too; null when the repository names none. */
+function namedCheck({ checks, git }: PrecheckFacts): Pick<SuiteWork, "repo" | "command" | "head"> | null {
+  return checks?.ok === true && git !== null && git.head !== null ? { repo: git.toplevel, command: checks.suiteCheck, head: git.head } : null;
+}
+
+/** The command `{description, handler}` for `pi.registerCommand(COMMAND_NAME, …)`; `close` for pi's `session_shutdown`. */
 export function makeCommand(deps: CommandDeps) {
+  const closing = new AbortController();
+  const quit = closing.signal;
+  const quitting = new Promise<void>((done) => quit.addEventListener("abort", () => done(), { once: true }));
+  /** The launch that is not done yet. */
+  let active: Promise<void> | null = null;
+
+  /** The check, then, minutes later, what the first prechecks said once more. */
+  async function checked(text: string, ctx: CommandContext, work: SuiteWork): Promise<Checked> {
+    const r = await checkFirst(deps, ctx, work, quit);
+    if (!r.ok) return r;
+    if (!ctx.isIdle()) ctx.ui.notify("The repository's check is done. The run starts when this session is idle.", "info");
+    await Promise.race([ctx.waitForIdle(), quitting]);
+    const again = quit.aborted ? undefined : await Promise.race([gather(deps, text, ctx), quitting]);
+    if (again === undefined) return QUIT;
+    const { facts } = again;
+    const head = facts.git?.head ?? null;
+    if (head !== null && head !== work.head) {
+      return { ok: false, type: "error", why: `HEAD moved from ${shortId(work.head)} to ${shortId(head)} while the repository's check ran; run /sdlc-hybrid again` };
+    }
+    const verdict = evaluatePrechecks(facts);
+    return verdict.ok ? r : { ok: false, type: "error", why: `since the repository's check began, this has changed:${verdict.errors.map((e) => `\n- ${e.check} ${e.message}`).join("")}` };
+  }
+
   async function launch(text: string, ctx: CommandContext): Promise<void> {
-    const { facts, cfg } = await gather(deps, text, ctx);
+    const gathered = await Promise.race([gather(deps, text, ctx), quitting]);
+    if (gathered === undefined) return;
+    const { facts, cfg } = gathered;
     const verdict = evaluatePrechecks(facts);
     const args = facts.args;
     if (!verdict.ok || !args.ok || cfg === null) {
       ctx.ui.notify(formatPrecheckFailure(verdict.errors), "error");
       return;
     }
-    ctx.ui.notify(START_NOTICE, "info");
-    await showTierNotice(deps, ctx);
+    const announce = async (notice: string): Promise<void> => {
+      ctx.ui.notify(notice, "info");
+      await showTierNotice(deps, ctx);
+    };
+    const check = namedCheck(facts);
+    if (check === null) await announce(`${START_NOTICE}\n${NO_CHECKS_HINT}`); // one text: of two in a row pi's terminal keeps the last
     const seed = hex(deps.random.bytes(SEED_BYTES));
     const nonce = deps.random.uuid();
     const paths = args.context.map((arg) => resolveContextPath(ctx.cwd, arg)); // as P12 stat'ed them
@@ -299,15 +356,28 @@ export function makeCommand(deps: CommandDeps) {
       ctx.ui.notify(cannotStart(dir.reason), "error");
       return;
     }
+    const giveUp = async (why: string, type: "error" | "info"): Promise<void> => {
+      const text = why + (await removeLaunchDir(deps, dir.dir));
+      if (!quit.aborted) ctx.ui.notify(type === "error" ? cannotStart(text) : notStarted(text), type);
+    };
+    let suite: Pick<LaunchParams, "suite"> = {};
+    if (check !== null) {
+      const first = await checked(text, ctx, { ...check, dir: dir.dir, ms: cfg.timeouts.checkMs })
+        .catch((e: unknown): Checked => ({ ok: false, why: message(e), type: "error" }));
+      if (!first.ok) return giveUp(first.why, first.type);
+      suite = { suite: first.suite };
+      await announce(START_NOTICE);
+    }
     const tier = args.tier === undefined ? {} : { tierFloor: args.tier };
     const repo = facts.git === null ? {} : { repo: facts.git.toplevel };
     let recorded = false;
     let why: string;
     try {
-      const call = buildLaunchCall({ task: args.task, ...tier, seed, nonce, startContext: dir.startContext, ...repo }, launchConcurrency(cfg));
+      const call = buildLaunchCall({ task: args.task, ...tier, seed, nonce, startContext: dir.startContext, ...repo, ...suite }, launchConcurrency(cfg));
       const r = await deps.launches.record(call);
       recorded = r.ok;
       if (!r.ok) why = r.reason;
+      else if (quit.aborted) why = QUIT.why;
       // H2: no await between this check and the send (pi rejects a message during a run outside this handler)
       else if (!ctx.isIdle()) why = "the session became busy while the launch was prepared; run /sdlc-hybrid again";
       else {
@@ -326,16 +396,32 @@ export function makeCommand(deps: CommandDeps) {
     }
     // M1: undo this call's own steps only: its pending nonce (never one a throwing record did not record), its dir
     if (recorded) deps.launches.discard(nonce);
-    ctx.ui.notify(cannotStart(why + (await removeLaunchDir(deps, dir.dir))), "error");
+    await giveUp(why, "error");
   }
 
   /** Never throws: an unexpected error (a programming error of a step) is one error notification. */
   async function handler(text: string, ctx: CommandContext): Promise<void> {
-    try {
-      await launch(text, ctx);
-    } catch (e) {
-      ctx.ui.notify(cannotStart(message(e)), "error");
+    if (quit.aborted) return; // while pi ends it still starts a command that waited in its queue
+    if (active !== null) {
+      ctx.ui.notify(cannotStart("another launch of this session is not done yet"), "error");
+      return;
     }
+    active = launch(text, ctx)
+      .catch((e: unknown) => {
+        if (!quit.aborted) ctx.ui.notify(cannotStart(message(e)), "error");
+      })
+      .finally(() => (active = null));
+    await active;
   }
-  return { description: COMMAND_DESCRIPTION, handler };
+
+  /** pi's `session_shutdown`: ends a check and what it has started, and removes what the launch has made. */
+  async function close(): Promise<void> {
+    closing.abort();
+    if (active === null) return;
+    const ignore = (): void => undefined; // pi listens no more: a further Ctrl-C would end it with the check still running
+    process.on("SIGINT", ignore);
+    await active;
+    process.off("SIGINT", ignore);
+  }
+  return { description: COMMAND_DESCRIPTION, handler, close };
 }

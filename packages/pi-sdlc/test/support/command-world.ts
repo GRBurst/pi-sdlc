@@ -1,7 +1,8 @@
 // M2.7: a fake world for the `/sdlc-hybrid` command handler: pi (tools, messages), the command context
 // (cwd, idle, notifications), `git` through a scripted `exec`, `fetch`, `realpath`, the config file and
-// the `--context` facts. Every call is recorded. The default world passes every precheck P0–P13 in
+// the `--context` facts. Every call is recorded. The default world passes every precheck P0–P14 in
 // `/repo` (`git` answers a clean repo with a commit and an identity, no feature branch, version 2.41.0).
+import type { SuiteEnd, SuiteWork } from "../../src/adapter/suite-check.ts";
 import type { LaunchCall } from "../../src/core/launch.ts";
 import type { ContextFileFact } from "../../src/core/precheck.ts";
 import { defaultConfig } from "./config-fixture.ts";
@@ -43,6 +44,14 @@ export interface WorldOptions {
   agentDir?: string;
   /** removeLaunchDir fails with this message. */
   removeFails?: string;
+  /** The repository's check: how it ends (absent → green); a function gets the stop signal. */
+  suite?: SuiteEnd | ((work: SuiteWork, stop: AbortSignal) => Promise<SuiteEnd>);
+  /** The owner's answer to a dialog, by its title; `undefined` closes it (Esc). A dialog of a title that is not matched stays open until it is closed. */
+  answers?: readonly (readonly [RegExp, string | undefined])[];
+  /** pi's mode (absent → "tui"); "print" has no dialog. */
+  mode?: "tui" | "rpc" | "print";
+  /** `ctx.waitForIdle()` (absent → at once). */
+  untilIdle?: () => Promise<void>;
   /** The tier audit's answer (`tierNotice`): a notice, none (absent), or a function that may throw. */
   tierNotice?: string | (() => Promise<string | null>);
 }
@@ -50,18 +59,28 @@ export interface WorldOptions {
 export const SEED_BYTES = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04];
 export const NONCE = "6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b";
 
+/** The id of `HEAD`, and git's question for the checks file in it. */
+export const HEAD = "0123456789abcdef0123456789abcdef01234567";
+export const CHECKS_KEY = `ls-tree -z --full-tree ${HEAD} -- .pi-sdlc/checks.json`;
+/** git's answers for a repository whose checks file holds `text`. */
+export const checksFile = (text: string): Record<string, ExecAnswer> => ({
+  [CHECKS_KEY]: { code: 0, stdout: `100644 blob ${"b".repeat(40)}\t.pi-sdlc/checks.json\0` },
+  [`cat-file blob ${"b".repeat(40)}`]: { code: 0, stdout: text },
+});
+
 export const REPO = "/repo";
 export const HOME = "/home/u";
 export const ALL_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", "workflow"];
 
-/** `git` 2.41.0 in a clean repository at `top`: a commit, no feature branch, an identity. */
 /** The version the world's command gives the launch line. */
 export const WORLD_VERSION = "9.8.7";
 
+/** `git` 2.41.0 in a clean repository at `top`: a commit without a checks file, no feature branch, an identity. */
 export function cleanRepo(top = REPO): Record<string, ExecAnswer> {
   return {
     "rev-parse --show-toplevel --git-common-dir": { code: 0, stdout: `${top}\n.git\n` },
-    "rev-parse --verify --quiet HEAD": { code: 0, stdout: "0123456789abcdef0123456789abcdef01234567\n" },
+    "rev-parse --verify --quiet HEAD": { code: 0, stdout: `${HEAD}\n` },
+    [CHECKS_KEY]: { code: 0, stdout: "" },
     "status --porcelain --untracked-files=normal": { code: 0, stdout: "" },
     "var GIT_COMMITTER_IDENT": { code: 0, stdout: "U <u@example.org> 1700000000 +0000\n" },
     "--version": { code: 0, stdout: "git version 2.41.0\n" },
@@ -82,6 +101,12 @@ export function makeWorld(o: WorldOptions = {}) {
     /** `pi.appendEntry(type, data)` calls. */
     entries: [] as { type: string; data: unknown }[],
     notes: [] as Note[],
+    /** Dialogs, in order; `closed`: their signal was aborted. */
+    asked: [] as { title: string; options: string[]; closed: boolean }[],
+    /** `ctx.ui.setStatus` texts, `undefined` when it is cleared. */
+    status: [] as (string | undefined)[],
+    suites: [] as SuiteWork[],
+    outputs: [] as { path: string; text: string }[],
     contextFacts: [] as { paths: string[]; cwd: string }[],
     reads: [] as string[],
     launchDirs: [] as { agentDir: string; nonce: string; paths: string[] }[],
@@ -89,7 +114,7 @@ export function makeWorld(o: WorldOptions = {}) {
     /** `tierNotice()` calls. */
     tierNotices: 0,
     random: [] as string[],
-    /** The order of the visible steps: `notify:<type>`, `launchDir`, `record`, `entry`, `send`. */
+    /** The order of the visible steps: `notify:<type>`, `ask`, `launchDir`, `suite`, `output`, `record`, `entry`, `send`. */
     events: [] as string[],
   };
   const tools = o.tools ?? ALL_TOOLS;
@@ -115,9 +140,23 @@ export function makeWorld(o: WorldOptions = {}) {
       const n = idleCalls++;
       return typeof o.idle === "function" ? o.idle(n) : (o.idle ?? true);
     },
+    mode: o.mode ?? "tui",
+    hasUI: o.mode !== "print",
+    waitForIdle: o.untilIdle ?? (async () => undefined),
     ui: {
       notify: (message: string, type?: string) =>
         void (log.events.push(`notify:${type ?? "info"}`), log.notes.push({ message, type: type ?? "info" })),
+      setStatus: (_key: string, text: string | undefined) => void log.status.push(text),
+      select: (title: string, options: string[], { signal }: { signal?: AbortSignal } = {}): Promise<string | undefined> => {
+        log.events.push("ask");
+        const dialog = { title, options, closed: false };
+        log.asked.push(dialog);
+        const answer = o.answers?.find(([about]) => about.test(title));
+        return new Promise((done) => {
+          signal?.addEventListener("abort", () => (dialog.closed = true, done(undefined)), { once: true });
+          if (answer !== undefined) done(answer[1]);
+        });
+      },
     },
   };
   const cfgOpt = o.config;
@@ -164,6 +203,12 @@ export function makeWorld(o: WorldOptions = {}) {
       const dir = `${agentDir}/pi-sdlc/launch/${nonce}`;
       return { ok: true as const, dir, startContext: paths.map((p, i) => ({ path: `${dir}/context/${i + 1}-${p.split("/").pop()}`, bytes: 10 * (i + 1) })) };
     },
+    runSuite: async (work: SuiteWork, stop: AbortSignal): Promise<SuiteEnd> => {
+      log.events.push("suite");
+      log.suites.push(work);
+      return typeof o.suite === "function" ? o.suite(work, stop) : (o.suite ?? { outcome: { kind: "green" }, left: null });
+    },
+    writeOutput: async (path: string, text: string): Promise<void> => void (log.events.push("output"), log.outputs.push({ path, text })),
     tierNotice: (): Promise<string | null> => {
       log.tierNotices++;
       const n = o.tierNotice;
@@ -190,7 +235,7 @@ export function makeWorld(o: WorldOptions = {}) {
       uuid: () => (log.random.push("uuid"), NONCE),
     },
   };
-  return { deps, ctx, log, activeNow: () => [...active] };
+  return { deps, ctx, log, git, activeNow: () => [...active] };
 }
 
 /** The check ids of an error notification made by `formatPrecheckFailure` (`- P<n> …` lines). */

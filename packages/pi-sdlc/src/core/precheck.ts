@@ -1,8 +1,10 @@
-// The launch prechecks P0–P13 of `/sdlc-hybrid` (spec §7). Pure: the host gathers the facts (`git` via
+// The launch prechecks P0–P14 of `/sdlc-hybrid` (spec §7). Pure: the host gathers the facts (`git` via
 // `execFile` in `ctx.cwd`, `fetch`, stat) and this module judges them; no node, pi or pew imports.
 // Every failing check is reported, not the first one (the owner fixes them in one go).
 import { clip } from "./decode.ts";
 import type { ParsedArgs } from "./launch-args.ts";
+import { CHECKS_PATH } from "./repo-checks.ts";
+import type { ChecksFile } from "./repo-checks.ts";
 import { oneLine } from "./text.ts";
 
 /** P3: the longest task, in UTF-16 code units. */
@@ -13,7 +15,7 @@ export const LOCAL_HEALTH_TIMEOUT_MS = 3000;
 export const CONTEXT_MAX_BYTES = 262144;
 /** P13: the git that knows `--attr-source`, which merging slices built in parallel needs. */
 const MIN_GIT = { major: 2, minor: 41 } as const;
-/** P6–P8, P13: the longest git error text in a message, in UTF-8 bytes (one line, then clipped). */
+/** P6–P8, P13, P14: the longest git error text in a message, in UTF-8 bytes (one line, then clipped). */
 export const GIT_ERROR_MAX_BYTES = 300;
 
 /** One `--context` file as `stat` saw it. `bytes` is its size (0 when it does not exist). */
@@ -33,6 +35,7 @@ export interface GitFacts {
   toplevel: string; // `git rev-parse --show-toplevel`
   commonDir: string; // `realpath(git rev-parse --git-common-dir)`
   hasHead: boolean; // `git rev-parse --verify HEAD` = 0
+  head: string | null; // the id it printed
   /** `rev-parse --verify HEAD` answered neither 0 nor 1 (1 = no HEAD): its exit and stderr; P6 fails naming it. */
   headError?: string;
   porcelain: string; // `git status --porcelain --untracked-files=normal`, as printed
@@ -76,9 +79,10 @@ export interface PrecheckFacts {
   readToolsActive: boolean; // P11: grep, find and ls active after the handler's activation step
   contextFiles: ContextFileFact[]; // P12, in argument order
   gitVersion: VersionFact | null; // P13: null = not asked (no two slices are built at the same time, or P2 fails)
+  checks: ChecksFile | null; // P14: `.pi-sdlc/checks.json` in the commit HEAD names; null = it has none (or there is no commit)
 }
 
-export type PrecheckId = `P${0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13}`;
+export type PrecheckId = `P${0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14}`;
 export interface PrecheckError {
   check: PrecheckId;
   message: string;
@@ -188,8 +192,13 @@ export function evaluatePrechecks(f: PrecheckFacts): PrecheckVerdict {
   const oldGit = f.gitVersion === null ? null : gitVersionError(f.gitVersion);
   if (oldGit !== null) fail("P13", oldGit);
 
+  if (f.checks !== null && !f.checks.ok) for (const e of f.checks.errors) fail("P14", e);
+
   return { ok: errors.length === 0, errors };
 }
+
+/** P14: the checks file could not be read; `said` is git's text. */
+export const checksUnreadable = (said: string): ChecksFile => ({ ok: false, errors: [`cannot read ${CHECKS_PATH} (${gitText(said)})`] });
 
 /** P13's rule: why this git cannot merge slices built in parallel, or null. A version that cannot be read
  * fails too: refusing is cheap before a run, a late failure is not. */

@@ -89,6 +89,9 @@ const onTermEnded = (files: string): string => `kill -TERM -$! 2>/dev/null; rm -
 /** The user's or the plan's text under `timeout`, which puts it in a process group of its own. */
 const underTimeout = (cmd: string, n: number): string => `timeout -k ${CHECK_KILL_AFTER_S} ${seconds(n)} /bin/sh -c ${q(cmd)}`;
 
+/** The same as a program and its arguments, for the check at launch, which is no effect of a run. */
+export const checkArgv = (cmd: string, ms: number): string[] => ["timeout", "-k", String(CHECK_KILL_AFTER_S), checkSeconds(ms), "/bin/sh", "-c", cmd];
+
 /** `mark` (empty or MARK_NEW_FILES) is run between the temp file and `timeout`; the temp file is reused after it. */
 function boundedCheck(cmd: string, ms: number, mark: string): ShellCommand {
   const n = checkMillis(ms);

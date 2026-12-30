@@ -75,7 +75,7 @@ const NUL_PROBLEM = "contains a NUL character (a shell word cannot hold one)";
 const OPTION_PROBLEM = 'starts with "-" or "+" (sh -c would read it as an option)';
 
 /** Why `cmd` (a `check` or `suiteCheck`, non-blank) cannot run as `sh -c <cmd>` through `q()`, or null. */
-function commandProblem(cmd: string): string | null {
+export function commandProblem(cmd: string): string | null {
   if (cmd.includes("\u0000")) return NUL_PROBLEM;
   return cmd.startsWith("-") || cmd.startsWith("+") ? OPTION_PROBLEM : null;
 }

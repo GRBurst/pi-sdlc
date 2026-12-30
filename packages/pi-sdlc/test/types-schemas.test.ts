@@ -245,6 +245,15 @@ test("runInput: `repo` is a string and optional: a call of an older version has 
   assert.notDeepEqual(schemaErrors(SCHEMAS.runInput, { ...input, repo: null }), []);
 });
 
+test("runInput: `suite` is optional; a red one names its output, nothing else is known", () => {
+  const input = (suite?: unknown): unknown => ({ task: "t", slug: "t", seed: "00000000", nonce: "n", startContext: [], ...(suite === undefined ? {} : { suite }) });
+  const green = { command: "npm test", head: "a".repeat(40), verdict: "green" };
+  for (const good of [undefined, green, { ...green, verdict: "red", output: "/l/suite.txt" }]) assert.deepEqual(schemaErrors(SCHEMAS.runInput, input(good)), []);
+  for (const bad of [null, "green", { ...green, verdict: "amber" }, { ...green, extra: 1 }, { command: "x", verdict: "green" }]) {
+    assert.notDeepEqual(schemaErrors(SCHEMAS.runInput, input(bad)), [], JSON.stringify(bad));
+  }
+});
+
 test("sdlcResult: required fields, overview and launchDir, enums from the consts", () => {
   const s = SCHEMAS.sdlcResult as Json;
   assert.deepEqual(s.required, [

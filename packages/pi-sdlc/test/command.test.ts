@@ -11,9 +11,12 @@ import { contextFacts, createLaunchDir } from "../src/adapter/launch-dir.ts";
 import { createLaunchStore } from "../src/adapter/launch-store.ts";
 import { LAUNCH_ENTRY, LAUNCH_INSTRUCTION, START_NOTICE, buildLaunchCall, buildLaunchMessage } from "../src/core/launch.ts";
 import type { LaunchCall } from "../src/core/launch.ts";
+import { NO_CHECKS_HINT } from "../src/core/repo-checks.ts";
 import { HOME, NONCE, REPO, WORLD_VERSION, cleanRepo, makeWorld } from "./support/command-world.ts";
 import type { WorldOptions } from "./support/command-world.ts";
 
+/** What the owner reads in a repository without `.pi-sdlc/checks.json`. */
+const STARTED = `${START_NOTICE}\n${NO_CHECKS_HINT}`;
 const AGENT = `${HOME}/.pi/agent`;
 const DIR = `${AGENT}/pi-sdlc/launch/${NONCE}`;
 
@@ -33,7 +36,7 @@ const sentCall = (message: unknown): LaunchCall => {
 test("success: START_NOTICE, the launch dir, the record, then exactly one launch message, in this order", async () => {
   const w = await launch(`--tier critical --context a.md --context "/abs/b c.md" -- fix the bug`);
   assert.deepEqual(w.log.events, ["notify:info", "launchDir", "record", "entry", "send"]);
-  assert.deepEqual(w.log.notes, [{ message: START_NOTICE, type: "info" }]);
+  assert.deepEqual(w.log.notes, [{ message: STARTED, type: "info" }]);
   assert.deepEqual(w.log.random.sort(), ["bytes(4)", "uuid"]);
   assert.deepEqual(w.log.launchDirs, [{ agentDir: AGENT, nonce: NONCE, paths: [`${REPO}/a.md`, "/abs/b c.md"] }]);
   const call = buildLaunchCall({
@@ -69,7 +72,7 @@ test("the call's concurrency is the config's local + cloud, in the record and in
 
 test("v0.2.1: a `--context ~/x` is copied from the home, not from `<cwd>/~/x` (the paths P12 stat'ed)", async () => {
   const w = await launch(`--context ~/notes.md --context "~/a b.md" fix the bug`, { home: "/h" });
-  assert.deepEqual(w.log.notes, [{ message: START_NOTICE, type: "info" }]);
+  assert.deepEqual(w.log.notes, [{ message: STARTED, type: "info" }]);
   assert.deepEqual(w.log.launchDirs, [{ agentDir: "/h/.pi/agent", nonce: NONCE, paths: ["/h/notes.md", "/h/a b.md"] }]);
 });
 
@@ -94,7 +97,7 @@ test("the seed is 8 lowercase hex chars of 4 random bytes (leading zeros kept); 
 test("missing read tools: activated, one info line, then the launch proceeds", async () => {
   const w = await launch("fix the bug", { active: ["read", "bash", "workflow"] });
   assert.deepEqual(w.log.events, ["notify:info", "notify:info", "launchDir", "record", "entry", "send"]);
-  assert.equal(w.log.notes[1].message, START_NOTICE);
+  assert.equal(w.log.notes[1].message, STARTED);
   assert.equal(w.log.sent.length, 1);
 });
 
@@ -301,7 +304,7 @@ test("v0.2.2: a throwing appendEntry does not block the launch (no notification 
   };
   await makeCommand(w.deps).handler("fix the bug", w.ctx);
   assert.equal(w.log.sent.length, 1);
-  assert.deepEqual(w.log.notes, [{ message: START_NOTICE, type: "info" }]);
+  assert.deepEqual(w.log.notes, [{ message: STARTED, type: "info" }]);
   assert.deepEqual(w.log.discarded, []);
 });
 
@@ -330,14 +333,14 @@ const NOTICE = "tier question: asked in 3 of the last 10 runs that could ask (30
 test("F4 AC-13: after passed prechecks the tier notice is shown once, as a warning, and the launch goes on", async () => {
   const w = await launch("fix the bug", { tierNotice: NOTICE });
   assert.equal(w.log.tierNotices, 1);
-  assert.deepEqual(w.log.notes, [{ message: START_NOTICE, type: "info" }, { message: NOTICE, type: "warning" }]);
+  assert.deepEqual(w.log.notes, [{ message: STARTED, type: "info" }, { message: NOTICE, type: "warning" }]);
   assert.deepEqual(w.log.events, ["notify:info", "notify:warning", "launchDir", "record", "entry", "send"]);
 });
 
 test("F4 AC-13: no notice, no warning", async () => {
   const w = await launch("fix the bug");
   assert.equal(w.log.tierNotices, 1);
-  assert.deepEqual(w.log.notes, [{ message: START_NOTICE, type: "info" }]);
+  assert.deepEqual(w.log.notes, [{ message: STARTED, type: "info" }]);
 });
 
 test("F4 AC-13: a refused launch reads and shows none", async () => {

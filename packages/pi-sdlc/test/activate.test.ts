@@ -37,6 +37,7 @@ import { LAUNCH_ENTRY, buildLaunchCall } from "../src/core/launch.ts";
 import type { Machine } from "../src/core/machine.ts";
 import { initialFacts, resultOf } from "../src/core/state.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
+import { gitSandbox } from "./support/git.ts";
 
 const SOURCE = "file:///x/index.ts";
 const HOME = "/h";
@@ -426,6 +427,35 @@ describe("activate: production I/O made from injectable defaults", () => {
     } finally {
       await rm(base, { recursive: true, force: true });
     }
+  });
+
+  test("the repository's check: a real one, with pi's environment; its output is for the owner alone", async () => {
+    const box = gitSandbox("sdlc-act-suite-");
+    try {
+      const git = box.git();
+      git("init", "-q");
+      git("commit", "-q", "--allow-empty", "-m", "init");
+      const d = world({ env: { ...box.env, MARK: "from pi" }, home: box.home }).one("makeCommand").args[0] as CommandDeps;
+      const dir = join(box.base, "launch");
+      await mkdir(dir);
+      const work = { repo: box.dir, dir, command: "echo $MARK; exit 1", head: git("rev-parse", "HEAD"), ms: 60_000 };
+      assert.deepEqual(await d.runSuite(work, new AbortController().signal), { outcome: { kind: "red", why: "exited 1", output: "from pi" }, left: null });
+    } finally {
+      box.remove();
+    }
+    const w = world();
+    await (w.one("makeCommand").args[0] as CommandDeps).writeOutput("/l/suite.txt", "x");
+    assert.deepEqual(w.log.writes, ["/l/suite.txt"], "call.json's writer: 0600");
+  });
+
+  test("pi's end closes the command, also when nothing of a run is to be done", async () => {
+    const w = world();
+    const command = w.one<ReturnType<typeof makeCommand>>("makeCommand").result;
+    const close = command.close;
+    let closed = 0;
+    command.close = async () => (closed++, close());
+    await (w.log.on.find((h) => h.event === "session_shutdown")?.handler as (e: unknown) => unknown)({ type: "session_shutdown", reason: "quit" });
+    assert.equal(closed, 1);
   });
 
   test("M6.28b: the store's production writer and reader: call.json 0600, and a second activate on the same agent dir passes the bound run (cold resume)", async () => {

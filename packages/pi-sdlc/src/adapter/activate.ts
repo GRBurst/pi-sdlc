@@ -39,6 +39,7 @@ import type { SessionContext } from "./owner-question.ts";
 import { OVERVIEW_ENTRY, makeOverviewRenderer } from "./overview-view.ts";
 import type { TuiConstructors } from "./overview-view.ts";
 import { RUN_STATE_EVENT, makeQuit } from "./quit.ts";
+import { runSuiteCheck } from "./suite-check.ts";
 import { readTierNotice } from "./tier-records.ts";
 import { makeBudgetMarks, makeTurnBudgetHook } from "./turn-budget.ts";
 import type { TurnBudgetHook } from "./turn-budget.ts";
@@ -238,24 +239,24 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
   pi.events?.on(RUN_STATE_EVENT, quit.stateChanged);
   pi.on("session_before_switch", quit.beforeLeave);
   pi.on("session_before_fork", quit.beforeLeave);
-  pi.on("session_shutdown", quit.shutdown);
-  pi.registerCommand(
-    COMMAND_NAME,
-    make.makeCommand({
-      pi,
-      io,
-      exec: makeExec(sys.execFile),
-      fetch: sys.fetch,
-      realpath: sys.realpath,
-      contextFacts,
-      version: VERSION,
-      createLaunchDir,
-      removeLaunchDir: (dir) => sys.rm(dir, { recursive: true, force: true }),
-      launches,
-      tierNotice: () => readTierNotice(launches.agentDir),
-      random: sys.random,
-    }),
-  );
+  const command = make.makeCommand({
+    pi,
+    io,
+    exec: makeExec(sys.execFile),
+    fetch: sys.fetch,
+    realpath: sys.realpath,
+    contextFacts,
+    version: VERSION,
+    createLaunchDir,
+    removeLaunchDir: (dir) => sys.rm(dir, { recursive: true, force: true }),
+    runSuite: (work, stop) => runSuiteCheck(work, stop, sys.env),
+    writeOutput: sys.writeFile,
+    launches,
+    tierNotice: () => readTierNotice(launches.agentDir),
+    random: sys.random,
+  });
+  pi.on("session_shutdown", async (event) => void (await Promise.all([quit.shutdown(event), command.close()])));
+  pi.registerCommand(COMMAND_NAME, command);
   pi.registerEntryRenderer(OVERVIEW_ENTRY, make.makeOverviewRenderer(deps.tui));
   pi.registerEntryRenderer(LAUNCH_ENTRY, make.makeLaunchRenderer(deps.tui));
 }

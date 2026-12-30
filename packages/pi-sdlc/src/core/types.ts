@@ -68,6 +68,10 @@ export interface StartContextItem {
   bytes: number;
 }
 
+/** What the repository's own check (`.pi-sdlc/checks.json`) said of the commit `head` at launch. `output`: the file with the end of what a
+ * red one printed; the owner started the run all the same. */
+export type LaunchSuite = { command: string; head: string } & ({ verdict: "green" } | { verdict: "red"; output: string });
+
 export interface RunInput {
   task: string;
   slug: string;
@@ -76,6 +80,7 @@ export interface RunInput {
   nonce: string;
   startContext: StartContextItem[]; // D20 snapshot; [] without context
   repo?: string; // the top level of the checkout; absent in a call of a version before 0.6
+  suite?: LaunchSuite; // absent: the repository names no check
 }
 
 /** The kinds of a requirement (spec §14.3, X2): acceptance criterion, invariant, forbidden behaviour, contract. */

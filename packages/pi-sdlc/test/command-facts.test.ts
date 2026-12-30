@@ -1,11 +1,11 @@
-// M2.7a: the facts of `/sdlc-hybrid` (spec §7 P0–P13, the read-tools activation, §15): each failing
+// M2.7a: the facts of `/sdlc-hybrid` (spec §7 P0–P14, the read-tools activation, §15): each failing
 // fact alone → one error notification naming exactly its check, no message, no launch dir, no record.
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { GIT_TIMEOUT_MS, gather, makeCommand } from "../src/adapter/command.ts";
 import { START_NOTICE } from "../src/core/launch.ts";
 import { LOCAL_HEALTH_TIMEOUT_MS, evaluatePrechecks } from "../src/core/precheck.ts";
-import { ALL_TOOLS, HOME, REPO, cleanRepo, failedChecks, makeWorld } from "./support/command-world.ts";
+import { ALL_TOOLS, CHECKS_KEY, HEAD, HOME, REPO, checksFile, cleanRepo, failedChecks, makeWorld } from "./support/command-world.ts";
 import type { WorldOptions } from "./support/command-world.ts";
 
 const TASK = "fix the bug";
@@ -25,7 +25,8 @@ test("the default world passes every check; git runs in ctx.cwd; nothing is acti
   const w = makeWorld();
   const facts = await gatherFacts(w.deps, TASK, w.ctx);
   assert.deepEqual(evaluatePrechecks(facts), { ok: true, errors: [] });
-  assert.deepEqual(facts.git, { toplevel: REPO, commonDir: `${REPO}/.git`, hasHead: true, porcelain: "" });
+  assert.deepEqual(facts.git, { toplevel: REPO, commonDir: `${REPO}/.git`, hasHead: true, head: HEAD, porcelain: "" });
+  assert.equal(facts.checks, null);
   assert.deepEqual(facts.branch, { ref: "refs/heads/sdlc/fix-the-bug", exists: false });
   assert.deepEqual(facts.partial, { ref: "refs/heads/sdlc/fix-the-bug-partial", exists: false });
   assert.equal(facts.localHealth, null);
@@ -63,6 +64,10 @@ const CASES: [string, string, WorldOptions, string?][] = [
   ["P11", "read tools cannot be activated", { active: ["read", "bash", "workflow"], ignored: ["grep", "find", "ls"] }],
   ["P12", "context file missing", { context: { "a.md": { exists: false, regular: false, readable: false, bytes: 0 } } }, `--context a.md ${TASK}`],
   ["P13", "git older than 2.41", { git: repoWith({ "--version": { code: 0, stdout: "git version 2.40.1\n" } }) }],
+  ["P14", "AC-A7: a checks file with a wrong version", { git: repoWith(checksFile('{"version":2,"suiteCheck":"npm test"}')) }],
+  ["P14", "a checks file that is a symbolic link", { git: repoWith({ [CHECKS_KEY]: { code: 0, stdout: `120000 blob ${"b".repeat(40)}\t.pi-sdlc/checks.json\0` } }) }],
+  ["P14", "git cannot list the commit (fail closed)", { git: repoWith({ [CHECKS_KEY]: { code: 128, stderr: "fatal: x" } }) }],
+  ["P14", "git cannot read the file (fail closed)", { git: repoWith({ ...checksFile("{}"), [`cat-file blob ${"b".repeat(40)}`]: { code: null } }) }],
 ];
 
 for (const [check, what, o, text] of CASES) {
@@ -78,6 +83,19 @@ for (const [check, what, o, text] of CASES) {
     assert.deepEqual(w.log.random, []);
   });
 }
+
+test("the checks file is read from the commit HEAD names, not from the checkout", async () => {
+  const w = makeWorld({ git: repoWith(checksFile('{"version":1,"suiteCheck":"npm test"}')) });
+  assert.deepEqual((await gatherFacts(w.deps, TASK, w.ctx)).checks, { ok: true, suiteCheck: "npm test" });
+});
+
+test("P14 names what git said; without a commit nothing is read", async () => {
+  const w = await runHandler({ git: repoWith({ [CHECKS_KEY]: { code: 128, stderr: "fatal: not a tree object" } }) });
+  assert.ok(w.log.notes.some((n) => n.message.includes("P14 cannot read .pi-sdlc/checks.json (git ls-tree exited 128: fatal: not a tree object)")), JSON.stringify(w.log.notes));
+  const none = makeWorld({ git: repoWith({ "rev-parse --verify --quiet HEAD": { code: 1 } }) });
+  assert.equal((await gatherFacts(none.deps, TASK, none.ctx)).checks, null);
+  assert.ok(!none.log.exec.some((e) => e.args[0] === "ls-tree"));
+});
 
 test("P3: parseCommandArgs' errors are reported as typed", async () => {
   const w = await runHandler({}, `--tier bogus --what ${TASK}`);
@@ -283,7 +301,7 @@ test("L2: every git call carries the command's timeout (GIT_TIMEOUT_MS), in ctx.
   assert.ok(Number.isFinite(GIT_TIMEOUT_MS) && GIT_TIMEOUT_MS > 0);
   assert.deepEqual(
     w.log.exec.map((e) => [e.file, e.args[0], e.timeoutMs]),
-    [["git", "rev-parse", GIT_TIMEOUT_MS], ["git", "rev-parse", GIT_TIMEOUT_MS], ["git", "status", GIT_TIMEOUT_MS], ["git", "show-ref", GIT_TIMEOUT_MS], ["git", "show-ref", GIT_TIMEOUT_MS], ["git", "var", GIT_TIMEOUT_MS], ["git", "--version", GIT_TIMEOUT_MS]],
+    [["git", "rev-parse", GIT_TIMEOUT_MS], ["git", "rev-parse", GIT_TIMEOUT_MS], ["git", "status", GIT_TIMEOUT_MS], ["git", "show-ref", GIT_TIMEOUT_MS], ["git", "show-ref", GIT_TIMEOUT_MS], ["git", "var", GIT_TIMEOUT_MS], ["git", "--version", GIT_TIMEOUT_MS], ["git", "ls-tree", GIT_TIMEOUT_MS]],
   );
 });
 

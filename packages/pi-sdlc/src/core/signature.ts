@@ -34,7 +34,7 @@ export function checkTail(output: string, maxBytes: number = CHECK_TAIL_BYTES): 
   return points.slice(start).join("");
 }
 
-const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
+export const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
 
 /** Strips ANSI escapes, maps digit runs to `#`, collapses whitespace runs to one space, trims. */
 export function norm(text: string): string {

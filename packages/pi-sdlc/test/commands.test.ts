@@ -12,6 +12,7 @@ import {
   READ_STDERR_BYTES,
   READ_TIMEOUT_MS,
   boundedReadCmd,
+  checkArgv,
   checkCmd,
   checkSeconds,
   classifyCheck,
@@ -206,6 +207,14 @@ describe("userCheckCmd", () => {
   });
   test("a marking that fails is exit 125: the wrapper's own failure, `error` and never a `fail`", () => {
     assert.deepEqual(classifyCheck(out(125), 1000), { outcome: "error", detail: "check could not run (exit 125)" });
+  });
+});
+
+describe("checkArgv", () => {
+  test("the same bound and the same shell as userCheckCmd, for a program started without a shell", () => {
+    assert.deepEqual(checkArgv("it's", 1500.2), ["timeout", "-k", "10", "1.501", "/bin/sh", "-c", "it's"]);
+    assert.ok(userCheckCmd("it's", 1500.2).cmd.includes(checkArgv("it's", 1500.2).slice(0, -1).join(" ")));
+    assert.throws(() => checkArgv("x", 0), RangeError);
   });
 });
 

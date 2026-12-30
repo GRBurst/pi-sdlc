@@ -260,6 +260,12 @@ const runInput = {
       },
     },
     repo: str,
+    suite: {
+      type: "object",
+      additionalProperties: false,
+      required: ["command", "head", "verdict"],
+      properties: { command: str, head: str, verdict: { type: "string", enum: ["green", "red"] }, output: str },
+    },
   },
 };
 

@@ -1,4 +1,4 @@
-// Launch prechecks P0–P13 and the launch call (spec §7, D7, D20, G1/G2). Pure: the facts are plain data
+// Launch prechecks P0–P14 and the launch call (spec §7, D7, D20, G1/G2). Pure: the facts are plain data
 // (gathered by host code in M2.7). Property tests run over a seeded PRNG: deterministic, no Math.random.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
@@ -56,6 +56,7 @@ function good(): PrecheckFacts {
       toplevel: "/work/repo",
       commonDir: "/work/repo/.git",
       hasHead: true,
+      head: "0123456789abcdef0123456789abcdef01234567",
       porcelain: "",
     },
     branch: { ref: "refs/heads/feature/add-a-feature", exists: false },
@@ -65,6 +66,7 @@ function good(): PrecheckFacts {
     readToolsActive: true,
     contextFiles: [],
     gitVersion: { printed: "git version 2.41.0\n" },
+    checks: null,
   };
 }
 const file = (arg: string, over: Partial<PrecheckFacts["contextFiles"][number]> = {}): PrecheckFacts["contextFiles"][number] => ({
@@ -117,6 +119,7 @@ describe("evaluatePrechecks: each fact alone yields exactly its error", () => {
     ["P11", (f) => void (f.readToolsActive = false), /grep.*find.*ls/],
     ["P12", (f) => void (f.contextFiles = [file("n.md", { exists: false })]), /n\.md/],
     ["P13", (f) => void (f.gitVersion = { printed: "git version 2.40.1\n" }), /2\.40\.1/],
+    ["P14", (f) => void (f.checks = { ok: false, errors: [".pi-sdlc/checks.json: version: must be 1"] }), /checks\.json: version: must be 1/],
   ];
   for (const [id, mutate, re] of alone) {
     test(`${id}`, () => {
@@ -135,6 +138,15 @@ describe("evaluatePrechecks: each fact alone yields exactly its error", () => {
       assert.equal(evaluatePrechecks(f).ok, false, id);
       assert.deepEqual(evaluatePrechecks(good()), { ok: true, errors: [] }, id);
     }
+  });
+});
+
+describe("P14: the repository's checks file", () => {
+  test("a valid file and no file pass; each error of a broken one is named, last", () => {
+    for (const checksFile of [null, { ok: true, suiteCheck: "npm test" }] as const) assert.deepEqual(checks({ ...good(), checks: checksFile }), []);
+    assert.deepEqual(errs({ ...good(), gitVersion: { printed: "git version 2.40.1\n" }, checks: { ok: false, errors: ["a", "b"] } }).slice(1), [
+      { check: "P14", message: "a" }, { check: "P14", message: "b" },
+    ]);
   });
 });
 
@@ -927,6 +939,19 @@ describe("sameCall", () => {
       m.args[field] = m.args[field] + "x";
       assert.equal(sameCall(c, m), false, field);
     }
+  });
+});
+
+describe("the repository's check in the call", () => {
+  test("it is the last key, copied; without it there is no key", () => {
+    const p: LaunchParams = { task: "a b", seed: "00000000", nonce: "n", startContext: [] };
+    const suite = { command: "npm test", head: "a".repeat(40), verdict: "red", output: "/l/suite.txt" } as const;
+    const { args } = buildLaunchCall({ ...p, tierFloor: "low", suite });
+    assert.deepEqual(Object.keys(args), ["task", "slug", "tierFloor", "seed", "nonce", "startContext", "suite"]);
+    assert.deepEqual(args.suite, suite);
+    assert.notEqual(args.suite, suite);
+    assert.ok(!("suite" in buildLaunchCall(p).args));
+    assert.ok(!sameCall(args, { ...args, suite: { ...suite, verdict: "green" } }), "G2 sees a changed verdict");
   });
 });
 
