@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "suiteCheck": "node --test --experimental-strip-types $(ls packages/pi-sdlc/test/*.test.ts | grep -vE '/(config-resume|e2e|machine-finalize|machine-properties|machine-wave|machine-wave-git|partial-branch-git|resume|slice-merge|slice-wave)[.]test[.]ts$')"
+}

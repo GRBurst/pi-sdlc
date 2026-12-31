@@ -2,6 +2,8 @@
 
 - Tests: `node --test --experimental-strip-types packages/pi-sdlc/test/*.test.ts` in the worktree's root, about 6
   minutes. The glob matters: without it the files of test support are counted as tests. One file alone while you work.
+- `.pi-sdlc/checks.json` names the fast part as the suite check: all test files but the ten slowest. A slice that changes
+  what one of those ten tests names that file in its own `check`.
 - Nix checks: `nix build --no-link .#checks.x86_64-linux.<name>`; `git add` new files first, or nix does not see them.
   If the cache directory of nix is denied, set `XDG_CACHE_HOME` to a git-ignored directory in the repository.
 - `packages/pi-sdlc/src/core` is pure: no clock, no node, pi or pew imports. Effects are in `src/adapter`.
