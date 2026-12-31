@@ -1046,7 +1046,7 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
       ["a second round because of a forgotten mark, then accepted", having((t) => marks(t) >= 0 && t.effects.some((e) => e.kind === "agent" && e.label === "plan:-:1" && e.prompt.includes("no slice lists it in `creates`"))), 20],
       ["a plan rejected for it", having((t) => t.result.status === "plan_rejected" && t.result.message.includes("no slice lists it in `creates`")), 10],
       ["an unmarked plan accepted, the listing failed", having((t) => marks(t) === 0 && warned(t, "language listing:")), 5],
-      ["an adjustment slice refused for it", having((t) => warned(t, "no slice lists it in `creates`")), 5],
+      ["an adjustment slice built without a mark", having((t) => t.run.adjust !== null && t.effects.some((e) => e.kind === "agent" && e.label === "plan_review:-:adj" && e.prompt.includes("does not mark as new"))), 5],
     ];
     assert.deepEqual(reached.filter(([, n, min]) => n < min), [], JSON.stringify(reached));
     const planPhase = PHASES.plan;
@@ -1526,7 +1526,7 @@ const AFTER_USAGE = P("no effect naming a slice after the usage");
 const USAGE_ENDS = P("one usage, only the archive write after it, the run ends outside every scope");
 const CP_BEFORE_OPEN = P("every checkpoint before the first openWorktree");
 const LANGUAGES_FIRST = P("the language listing directly after the launch HEAD read, before recon");
-const PATHS_EXIST = P("every path of an accepted plan is tracked or marked as new");
+const PATHS_EXIST = P("every path of an accepted plan is tracked or marked as new, or its review is asked");
 const C1_AFTER = P("every C1 after the brief agent and the launch write");
 const LISTING = P("the context listing only in recon, design, brief and plan");
 const CP_VALID = P("every checkpoint passes the validateCheckpoint mirror");
@@ -1578,7 +1578,7 @@ const MUTATIONS: Mutation[] = [
   { name: "the language listing comes after recon", property: LANGUAGES_FIRST, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("languages:-:0")), find(es, key("recon:-:0")), "after")) },
   { name: "the accepted plan marks nothing as new", property: PATHS_EXIST, base: rich, mutate: (t) => withAnswer(t, "plan:-:0", unmark) },
   { name: "a file that the plan changes is not in the listing", property: PATHS_EXIST, base: () => changing(), mutate: (t) => withAnswer(t, "languages:-:0", () => ({ exitCode: 0, stdout: "README.md\0", stderr: "" })) },
-  { name: "the adjustment slice that was opened marks nothing as new", property: PATHS_EXIST, base: () => adjusted(), mutate: (t) => withAnswer(t, "plan:-:adj", unmark) },
+  { name: "the adjustment slice marks nothing as new, and its review is not asked", property: PATHS_EXIST, base: () => adjusted(), mutate: (t) => withAnswer(t, "plan:-:adj", unmark) },
   { name: "C1 emitted before the brief agent", property: C1_AFTER, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("checkpoint sdlc-approve-design")), find(es, key("brief:-:0")), "before")) },
   { name: "C1 emitted before the launch write", property: C1_AFTER, base: rich, mutate: (t) => withEffects(t, (es) => move(es, find(es, key("checkpoint sdlc-approve-design")), find(es, key("write launch")), "before")) },
   { name: "no launch write at all", property: C1_AFTER, base: rich, mutate: (t) => withEffects(t, (es) => es.filter((e) => !key("write launch")(e))) },

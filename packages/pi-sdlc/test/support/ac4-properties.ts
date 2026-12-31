@@ -256,8 +256,9 @@ export const languagesAfterLaunchHead: Check = ({ effects }) => {
   return out;
 };
 
-/** Every path of an accepted plan was in the listing of the launch commit, or a slice of the plan marks it as new. For an adjustment slice
- * that was opened, the paths of the slices accepted before it exist as well. A listing that failed says nothing. */
+/** Every path of an accepted plan was in the listing of the launch commit, or a slice of the plan marks it as new. An adjustment slice may
+ * have forgotten a mark: its review is asked about each such path, but for those of the slices accepted before it. A listing that failed
+ * says nothing. */
 export const plannedPathsExist: Check = ({ steps, run }) => {
   const answerOf = (label: string, before = steps.length): unknown => {
     const r = steps.slice(0, before).findLast((s) => s.result.ok && labelOf(s.effect).startsWith(label))?.result;
@@ -274,10 +275,12 @@ export const plannedPathsExist: Check = ({ steps, run }) => {
   if (accepted === -1) return [];
   const out = unknown(answerOf("plan:-:", accepted) as TddPlan).map((p) => `the accepted plan names ${p}, which is neither tracked nor in creates`);
   const adjustment = answerOf("plan:-:adj") as TddPlan | undefined;
-  const id = adjustment?.slices[0]?.id;
-  if (adjustment === undefined || !steps.some((s) => s.effect.kind === "openWorktree" && s.effect.worktree === `slice-${id}`)) return out;
-  const others = run.plan?.slices.filter((s) => s.id !== id) ?? [];
-  return [...out, ...unknown(adjustment, pathsOf(others)).map((p) => `the adjustment slice names ${p}, which is neither there nor in creates`)];
+  const review = steps.map((s) => s.effect).find((e) => e.kind === "agent" && e.label === "plan_review:-:adj");
+  if (adjustment === undefined || review?.kind !== "agent") return out;
+  const others = run.plan?.slices.filter((s) => s.id !== adjustment.slices[0].id) ?? [];
+  const asked = /does not mark as new:\n((?:- .*\n)+)/.exec(review.prompt)?.[1].split("\n") ?? [];
+  return [...out, ...unknown(adjustment, pathsOf(others)).filter((p) => !asked.includes(`- ${p}`))
+    .map((p) => `the adjustment slice names ${p}, which is neither there nor in creates, and its review is not asked about it`)];
 };
 
 /** Every C1 is preceded by the `brief` agent and the `launch` `writeFiles`, in that order. */
@@ -774,7 +777,7 @@ export const SYNC_PROPERTIES: Record<string, Check> = {
   "one usage, only the archive write after it, the run ends outside every scope": usageEndsTheRun,
   "every checkpoint before the first openWorktree": checkpointsBeforeOpen,
   "the language listing directly after the launch HEAD read, before recon": languagesAfterLaunchHead,
-  "every path of an accepted plan is tracked or marked as new": plannedPathsExist,
+  "every path of an accepted plan is tracked or marked as new, or its review is asked": plannedPathsExist,
   "every C1 after the brief agent and the launch write": c1AfterBriefAndLaunch,
   "the overview gate: checks, one correction, a warning, the core's section": overviewGate,
   "the context listing only in recon, design, brief and plan": listingOnlyInFourPrompts,

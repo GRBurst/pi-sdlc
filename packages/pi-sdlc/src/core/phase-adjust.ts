@@ -255,7 +255,8 @@ function inSequence(run: RunFacts, approved: readonly Slice[], adjustment: Slice
 
 /** The planner's answer: exactly one slice, and `validatePlan(planned ++ [new])` with the approved suiteCheck (the planner's
  * own is not read); invalid → the evidence, then no adjustment slice; valid → one review round `plan_review:-:adj`, told the
- * new slice's size warnings (the planned slices' were the plan phase's). */
+ * new slice's size warnings (the planned slices' were the plan phase's). There is no second round, so that a path which does not exist and is
+ * not marked as new is no error here, but a question to the review. */
 function planned(state: RunState<Sub>, cfg: SdlcConfig, adjustment: Adjustment, r: EffectResult): PhaseAdvance {
   if (!r.ok) return failedEffect(state, "adjustment plan", r);
   const proposal = planValue(r.value);
@@ -266,13 +267,12 @@ function planned(state: RunState<Sub>, cfg: SdlcConfig, adjustment: Adjustment, 
   const plan: TddPlan = { slices: [...approved.slices, ...proposal.slices], suiteCheck: approved.suiteCheck };
   const n = proposal.slices.length;
   const slice = proposal.slices[0];
-  const tracked = trackedFiles(state.run, approved.slices);
   // The stored `plan`, `proposed` and the prompts keep every slice exactly as the planner wrote it.
   const verdict = n !== 1 || slice === undefined
     ? { ok: false, errors: [`the adjustment plan has ${n} slices (need exactly 1)`], warnings: [] }
     : validatePlan(
         { slices: inSequence(state.run, approved.slices, slice), suiteCheck: approved.suiteCheck },
-        cfg, f.opened.tier, f.opened.design.requirements.map((q) => q.id), tracked,
+        cfg, f.opened.tier, f.opened.design.requirements.map((q) => q.id),
       );
   if (!verdict.ok || slice === undefined) {
     const content = JSON.stringify({ adjustment, plan: proposal, errors: verdict.errors }, null, 2);
@@ -280,7 +280,7 @@ function planned(state: RunState<Sub>, cfg: SdlcConfig, adjustment: Adjustment, 
   }
   const own = `slice #${plan.slices.length} (${slice.id}): `;
   const warnings = verdict.warnings.filter((w) => w.startsWith(own));
-  const prompt = adjustmentReviewPrompt(state.run.input, f.opened.design, slice, warnings, cfg, f.facts, tracked);
+  const prompt = adjustmentReviewPrompt(state.run.input, f.opened.design, slice, warnings, cfg, f.facts, trackedFiles(state.run, approved.slices));
   return proceed(
     at(state.run, { step: "review", adjustment, proposed: proposal, plan, warnings }),
     freshAgent(cfg, "planReview", "plan_review", f.opened.tier, "adj", prompt, guidesFor("plan_review", state.run.languages, cfg), planSubject(cfg, warnings)),

@@ -486,9 +486,10 @@ After the slices, the queue consult gives every queued question a disposition:
 applies) or `as_built` (the code already does it). If any is `adjustment`, the
 guardian proposes **one** slice (at most one per run; it counts toward
 `maxSlices`, so a full plan gets none; `guardian.adjustment = false` turns it
-off). The plan and plan-review agents draft it; it must keep the plan valid (the
-files of the accepted slices count as existing) and the approved suite check,
-otherwise its items go to the backlog. Rulings routed to you are bundled in
+off). The plan and plan-review agents draft it, in one round; it must keep the
+plan valid and the approved suite check, otherwise its items go to the backlog. A
+new file that it forgot to mark (`creates`) does not refuse it: the plan review is
+asked about that file. Rulings routed to you are bundled in
 `proposals/adjust.md` behind one checkpoint, `sdlc-adjust`; No stops the run
 (partial branch of the accepted slices, as above). The slice then runs like any
 other, on the same ladder; if it exhausts the ladder the run stops with the

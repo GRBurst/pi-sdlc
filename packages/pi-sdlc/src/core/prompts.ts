@@ -5,7 +5,7 @@ import { fenceLines, oneLine, rawLines, utf8Bytes } from "./text.ts";
 import { clip } from "./decode.ts";
 import { batchWidth } from "./config.ts";
 import type { SdlcConfig } from "./config.ts";
-import { SLICE_ID, quoteJson, quotePath } from "./plan.ts";
+import { SLICE_ID, normPath, quoteJson, quotePath } from "./plan.ts";
 import type { TrackedFiles } from "./plan.ts";
 import { designSuiteNote, planSuiteNote, reviewSuiteNote } from "./repo-checks.ts";
 import { flagsBlock } from "./review-flags.ts";
@@ -290,11 +290,10 @@ const PATH_RULE =
   "once within one slice's `files` or `tests`.";
 const LISTS_RULE = "`files` holds the non-test files and `tests` the test files; each list is non-empty and the two are disjoint.";
 /** `existing`: which paths exist besides the tracked ones, a clause or "". */
-const createsRule = (existing = ""): string =>
-  "`creates` lists those of the slice's `files` and `tests` that do not exist yet and that this slice makes. Every other path must be " +
-  `one that \`git ls-files\` lists here${existing}, or stand in \`creates\` of the slice that makes it: a plan with any other path is not valid. ` +
+const createsRule = (others: string, unfound: string): string =>
+  `\`creates\` lists those of the slice's \`files\` and \`tests\` that do not exist yet and that this slice makes. ${others} ` +
   "For a file that moves, list both paths, and the new one in `creates`. Never mark a file as new that the design treats as existing: when " +
-  "you cannot find it, it may belong to another repository; list it without the mark, and the owner is told.";
+  `you cannot find it, it may belong to another repository; list it without the mark, and ${unfound}.`;
 /** What no check of slices that are built at the same time may need: one machine runs them all. */
 const EXCLUSIVE = "something that only one process on the machine can have (a fixed port, one database, a lock or a file outside the worktree that it writes)";
 /** Whether the run builds one slice at a time (`slices.maxParallel` 1), and what the plan prompts then say of it, up to a verb. */
@@ -330,7 +329,10 @@ function planRules(cfg: SdlcConfig, tier: Tier, design: Design): string {
     PATH_RULE,
     dependsRule(cfg),
     LISTS_RULE,
-    createsRule(),
+    createsRule(
+      "Every other path must be one that `git ls-files` lists here, or stand in `creates` of the slice that makes it: a plan with any other path is not valid.",
+      "the owner is told",
+    ),
     CHECK_RULE,
     "`suiteCheck` is the whole-suite command, or null (never an empty string); like `check`, it prepares whatever it needs that git ignores" +
       (serial(cfg) ? "." : ", and independent slices run it at the same time."),
@@ -394,6 +396,16 @@ function newFiles(slices: readonly Slice[], tracked: TrackedFiles | null): strin
     `Files this plan makes (a slice marks each as new):\n${bullets(marked.map((p) => (there.has(p) ? `${p} (it exists already: a wrong mark, but no finding)` : p)))}\n\n` +
     "Is one of them a file that the design treats as existing? That is a blocker: it may be in another repository."
   );
+}
+
+/** The paths of the adjustment slice that are neither there nor marked as new, as a question to its reviewer: its plan has no second round, so
+ * a forgotten mark does not refuse it. */
+function unmarkedFiles(slice: Slice, tracked: TrackedFiles | null): string {
+  if (tracked === null) return "";
+  const known = new Set([...tracked.paths, ...(slice.creates ?? []).map(normPath)]);
+  const unmarked = [...slice.files, ...slice.tests].filter((p) => !known.has(p));
+  return unmarked.length === 0 ? "" : `Paths of this slice that do not exist here and that it does not mark as new:\n${bullets(unmarked)}\n\n` +
+    "Does the slice make each of these? One that it expects to find is misspelled or in another repository: that is a blocker. A new file whose mark was forgotten is no finding.";
 }
 
 /** What a plan review stands for besides the plan, which is a recorded answer: the limits the plan is over, and whether its checks may
@@ -487,7 +499,7 @@ export function adjustmentPlanPrompt(input: TaskOnly, design: Design, cfg: SdlcC
       PATH_RULE,
       "The adjustment slice may list paths of the accepted slices: it runs after all of them.",
       LISTS_RULE,
-      createsRule(" (the paths of the accepted slices exist too)"),
+      createsRule("The paths of the accepted slices exist; the reviewer is asked about any other path that `git ls-files` does not list here.", "the reviewer is asked about it"),
       CHECK_RULE,
       EST_RULE,
       `Its \`covers\` lists 1 to ${MAX_COVERS} requirement ids of the design, each of ${ids} and each at most once.`,
@@ -517,6 +529,7 @@ export function adjustmentReviewPrompt(
     "Check commands the machine will run (none has run yet; judge whether each one really runs the slice's tests):\n" +
       bullets([`slice ${slice.id}: ${slice.check}`, `suiteCheck: ${a.plan.suiteCheck ?? "none"}`]),
     newFiles([slice], tracked),
+    unmarkedFiles(slice, tracked),
     warnings.length === 0 ? "Size warnings: none" : `Size warnings:\n${bullets(warnings)}`,
     sizeGuidance(cfg),
     "Review the adjustment slice against its goal and the design: does it do the adjustment and nothing the accepted " +

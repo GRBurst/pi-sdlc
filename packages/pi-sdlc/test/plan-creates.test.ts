@@ -130,6 +130,8 @@ const promptOf = (t: Trace, label: string): string => {
   return e.prompt;
 };
 const MADE = "Files this plan makes (a slice marks each as new):\n";
+const UNMARKED = "Paths of this slice that do not exist here and that it does not mark as new:\n";
+const MEANT = "Does the slice make each of these? One that it expects to find is misspelled or in another repository: that is a blocker. A new file whose mark was forgotten is no finding.";
 const ASKED = "Is one of them a file that the design treats as existing? That is a blocker: it may be in another repository.";
 
 describe("the plan phase", () => {
@@ -204,27 +206,32 @@ describe("the adjustment slice: it is built on the accepted slices, so their pat
   const ran = (t: Trace): boolean => t.effects.some((e) => e.kind === "openWorktree" && e.worktree === "slice-omega");
   const omega = (files: string[], over: Partial<Slice> = {}): Slice => slice("omega", files, ["test/alpha.test.ts", "test/omega.test.ts"], { creates: ["test/omega.test.ts"], ...over });
 
-  test("files that accepted slices made, or that a ruling added to one, need no mark; a new one does", () => {
+  test("files that accepted slices made, or that a ruling added to one, exist: the review does not ask about them", () => {
     const t = adjusted(omega(["src/beta.ts", sim.EXTRA_PATH, "src/omega.ts"], { creates: ["src/omega.ts", "test/omega.test.ts"] }));
     assert.ok(t.run.plan?.slices[0].files.includes(sim.EXTRA_PATH), "the ruling extended alpha");
     assert.deepEqual([t.result.status, ran(t), t.run.adjust], ["completed", true, "assess"], t.result.warnings.join("\n"));
     assert.ok(promptOf(t, "plan_review:-:adj").includes(`${MADE}- src/omega.ts\n- test/omega.test.ts\n\n${ASKED}`), promptOf(t, "plan_review:-:adj"));
+    assert.ok(!promptOf(t, "plan_review:-:adj").includes("does not mark"));
   });
 
-  test("a new file without a mark: no adjustment slice, and the warning names the file and the repository", () => {
-    const t = adjusted(omega(["src/omega.ts"]));
-    assert.deepEqual([t.result.status, ran(t)], ["completed", false]);
-    assert.ok(t.result.warnings.some((w) => w.startsWith(`adjustment slice plan invalid: ${absent("slice #3 (omega)", "files", "src/omega.ts")}`) && w.endsWith("q1 go to the backlog")), t.result.warnings.join("\n"));
+  test("a new file without a mark: the slice is built, for its plan has no second round; the review is asked about the file", () => {
+    const t = adjusted(omega(["src/alpha.ts", "src/omega.ts"]));
+    assert.deepEqual([t.result.status, ran(t), t.result.warnings], ["completed", true, []]);
+    assert.ok(promptOf(t, "plan_review:-:adj").includes(`${MADE}- test/omega.test.ts\n\n${ASKED}\n\n${UNMARKED}- src/omega.ts\n\n${MEANT}\n\n`), promptOf(t, "plan_review:-:adj"));
   });
 
-  test("the listing failed: the rule is off here too", () => {
-    assert.equal(ran(adjusted(omega(["src/omega.ts"]), sim.shell(128))), true);
+  test("the listing failed: nobody knows which files exist, and the review is not asked", () => {
+    const t = adjusted(omega(["src/omega.ts"]), sim.shell(128));
+    assert.equal(ran(t), true);
+    assert.ok(!promptOf(t, "plan_review:-:adj").includes("does not mark"));
   });
 
   test("its planner is told of the field, and that there is one round", () => {
     const p = promptOf(adjusted(omega(["src/alpha.ts"])), "plan:-:adj");
     assert.match(p, /^- `creates` lists those of the slice's `files` and `tests` that do not exist yet/m);
-    assert.match(p, /the paths of the accepted slices exist/);
+    assert.match(p, /The paths of the accepted slices exist/);
+    assert.match(p, /the reviewer is asked about any other path/);
+    assert.ok(!p.includes("is not valid"), "no path refuses this plan");
     assert.match(p, /"creates" \(optional/);
   });
 });

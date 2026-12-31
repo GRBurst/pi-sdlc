@@ -201,13 +201,15 @@ This is an ordinary plan error: one new round, then `plan_rejected` with this te
 
 A planner could silence the rule by marking the file as new. So the plan review gets the list `Files this plan makes: …`, written by code, and is asked: `Is one of them a file that the design treats as existing? That is a blocker.`
 
+The adjustment slice is the one exception. Its plan has a single round, so a forgotten mark would drop work that 0.5 built, and the purpose of the rule cannot apply: accepted slices already stand in this repository. There a path without a mark is no error. Code gives its reviewer a second list, the planned paths that neither exist nor are marked, with the question: `Does the slice make each of these? One that it expects to find is misspelled or in another repository: that is a blocker. A new file whose mark was forgotten is no finding.`
+
 Evidence: in the nine other runs, all planned paths that did not exist (about 39) were truly new. So the rule gives no false alarm if `creates` is filled in. The slice's `goal` is not enough: 11 of the new files were not called new there.
 
 ### Resume, waves, property tests
 
 - The new shell read and the question are ordinary effects with fixed names. They come between recon and design. They are journalled, so a resumed run gets the same answers. Only a run that began with this version has them; an open run of an older version asks the owner, as today.
 - Waves: `creates` does not change them. Two slices that share a path are already ordered.
-- Property tests: phase order gets the two optional effects. New laws: no design effect comes before the answer when all paths are outside; an accepted plan has no path that is neither tracked nor in `creates`.
+- Property tests: phase order gets the two optional effects. New laws: no design effect comes before the answer when all paths are outside; an accepted plan has no path that is neither tracked nor in `creates`; the review of an adjustment slice is asked about each such path.
 
 ### Acceptance criteria
 
@@ -219,7 +221,7 @@ Evidence: in the nine other runs, all planned paths that did not exist (about 39
 - **AC-B6** `/a/repo2/x` is not inside `/a/repo`.
 - **AC-B7** A plan with an untracked path and no `creates` gets the error above, with the repository's path. With `creates` it passes.
 - **AC-B8** The listing failed: AC-B7's plan passes, with the listing warning of today.
-- **AC-B9** The plan review prompt lists all paths in `creates`.
+- **AC-B9** The plan review prompt lists all paths in `creates`. That of the adjustment slice also lists the paths that neither exist nor are marked, and the slice is built when the review passes.
 - **AC-B10** The ten stored plans of the real runs: with `creates` added for the truly new files, nine pass, and run 4's fails on `modules/home-manager/features/apps.nix` and `checks/eval-assertions.nix`.
 
 ### Limits
