@@ -3,7 +3,8 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { makeCommand } from "../src/adapter/command.ts";
-import type { SuiteEnd } from "../src/adapter/suite-check.ts";
+import type { SuiteEnd, SuiteWork } from "../src/adapter/suite-check.ts";
+import { checkFirst } from "../src/adapter/suite-launch.ts";
 import { START_NOTICE, buildLaunchCall } from "../src/core/launch.ts";
 import type { LaunchCall } from "../src/core/launch.ts";
 import { consentQuestions, leftNotice } from "../src/core/repo-checks.ts";
@@ -13,6 +14,7 @@ import type { WorldOptions } from "./support/command-world.ts";
 const TASK = "fix the bug";
 const COMMAND = "nix flake check";
 const DIR = `${HOME}/.pi/agent/pi-sdlc/launch/${NONCE}`;
+const WORK: SuiteWork = { repo: REPO, dir: DIR, command: COMMAND, head: HEAD, ms: 1000 };
 const RED: SuiteEnd = { outcome: { kind: "red", why: "exited 1", output: "ok 1\nleaks: spec.md:93" }, left: null };
 const RUNNING = /^The repository's check is running/;
 const IS_RED = /^The repository's check is red/;
@@ -86,10 +88,9 @@ describe("the verdict", () => {
   });
 
   test("AC-A4: red without a dialog: as `Do not start`, and nothing is asked", async () => {
-    const w = await launch(withFile({ suite: RED, mode: "print" }));
-    notStarted(w);
+    const w = makeWorld({ suite: RED, mode: "print" });
+    assert.deepEqual(await checkFirst(w.deps, w.ctx, WORK, new AbortController().signal), { ok: false, why: "the repository's check is red", type: "info" });
     assert.deepEqual(w.log.asked, []);
-    assert.ok(w.log.notes.some((n) => n.message.endsWith("leaks: spec.md:93")));
   });
 
   test("AC-A5: no verdict: the launch ends with the reason, no question", async () => {
@@ -125,6 +126,12 @@ describe("the verdict", () => {
   });
 });
 
+test("print and JSON mode, where pi ends before a run can begin: refused before anything is done", async () => {
+  const w = await launch(withFile({ mode: "print", active: [] }));
+  assert.deepEqual(w.log.failed, ["sdlc-hybrid: cannot start: in this mode pi ends before a run can begin; launch in the terminal, in pi-web or in RPC mode"]);
+  assert.deepEqual([w.log.events, w.log.exec, w.log.setActiveTools], [[], [], []]);
+});
+
 describe("a project that pi does not trust", () => {
   test("the owner sees the whole command and the repository first; it runs once he allows it", async () => {
     for (const trusted of [false, "unknown"] as const) {
@@ -156,10 +163,11 @@ describe("a project that pi does not trust", () => {
   });
 
   test("without a dialog: nothing runs, and the reason", async () => {
-    const w = await launch(withFile({ mode: "print", trusted: false, answers: [[CONSENT, "Run it"]] }));
-    notStarted(w);
-    assert.deepEqual([w.log.suites, w.log.asked, lastNote(w).type], [[], [], "error"]);
-    assert.match(lastNote(w).message, /^sdlc-hybrid: cannot start: pi does not trust this project, .* no dialog/);
+    const w = makeWorld({ mode: "print", trusted: false, answers: [[CONSENT, "Run it"]] });
+    assert.deepEqual(await checkFirst(w.deps, w.ctx, WORK, new AbortController().signal), {
+      ok: false, why: "pi does not trust this project, and there is no dialog here to ask whether the repository's check may run", type: "error",
+    });
+    assert.deepEqual([w.log.suites, w.log.asked], [[], []]);
   });
 
   test("no check is named: nothing is asked", async () => {

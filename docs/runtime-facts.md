@@ -286,6 +286,10 @@ on. The handler of an extension's command awaits a program for minutes.
 - **After `session_shutdown` pi still begins the command that waited in its queue.** So a closed command must start nothing.
 - **After `/new` the old `ctx` throws** ("This extension ctx is stale after session replacement"), also from a handler that still runs.
 - Two info notifications in a row: the terminal shows only the second.
+- **In print and JSON mode no run begins.** pi ends when the handler has returned, before the main model gets what `pi.sendUserMessage` sent
+  it. `ctx.ui.notify` does nothing there; stderr reaches the owner, and pi keeps a `process.exitCode` that an extension has set.
+- **`ctx.isProjectTrusted()`** is true for a project without `.pi/…` resources or `.agents/skills`, unless `--no-approve` or a saved
+  decision says no. In RPC, print and JSON mode pi cannot ask: a project that has some and no saved decision is not trusted.
 
 ## Overview display (U15)
 

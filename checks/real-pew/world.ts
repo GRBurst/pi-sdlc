@@ -181,9 +181,11 @@ export interface World {
   /** Where each git call that ended pi ran, in order: the name of the worktree in the run, for any other directory its own. */
   kills(): string[];
   /** Starts pi on the one session; a run that is interrupted is resumed. */
-  start(): Pi;
+  start(...flags: string[]): Pi;
   /** The same in a terminal (`script` of util-linux makes one). */
   terminal(): Terminal;
+  /** Launches in one of pi's modes without a client, which ends by itself. */
+  once(mode: "print" | "json", task: string): Promise<{ readonly code: number | null; readonly stderr: string }>;
   /** Launches with the command; ends when the process does or the run has ended. */
   launch(pi: Pi, task: string): void;
   /** All runs, by their ids, and the one of a world that has one. */
@@ -344,9 +346,9 @@ exec ${realGit} "$@"
       } catch { return []; } // it has ended, or is another user's
     });
 
-  function start(): Pi {
+  function start(...flags: string[]): Pi {
     if (closed) throw new Error("the world is closed");
-    const child = spawn(process.execPath, [cli, "--mode", "rpc", ...session], { cwd: repo, env, detached: true, stdio: ["pipe", "pipe", "pipe"] }); // its own group: a git of pew's own ends no more than it
+    const child = spawn(process.execPath, [cli, "--mode", "rpc", ...session, ...flags], { cwd: repo, env, detached: true, stdio: ["pipe", "pipe", "pipe"] }); // its own group: a git of pew's own ends no more than it
     writeFileSync(at("pi.pid"), String(child.pid));
     const records: Record<string, unknown>[] = [];
     let err = "";
@@ -422,6 +424,13 @@ exec ${realGit} "$@"
     };
   }
 
+  async function once(mode: "print" | "json", task: string): Promise<{ code: number | null; stderr: string }> {
+    const child = spawn(process.execPath, [cli, ...(mode === "json" ? ["--mode", "json"] : ["-p"]), ...session, `/sdlc-hybrid ${task}`], { cwd: repo, env, stdio: ["ignore", "ignore", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (c: Buffer) => { stderr += c.toString("utf8"); });
+    return { code: await new Promise((done) => child.once("close", done)), stderr };
+  }
+
   function runs(workflows = join(home, ".pi", "workflows")): RunOnDisk[] {
     const found: RunOnDisk[] = [];
     const projects = join(workflows, "projects");
@@ -453,7 +462,7 @@ exec ${realGit} "$@"
   ].join("\n");
 
   return {
-    box, repo, requests, main, lives, start, terminal, run, log,
+    box, repo, requests, main, lives, start, terminal, once, run, log,
     runs: () => runs(),
     logged: (of = run()) => {
       const { events = [] } = JSON.parse(readFileSync(join(of?.dir ?? "", "state.json"), "utf8")) as { events?: { type: string; message: string }[] };

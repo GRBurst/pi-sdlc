@@ -48,10 +48,7 @@ const noRun = (why: string, type: "error" | "info"): Checked => ({ ok: false, wh
 /** Asks before the command of a project that pi does not trust runs. Null: it may. */
 async function refusal(ctx: CheckContext, { command, head, repo }: SuiteWork, quit: AbortSignal): Promise<Checked | null> {
   if (ctx.isProjectTrusted?.() === true) return null;
-  if (!ctx.hasUI) {
-    return noRun("pi does not trust this project, and there is no dialog here to ask whether the repository's check may run: " +
-      "launch in the terminal, or start pi with --approve if you trust all that the project holds", "error");
-  }
+  if (!ctx.hasUI) return noRun("pi does not trust this project, and there is no dialog here to ask whether the repository's check may run", "error");
   const questions = consentQuestions(command, head, repo);
   for (const [i, question] of questions.entries()) {
     const yes = i === questions.length - 1 ? RUN_IT : NEXT_PART;

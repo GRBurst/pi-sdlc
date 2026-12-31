@@ -257,6 +257,10 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
     removeLaunchDir: (dir) => sys.rm(dir, { recursive: true, force: true }),
     runSuite: (work, stop) => runSuiteCheck(work, stop, sys.env),
     writeOutput: sys.writeFile,
+    fail: (text) => {
+      console.error(text);
+      process.exitCode = 1;
+    },
     launches,
     tierNotice: () => readTierNotice(launches.agentDir),
     random: sys.random,

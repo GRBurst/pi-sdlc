@@ -103,6 +103,8 @@ export interface LaunchDeps extends CheckDeps {
   launches: Pick<LaunchStore, "record" | "discard" | "agentDir">;
   /** The installed version, named in the launch line. */
   version: string;
+  /** Prints a line on stderr and has pi end with exit code 1. */
+  fail(text: string): void;
   /** F4: the notice about the tier question's rate over earlier runs, or null (`readTierNotice`). */
   tierNotice(): Promise<string | null>;
   /** `bytes(4)` → the seed (8 hex chars), `uuid()` → the nonce. */
@@ -402,6 +404,7 @@ export function makeCommand(deps: CommandDeps) {
   /** Never throws: an unexpected error (a programming error of a step) is one error notification. */
   async function handler(text: string, ctx: CommandContext): Promise<void> {
     if (quit.aborted) return; // while pi ends it still starts a command that waited in its queue
+    if (!ctx.hasUI) return deps.fail(cannotStart("in this mode pi ends before a run can begin; launch in the terminal, in pi-web or in RPC mode"));
     if (active !== null) {
       ctx.ui.notify(cannotStart("another launch of this session is not done yet"), "error");
       return;

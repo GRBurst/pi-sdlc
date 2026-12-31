@@ -103,6 +103,8 @@ export function makeWorld(o: WorldOptions = {}) {
     /** `pi.appendEntry(type, data)` calls. */
     entries: [] as { type: string; data: unknown }[],
     notes: [] as Note[],
+    /** `fail`: what was printed on stderr. */
+    failed: [] as string[],
     /** Dialogs, in order; `closed`: their signal was aborted. */
     asked: [] as { title: string; options: string[]; closed: boolean }[],
     /** `ctx.ui.setStatus` texts, `undefined` when it is cleared. */
@@ -211,6 +213,7 @@ export function makeWorld(o: WorldOptions = {}) {
       log.suites.push(work);
       return typeof o.suite === "function" ? o.suite(work, stop) : (o.suite ?? { outcome: { kind: "green" }, left: null });
     },
+    fail: (text: string): void => void log.failed.push(text),
     writeOutput: async (path: string, text: string): Promise<void> => void (log.events.push("output"), log.outputs.push({ path, text })),
     tierNotice: (): Promise<string | null> => {
       log.tierNotices++;

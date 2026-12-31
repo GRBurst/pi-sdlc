@@ -107,10 +107,10 @@ describe("the repository's check at launch", { concurrency: true }, () => {
     }
   });
 
-  test("a project that pi does not trust: it runs once the owner allows it, and the run begins", async () => {
-    const { w, pids } = await checked("true", (options) => options.find((o) => o === "Run it") ?? options[0], UNTRUSTED);
+  test("a project that the owner has declined (--no-approve): it runs once he allows it, and the run begins", async () => {
+    const { w, pids } = await checked("true", (options) => options.find((o) => o === "Run it") ?? options[0]);
     try {
-      const pi = w.start();
+      const pi = w.start("--no-approve");
       w.launch(pi, "Add a context flag");
       await w.until("the first request", pi, () => w.requests.length > 0);
       assert.match(dialogs(pi)[0].title, /^pi does not trust this project/);
@@ -119,6 +119,20 @@ describe("the repository's check at launch", { concurrency: true }, () => {
       await w.close();
     }
   });
+
+  for (const mode of ["print", "json"] as const) {
+    test(`${mode} mode: refused with the reason on stderr and exit code 1, and the check does not run`, async () => {
+      const { w, pids, launches } = await checked("true");
+      try {
+        const { code, stderr } = await w.once(mode, "Add a context flag");
+        assert.equal(code, 1);
+        assert.match(stderr, /^sdlc-hybrid: cannot start: in this mode pi ends before a run can begin; launch in the terminal, in pi-web or in RPC mode\n$/m);
+        assert.deepEqual([pids(), existsSync(launches), w.main, w.run()], [[], false, [], null]);
+      } finally {
+        await w.close();
+      }
+    });
+  }
 
   test("pi is told to end while the check runs: nothing is left", async () => {
     const { w, pids, nothingLeft } = await checked("sleep 600");

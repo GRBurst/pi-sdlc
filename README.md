@@ -45,6 +45,10 @@ runtime facts: [`docs/runtime-facts.md`](docs/runtime-facts.md).
   <version>`, the installed version); it is for you only and is not sent to the
   model.
 
+Launch in the terminal, in pi-web or in RPC mode: in print and JSON mode
+(`pi -p`) pi ends before a run can begin, so the command refuses there, with the
+reason on stderr and exit code 1.
+
 Prechecks report all failures at once: pew loaded, session idle, valid config, a
 git repository at its root (not a dotfile repository) with a commit and a clean
 tree, a free feature branch and partial branch, the local server answering, a
@@ -93,12 +97,12 @@ project (you declined, or started pi with `--no-approve`), you are asked before 
 command runs. The dialog names the repository and shows the whole command, a long one
 in parts, and each character that is not plain ASCII as its code (`<U+001B>`).
 **Do not start** comes first; Esc and a dialog that pi-web has closed by itself mean
-the same, and where pi has no dialogs nothing starts.
+the same.
 
 | The check | What happens |
 |---|---|
 | is green | The run starts. The command is its suite check, whatever the planner proposes, and the check before the first slice is left out. |
-| is red, or over its time | You see the end of its output and choose. **Do not start** (also Esc, a dialog that pi-web has closed by itself after a while, and where pi has no dialogs): nothing was paid. **Start anyway**, when the task is to repair it: the run has no suite check, the design and the plan are told of the red one, and the result warns. |
+| is red, or over its time | You see the end of its output and choose. **Do not start** (also Esc, and a dialog that pi-web has closed by itself after a while): nothing was paid. **Start anyway**, when the task is to repair it: the run has no suite check, the design and the plan are told of the red one, and the result warns. |
 | cannot run (exit 125 to 127, or git makes no worktree) | The launch ends with the reason. |
 | is not named | The run starts as before, with a line that shows how to add the file. If the plan's suite check is then red before the first slice, the result has the ready file for you to copy: look at the command first, a model wrote it. |
 
