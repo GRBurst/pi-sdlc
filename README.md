@@ -513,9 +513,19 @@ proposal's path, and counts questions by shift and those the owner decided.
 
 **Open findings.** A slice is accepted with the majors its last reviews found:
 they do not stop the run. However the run ends, its message says how many there
-are and shows up to ten, one line each. **Read them before you merge.** The result lists up to 30 in `findings`, long texts cut, each
-with an id (`F1`), its file and the review it comes from. The report has all of
-them under `## Findings`, with the number of minors, which are told nowhere else.
+are and shows up to ten, one line each. **Read them before you merge.** The result
+lists up to 30 in `findings` (fewer when the whole result would pass 96 KiB), long
+texts cut, each with an id (`F1`), its file and the review it comes from (`from`).
+When that is not all, the end of the message says where all of them are:
+
+- In `report.md`, whole, under `## Findings`, with the number of minors. The run
+  writes a report only with `artifacts.archiveDir` (default null), and only when it
+  gets to its end: a run that stopped or failed before has none.
+- Otherwise in the run's evidence alone. pew keeps one file per review under
+  `~/.pi/workflows`; the result's `evidence` lists the labels. Look for the one in
+  `from`:
+  `grep -rl --include='*.txt' '"label": "review:final_review:alpha:0"' ~/.pi/workflows`.
+
 What counts is the last run of each review. A review that did not run again (by
 default `pre_review` runs at the first attempt only) may have left a major in an
 earlier attempt: the fix was told of it, but nobody has looked again since. Such a
