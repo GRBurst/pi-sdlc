@@ -23,7 +23,7 @@ import type { Machine } from "../core/machine.ts";
 import { slugify } from "../core/plan.ts";
 import { aliasIsLocal } from "../core/routing.ts";
 import { SCHEMAS } from "../core/schemas.ts";
-import { initialFacts, resultOf } from "../core/state.ts";
+import { initialFacts, resultOf, sealed } from "../core/state.ts";
 import type { Advance, RunFacts } from "../core/state.ts";
 import type { Effect, EffectResult, RunInput, RunWaveEffect, SdlcResult, WaveBranchOutcome } from "../core/types.ts";
 import { loadConfig } from "./config-io.ts";
@@ -111,16 +111,17 @@ const safeRunId = (runId: string): boolean => SAFE_RUN_ID.test(runId) && runId !
 const g2 = (why: string): string => `launch arguments altered or reused: ${why}; recovery = relaunch with /sdlc-hybrid`;
 
 /** The end of a run whose record cannot be written, or which asks what a resume could not answer. */
-const cannotGoOn = (run: RunFacts, why: string): SdlcResult => ({ ...resultOf(run, "failed", why), usageError: USAGE_UNREAD });
+const cannotGoOn = (run: RunFacts, why: string): SdlcResult => sealed(run, { ...resultOf(run, "failed", why), usageError: USAGE_UNREAD });
 
 export function makeSdlcHybrid(deps: SdlcHybridDeps) {
   const machine = deps.machine ?? createMachine(PHASES);
   const interpreterOf = deps.makeInterpreter ?? makeInterpreter;
 
   async function run(input: unknown, ctx: WorkflowContext): Promise<SdlcResult> {
-    const refuse = (why: string): SdlcResult => ({
-      ...resultOf(initialFacts(input as RunInput, false), "failed", why), warnings: [], usageError: NO_USAGE,
-    });
+    const refuse = (why: string): SdlcResult => {
+      const facts = initialFacts(input as RunInput, false);
+      return sealed(facts, { ...resultOf(facts, "failed", why), usageError: NO_USAGE });
+    };
     const { cwd, sessionId, runId, workflow, signal } = ctx.run;
     /** Throws `CANCELLED` once the run is stopped. Its signal shows that, or the answer `r`: pew marks a run and cancels its calls
      * before it aborts the signal (`host.ts:878-879,1613-1614`). The signal's own reason has no pew code. */

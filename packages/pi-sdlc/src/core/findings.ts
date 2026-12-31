@@ -56,7 +56,7 @@ export const openFindings = (run: Reviewed): RunFinding[] =>
 
 export const minorFindings = (run: Reviewed): number => leftFindings(run).filter((f) => f.finding.severity === "minor").length;
 
-/** The bytes the findings may take in the serialised result (the table at `WARNINGS_MAX_BYTES`, state.ts). */
+/** The bytes the findings may take in the serialised result; `sealed` (state.ts) lists fewer when the whole is too large. */
 export const FINDINGS_MAX_BYTES = 24 * 1024;
 const LISTED = 30;
 
@@ -83,16 +83,24 @@ function earlierNote(n: number, all: number): string {
   return ` ${who} from an earlier attempt and nobody has looked at ${plural(n, "it again since: it", "them again since: they")} may be fixed.`;
 }
 
-/** What a run's message says of its findings: how many, at most ten of them in a line each, and how many more there are. */
-export function findingsNote(findings: readonly RunFinding[]): string[] {
+/** Where the findings are that the note does not name: `listed` of `all` are in the result, and all in the report, if the run wrote its
+ * `archive`, else in the evidence. */
+function restNote(all: number, listed: number, archive: string | null): string[] {
+  const more = all - NOTED;
+  if (listed === all) return more > 0 ? [`… and ${more} more in the result's \`findings\`.`] : [];
+  const place = archive === null ? "the run's evidence" : "the archive's `report.md`";
+  return [`${more > 0 ? `… and ${more} more. ` : ""}The result's \`findings\` hold ${listed === 0 ? "none of them" : `the first ${listed}`}, ${place} all.`];
+}
+
+/** What a run's message says of its findings: how many, at most ten of them in a line each, and where the others are. */
+export function findingsNote(findings: readonly RunFinding[], listed = findings.length, archive: string | null = null): string[] {
   if (findings.length === 0) return [];
   const counts = (["blocker", "major"] as const)
     .map((severity) => ({ severity, n: findings.filter((f) => f.severity === severity).length }))
     .flatMap(({ severity, n }) => (n === 0 ? [] : [`${n} ${severity}`]));
-  const more = findings.length - NOTED;
   return [
     `OPEN: ${counts.join(" and ")} ${plural(findings.length, "finding. Read it", "findings. Read them")} before you merge.${earlierNote(findings.filter((f) => f.earlier).length, findings.length)}`,
     ...findings.slice(0, NOTED).map((f) => cutLine(`- ${f.id} ${f.severity}${f.earlier ? " (earlier attempt)" : ""} ${span(clip(f.file, 80))}: ${inline(clip(f.message, 240))}`, 200)),
-    ...(more > 0 ? [`… and ${more} more`] : []),
+    ...restNote(findings.length, listed, archive),
   ];
 }

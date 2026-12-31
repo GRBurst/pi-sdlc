@@ -16,9 +16,9 @@ import { phaseDesign } from "./phase-design.ts";
 import { phaseFinalize } from "./phase-finalize.ts";
 import { phasePlan } from "./phase-plan.ts";
 import { phaseSlices } from "./phase-slices.ts";
-import { PHASE_NAMES, capWarnings, finish, initialFacts, ledgerUnwritten, proceed, warningsOf } from "./state.ts";
+import { PHASE_NAMES, capWarnings, finish, initialFacts, ledgerUnwritten, proceed, sealed, warningsOf } from "./state.ts";
 import type { Advance, Continue, Ended, Finished, Handover, PhaseAdvance, PhaseName, Phase, RunFacts, RunState } from "./state.ts";
-import type { EffectResult, RunInput } from "./types.ts";
+import type { EffectResult, RunInput, SdlcResult } from "./types.ts";
 
 /** The phases a machine runs. */
 export type PhaseTable = Partial<Record<PhaseName, Phase>>;
@@ -57,13 +57,17 @@ function flushed(state: RunState, r: EffectResult): Continue {
 
 /** The run is over with `done.result`, the partial branch behind it. A result that carries neither a usage report nor a usageError
  * has not read its usage: the machine asks for it first, outside every scope (spec §9), and the
- * answer completes the result (the end flush before it). A phase that read it itself (finalize) is not read twice. */
+ * answer completes the result (the end flush before it). A phase that read it itself (finalize) is not read twice. A complete result is
+ * `sealed`. */
 function sealing(done: Finished): Advance {
   const { state, result } = done;
-  if (result.usage !== null || result.usageError !== null) {
-    return { ...done, state: { ...state, end: { result, usagePending: false } } };
-  }
+  if (result.usage !== null || result.usageError !== null) return over(state, result);
   return beforeUsage(proceed({ ...state, end: { result, usagePending: true } }, { kind: "usage" }));
+}
+
+function over(state: RunState, complete: SdlcResult): Finished {
+  const result = sealed(state.run, complete);
+  return { state: { ...state, end: { result, usagePending: false } }, effect: null, result };
 }
 
 /** Every end of a run passes here, once: its accepted slices are kept first (A9), then it is sealed. */
@@ -83,8 +87,7 @@ export function endFailed({ phase, run, sub }: RunState, message: string, cfg: S
  * the same result again and no effect, so that a replayed or late result revives nothing. */
 function advanceEnded(state: RunState, end: Ended, r: EffectResult): Finished {
   if (!end.usagePending) return { state, effect: null, result: end.result };
-  const result = { ...end.result, ...usageRead(r) };
-  return { state: { ...state, end: { result, usagePending: false } }, effect: null, result };
+  return over(state, { ...end.result, ...usageRead(r) });
 }
 
 export function createMachine(phases: PhaseTable): Machine {

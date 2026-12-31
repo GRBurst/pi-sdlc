@@ -610,7 +610,7 @@ export interface SdlcResult {
   checks: string[];
   slices: SliceResult[];
   worktrees: KeptWorktree[]; // opened by the run and left in place (spec §9, §15)
-  /** The first ones, their texts cut (`listedFindings`); `report.md` has all. */
+  /** The first ones, their texts cut (`listedFindings`, `sealed`); all are in `report.md`, when there is one, and in the evidence. */
   findings: RunFinding[];
   warnings: string[];
   cleanup: CleanupOutcome | null;

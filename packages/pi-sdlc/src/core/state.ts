@@ -371,23 +371,20 @@ export const RESULT_MAX_BYTES = 96 * 1024;
 
 /** The bytes the warnings may take in the serialised result: 8 KiB. `warnings` is the one field the core does not bound
  * in count (a ruling's out-of-bound paths, a queue that was full, a decode warning: one clipped line each, 1 KiB at most),
- * so it gets a fixed share of the 98304 bytes and every other field the rest. The others are bounded by the plan and the
- * config (at most 50 slices and the adjustment slice, ids of 24 bytes: `SLICE_ID`) and by `clip` (1024 bytes) or by their own
- * line caps (a removal's stderr, 200); the allowances (JSON bytes, 51 slices; the usage and message ones are design limits,
- * `AC22`'s test builds a result at each):
+ * so it gets a fixed share. What the other fields take in the largest runs (JSON bytes; 50 slices and the adjustment slice, ids of 24
+ * bytes: `SLICE_ID`; four attempts each; `AC22`'s test builds a result with every row):
  *   slices      51 × 185            9435   (id 24, finalModel 64, two 9-digit counts, `checks` 12 bytes)
  *   records     51 × 351           17901   (in `checks`: `slice_gate` and `post_merge`; an accepted slice has passed both)
- *   worktrees   52 × 208           10816   (name 30, path 96, branch 48; kept: a run that does not complete, a removal that failed)
+ *   worktrees   52 × 330           17160   (name 30, path 185, branch 77; kept: a run that does not complete, a removal that failed)
  *   message                         6144   (a finalize failure lists one clipped line per slice that failed)
  *   findings                       24576   (`FINDINGS_MAX_BYTES`, findings.ts; at most 30)
- *   their lines                     5120   (in the message: a line of counts, ten of at most 200 characters, how many more)
+ *   their lines                     5120   (in the message: a line of counts, ten of at most 200 characters, where the others are)
  *   usage                           6656   (26 rows of 212 bytes and three totals; `usageError` ≤ 1024 excludes it)
- *   checks                          3072   (51 plan checks of 56 bytes)
- *   evidence                        2048   (51 labels of 37 bytes)
+ *   checks      51 × 203           10353   (commands of the plan of 200 bytes; nothing bounds them)
+ *   evidence   255 × 51            13005   (one label per gate and attempt: a pre-review and four final reviews a slice)
  *   the paths, branches, the rest   3072   (status, tier, shifts, 5 paths of 300 bytes, 2 branches of 100)
- *                                  88840
- * and 88840 + 8192 = 97032 ≤ 98304 leaves 1272 bytes of headroom. A record's allowance is a `gateId` of at most 10 bytes, a 9-digit
- * `durationMs` and every text null; whoever writes another record into the result gives it room here. The bytes of a
+ *                                 113422
+ * and 113422 + 8192 = 121614 > 98304: so `sealed` cuts, findings first. A run of the default 8 slices fits. The bytes of a
  * warning are those of its JSON string (an escape costs its bytes: a control character 6) and a comma. The caller that
  * appends a warning to an ended result (the end flush) builds the list again with `capWarnings`. */
 export const WARNINGS_MAX_BYTES = 8192;
@@ -395,12 +392,12 @@ export const WARNINGS_MAX_BYTES = 8192;
 /** Room for the last line `… <n> more warnings not shown` (about 40 bytes, a comma among them). */
 const NOT_SHOWN_BYTES = 64;
 
-/** The warnings within `WARNINGS_MAX_BYTES`, in order: all of them when they fit, else the first ones that fit beside the last
+/** The warnings within `max` bytes, in order: all of them when they fit, else the first ones that fit beside the last
  * line `… <n> more warnings not shown` (n counted; the first warning that does not fit and all after it are not shown). */
-export function capWarnings(warnings: readonly string[]): string[] {
+export function capWarnings(warnings: readonly string[], max = WARNINGS_MAX_BYTES): string[] {
   const cost = (w: string): number => utf8Bytes(JSON.stringify(w)) + 1;
-  if (2 + warnings.reduce((n, w) => n + cost(w), 0) <= WARNINGS_MAX_BYTES) return [...warnings];
-  const room = WARNINGS_MAX_BYTES - NOT_SHOWN_BYTES - 2;
+  if (2 + warnings.reduce((n, w) => n + cost(w), 0) <= max) return [...warnings];
+  const room = max - NOT_SHOWN_BYTES - 2;
   const kept: string[] = [];
   let used = 0;
   for (const w of warnings) {
@@ -419,9 +416,8 @@ export const warningsOf = (run: RunFacts): readonly string[] => (typeof run.kept
  * JSON: no `undefined`). A later phase overrides what it knows more of. The slices accepted so far are
  * listed whatever the status (accepted work is never thrown away). A run that does not complete
  * leaves every worktree it opened in place and lists them (spec §9, §15); a completed run lists none
- * (finalize overrides the list with the worktrees it did not remove). The open findings follow the message, whatever the status. */
+ * (finalize overrides the list with the worktrees it did not remove). What the run gives out in the end is `sealed`. */
 export function resultOf(run: RunFacts, status: Status, message: string): SdlcResult {
-  const findings = openFindings(run);
   return {
     status,
     tier: run.tier,
@@ -430,7 +426,7 @@ export function resultOf(run: RunFacts, status: Status, message: string): SdlcRe
     checks: [],
     slices: inPlanOrder(run).map(({ id, attempts, finalModel, audited, implLines, checks }) => ({ id, attempts, finalModel, audited, implLines, checks: [...checks] })),
     worktrees: status === "completed" ? [] : runWorktrees(run).map(({ name, path, branch }) => ({ name, path, branch })),
-    findings: listedFindings(findings),
+    findings: listedFindings(openFindings(run)),
     warnings: capWarnings(warningsOf(run)),
     cleanup: null,
     usage: null,
@@ -439,11 +435,43 @@ export function resultOf(run: RunFacts, status: Status, message: string): SdlcRe
     archive: null,
     overview: run.overview === null ? null : run.overview.path,
     launchDir: run.launchDir,
-    message: [message, ...findingsNote(findings)].join("\n"),
+    message,
     ledger: run.ledgerFile,
     proposal: run.proposal,
     shifts: run.guardianOn ? shiftCounts(run.ledger, { consults: run.guardian.consults, adjustment: adjustmentSlice(run) }) : null,
   };
+}
+
+/** The lists that go last when a result is too large, in this order, and what the message calls their items. */
+const LEFT_OUT = [["checks", "checks"], ["evidence", "evidence labels"], ["worktrees", "worktrees"], ["slices", "slices"]] as const;
+
+/** The result as the run gives it out, whatever its status: the one place that every end passes, once. The open findings follow the message.
+ * It takes at most `RESULT_MAX_BYTES`: findings are left out from the end, then warnings, then the lists of `LEFT_OUT`, each only when all
+ * before it is gone, and the message says what is missing. */
+export function sealed(run: RunFacts, result: SdlcResult): SdlcResult {
+  const all = openFindings(run);
+  const told = (r: SdlcResult): SdlcResult => {
+    const left = LEFT_OUT.flatMap(([key, name]) => (r[key].length === result[key].length ? [] : [`${result[key].length - r[key].length} of ${result[key].length} ${name}`]));
+    const missing = left.length === 0 ? [] : [`Left out, for the result's size: ${left.join(", ")}.`];
+    return { ...r, message: [r.message, ...findingsNote(all, r.findings.length, r.archive), ...missing].join("\n") };
+  };
+  const over = (r: SdlcResult): number => utf8Bytes(JSON.stringify(told(r))) - RESULT_MAX_BYTES;
+  /** `r` with the longest beginning of the list at `key` that lets it fit, an empty one if none does. */
+  const shorter = (r: SdlcResult, key: "findings" | (typeof LEFT_OUT)[number][0]): SdlcResult => {
+    const first = (n: number): SdlcResult => ({ ...r, [key]: r[key].slice(0, n) });
+    let [fits, not] = [0, r[key].length];
+    while (fits + 1 < not) {
+      const mid = Math.floor((fits + not) / 2);
+      if (over(first(mid)) > 0) not = mid;
+      else fits = mid;
+    }
+    return first(fits);
+  };
+  let out = result;
+  if (over(out) > 0) out = shorter(out, "findings");
+  if (over(out) > 0) out = { ...out, warnings: capWarnings(warningsOf(run), Math.max(0, utf8Bytes(JSON.stringify(out.warnings)) - over(out))) };
+  for (const [key] of LEFT_OUT) if (over(out) > 0) out = shorter(out, key);
+  return told(over(out) > 0 ? { ...out, message: clip(out.message) } : out);
 }
 
 export function finish(state: RunState, status: Status, message: string): Finished {

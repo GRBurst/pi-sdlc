@@ -228,11 +228,9 @@ function sliceLines(result: SdlcResult, f: ReportFacts): string[] {
   ]);
 }
 
-/** The message; of its findings only how many are open: the rest is in `## Findings`. */
-function messageLines(result: SdlcResult, f: ReportFacts): string[] {
-  const listed = new Set(findingsNote(f.findings).slice(1));
-  return result.message.split(/\r\n|\r|\n/).filter((l) => !listed.has(l)).map((l) => `> ${inline(l)}`.trimEnd());
-}
+/** The message, and how many findings are open: which ones is in `## Findings`. */
+const messageLines = (result: SdlcResult, f: ReportFacts): string[] =>
+  [...result.message.split(/\r\n|\r|\n/), ...findingsNote(f.findings).slice(0, 1)].map((l) => `> ${inline(l)}`.trimEnd());
 
 /** The open findings, and how many minors there are. */
 function findingLines(f: ReportFacts): string[] {

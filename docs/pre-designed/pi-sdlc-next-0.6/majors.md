@@ -165,7 +165,7 @@ It begins with the command that sets the worktree to the last commit (a resumed 
 ### 2.5 Result, report, texts
 
 - `SdlcResult` gets two fields:
-  - `findings`: `[{id, severity, state: "open" | "wrong", from, earlier, file, message, why}]`, open ones first, at most 30, `message` cut at 600 bytes. This stays below 40 KB of the 96 KiB limit.
+  - `findings`: `[{id, severity, state: "open" | "wrong", from, earlier, file, message, why}]`, open ones first, at most 30, `message` cut at 600 bytes, at most 24 KiB. When the whole result would be over its 96 KiB, `sealed` (`core/state.ts`), which every end passes, leaves findings out from the end, then warnings, then the lists of checks, evidence labels, worktrees and slices. The message says what is missing. Only a run of many slices comes there.
   - `branchReview`: `"none"`, `"done"` or `"failed"`.
 - Every end of a run fills `findings`, also `failed` and `human_stop` with a partial branch.
 - The message of a finished run:
@@ -177,8 +177,8 @@ OPEN: 1 major finding. Read it before you merge.
 1 earlier finding was judged wrong: F5.
 ```
 
-  At most ten findings, one line each. Then "… and N more".
-- `report.md` gets `## Findings`: all with state and reason, and the number of minors.
+  At most ten findings, one line each. Then "… and N more", and where they are: in the result's `findings`; or, when that list is cut too, in the archive's `report.md`; or, without an archive, in the run's evidence.
+- `report.md` gets `## Findings`: all with state and reason, and the number of minors. There is a report only with `artifacts.archiveDir`, and only of a run that finalize brings to its end.
 - `steps/final_review.md`, `pre_review.md` and `audit.md` say today "majors and minors on a `pass` are recorded, not acted on". New: "a major on a `pass` is told to the owner; a minor is only recorded".
 
 ### 2.6 What it costs

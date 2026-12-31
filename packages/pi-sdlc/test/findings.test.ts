@@ -160,12 +160,14 @@ describe("findingsNote: what the message says", () => {
     assert.deepEqual(findingsNote([early[0], now]).slice(1), ["- F1 major (earlier attempt) `src/alpha.ts`: m1", "- F4 major `src/alpha.ts`: m1"]);
   });
 
-  test("at most ten lines, then how many more there are", () => {
+  test("at most ten lines, then how many more there are and where", () => {
     assert.equal(findingsNote(many(10)).length, 11);
-    const note = findingsNote(many(60));
-    assert.equal(note.length, 12);
-    assert.ok(note[10].startsWith("- F10 major "));
-    assert.equal(note[11], "… and 50 more");
+    const note = (n: number, listed: number, archive: string | null = null): string[] => findingsNote(many(n), listed, archive).slice(10);
+    assert.deepEqual(note(11, 11), ["- F10 major `src/alpha.ts`: m10", "… and 1 more in the result's `findings`."]);
+    assert.equal(note(60, 30)[1], "… and 50 more. The result's `findings` hold the first 30, the run's evidence all.");
+    assert.equal(note(60, 30, "/a/x-r1")[1], "… and 50 more. The result's `findings` hold the first 30, the archive's `report.md` all.");
+    assert.equal(findingsNote(many(3), 2, null).at(-1), "The result's `findings` hold the first 2, the run's evidence all.");
+    assert.equal(findingsNote(many(3), 0, null).at(-1), "The result's `findings` hold none of them, the run's evidence all.");
   });
 
   test("a line is one line of at most 200 characters, and what a model wrote is text in it", () => {
@@ -267,6 +269,20 @@ describe("a run tells its open findings (AC-2, AC-3)", () => {
     assert.deepEqual(schemaErrors(SCHEMAS.sdlcResult, result), []);
     assert.ok(utf8Bytes(JSON.stringify(result)) < RESULT_MAX_BYTES);
     assert.ok(result.findings.length >= 20 && result.findings.length <= 30, String(result.findings.length));
-    assert.match(result.message, /\nOPEN: 60 major findings\. .*\n(- F\d+ major .*\n){10}… and 50 more$/);
+    assert.match(result.message, /\nOPEN: 60 major findings\. .*\n(- F\d+ major .*\n){10}… and 50 more\. The result's `findings` hold the first \d+, the run's evidence all\.$/);
+    assert.ok(result.message.includes(` first ${result.findings.length},`));
+  });
+
+  test("where all of them are: in the archive's report when the run wrote it, else in the evidence, also when the run ends before its archive", () => {
+    const cfg = defaultConfig();
+    cfg.artifacts.archiveDir = "/archive";
+    const many40 = { "final_review:alpha:0:1": answer(...Array.from({ length: 40 }, (_, i) => major(`m${i}`))) };
+    const last = (t: { result: { message: string } }): string | undefined => t.result.message.split("\n").at(-1);
+    const whole = runScripted({ ...info("standard", ONE), cfg }, many40);
+    assert.notEqual(whole.result.archive, null);
+    assert.match(last(whole) ?? "", / hold the first 30, the archive's `report\.md` all\.$/);
+    const cut = runScripted({ ...info("standard", ONE), cfg }, { ...many40, "branch:-:0": shell(1, "", "fatal: no") });
+    assert.equal(cut.result.archive, null);
+    assert.match(last(cut) ?? "", / hold the first 30, the run's evidence all\.$/);
   });
 });

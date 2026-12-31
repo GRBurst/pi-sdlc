@@ -4,10 +4,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { clip, usageValue } from "../src/core/decode.ts";
 import { inline } from "../src/core/text.ts";
-import { FINDINGS_MAX_BYTES, findingsNote } from "../src/core/findings.ts";
+import { FINDINGS_MAX_BYTES, findingsNote, openFindings } from "../src/core/findings.ts";
 import { isUsageReport, labelKey, renderReport, reportFacts, summarizeUsage } from "../src/core/report.ts";
 import type { ReportFacts, UsageRecord } from "../src/core/report.ts";
-import { initialFacts, resultOf, RESULT_MAX_BYTES, WARNINGS_MAX_BYTES } from "../src/core/state.ts";
+import { initialFacts, resultOf, RESULT_MAX_BYTES, sealed, WARNINGS_MAX_BYTES } from "../src/core/state.ts";
 import { Rng } from "./support/sim.ts";
 import { normalise } from "../src/core/consult.ts";
 import { utf8Bytes } from "../src/core/text.ts";
@@ -630,8 +630,7 @@ describe("renderReport (v0.2.0, spec §11): the sections and their order", () =>
   });
   test("Message: says that findings are open and leaves their lines to the section", () => {
     const open = FOUND.slice(0, 1);
-    const message = ["Feature branch sdlc/flag: done.", ...findingsNote(open)].join("\n");
-    assert.deepEqual(sectionOf(v2Lines({ ...V2, message }, { ...FACTS, findings: open }), "Message"), [
+    assert.deepEqual(sectionOf(v2Lines({ ...V2, message: "Feature branch sdlc/flag: done." }, { ...FACTS, findings: open }), "Message"), [
       "> Feature branch sdlc/flag: done.", "> OPEN: 1 major finding. Read it before you merge.",
     ]);
   });
@@ -840,37 +839,39 @@ describe("AC22: SdlcResult ≤ 96 KiB with queueMax questions of maximal length 
   /** The findings that take the most room in the list, or in the lines of the message. */
   const FOUND: readonly Finding[] = [noted('"'), { severity: "major", file: '"'.repeat(300), message: `${'"'.repeat(56)}${"\u{1F600}".repeat(300)}` }];
 
-  /** Every field but `warnings` at its allowance (state.ts, `WARNINGS_MAX_BYTES`: 51 slices with the two records above, 51 kept
-   * worktrees, 60 findings, a message of 6000 bytes beside theirs, the usage above, 51 checks and evidence labels, seven paths and two
-   * branches), built as finalize builds its result. */
-  function atAllowance(run: RunFacts, found: Finding = FOUND[0]): SdlcResult {
+  /** Every field but `warnings` as large as in the table at `WARNINGS_MAX_BYTES` (state.ts): 51 slices with the two records above, 52 kept
+   * worktrees, 60 findings, a message of 6000 bytes beside theirs, the usage above, 51 checks, 255 evidence labels, seven paths and two
+   * branches, built as finalize builds its result, before it is `sealed`. */
+  function atAllowance(run: RunFacts, found: Finding = FOUND[0]): { run: RunFacts; result: SdlcResult } {
     const withFields: RunFacts = {
       ...run, launchDir: path(300), ledgerFile: path(300), proposal: path(300), overview: { path: path(300), text: "" },
       slices: Array.from({ length: 51 }, (_, i) => ({ id: sliceId(i), commit: "c", implLines: 999999999, audited: false, attempts: 999999999, finalModel: "m".repeat(64), checks: sliceRecords })),
-      worktrees: Array.from({ length: 51 }, (_, i) => ({ id: sliceId(i), name: `slice-${sliceId(i)}`.slice(0, 30), path: path(96), branch: "b".repeat(48) })),
+      worktrees: Array.from({ length: 52 }, (_, i) => ({ id: sliceId(i), name: `slice-${sliceId(i)}`.slice(0, 30), path: path(185), branch: "b".repeat(77) })),
       plan: { slices: [{ id: sliceId(0), goal: "g", files: [], tests: [], check: "c", estImplLines: 1, covers: [] }], suiteCheck: null },
       evidence: [
-        ...Array.from({ length: 50 }, (_, i) => ({ label: `e${i}`.padEnd(37, "l"), content: "" })),
+        ...Array.from({ length: 254 }, (_, i) => ({ label: `review:final_review:${sliceId(1 + (i % 50))}:${i % 4}`, content: "" })),
         { label: `review:g:${sliceId(0)}:999999998`, content: JSON.stringify({ reviews: [{ findings: Array.from({ length: 60 }, () => found) }] }) },
       ],
     };
-    return {
+    const result = {
       ...resultOf(withFields, "failed", "m".repeat(6000)),
-      checks: Array.from({ length: 51 }, () => "c".repeat(56)), featureBranch: "f".repeat(100), partialBranch: "p".repeat(100), archive: path(300), usage,
+      checks: Array.from({ length: 51 }, () => "c".repeat(200)), featureBranch: "f".repeat(100), partialBranch: "p".repeat(100), archive: path(300), usage,
     };
+    return { run: withFields, result };
   }
+  const bare = (): RunFacts => initialFacts({ task: "t", slug: "s", seed: "ab12cd34", nonce: "n", startContext: [] }, true);
 
-  test("the other fields at their allowances leave the warnings' 8 KiB: the arithmetic of WARNINGS_MAX_BYTES", () => {
-    const rest = atAllowance(initialFacts({ task: "t", slug: "s", seed: "ab12cd34", nonce: "n", startContext: [] }, true));
-    assert.equal(rest.warnings.length, 0);
-    assert.deepEqual(rest.slices[0], { id: sliceId(0), attempts: 999999999, finalModel: "m".repeat(64), audited: false, implLines: 999999999, checks: [...sliceRecords] });
-    const bytes = utf8Bytes(JSON.stringify(rest));
-    assert.ok(rest.findings.length > 10 && rest.message.endsWith("… and 50 more"), rest.message.slice(-200));
-    assert.ok(bytes <= RESULT_MAX_BYTES - WARNINGS_MAX_BYTES, `${bytes} bytes without warnings, ${RESULT_MAX_BYTES - WARNINGS_MAX_BYTES} allowed`);
-    assert.deepEqual(schemaErrors(SCHEMAS.sdlcResult, rest), []);
+  test("every field at its allowance: only findings are left out", () => {
+    const { run, result } = atAllowance(bare());
+    const out = sealed(run, result);
+    assert.deepEqual(out.slices[0], { id: sliceId(0), attempts: 999999999, finalModel: "m".repeat(64), audited: false, implLines: 999999999, checks: [...sliceRecords] });
+    assert.ok(result.findings.length > 10 && out.findings.length > 0 && out.findings.length < result.findings.length, String(out.findings.length));
+    assert.ok(utf8Bytes(JSON.stringify(out)) <= RESULT_MAX_BYTES);
+    assert.deepEqual({ ...out, findings: [], message: "" }, { ...result, findings: [], message: "" });
+    assert.deepEqual(schemaErrors(SCHEMAS.sdlcResult, out), []);
   });
 
-  test("the allowance comment in state.ts is exact: the records as measured, the findings' share, each row's product, the rows' sum, the warnings' share and the headroom (AC-24)", () => {
+  test("the allowance comment in state.ts is exact: the records as measured, the findings' share, each row's product, the rows' sum and the warnings' share (AC-24)", () => {
     const src = readFileSync(new URL("../src/core/state.ts", import.meta.url), "utf8");
     const comment = src.slice(src.indexOf("/** The bytes the warnings may take"), src.indexOf("export const WARNINGS_MAX_BYTES"));
     const fields = [...comment.matchAll(/^ \*   [a-z].*? (\d+)   \(/gm)].reduce((n, m) => n + Number(m[1]), 0);
@@ -881,15 +882,19 @@ describe("AC22: SdlcResult ≤ 96 KiB with queueMax questions of maximal length 
     assert.match(comment, new RegExp(`^ \\*   findings +${FINDINGS_MAX_BYTES} `, "m"));
     for (const [, count, each, total] of comment.matchAll(/(\d+) × (\d+) +(\d+)/g)) assert.equal(Number(count) * Number(each), Number(total));
     assert.match(comment, new RegExp(`^ \\* +${fields}$`, "m"), `the rows sum to ${fields}`);
-    const last = `and ${fields} + ${WARNINGS_MAX_BYTES} = ${sum} ≤ ${RESULT_MAX_BYTES} leaves ${RESULT_MAX_BYTES - sum} bytes of headroom`;
+    const last = `and ${fields} + ${WARNINGS_MAX_BYTES} = ${sum} > ${RESULT_MAX_BYTES}: so \`sealed\` cuts`;
     assert.ok(comment.includes(last), last);
     const lines = Number(/^ \*   their lines +(\d+) /m.exec(comment)?.[1]);
     for (const found of FOUND) {
-      const built = atAllowance(initialFacts({ task: "t", slug: "s", seed: "ab12cd34", nonce: "n", startContext: [] }, true), found);
-      const note = utf8Bytes(JSON.stringify(built.message)) - 6002;
+      const { run, result: built } = atAllowance(bare(), found);
+      const note = utf8Bytes(JSON.stringify(findingsNote(openFindings(run), 12, null).join("\n"))) - 2;
       assert.ok(note <= lines, `${note} bytes of findings in the message, ${lines} in the table`);
       const bytes = utf8Bytes(JSON.stringify(built));
-      assert.ok(bytes <= fields, `${bytes} bytes built, ${fields} in the table`);
+      assert.ok(bytes <= fields - lines, `${bytes} bytes built, ${fields - lines} in the table`);
+      const table = (name: string): number => Number(new RegExp(`^ \\*   ${name} .*? (\\d+)   \\(`, "m").exec(comment)?.[1]);
+      for (const key of ["worktrees", "checks", "evidence", "usage"] as const) {
+        assert.ok(utf8Bytes(JSON.stringify(built[key])) <= table(key) + 2, `${key}: ${utf8Bytes(JSON.stringify(built[key]))} built, ${table(key)} in the table`);
+      }
     }
   });
 
@@ -913,7 +918,8 @@ describe("AC22: SdlcResult ≤ 96 KiB with queueMax questions of maximal length 
         const text = rng.pick(kinds).repeat(rng.pick([1, 80, 400, 1500, 6000]));
         return rng.chance(0.1) ? text.repeat(4) : clip(text); // a tenth unclipped, as the queue's own warning is
       });
-      const result = atAllowance({ ...run, warnings: [...run.warnings, ...warnings] });
+      const full = atAllowance({ ...run, warnings: [...run.warnings, ...warnings] });
+      const result = sealed(full.run, full.result);
       const bytes = utf8Bytes(JSON.stringify(result));
       assert.ok(bytes <= RESULT_MAX_BYTES, `seed ${seed}: ${bytes} bytes`);
       assert.equal(result.shifts?.questions, queueMax);
