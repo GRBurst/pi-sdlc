@@ -3,7 +3,8 @@
 // Flags come only before the task; the first word that is not a flag starts it, and `--` ends the flags
 // explicitly. A `--context` path may be quoted with "…" or '…' (no escapes: a backslash right before the closing quote is an error, any other is literal) when it holds blanks.
 // A backslash at a line end, before the task, is a blank (a pasted multi-line command). Without `--`, a task that begins with
-// a backslash or names a known flag on its first line is refused: the flags must come before the task.
+// a backslash or names a known flag on its first line (which a backslash at its end joins with the next one) is refused: the flags must
+// come before the task.
 import { TIERS } from "./types.ts";
 import type { Tier } from "./types.ts";
 
@@ -25,19 +26,22 @@ function continuationAt(text: string, at: number): number {
   const m = CONTINUATION.exec(text);
   return m === null ? 0 : m[0].length;
 }
-const KNOWN_FLAGS = ["--tier", "--context"] as const;
+/** A known flag as a word of its own, also with its hyphens turned into en or em dashes, as pages and editors do. */
+const FLAG_WORD = /^(?:--|-*[–—][-–—]*)(tier|context)$/;
 
-/** Why a task that was not given after `--` is refused: a leading backslash, or a known flag as a word of its own on its first line. */
+/** Why a task that was not given after `--` is refused: a leading backslash, or a known flag on its first line. */
 function taskRefusals(task: string): string[] {
   const out: string[] = [];
   if (task.startsWith("\\")) {
     out.push("the task begins with a backslash: write the flags before the task, and put -- in front of a task that really begins with a backslash");
   }
-  const words = task.split("\n", 1)[0].split(/\s+/);
-  for (const flag of KNOWN_FLAGS) {
-    if (words.includes(flag)) {
-      out.push(`${flag} is in the task: write the flags before the task (${flag} <value> before the task), and put -- in front of the task when the task really speaks of ${flag}`);
-    }
+  const firstLine = task.replace(new RegExp(CONTINUATION, "g"), " ").split("\n", 1)[0];
+  for (const word of new Set(firstLine.split(/\s+/))) {
+    const name = FLAG_WORD.exec(word)?.[1];
+    if (name === undefined) continue;
+    const flag = `--${name}`;
+    const hyphens = word === flag ? "" : `a flag is written with two hyphens, ${flag}; `;
+    out.push(`${word} is in the task: ${hyphens}write the flags before the task (${flag} <value> before the task), and put -- in front of the task when the task really speaks of ${word}`);
   }
   return out;
 }

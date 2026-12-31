@@ -484,6 +484,30 @@ describe("parseCommandArgs: refusals of a task that holds flags", () => {
   test("a quoted flag-looking word is not a flag word", () => {
     assert.equal(ok(`fix "--context" now`).task, `fix "--context" now`);
   });
+  test("lines joined by a backslash are the first line: a flag on any of them is refused", () => {
+    for (const end of [`${BS}\n`, `${BS}\r\n`, `${BS}  \n`]) {
+      const e = errors(`--tier critical ${end} Do the thing ${end} --context a.md`);
+      assert.deepEqual([e.length, /--context/.test(e[0])], [1, true], JSON.stringify(end));
+    }
+    assert.equal(errors(`Do it${BS}\n--tier low ${BS}\n--context a.md`).length, 2, "glued to the word before it");
+    assert.equal(ok(`Do ${BS}\nit\n--context a.md`).task, `Do ${BS}\nit\n--context a.md`, "the line after them is a later line");
+  });
+  test("a flag whose hyphens a page or an editor turned into a dash is refused, and the word is named", () => {
+    for (const dash of ["\u2013", "\u2014", "\u2013\u2013", "\u2014\u2014", "\u2014-", "-\u2013"]) {
+      for (const flag of ["context", "tier"]) {
+        const word = `${dash}${flag}`;
+        for (const text of [`${word} a.md Do it`, `--context b.md ${word} a.md Do it`, `Do it ${word} a.md`, `Do it ${BS}\n ${word} a.md`]) {
+          const e = errors(text);
+          assert.equal(e.length, 1, text);
+          assert.ok(e[0].startsWith(`${word} is in the task`) && e[0].includes(`--${flag}`), e[0]);
+        }
+      }
+    }
+  });
+  test("a dash elsewhere is task text", () => {
+    for (const task of ["\u2014 fix it", "fix the \u2014 context", "fix \u2014contexts", "fix -context now", "fix it\n\u2014context a.md"]) assert.equal(ok(task).task, task);
+    assert.equal(ok("-- \u2014context a.md").task, "\u2014context a.md");
+  });
   test("a refusal lists the errors and carries no task", () => {
     assert.equal(Object.keys(parseCommandArgs("fix --tier low")).sort().join(), "errors,ok");
   });
