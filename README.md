@@ -86,10 +86,19 @@ It is ended after `timeouts.checkMs` (15 min by default). The run uses the same
 command after each slice, also for several slices at once: if the whole suite is
 slow or needs something only one process can have, name its fast part.
 
+**A repository that is not yours:** launching in it runs its command with your
+rights before you approve anything, and pi does not ask whether you trust a project
+because of `.pi-sdlc/` alone, so look at the file first. Where pi does not trust the
+project (you declined, or started pi with `--no-approve`), you are asked before the
+command runs. The dialog names the repository and shows the whole command, a long one
+in parts, and each character that is not plain ASCII as its code (`<U+001B>`).
+**Do not start** comes first; Esc and a dialog that pi-web has closed by itself mean
+the same, and where pi has no dialogs nothing starts.
+
 | The check | What happens |
 |---|---|
 | is green | The run starts. The command is its suite check, whatever the planner proposes, and the check before the first slice is left out. |
-| is red, or over its time | You see the end of its output and choose. **Do not start** (also Esc, and where pi has no dialogs): nothing was paid. **Start anyway**, when the task is to repair it: the run has no suite check, the design and the plan are told of the red one, and the result warns. |
+| is red, or over its time | You see the end of its output and choose. **Do not start** (also Esc, a dialog that pi-web has closed by itself after a while, and where pi has no dialogs): nothing was paid. **Start anyway**, when the task is to repair it: the run has no suite check, the design and the plan are told of the red one, and the result warns. |
 | cannot run (exit 125 to 127, or git makes no worktree) | The launch ends with the reason. |
 | is not named | The run starts as before, with a line that shows how to add the file. If the plan's suite check is then red before the first slice, the result has the ready file for you to copy: look at the command first, a model wrote it. |
 

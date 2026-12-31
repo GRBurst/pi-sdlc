@@ -14,6 +14,9 @@ const SHOWN_OUTPUT_BYTES = 1024;
 /** The longest command in a line of text (pi-web refuses a dialog text over 1000 characters). */
 const SHOWN_COMMAND_BYTES = 300;
 const SHOWN_KEY_BYTES = 100;
+const SHOWN_PATH_BYTES = 200;
+/** How much of a command one dialog shows, with the text around it (see above). */
+const CONSENT_PART_CHARS = 600;
 /** The longest file content a result's message offers to copy: a cut one is no file. */
 const READY_FILE_BYTES = 2048;
 
@@ -54,6 +57,24 @@ export const NO_CHECKS_HINT =
 /** A commit's id as a text shows it. */
 export const shortId = (commit: string): string => commit.slice(0, 7);
 export const shownCommand = (command: string): string => clip(oneLine(command), SHOWN_COMMAND_BYTES);
+
+/** The whole command, in parts. Every character but plain ASCII stands as its code: it could be invisible, turn the text around, look
+ * like another one or steer a terminal. */
+function commandParts(command: string): string[] {
+  const parts = [""];
+  for (const c of command) {
+    const shown = /[ -~]/.test(c) ? c : `<U+${(c.codePointAt(0) as number).toString(16).toUpperCase().padStart(4, "0")}>`;
+    if (parts[parts.length - 1].length + shown.length > CONSENT_PART_CHARS) parts.push("");
+    parts[parts.length - 1] += shown;
+  }
+  return parts;
+}
+
+/** What the owner is asked where pi does not trust the project: one dialog after the other, until he has seen the whole command. */
+export const consentQuestions = (command: string, head: string, repo: string): string[] =>
+  commandParts(command).map((part, i, { length }) =>
+    `pi does not trust this project. The check that its commit ${shortId(head)} names in ${CHECKS_PATH} would run now, with your rights.\n` +
+    `Repository: ${clip(oneLine(repo), SHOWN_PATH_BYTES)}\nCommand${length === 1 ? "" : `, part ${i + 1} of ${length}`}: ${part}`);
 
 const limit = (ms: number): string => (ms < 60_000 ? `${ms / 1000} s` : `${Number((ms / 60_000).toFixed(1))} min`);
 

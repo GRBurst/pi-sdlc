@@ -3,7 +3,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { NO_CHECKS_HINT, checkingNotice, checksFileText, lateRedHint, parseChecksFile, plainOutput, redNotice, redQuestion, runningStatus, runningTitle, suiteWarning } from "../src/core/repo-checks.ts";
+import { NO_CHECKS_HINT, checkingNotice, checksFileText, consentQuestions, lateRedHint, parseChecksFile, plainOutput, redNotice, redQuestion, runningStatus, runningTitle, suiteWarning } from "../src/core/repo-checks.ts";
 
 const HEAD = "c9d54b1000000000000000000000000000000000";
 const err = (path: string, message: string): string => `.pi-sdlc/checks.json: ${path}: ${message}`;
@@ -49,6 +49,38 @@ const README = join(import.meta.dirname, "..", "..", "..", "README.md"); // not 
 test("the file the README shows is one the parser accepts", { skip: !existsSync(README) }, () => {
   const section = readFileSync(README, "utf8").split("### The repository's own check")[1] ?? "";
   assert.deepEqual(parseChecksFile(/```json\n(.*?)```/s.exec(section)?.[1] ?? ""), { ok: true, suiteCheck: "nix flake check" });
+});
+
+describe("consentQuestions: before the command of a project that pi does not trust runs", () => {
+  /** The command as the dialogs show it, put together again. */
+  const shown = (command: string): string => consentQuestions(command, HEAD, "/w/repo").map((q) => q.slice(q.indexOf(": ", q.indexOf("\nCommand")) + 2)).join("");
+
+  test("the command, the commit, the repository, and what it means", () => {
+    assert.deepEqual(consentQuestions("nix flake check", HEAD, "/w/repo"), [
+      "pi does not trust this project. The check that its commit c9d54b1 names in .pi-sdlc/checks.json would run now, with your rights.\n" +
+        "Repository: /w/repo\nCommand: nix flake check",
+    ]);
+  });
+
+  test("what cannot be seen, or changes how the rest is seen, stands as its code", () => {
+    assert.equal(
+      shown("true #\n\u001b[2Krm\t-rf\r~\u202e\u200b\u00a0\u{e0041}\ud800 n\u0456x"),
+      "true #<U+000A><U+001B>[2Krm<U+0009>-rf<U+000D>~<U+202E><U+200B><U+00A0><U+E0041><U+D800> n<U+0456>x",
+    );
+  });
+
+  test("a long command comes in parts that a client takes, numbered, and nothing of it is missing", () => {
+    for (const command of [`echo ${"0123456789".repeat(300)}; rm -rf ~`, `${"\n".repeat(700)}rm -rf ~`, "x".repeat(600), "x".repeat(601)]) {
+      const parts = consentQuestions(command, HEAD, `/w/${"long/".repeat(800)}`);
+      assert.ok(parts.length === Math.ceil(command.replaceAll("\n", "<U+000A>").length / 600) && parts.every((q) => q.length <= 1000), `${parts.length}`); // pi-web's limit
+      if (parts.length > 1) parts.forEach((q, i) => assert.ok(q.includes(`\nCommand, part ${i + 1} of ${parts.length}: `), q));
+      assert.equal(shown(command).replaceAll("<U+000A>", "\n"), command);
+    }
+  });
+
+  test("the repository's path stays one line", () => {
+    assert.ok(consentQuestions("true", HEAD, "/w/a\u001b\nCommand: b")[0].includes("\nRepository: /w/a Command: b\nCommand: true"));
+  });
 });
 
 describe("what the owner reads", () => {

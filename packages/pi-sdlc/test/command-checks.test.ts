@@ -6,7 +6,7 @@ import { makeCommand } from "../src/adapter/command.ts";
 import type { SuiteEnd } from "../src/adapter/suite-check.ts";
 import { START_NOTICE, buildLaunchCall } from "../src/core/launch.ts";
 import type { LaunchCall } from "../src/core/launch.ts";
-import { leftNotice } from "../src/core/repo-checks.ts";
+import { consentQuestions, leftNotice } from "../src/core/repo-checks.ts";
 import { CHECKS_KEY, HEAD, HOME, NONCE, REPO, checksFile, cleanRepo, failedChecks, makeWorld } from "./support/command-world.ts";
 import type { WorldOptions } from "./support/command-world.ts";
 
@@ -18,6 +18,8 @@ const RUNNING = /^The repository's check is running/;
 const IS_RED = /^The repository's check is red/;
 const START = "Start anyway: the task repairs it";
 const STOP = "Stop the check, do not start";
+const CONSENT = /^pi does not trust this project/;
+const LAST_PART = /, part 3 of 3: /;
 const withFile = (o: WorldOptions = {}): WorldOptions => ({ git: { ...cleanRepo(), ...checksFile(JSON.stringify({ version: 1, suiteCheck: COMMAND })) }, ...o });
 
 async function launch(o: WorldOptions) {
@@ -120,6 +122,60 @@ describe("the verdict", () => {
     const w = await launch(withFile({ suite: { outcome: { kind: "green" }, left: `${DIR}/suite` } }));
     assert.ok(w.log.notes.some((n) => n.type === "warning" && n.message === leftNotice(`${DIR}/suite`, REPO)));
     assert.equal(w.log.sent.length, 1);
+  });
+});
+
+describe("a project that pi does not trust", () => {
+  test("the owner sees the whole command and the repository first; it runs once he allows it", async () => {
+    for (const trusted of [false, "unknown"] as const) {
+      const w = await launch(withFile({ trusted, answers: [[CONSENT, "Run it"]] }));
+      assert.deepEqual(w.log.events.slice(0, 5), ["launchDir", "ask", "notify:info", "ask", "suite"], "nothing ran before the answer");
+      assert.deepEqual(w.log.asked[0], { title: consentQuestions(COMMAND, HEAD, REPO)[0], options: ["Do not start", "Run it"], closed: false });
+      assert.equal(w.log.sent.length, 1);
+    }
+  });
+
+  test("`Do not start`, Esc, or a dialog that a client closed by itself: nothing runs, nothing is left", async () => {
+    for (const [mode, answer] of [["tui", "Do not start"], ["tui", undefined], ["rpc", undefined]] as const) {
+      const w = await launch(withFile({ mode, trusted: false, answers: [[CONSENT, answer]] }));
+      notStarted(w);
+      assert.deepEqual(w.log.suites, []);
+      assert.deepEqual(w.log.notes, [{ message: "sdlc-hybrid: not started: you did not let the repository's check run", type: "info" }]);
+    }
+  });
+
+  test("a long command: it runs only after the last part was shown", async () => {
+    const git = { ...cleanRepo(), ...checksFile(JSON.stringify({ version: 1, suiteCheck: "x".repeat(1500) })) };
+    const next = "Show the next part";
+    const all = await launch({ git, trusted: false, answers: [[LAST_PART, "Run it"], [CONSENT, next]] });
+    assert.deepEqual(all.log.asked.slice(0, 3).map((d) => d.options), [["Do not start", next], ["Do not start", next], ["Do not start", "Run it"]]);
+    assert.equal(all.log.sent.length, 1);
+    const some = await launch({ git, trusted: false, answers: [[LAST_PART, "Do not start"], [CONSENT, next]] });
+    notStarted(some);
+    assert.deepEqual([some.log.suites, some.log.asked.length], [[], 3]);
+  });
+
+  test("without a dialog: nothing runs, and the reason", async () => {
+    const w = await launch(withFile({ mode: "print", trusted: false, answers: [[CONSENT, "Run it"]] }));
+    notStarted(w);
+    assert.deepEqual([w.log.suites, w.log.asked, lastNote(w).type], [[], [], "error"]);
+    assert.match(lastNote(w).message, /^sdlc-hybrid: cannot start: pi does not trust this project, .* no dialog/);
+  });
+
+  test("no check is named: nothing is asked", async () => {
+    const w = await launch({ trusted: false });
+    assert.deepEqual([w.log.asked, w.log.sent.length], [[], 1]);
+  });
+
+  test("pi ends while the owner is asked: the dialog closes, nothing runs", async () => {
+    const w = makeWorld(withFile({ trusted: false }));
+    const command = makeCommand(w.deps);
+    const done = command.handler(TASK, w.ctx);
+    await until(() => w.log.asked.length === 1);
+    await command.close();
+    await done;
+    notStarted(w);
+    assert.deepEqual([w.log.suites, w.log.notes, w.log.asked[0].closed], [[], [], true]);
   });
 });
 

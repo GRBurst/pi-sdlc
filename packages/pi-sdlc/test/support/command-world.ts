@@ -50,6 +50,8 @@ export interface WorldOptions {
   answers?: readonly (readonly [RegExp, string | undefined])[];
   /** pi's mode (absent → "tui"); "print" has no dialog. */
   mode?: "tui" | "rpc" | "print";
+  /** `ctx.isProjectTrusted()` (absent → true); "unknown": a pi without the function. */
+  trusted?: boolean | "unknown";
   /** `ctx.waitForIdle()` (absent → at once). */
   untilIdle?: () => Promise<void>;
   /** The tier audit's answer (`tierNotice`): a notice, none (absent), or a function that may throw. */
@@ -142,6 +144,7 @@ export function makeWorld(o: WorldOptions = {}) {
     },
     mode: o.mode ?? "tui",
     hasUI: o.mode !== "print",
+    ...(o.trusted === "unknown" ? {} : { isProjectTrusted: () => o.trusted !== false }),
     waitForIdle: o.untilIdle ?? (async () => undefined),
     ui: {
       notify: (message: string, type?: string) =>

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import type { LaunchCall } from "../../packages/pi-sdlc/src/core/launch.ts";
 import { ONE_SLICE, answer, pause, term } from "./play.ts";
 import { world } from "./world.ts";
-import type { Terminal, World } from "./world.ts";
+import type { Pi, Terminal, World } from "./world.ts";
 
 const LAUNCH = "/sdlc-hybrid Add a context flag";
 const until = async (holds: () => boolean): Promise<void> => {
@@ -16,8 +16,8 @@ const until = async (holds: () => boolean): Promise<void> => {
 const silent = (): Promise<never> => new Promise(() => undefined);
 
 /** A repository that names `suiteCheck`; each run of it adds its pid to a file. */
-async function checked(suiteCheck: string, choose?: (options: readonly string[]) => string) {
-  const files = { ".pi-sdlc/checks.json": JSON.stringify({ version: 1, suiteCheck: `echo $$ >>"$TMPDIR/pids"; ${suiteCheck}` }) };
+async function checked(suiteCheck: string, choose?: (options: readonly string[]) => string, more: Readonly<Record<string, string>> = {}) {
+  const files = { ".pi-sdlc/checks.json": JSON.stringify({ version: 1, suiteCheck: `echo $$ >>"$TMPDIR/pids"; ${suiteCheck}` }), ...more };
   const w = await world({ script: silent, files, ...(choose === undefined ? {} : { choose }) });
   const pids = (): string[] => {
     const file = join(w.box.base, "tmp", "pids");
@@ -85,6 +85,40 @@ describe("the repository's check at launch", { concurrency: true }, () => {
       }
     });
   }
+
+  // pi asks for trust because of a file like this one; in RPC mode it cannot, so without a saved answer the project is not trusted
+  const UNTRUSTED = { ".pi/settings.json": "{}" };
+  const dialogs = (pi: Pi) => pi.records.filter((r) => r.type === "extension_ui_request" && r.method === "select").map((r) => ({ title: String(r.title), options: r.options }));
+
+  test("a project that pi does not trust: the owner is asked with the whole command, and without his word it does not run", async () => {
+    const { w, pids, nothingLeft } = await checked(`true ${"x".repeat(400)}; echo the end`, undefined, UNTRUSTED);
+    try {
+      const pi = w.start();
+      await pi.ask("get_state");
+      await pi.ask("prompt", { message: LAUNCH });
+      await w.until("the end of the launch", pi, () => w.requests.length > 0 || pi.records.some((r) => String(r.message).includes("not started: you did not let the repository's check run")));
+      const [asked, ...more] = dialogs(pi);
+      assert.deepEqual([asked.options, more], [["Do not start", "Run it"], []]);
+      assert.ok(asked.title.includes(`\nRepository: ${w.repo}\nCommand: echo $$ >>`) && asked.title.endsWith("x; echo the end"), asked.title);
+      assert.deepEqual(pids(), []);
+      nothingLeft();
+    } finally {
+      await w.close();
+    }
+  });
+
+  test("a project that pi does not trust: it runs once the owner allows it, and the run begins", async () => {
+    const { w, pids } = await checked("true", (options) => options.find((o) => o === "Run it") ?? options[0], UNTRUSTED);
+    try {
+      const pi = w.start();
+      w.launch(pi, "Add a context flag");
+      await w.until("the first request", pi, () => w.requests.length > 0);
+      assert.match(dialogs(pi)[0].title, /^pi does not trust this project/);
+      assert.equal(pids().length, 1);
+    } finally {
+      await w.close();
+    }
+  });
 
   test("pi is told to end while the check runs: nothing is left", async () => {
     const { w, pids, nothingLeft } = await checked("sleep 600");
