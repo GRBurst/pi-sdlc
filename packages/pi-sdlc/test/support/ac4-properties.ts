@@ -754,9 +754,46 @@ export const checkoutOnlyWarns: Check = (t) => {
   return out;
 };
 
+// --- the final check (the call's `finalCheck`, 0.6.1) ---
+
+/** The rules of the final check over a whole run (the final-check task's INV-1, INV-2, INV-3): a run that names `finalCheck`
+ * in its call asks for it once, `final-check:-:0`, after the feature branch was made and before any worktree is removed, and
+ * its result is `completed` only if that one effect was answered with exit code 0, after a successful `branch:-:0`, with no
+ * removal before it. A check that was asked and not green ends the run `failed` with the feature branch and no `remove:` or
+ * `delete-branch:` effect (nothing is removed after it), and a run that made no feature branch has no final check at all. A
+ * run whose call names none has no `final-check:` effect, as before the change. */
+export const finalCheckLaws: Check = ({ info, steps, result }) => {
+  const out: string[] = [];
+  const fins = steps.flatMap((s, i) => (s.effect.kind === "shell" && s.effect.label === "final-check:-:0" ? [{ i, s }] : []));
+  const removals = steps.flatMap((s, i) => (s.effect.kind === "shell" && /^(remove|delete-branch):/.test(s.effect.label) ? [i] : []));
+  if (info.input.finalCheck === undefined) {
+    for (const { i, s } of fins) out.push(`${at(i, s.effect)}: a run whose call names no final check asks for one`);
+    return out;
+  }
+  for (const { i, s } of fins) {
+    if (told(s.result) === 0) continue;
+    if (result.status !== "failed") out.push(`the final check at #${i} was not green, and the run ended ${result.status}`);
+    if (result.featureBranch === null) out.push(`the final check at #${i} was not green, and the run has no feature branch`);
+    for (const r of removals) out.push(`${at(r, steps[r].effect)}: a removal after the final check at #${i}, which was not green`);
+  }
+  if (result.status === "completed") {
+    if (fins.length !== 1) out.push(`${fins.length} final-check effects in a completed run, not exactly one`);
+    else {
+      const { i, s } = fins[0];
+      if (told(s.result) !== 0) out.push(`#${i}: the completed run's final check was not answered with exit code 0`);
+      const branch = steps.findIndex((x) => x.effect.kind === "shell" && x.effect.label === "branch:-:0" && told(x.result) === 0);
+      if (branch === -1 || branch > i) out.push(`#${i}: the final check comes after no successful branch:-:0`);
+      for (const r of removals) if (r < i) out.push(`${at(r, steps[r].effect)}: a removal before the final check at #${i}`);
+    }
+  }
+  if (result.featureBranch === null && fins.length > 0) out.push(`${fins.length} final-check effects in a run that made no feature branch`);
+  return out;
+};
+
 export const END_PROPERTIES: Record<string, Check> = {
   "the accepted slices of a run that does not complete are on a branch": acceptedSlicesInSight,
   "another state of the owner's checkout changes the warnings only": checkoutOnlyWarns,
+  "the final check: one green check before any removal, a red one keeps everything, none without `finalCheck`": finalCheckLaws,
 };
 
 export const WAVE_PROPERTIES: Record<string, Check> = {

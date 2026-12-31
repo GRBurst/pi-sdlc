@@ -22,7 +22,7 @@ import { GATE_STEPS, TIERS } from "../src/core/types.ts";
 import { packWaves } from "../src/core/waves.ts";
 import type { Effect, EffectResult, Finding, LedgerEntry, LedgerSource, Question, ReviewGate, RunInput, RunWaveEffect, ScopePath, Slice, Status, TddPlan, Tier, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../src/core/types.ts";
 import type { RunState } from "../src/core/state.ts";
-import { CONSULT_PROPERTIES, END_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, WAVE_SCRIPTS, describe as tag, fieldsOf, isPartialWarning, traceWaveEffect } from "./support/ac4-properties.ts";
+import { CONSULT_PROPERTIES, END_PROPERTIES, SYNC_PROPERTIES, WAVE_PROPERTIES, WAVE_SCRIPTS, describe as tag, fieldsOf, finalCheckLaws, isPartialWarning, traceWaveEffect } from "./support/ac4-properties.ts";
 import type { WaveAnswer } from "./support/ac4-properties.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { overviewOf } from "./support/overview-fixture.ts";
@@ -425,6 +425,17 @@ const OWN_SUITES: readonly RunInput["suite"][] = [
   { command: OWN, head: sim.HEAD, verdict: "red", output: "/l/suite.txt" },
 ];
 
+const FINAL = "npm run test:all";
+/** What a generated run's final check (the task's `finalCheck`, 0.6.1) answers with: green, red, or an effect that failed. */
+type FinalAnswer = "green" | "red" | "failed";
+const finalResult = (kind: FinalAnswer): EffectResult => {
+  switch (kind) {
+    case "green": return shell(0, "ok\n");
+    case "red": return shell(1, "FAIL: a test that was already red\n");
+    case "failed": return err("EFFECT_FAILED", "the session is gone");
+  }
+};
+
 /** The plans of the generated runs: each slice depends on the one before it (serial), or on any of those before it (waves). */
 type Graph = "chain" | "any";
 
@@ -468,11 +479,17 @@ function genRun(rng: Rng, n: number, graph: Graph = "chain"): { info: RunInfo; p
   const own = new Rng(SEED ^ Math.imul(n + 1, 0x2545f491));
   const suite = own.pick([undefined, undefined, undefined, ...OWN_SUITES]);
   const plan: TddPlan = suite === undefined ? answered : { slices, suiteCheck: suite.verdict === "green" ? suite.command : null };
+  // the final check (0.6.1), from a stream of its own: some runs name one in the call, and its one answer at the end comes of
+  // the same stream; the policy asks it before the chaos policy, so the other draws of the run stay what they were
+  const fin = new Rng(SEED ^ Math.imul(n + 1, 0x1b56c4fa));
+  const finalCheck = fin.chance(0.4) ? FINAL : undefined;
+  const finalKind: FinalAnswer = fin.pick(["green", "green", "red", "failed"]);
   const input = sim.baseInput({
     seed: rng.int(0, 0xffffff).toString(16).padStart(8, "0"),
     tierFloor: rng.chance(0.3) ? rng.pick(TIERS) : undefined,
     startContext: rng.chance(0.7) ? [SENTINEL] : [],
     ...(suite === undefined ? {} : { suite }),
+    ...(finalCheck === undefined ? {} : { finalCheck }),
   });
   const rate = [0, 0.4, 1, 2][n % 4];
   const design = { ...sim.designOf(tier, sim.randomRiskSignals(risk)), title: nastyText(rng).slice(0, rng.int(1, 600)).trim() || "T" };
@@ -535,6 +552,7 @@ function genRun(rng: Rng, n: number, graph: Graph = "chain"): { info: RunInfo; p
       const id = e.label.split(":")[1];
       return chaos(e, k, nth) ?? shell(0, [`src/${id}.ts`, asked.extra, `test/${id}.test.ts`].map((p) => `?? ${p}\u0000`).join(""));
     }
+    if (e.kind === "shell" && e.label === "final-check:-:0") return finalResult(finalKind);
     const other = chaos(e, k, nth) ?? asking(e, k, nth);
     if (k === "plan:-:0" && forgets.plan) return other ?? forgetful(answered);
     if (k === "plan:-:adj" && forgets.adjustment && other?.ok === true) return forgetful(other.value as TddPlan);
@@ -627,6 +645,20 @@ function suiteViolations(t: Trace): string[] {
     if (!t.info.plan.slices.some((s) => s.check === suite.command) && shells.some((e) => e.bare === suite.command)) out.push("the red check is run");
   }
   return out;
+}
+
+/** The final check step of a run (0.6.1), if the run asked for one. */
+const finalCheckStep = (t: Trace): sim.Step | undefined =>
+  t.steps.find((s) => s.effect.kind === "shell" && s.effect.label === "final-check:-:0");
+
+/** What became of a generated run's final check (0.6.1): `none`: its call names no final check and the run asked none;
+ * `unasked`: the call names one, but the run never got as far as it; else the check's own verdict, from its answer alone. */
+function finalKindOf(t: Trace): "none" | "unasked" | "green" | "red" | "failed" {
+  const s = finalCheckStep(t);
+  if (s === undefined) return t.info.input.finalCheck === undefined ? "none" : "unasked";
+  if (!s.result.ok) return "failed";
+  const v: unknown = s.result.value;
+  return typeof v === "object" && v !== null && "exitCode" in v && v.exitCode === 0 ? "green" : "red";
 }
 
 /** Every send on one session carries the metadata of its create (the adapter's rule, `handleFor`: label, model, step, retries,
@@ -1076,6 +1108,55 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
     caught(withEffects(red, (es) => es.map((e) => (e.kind === "shell" && e.label.startsWith("check:") ? { ...e, bare: OWN } : e))), /the red check is run/);
     caught({ ...red, run: { ...red.run, plan: green.run.plan } }, /the plan's suite check is nix flake check, not null/);
     caught({ ...green, run: { ...green.run, plan: red.run.plan } }, /the plan's suite check is null, not nix flake check/);
+  });
+
+  test("the final check (0.6.1): its law holds on every run, and the generator reaches no, green, red and failed checks", () => {
+    for (const { n, trace } of runs) assert.deepEqual(finalCheckLaws(trace), [], report(trace, `run #${n}`));
+    const kinds: Record<string, number> = { none: 0, unasked: 0, green: 0, red: 0, failed: 0 };
+    for (const { trace } of runs) kinds[finalKindOf(trace)] += 1;
+    assert.ok(kinds.none! > 200, `${kinds.none} runs whose call names no final check`);
+    assert.ok(kinds.green! > 30, `${kinds.green} runs whose final check was answered green`);
+    assert.ok(kinds.red! > 15, `${kinds.red} runs whose final check was answered red`);
+    assert.ok(kinds.failed! > 10, `${kinds.failed} runs whose final check's effect failed`);
+    assert.ok(kinds.unasked! > 10, `${kinds.unasked} runs that named one but never got as far as it`);
+    // a run that named one and completed says so in its message; a run that named none does not
+    for (const { n, trace } of runs) {
+      const said = trace.result.message.includes("final check green");
+      const want = finalKindOf(trace) === "green" && trace.result.status === "completed";
+      assert.equal(said, want, `run #${n}: the message says ${trace.result.message}`);
+    }
+  });
+
+  test("the final-check law catches planted mutations: a completed run with a red check, one without the check, and a removal after it", () => {
+    const green = runs.find(({ trace: t }) => finalKindOf(t) === "green" && t.result.status === "completed")!.trace;
+    const none = runs.find(({ trace: t }) => finalKindOf(t) === "none" && t.result.status === "completed")!.trace;
+    const red = runs.find(({ trace: t }) => finalKindOf(t) === "red")!.trace;
+    const caught = (t: Trace, why: RegExp): void => assert.ok(finalCheckLaws(t).some((v) => why.test(v)), JSON.stringify(finalCheckLaws(t)));
+    // a completed run whose check was red: the answer turns red, the verdict stays completed
+    caught({ ...green, steps: green.steps.map((s) => (s.effect.kind === "shell" && s.effect.label === "final-check:-:0" ? { ...s, result: shell(1, "FAIL: a test\n") } : s)) }, /not answered with exit code 0|was not green, and the run ended completed/);
+    // a completed run without the check: the call names one, the trace never asks
+    caught({ ...none, info: { ...none.info, input: { ...none.info.input, finalCheck: FINAL } } }, /not exactly one/);
+    // a removal after a red check: the worktree goes although the suite was red
+    const removal: sim.Step = { effect: { kind: "shell", label: "remove:-:0", cmd: "git worktree remove", bare: "git worktree remove", worktree: "w-1", timeoutMs: 1000 }, result: shell(0, ""), run: red.run };
+    caught({ ...red, steps: [...red.steps, removal] }, /a removal after the final check/);
+  });
+
+  test("NEG-3: no agent prompt mentions the final check, and a run with one asks the same agents as the same run without it", () => {
+    const agentPrompts = (t: Trace): string[] => t.effects.flatMap((e) => (e.kind === "agent" ? [`${e.label}\u0000${e.step}\u0000${e.prompt}`] : []));
+    for (const { n, trace } of runs) {
+      for (const e of trace.effects) {
+        if (e.kind !== "agent") continue;
+        assert.ok(!e.prompt.includes("finalCheck") && !e.prompt.includes(FINAL), `run #${n}: ${e.label} mentions the final check`);
+      }
+    }
+    const withFin = runs.filter(({ trace }) => trace.info.input.finalCheck !== undefined);
+    assert.ok(withFin.length > 100, `${withFin.length} runs whose call names a final check`);
+    for (const { n, trace } of withFin) {
+      const { info, policy } = genRun(runRng(n), n);
+      const { finalCheck: _drop, ...rest } = info.input;
+      const bare = sim.runScripted({ ...info, input: rest }, {}, policy);
+      assert.deepEqual(agentPrompts(bare), agentPrompts(trace), `run #${n}: the run without the final check asks other agents`);
+    }
   });
 
   test("AC-10, AC-11, NEG-1, NEG-2: the score reads, the score evidence and at most one sdlc-confirm-tier come in the plan phase, before the first worktree; the tier is never below the floor", () => {
