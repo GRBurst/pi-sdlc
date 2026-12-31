@@ -93,6 +93,8 @@ export interface WorldOptions {
   readonly begun?: string | null;
   /** The text of the config file, in place of `cfg`; null: it cannot be read. */
   readonly configText?: string | null;
+  /** The full suite the run names as `finalCheck` in its call; absent: the run names none. */
+  readonly finalCheck?: string;
   /** The owner's answer about a run that cannot go on. After "keep" pi shuts down once the run waits: `run` rejects with `CANCELLED`.
    * For a pew process. Absent: the owner is not to be asked. */
   readonly owner?: "keep" | "end";
@@ -134,7 +136,7 @@ const ATTACHED = { agents: [], delivery: { mode: "foreground", state: "attached"
 export function makeWorld(o: WorldOptions): World {
   const runId = o.runId ?? "r1";
   const version = o.version ?? "1.0.0";
-  const input = baseInput();
+  const input = baseInput(o.finalCheck === undefined ? {} : { finalCheck: o.finalCheck });
   const cfg = o.cfg ?? defaultConfig();
   const plan = o.plan ?? { slices: [slice("alpha"), slice("beta", { dependsOn: ["alpha"] })], suiteCheck: "npm test" };
   const refs = refsOf(o.tmp, runId);

@@ -6,10 +6,12 @@
 // command wrappers of commands.ts (tested on their own) and cleanupPrompt serve only as wiring oracles.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { checkCmd, gitCmd, q, readCmd, userCheckCmd } from "../src/core/commands.ts";
+import { checkCmd, gitCmd, q, readCmd, userCheckCmd, GIT_TIMEOUT_MS } from "../src/core/commands.ts";
 import type { ShellOutput } from "../src/core/commands.ts";
+import { CLEAN as GATE_CLEAN } from "../src/core/merge-queue.ts";
+import { MAX_TIMER_MS } from "../src/core/config.ts";
 import type { SdlcConfig } from "../src/core/config.ts";
 import { PHASES, createMachine } from "../src/core/machine.ts";
 import { PEW_BRANCH_ROOT, phaseFinalize } from "../src/core/phase-finalize.ts";
@@ -159,6 +161,8 @@ interface Options {
   tier?: Tier;
   facts?: Partial<RunFacts>;
   copy?: boolean;
+  /** The call's input (the default `INPUT`, plus `finalCheck` in the final check's tests). */
+  input?: RunInput;
 }
 
 interface Driven {
@@ -174,7 +178,7 @@ function drive(script: Script = {}, o: Options = {}): Driven {
   const cfg = o.cfg ?? defaultConfig();
   const m = machineFor(o);
   const effects: Effect[] = [];
-  let adv: Advance = m.start(INPUT, cfg);
+  let adv: Advance = m.start(o.input ?? INPUT, cfg);
   while (adv.effect !== null) {
     assert.ok(effects.length < 200, "the run does not end");
     effects.push(adv.effect);
@@ -1873,6 +1877,8 @@ interface RealOptions {
   facts?: Partial<RunFacts>;
   /** Called after each effect ran, before its result reaches the machine. */
   after?: (e: Effect) => void;
+  /** The call's input (the default `INPUT`, plus `finalCheck` in the final check's tests). */
+  input?: RunInput;
 }
 
 interface RealEnd { result: SdlcResult; effects: Effect[] }
@@ -1881,10 +1887,10 @@ type ShellEffect = Extract<Effect, { kind: "shell" }>;
 /** The whole phase against the real repository, each shell effect handed out with the directory of its scope and answered by the
  * driver; the agent and the file writes are done by hand. */
 function* walkReal(r: RealRepo, cfg: SdlcConfig, o: RealOptions): Generator<{ e: ShellEffect; cwd: string }, RealEnd, ShellOutput> {
-  const m = machineFor({ facts: { ...r.facts, ...o.facts }, plan: r.plan });
+  const m = machineFor({ facts: { ...r.facts, ...o.facts }, plan: r.plan, input: o.input });
   const cwdOf = (w: string | null) => (w === null ? r.repo : join(r.top, "runs", w));
   const effects: Effect[] = [];
-  let adv: Advance = m.start(INPUT, cfg);
+  let adv: Advance = m.start(o.input ?? INPUT, cfg);
   while (adv.effect !== null) {
     assert.ok(effects.length < 100);
     const e = adv.effect;
@@ -3879,5 +3885,209 @@ describe("AC-15: a run whose only ledger content is a tier question (hasLedger)"
     assert.ok(Object.keys(writeOf(effects, "launch").files).includes("ledger.md"));
     assert.notEqual(result.ledger, null);
     assert.ok(result.ledger?.endsWith("ledger.md"));
+  });
+});
+
+// ---------------------------------------------------------------- the final check: the full suite named in the call, run once at the end
+describe("the final check (finalCheck in the call)", () => {
+  const FINAL = "npm run all";
+  const FINAL_INPUT: RunInput = { ...INPUT, finalCheck: FINAL };
+  const SHELL = "shell final-check:-:0 @slice-beta";
+  /** The check's own tree: on its branch, clean, at the feature branch's commit. */
+  const SEES = "git symbolic-ref -q HEAD && test -z \"$(git status --porcelain)\" && test \"$(git rev-parse HEAD)\" = \"$(git rev-parse refs/heads/sdlc/context-flag)\"";
+
+  test("AC-5: with finalCheck, one shell effect final-check:-:0 in the last slice's scope, after branch:-:0 and before the first remove:", () => {
+    const { trace } = drive({}, { input: FINAL_INPUT });
+    const at = trace.indexOf(SHELL);
+    assert.ok(at !== -1, trace.join("\n"));
+    assert.equal(trace[at - 1], "shell branch:-:0 @-");
+    assert.ok(at < trace.findIndex((t) => t.startsWith("shell remove")), trace.join("\n"));
+  });
+
+  test("AC-5: with a partial branch to delete, final-check:-:0 comes directly after delete-partial:-:0", () => {
+    const { trace } = drive({}, { input: FINAL_INPUT, facts: { kept: { at: [shaOf("beta")], problem: null } } });
+    const at = trace.indexOf(SHELL);
+    assert.ok(at !== -1, trace.join("\n"));
+    assert.equal(trace[at - 1], "shell delete-partial:-:0 @-");
+    assert.ok(at < trace.findIndex((t) => t.startsWith("shell remove")), trace.join("\n"));
+  });
+
+  test("AC-6: the step runs the same way whether the cleanup was committed, discarded or skipped, whether artifacts were committed or not, and whether the suite check was green or red at launch", () => {
+    const cases: [string, Script, Options][] = [
+      ["cleanup committed", {}, {}],
+      ["cleanup discarded", { "cleanup-status:-:0": shell(0, porcelain("?? notes.txt")) }, {}],
+      ["cleanup skipped", {}, { cfg: NO_CLEANUP() }],
+      ["artifacts committed", {}, { cfg: ARTIFACTS() }],
+      ["the suite check was red at launch (the plan has none)", {}, { plan: { slices: [ALPHA, BETA], suiteCheck: null } }],
+    ];
+    for (const [name, script, o] of cases) {
+      const { trace, result } = drive(script, { ...o, input: FINAL_INPUT });
+      assert.ok(trace.includes(SHELL), name);
+      assert.equal(result.status, "completed", `${name}: ${result.message}`);
+      assert.ok(result.message.endsWith("final check green."), name);
+      assert.equal(result.checks.at(-1), FINAL, name);
+    }
+  });
+
+  test("AC-7: the command is the check behind a forced checkout, the feature branch's commit test and CLEAN, bounded by the sum of the two bounds", () => {
+    const { effects } = drive({}, { input: FINAL_INPUT });
+    const e = shellOf(effects, "final-check:-:0");
+    const check = userCheckCmd(FINAL, CHECK_MS);
+    assert.equal(e.worktree, "slice-beta");
+    assert.ok(e.cmd.includes("checkout -q --force") && e.cmd.includes(q(branchOf("beta"))), e.cmd);
+    assert.ok(e.cmd.includes("refs/heads/sdlc/context-flag"), e.cmd);
+    assert.ok(e.cmd.includes(GATE_CLEAN), e.cmd);
+    assert.ok(e.cmd.includes("exit 125") && e.cmd.endsWith(check.cmd), e.cmd);
+    assert.equal(e.timeoutMs, Math.min(GIT_TIMEOUT_MS + CHECK_MS, MAX_TIMER_MS));
+  });
+
+  test("AC-8: in a real repository the command sees exactly the feature branch's tree although an earlier, cut run of it left a changed tracked file, a new untracked file and a detached HEAD; after a green check the worktree is on its own branch and removeCmd removes it", () => {
+    const box = gitSandbox("sdlc-finalize-final-");
+    try {
+      const r = realRepo(box, "final");
+      const walk = walkReal(r, defaultConfig(), { input: { ...INPUT, finalCheck: SEES } });
+      let at = walk.next();
+      let feature = "";
+      let own = "";
+      let asked = false;
+      while (at.done !== true) {
+        const { e, cwd } = at.value;
+        if (e.kind === "shell" && e.label === "final-check:-:0") {
+          asked = true;
+          appendFileSync(join(cwd, "src/beta.ts"), "const cut = true;\n");
+          writeFileSync(join(cwd, "leftover.txt"), "left over\n");
+          r.box.git(cwd)("checkout", "-q", "--detach");
+          feature = r.git("rev-parse", "sdlc/context-flag");
+          own = r.git("rev-parse", branchOf("beta"));
+        }
+        const x = r.box.sh(e.cmd, cwd);
+        if (e.kind === "shell" && e.label === "final-check:-:0") {
+          assert.deepEqual([r.git("rev-parse", "sdlc/context-flag"), r.git("rev-parse", branchOf("beta"))], [feature, own], "the command moves no branch");
+        }
+        at = walk.next({ exitCode: x.status, stdout: x.stdout, stderr: x.stderr });
+      }
+      const { result } = at.value;
+      assert.ok(asked, "the final check ran");
+      assert.equal(result.status, "completed", result.message);
+      assert.ok(result.message.endsWith("final check green."));
+      assert.equal(existsSync(r.wt("beta")), false);
+      assert.deepEqual(result.worktrees, []);
+    } finally {
+      box.remove();
+    }
+  });
+
+  for (const [name, make] of [
+    ["the feature branch was deleted", (r: RealRepo) => r.git("branch", "-D", "sdlc/context-flag")],
+    ["the feature branch is at another commit", (r: RealRepo) => r.git("branch", "-f", "sdlc/context-flag", `${r.beta}^`)],
+  ] as const) {
+    test(`AC-9: when ${name}, the preparation fails with 125 without starting finalCheck, stderr has the reason, and the run ends as for a check that could not run`, () => {
+      const box = gitSandbox("sdlc-finalize-final-");
+      try {
+        const r = realRepo(box, "final");
+        const walk = walkReal(r, defaultConfig(), { input: { ...INPUT, finalCheck: "touch ran-final.txt" } });
+        let at = walk.next();
+        let feature = "";
+        let out: { status: number; stderr: string } | null = null;
+        while (at.done !== true) {
+          const { e, cwd } = at.value;
+          const x = r.box.sh(e.cmd, cwd);
+          if (e.label === "branch:-:0") {
+            make(r);
+            feature = r.box.sh("git rev-parse -q --verify refs/heads/sdlc/context-flag 2>/dev/null || true", r.repo).stdout.trim();
+          }
+          if (e.label === "final-check:-:0") out = { status: x.status, stderr: x.stderr };
+          at = walk.next({ exitCode: x.status, stdout: x.stdout, stderr: x.stderr });
+        }
+        const { result } = at.value;
+        assert.ok(out !== null, "the final check ran");
+        assert.equal(out.status, 125, out.stderr);
+        assert.notEqual(out.stderr.trim(), "", "stderr has the reason");
+        assert.equal(existsSync(join(r.wt("beta"), "ran-final.txt")), false, "finalCheck did not start");
+        assert.equal(r.box.sh("git rev-parse -q --verify refs/heads/sdlc/context-flag 2>/dev/null || true", r.repo).stdout.trim(), feature, "the branch stayed");
+        assert.equal(result.status, "failed");
+        assert.equal(result.featureBranch, "sdlc/context-flag");
+        assert.match(result.message, /check could not run \(exit 125\)/);
+        assert.deepEqual(result.worktrees, (r.facts.worktrees ?? []).map(({ name, path, branch }) => ({ name, path, branch })));
+      } finally {
+        box.remove();
+      }
+    });
+  }
+
+  test("AC-10: a green final check is followed by the removals, the usage and the archive; the run ends completed, checks has finalCheck last, and the message says so", () => {
+    const { trace, result } = drive({}, { input: FINAL_INPUT, cfg: ARCHIVE() });
+    assert.equal(result.status, "completed", result.message);
+    assert.equal(result.message, "Feature branch sdlc/context-flag: 2 slices accepted, cleanup committed, final check green.");
+    assert.deepEqual(result.checks, [...CHECKS, FINAL]);
+    const at = trace.indexOf(SHELL);
+    assert.ok(at !== -1, trace.join("\n"));
+    assert.deepEqual(trace.slice(at + 1), [
+      "shell remove:alpha:0 @-", "shell delete-branch:alpha:0 @-", "shell remove:beta:0 @-", "shell delete-branch:beta:0 @-", "usage", "writeFiles archive @-",
+    ]);
+  });
+
+  test("AC-11: a final check that exits 1 ends the run failed with the feature branch set, no partial branch and every worktree kept; after the check only the usage is read", () => {
+    const { trace, result } = drive({ "final-check:-:0": shell(1, "FAIL x\n") }, { input: FINAL_INPUT });
+    assert.equal(result.status, "failed");
+    assert.equal(result.featureBranch, "sdlc/context-flag");
+    assert.equal(result.partialBranch, null);
+    assert.deepEqual(result.worktrees, KEPT);
+    assert.equal(result.archive, null);
+    assert.deepEqual(trace.slice(trace.indexOf(SHELL)), [SHELL, "usage"]);
+  });
+
+  test("AC-12: the message of a red final check shows why, that the launch does not run it, and the end of its output", () => {
+    const { result } = drive({ "final-check:-:0": shell(1, "FAIL x\n") }, { input: FINAL_INPUT });
+    assert.deepEqual(result.message.split("\n"), [
+      "the final check did not pass (exited 1): npm run all",
+      "It is not run at launch, so it may have been red before this run.",
+      "The end of its output:",
+      "FAIL x",
+      "skipped: removing the worktrees",
+      "feature branch sdlc/context-flag created",
+    ]);
+  });
+
+  test("AC-13: every other outcome that is not green ends the run like exit 1, with this reason in the parentheses", () => {
+    const cases: [string, EffectResult, string][] = [
+      ["exit 124", shell(124), "timeout after 900 s"],
+      ["exit 137", shell(137), "killed after at most 900 s (timeout or out of memory)"],
+      ["exit 125", shell(125), "check could not run (exit 125)"],
+      ["exit 126", shell(126), "check could not run (exit 126)"],
+      ["exit 127", shell(127), "check could not run (exit 127)"],
+      ["a null exit code", shell(null), "was ended by a signal"],
+    ];
+    for (const [name, answer, why] of cases) {
+      const { result } = drive({ "final-check:-:0": answer }, { input: FINAL_INPUT });
+      assert.equal(result.status, "failed", name);
+      assert.equal(result.message.split("\n")[0], `the final check did not pass (${why}): ${FINAL}`, name);
+      assert.equal(result.featureBranch, "sdlc/context-flag", name);
+      assert.deepEqual(result.worktrees, KEPT, name);
+    }
+  });
+
+  test("AC-14: if the shell effect itself fails or answers no shell result, the reason is its own and the message has no output part", () => {
+    const cases: [string, EffectResult, string][] = [
+      ["a failed effect", err("SHELL_FAILED", "spawn ENOENT"), "SHELL_FAILED: spawn ENOENT"],
+      ["a value that is no shell result", ok({ no: "shell result" }), "unexpected result (a shell result)"],
+    ];
+    for (const [name, answer, why] of cases) {
+      const { result } = drive({ "final-check:-:0": answer }, { input: FINAL_INPUT });
+      assert.equal(result.status, "failed", name);
+      const lines = result.message.split("\n");
+      assert.equal(lines[0], `the final check did not pass (${why}): ${FINAL}`, name);
+      assert.equal(lines.includes("The end of its output:"), false, name);
+      assert.equal(lines.includes("It printed nothing."), false, name);
+      assert.deepEqual(lines.slice(-2), ["skipped: removing the worktrees", "feature branch sdlc/context-flag created"], name);
+    }
+  });
+
+  test("NEG-2: no agent is asked and no fix, retry or cleanup reset is made because of a final check that is not green, and it is never turned into a mere warning", () => {
+    const { effects, result } = drive({ "final-check:-:0": shell(1) }, { input: FINAL_INPUT, cfg: ARTIFACTS() });
+    assert.equal(result.status, "failed");
+    assert.deepEqual(effects.filter((e) => e.kind === "agent").map((e) => e.label), ["cleanup:-:0"]);
+    assert.equal(effects.some((e) => e.kind === "shell" && (e.label === "cleanup-reset:-:0" || e.label.startsWith("fix:"))), false);
+    assert.deepEqual(result.warnings, [DISPLAY_WARNING, SIZE_WARNING]);
   });
 });

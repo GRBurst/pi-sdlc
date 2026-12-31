@@ -81,6 +81,8 @@ export interface Played {
 }
 
 export interface PlayOptions {
+  /** Files committed into the repository before the first launch (a `.pi-sdlc/checks.json`, say). */
+  readonly files?: Readonly<Record<string, string>>;
   /** Each ends one pi; a new one resumes the run. */
   readonly stops?: readonly Stop[];
   /** Delays an answer; what it throws fails the run at once. */
@@ -109,7 +111,7 @@ export const closeAll = async (): Promise<void> => void (await Promise.all(world
 /** A run that hangs fails, with its log. It measures nothing: a run takes seconds, or minutes on a busy machine. */
 const HANGS_MS = 1_200_000;
 
-export async function play({ stops = [], hold, answers, plan = PLAN, cfg, between, ends = false, choose }: PlayOptions = {}): Promise<Played> {
+export async function play({ files, stops = [], hold, answers, plan = PLAN, cfg, between, ends = false, choose }: PlayOptions = {}): Promise<Played> {
   const lives: string[][] = [[]];
   let reached: () => void = () => undefined;
   let broke: (e: unknown) => void = () => undefined;
@@ -117,6 +119,7 @@ export async function play({ stops = [], hold, answers, plan = PLAN, cfg, betwee
   broken.catch(() => undefined);
   const never = new Promise<void>(() => undefined);
   const w: World = await world({
+    ...(files === undefined ? {} : { files }),
     cfg: (c) => {
       Object.assign(c.workflows.hybrid.concurrency, { local: 3, cloud: 3 });
       cfg?.(c);

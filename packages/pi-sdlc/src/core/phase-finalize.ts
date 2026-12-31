@@ -12,7 +12,10 @@
 // HEAD and tree (a change, or a read that cannot be trusted, is a warning, no more: the run needs nothing of that checkout), (2)
 // the accepted commit and the branch of every other slice of the plan ancestors of the last, (3) the feature branch, iff
 // the last still holds the commit with the accepted work (the cleanup's once committed), then the partial branch deleted,
-// (4) each worktree of the run removed (`runWorktrees`: the slices', then the moved-HEAD worktree of an
+// then the final check: the run's `finalCheck`, once, on a clean checkout of the feature branch's commit in the last
+// worktree (`branchGateCmd`, which moves no branch); a check that is not green, over its time or that cannot run ends the
+// run `failed` with the feature branch and every worktree kept, and the end of its output is in the message; without a
+// `finalCheck` the step is left out. (4) each worktree of the run removed (`runWorktrees`: the slices', then the moved-HEAD worktree of an
 // adjustment slice that could not be opened, which is in no plan, spec §5.6 (6), then the integration worktree), then its
 // branch deleted (two effects; the branch only once its worktree is gone, and a failure of either half is named as that
 // half), (5) the usage, (6) the archive iff `archiveDir`. A failing (2) or (3) ends the run `failed` with the rest listed; the machine
@@ -33,6 +36,8 @@ import { COMMIT_ID, clip, isObj, shellValue, textValue, usageRead, writeValue } 
 import { guidesFor, pathLanguages } from "./languages.ts";
 import { ledgerJson, ledgerMarkdown } from "./ledger.ts";
 import { featureBranch, quotePath } from "./plan.ts";
+import { branchGateCmd } from "./merge-queue.ts";
+import { finalCheckProblem } from "./repo-checks.ts";
 import { deletePartial, orThere, partialDeleted } from "./partial-branch.ts";
 import { STATUS_CMD, headCmd, parseHead, parseStatus } from "./phase-slices.ts";
 import { cleanupPrompt, indentRest, requirementLine } from "./prompts.ts";
@@ -84,6 +89,7 @@ type Sub =
   | { step: "ancestry"; fin: Fin; index: number }
   | { step: "branch"; fin: Fin }
   | { step: "delete_partial"; fin: Fin }
+  | { step: "final_check"; fin: Fin }
   | { step: "remove"; fin: Fin; index: number }
   | { step: "delete_branch"; fin: Fin; index: number }
   | { step: "usage"; fin: Fin }
@@ -95,7 +101,7 @@ const PLAIN: Readonly<Record<Step, "plain" | "index" | "failure" | "reason">> = 
   phase: "plain", cleanup: "plain", cleanup_head: "failure", cleanup_fold: "plain", cleanup_status: "plain",
   cleanup_check: "index", cleanup_suite: "plain", cleanup_staged: "plain", cleanup_commit: "plain", cleanup_commit_id: "plain",
   cleanup_reset: "reason", artifacts_write: "plain", artifacts_commit: "plain", artifacts_reset: "reason", caller: "plain",
-  ancestry: "index", branch: "plain", delete_partial: "plain", remove: "index", delete_branch: "index", usage: "plain", archive: "plain",
+  ancestry: "index", branch: "plain", delete_partial: "plain", final_check: "plain", remove: "index", delete_branch: "index", usage: "plain", archive: "plain",
 };
 
 const isStr = (v: unknown): v is string => typeof v === "string";
@@ -167,8 +173,11 @@ const worktreeOf = (w: SliceWorktree): string => (isIntegration(w) ? ownerOf(w) 
 
 const featureName = (cfg: SdlcConfig, run: RunFacts): string => featureBranch(cfg.featureBranchPrefix, run.input.slug);
 
-/** The checks the run kept to: every slice's check in plan order, then the suiteCheck (spec §14.3 `checks`). */
-const checksOf = (plan: TddPlan): string[] => [...plan.slices.map((s) => s.check), ...(plan.suiteCheck === null ? [] : [plan.suiteCheck])];
+/** The checks the run kept to: every slice's check in plan order, then the suiteCheck, then the finalCheck when the run
+ * names one (spec §14.3 `checks`). */
+const checksOf = (plan: TddPlan, finalCheck: string | undefined): string[] => [
+  ...plan.slices.map((s) => s.check), ...(plan.suiteCheck === null ? [] : [plan.suiteCheck]), ...(finalCheck === undefined ? [] : [finalCheck]),
+];
 
 /** How a failure names the effect that was awaited (spec §15). */
 function whatOf(sub: Sub, c: Ctx, cfg: SdlcConfig, run: RunFacts): string {
@@ -197,6 +206,7 @@ function whatOf(sub: Sub, c: Ctx, cfg: SdlcConfig, run: RunFacts): string {
     case "ancestry": return `ancestry of slice ${idAt(sub.index)}`;
     case "branch": return `it is not known whether the feature branch ${featureName(cfg, run)} was created`;
     case "delete_partial": return "deleting the partial branch";
+    case "final_check": return "final check";
     case "remove": return removal(sub.index, (w) => `removal of ${worktreeOf(w)}`);
     case "delete_branch": return removal(sub.index, (w) => `${worktreeOf(w)} was removed; deleting its branch ${w.branch}`);
     case "usage": return "usage";
@@ -213,7 +223,7 @@ function ended(state: RunState<Sub>, c: Ctx, fin: Fin, status: Status, message: 
   const result: SdlcResult = {
     ...resultOf(state.run, status, message),
     featureBranch: fin.featureBranch,
-    checks: checksOf(c.opened.plan),
+    checks: checksOf(c.opened.plan, state.run.input.finalCheck),
     worktrees: runWorktrees(state.run).filter((w) => !removed.has(w.id)).map(({ name, path, branch }) => ({ name, path, branch })),
     cleanup: fin.cleanup,
     usage: fin.usage?.usage ?? null,
@@ -612,9 +622,21 @@ function askDeletePartial(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): Pha
   // A run that never made the branch has none to speak of: what an earlier look said of the name is old news once the feature branch is there.
   if (command === null) {
     const { kept: _kept, ...without } = run;
-    return askRemove(without, cfg, c, fin, 0);
+    return askFinalCheck(without, cfg, c, fin);
   }
   return proceed(at(run, { step: "delete_partial", fin }), { kind: "shell", label: "delete-partial:-:0", worktree: null, ...command });
+}
+
+/** The final check, once, in the last worktree's scope, on a clean checkout of the feature branch's commit (`branchGateCmd`);
+ * it needs the worktree, so it comes before the removals, and the feature branch is there first, so a stop or a red check always
+ * leaves it. No `finalCheck` in the call: on to the removals, as before. */
+function askFinalCheck(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseAdvance {
+  const finalCheck = run.input.finalCheck;
+  if (finalCheck === undefined) return askRemove(run, cfg, c, fin, 0);
+  return inLast(
+    run, { step: "final_check", fin }, c, cfg, "final-check:-:0",
+    () => branchGateCmd(c.last.branch, featureName(cfg, run), userCheckCmd(finalCheck, cfg.timeouts.checkMs), cfg.timeouts.checkMs),
+  );
 }
 
 /** The deletion of the branch of the run's worktree `index`, which was removed. */
@@ -643,7 +665,8 @@ function conclude(state: RunState<Sub>, cfg: SdlcConfig, c: Ctx, fin: Fin, archi
     return ended(state, c, fin, "failed", failMessage(fin, []), archive);
   }
   const n = state.run.slices.length;
-  const message = `Feature branch ${fin.featureBranch}: ${n} slice${n === 1 ? "" : "s"} accepted, cleanup ${fin.cleanup ?? "skipped"}.`;
+  const final = state.run.input.finalCheck;
+  const message = `Feature branch ${fin.featureBranch}: ${n} slice${n === 1 ? "" : "s"} accepted, cleanup ${fin.cleanup ?? "skipped"}${final === undefined ? "" : ", final check green"}.`;
   return ended(state, c, fin, "completed", message, archive);
 }
 
@@ -678,7 +701,7 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
   const fail = (line: string): Finished => failed(state, c, fin, line);
 
   if (sub.step === "usage") return afterUsage(state, cfg, c, { ...fin, usage: usageRead(r) });
-  if (sub.step === "delete_partial") return askRemove(partialDeleted(cfg, run, featureName(cfg, run), r), cfg, c, fin, 0);
+  if (sub.step === "delete_partial") return askFinalCheck(partialDeleted(cfg, run, featureName(cfg, run), r), cfg, c, fin);
   if (!r.ok) {
     const line = `${what}: ${clip(`${r.code}: ${r.message}`)}`;
     switch (sub.step) {
@@ -696,6 +719,9 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
         return failed(state, c, fin, line, skippedAfter("ancestry", c, cfg, run, sub.index));
       case "branch":
         return failed(state, c, fin, line, skippedAfter("branch", c, cfg, run));
+      case "final_check":
+        // The effect itself failed: the reason is its own, and there is no output to show.
+        return failed(state, c, fin, finalCheckProblem(run.input.finalCheck ?? "", clip(`${r.code}: ${r.message}`), null), skippedAfter("branch", c, cfg, run));
       case "remove":
       case "delete_branch":
         return failed(state, c, fin, line, skippedRemovals(run, cfg, sub.index));
@@ -731,6 +757,8 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
         return failed(state, c, fin, line, skippedAfter("ancestry", c, cfg, run, sub.index));
       case "branch":
         return failed(state, c, fin, line, skippedAfter("branch", c, cfg, run));
+      case "final_check":
+        return failed(state, c, fin, finalCheckProblem(run.input.finalCheck ?? "", "unexpected result (a shell result)", null), skippedAfter("branch", c, cfg, run));
       case "remove":
       case "delete_branch":
         return failed(state, c, fin, line, skippedRemovals(run, cfg, sub.index));
@@ -740,6 +768,13 @@ function advance(state: RunState<Sub>, r: EffectResult, cfg: SdlcConfig): PhaseA
   }
 
   switch (sub.step) {
+    case "final_check": {
+      const verdict = classify(state, c, what, out, cfg);
+      if ("effect" in verdict) return verdict;
+      if (verdict.outcome === "pass") return askRemove(run, cfg, c, fin, 0);
+      const why = verdict.outcome === "timeout" || verdict.outcome === "error" ? verdict.detail : exited(out.exitCode);
+      return failed(state, c, fin, finalCheckProblem(run.input.finalCheck ?? "", why, out), skippedAfter("branch", c, cfg, run));
+    }
     case "cleanup_head": {
       if (out.exitCode !== 0) return fail(exitLine(what, out));
       const read = parseHead(out.stdout);

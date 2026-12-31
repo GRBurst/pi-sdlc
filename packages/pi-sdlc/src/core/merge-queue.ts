@@ -3,7 +3,7 @@
 // cut: pew may run the shell in flight again after a stop. None fires a hook of the user's: one that fails or edits a file
 // would decide a landing. Pure: it imports from commands.ts, config.ts, text.ts, verification.ts and types.ts only (no
 // node, pi or pew imports), and every shell string it returns goes through `gitCmd` and `q`.
-import { gitCmd, q } from "./commands.ts";
+import { GIT_TIMEOUT_MS, gitCmd, q } from "./commands.ts";
 import type { ShellCommand } from "./commands.ts";
 import { MAX_TIMER_MS } from "./config.ts";
 import { utf8Bytes } from "./text.ts";
@@ -173,6 +173,26 @@ export function gateCmd(commitOid: string, check: ShellCommand): ShellCommand {
     cmd: `{ ${checkout.cmd}; } || exit 125; ${check.cmd}`,
     bare: `{ ${checkout.bare}; } || exit 125; ${check.bare}`,
     timeoutMs: Math.min(checkout.timeoutMs + check.timeoutMs, MAX_TIMER_MS),
+  };
+}
+
+/** `check` on a clean checkout of the commit `feature` is at, in the worktree of `branch`, all in one shell: the sibling of
+ * `gateCmd` for a run's final check, which must leave the worktree on its own branch (`removeCmd` refuses another) and moves no
+ * branch. A preparation that fails — a checkout refused, HEAD at another commit than `feature`'s, a tree that will not clean —
+ * is exit 125 before the check has started: the check could not run, and its reason is the one line on stderr. `checkMs` is
+ * the bound the check was built with; the timer is the sum of the git bound and it, at most `MAX_TIMER_MS`, as in `gateCmd`. */
+export function branchGateCmd(branch: string, feature: string, check: ShellCommand, checkMs: number): ShellCommand {
+  if (!isSafeBranch(branch)) throw new RangeError(`branchGateCmd: unsafe branch ${JSON.stringify(branch)}`);
+  const ref = `refs/heads/${feature}`;
+  if (!isSafeBranchRef(ref)) throw new RangeError(`branchGateCmd: unsafe ref ${JSON.stringify(ref)}`);
+  const prep =
+    `${GIT} checkout -q --force ${q(branch)} && ` +
+    `[ "$(${GIT} rev-parse HEAD)" = "$(${GIT} rev-parse -q --verify ${q(ref)})" ] || ` +
+    `{ echo ${q(`HEAD is not the commit of ${feature}`)} >&2; false; } && ${CLEAN}`;
+  return {
+    cmd: `{ ${prep}; } || exit 125; ${check.cmd}`,
+    bare: `{ ${prep}; } || exit 125; ${check.bare}`,
+    timeoutMs: Math.min(GIT_TIMEOUT_MS + checkMs, MAX_TIMER_MS),
   };
 }
 

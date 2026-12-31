@@ -398,3 +398,46 @@ describe("a resumed run that goes on says so once in its log", () => {
     assert.deepEqual(cut.worlds.map((w) => w.ctx.logged), [[], []]);
   });
 });
+
+describe("a run that names a finalCheck", () => {
+  const FINAL = "npm run all";
+  const GREEN: EffectResult = shell(0, "ok\n");
+  const RED: EffectResult = shell(1, "FAIL x\n");
+  const withFinal = (final: EffectResult): Partial<WorldOptions> => {
+    const base = eventful();
+    return { plan: SERIAL, finalCheck: FINAL, policy: (e, key, nth) => (key === "final-check:-:0" ? final : base(e, key, nth)) };
+  };
+
+  test("AC-16: killed while the final check runs, the resumed run starts it again, repeats no recorded effect, and ends as the one nobody stopped", async () => {
+    const whole = await lives(withFinal(GREEN), []);
+    const cut = await lives(withFinal(GREEN), [{ killAfter: (e) => keyOf(e) === "final-check:-:0" }]);
+    assert.equal(cut.result, whole.result);
+    const [first, last] = cut.worlds;
+    // The killed effect never reaches `asked` (its answer never lands), but it ran: it is in the interpreted ones.
+    assert.ok(first.interpreted.some((x) => keyOf(x.effect) === "final-check:-:0"), "the first life reached the final check");
+    const keys = last.asked.map((x) => keyOf(x.effect));
+    const at = keys.indexOf("final-check:-:0");
+    assert.ok(at !== -1, keys.join(", "));
+    assert.ok(keys.includes("branch:-:0") && keys.includes("delete-partial:-:0"), keys.join(", "));
+    assert.deepEqual(last.asked.slice(0, at).filter((x) => !x.replayed).map((x) => keyOf(x.effect)), [], "nothing recorded is asked again");
+    assert.equal(last.asked[at].replayed, false, "the final check is asked for again");
+    assert.deepEqual(turns(cut), turns(whole), "no model was asked twice");
+    const r = resultOf(cut);
+    assert.equal(r.status, "completed", r.message);
+    assert.ok(r.message.endsWith("final check green."), r.message);
+    assert.equal(r.checks.at(-1), FINAL);
+  });
+
+  test("AC-17: a final check whose verdict was recorded before the stop does not run again after the resume, and the result is that of the run nobody stopped, green or red", async () => {
+    for (const [name, final, status] of [["green", GREEN, "completed"], ["red", RED, "failed"]] as const) {
+      const whole = await lives(withFinal(final), []);
+      const cut = await lives(withFinal(final), [{ killRecorded: (e) => keyOf(e) === "final-check:-:0" }]);
+      assert.equal(cut.result, whole.result, name);
+      const last = cut.worlds.at(-1);
+      const fin = last.asked.filter((x) => keyOf(x.effect) === "final-check:-:0");
+      assert.ok(fin.length > 0, name);
+      assert.ok(fin.every((x) => x.replayed), `${name}: the recorded verdict stands`);
+      assert.equal(resultOf(cut).status, status, name);
+    }
+  });
+});
