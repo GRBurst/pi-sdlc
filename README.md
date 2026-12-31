@@ -141,7 +141,7 @@ is refused, or waits in the terminal's queue. Limits:
    a size estimate, reviewed by a fresh agent (two rounds at most by default).
    Every planned path is a file that git tracks at the launch, or a slice marks it
    as new (`creates`). Any other path sends the plan back; when it stays, the run
-   ends before a slice begins and names the path and your repository: it may be a
+   ends before a slice begins and names the files and your repository: it may be a
    task for another one. The plan review is asked whether a file marked as new is
    one that the design treats as existing.
    The check commands run unseen by you; the review records and the report list
@@ -159,10 +159,10 @@ is refused, or waits in the terminal's queue. Limits:
    fail), a **green** turn, then the gates in order: scope (only the slice's
    files changed), the slice's check, the suite check, the tier's review gates.
    The machine commits, never an agent. A worker may end its turn with questions
-   (see "Questions and the guardian"). A blocker fails a review gate, a major does
-   not. The fix of a failed attempt is told all majors of its reviews too, whatever
-   it failed for. A major that is left when the slice is accepted is an open
-   finding (see "The ledger and the report"). A failing
+   (see "Questions and the guardian"). A blocker or a `fail` verdict fails a review
+   gate, a major alone does not. The fix of a failed attempt is told all majors of
+   its reviews too, whatever it failed for. A major that is left when the slice is
+   accepted is an open finding (see "The ledger and the report"). A failing
    attempt moves up the **escalation ladder**: fast local model, deep local model,
    then the cloud rungs (mid, top, top with more thinking), never back to local. `localRetryCap`
    (default 2) is how many local attempts a slice gets, the first included. A

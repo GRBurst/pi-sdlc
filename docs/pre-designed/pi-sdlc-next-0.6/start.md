@@ -197,7 +197,9 @@ The error text:
 
 > slice #1 (S1): files: "modules/home-manager/features/apps.nix" does not exist in this repository (/home/u/projects/tool at 1a2b3c4) and no slice lists it in `creates`. Correct the path, or list it in `creates` if this slice makes it. If you expected to find it, it may belong to another repository: then leave it as it is. The run ends and the owner is told.
 
-This is an ordinary plan error: one new round, then `plan_rejected` with this text.
+This is an ordinary plan error: one new round, then `plan_rejected`.
+
+That text is for the planner. The owner of the rejected plan reads another one. It begins with what he has to decide on, which is never cut: the files may belong to another repository, and this is the path of the one the run can change. Then come at most five of the paths, then the usual sentence and the other findings.
 
 A planner could silence the rule by marking the file as new. So the plan review gets the list `Files this plan makes: …`, written by code, and is asked: `Is one of them a file that the design treats as existing? That is a blocker.`
 

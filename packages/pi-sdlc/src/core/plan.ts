@@ -109,6 +109,24 @@ const ABSENT_HINT =
 /** Whether `path` can be a scope path once its spelling is corrected. */
 const correctable = (path: string): boolean => !path.startsWith("/") && pathProblem(normPath(path)) === null;
 
+// an id that is no slice id is model text: named as quoteJson writes it (v0.2.2 review L8); a slice id needs no quoting
+const placeOf = (id: string, i: number): string => `slice #${i + 1} (${SLICE_ID.test(id) ? id : quoteJson(id)})`;
+
+/** The planned paths that are neither `tracked` nor in `creates` of a slice of the plan, each with its place. `tracked` null: the listing
+ * failed, nothing is known. */
+export function absentPaths(plan: TddPlan, tracked: TrackedFiles | null): { at: string; path: string }[] {
+  if (tracked === null) return [];
+  const known = new Set([...tracked.paths, ...plan.slices.flatMap((s) => (s.creates ?? []).map(normPath))]);
+  return plan.slices.flatMap((s, i) => ([["files", s.files], ["tests", s.tests]] as const).flatMap(([field, list]) =>
+    list.filter((p) => !known.has(normPath(p)) && correctable(p)).map((path) => ({ at: `${placeOf(s.id, i)}: ${field}`, path }))));
+}
+
+/** What the planner is told of them. */
+export function absentErrors(plan: TddPlan, tracked: TrackedFiles | null): string[] {
+  const errors = absentPaths(plan, tracked).map(({ at, path }) => `${at}: ${quotePath(path)} does not exist in this repository (${tracked?.at}) and no slice lists it in \`creates\``);
+  return errors.length === 0 ? [] : [...errors, ABSENT_HINT];
+}
+
 /** Spec §5.3 / R2: the structural rules are errors; the size limits (`files.length ≤ maxFiles`, ×
  * `mechanicalFactor` for a `mechanical` slice, `tests` not counted; `estImplLines ≤ maxImplLines`,
  * never relaxed; no lower bound) are warnings under `onExceed = warn` and errors under `reject`.
@@ -116,7 +134,7 @@ const correctable = (path: string): boolean => !path.startsWith("/") && pathProb
  * of `validateSliceGraph` (spec §3.2) are appended after them, errors and never warnings; a duplicate
  * slice id suppresses them, so plan.ts's own duplicate-id messages stand alone (NEG-2).
  * Each planned path must be one of `tracked`, or stand in `creates` of a slice of the plan: a plan for another repository is otherwise
- * found out by its first worker. `tracked` null: the listing failed, nothing is known. */
+ * found out by its first worker. */
 export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: readonly string[], tracked: TrackedFiles | null = null): PlanVerdict {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -134,14 +152,10 @@ export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: reado
     if (why !== null) errors.push(`suiteCheck: ${why}`);
   }
 
-  const known = new Set([...(tracked?.paths ?? []), ...plan.slices.flatMap((s) => (s.creates ?? []).map(normPath))]);
-  const absent: string[] = [];
-
   const seen = new Set<string>();
   let sawDuplicateId = false;
   for (const [i, s] of plan.slices.entries()) {
-    // an id that is no slice id is model text: named as quoteJson writes it (v0.2.2 review L8); a slice id needs no quoting
-    const at = `slice #${i + 1} (${SLICE_ID.test(s.id) ? s.id : quoteJson(s.id)})`;
+    const at = placeOf(s.id, i);
     if (!SLICE_ID.test(s.id)) errors.push(`${at}: id: ${quoteJson(s.id)} does not match ${SLICE_ID.source}`);
     if (seen.has(s.id)) {
       errors.push(`${at}: id: duplicate slice id`);
@@ -159,9 +173,6 @@ export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: reado
         const n = normPath(p);
         if (listed.has(n)) errors.push(`${at}: ${field}: path ${quotePath(p)} is listed twice`);
         listed.add(n);
-        if (tracked !== null && !known.has(n) && correctable(p)) {
-          absent.push(`${at}: ${field}: ${quotePath(p)} does not exist in this repository (${tracked.at}) and no slice lists it in \`creates\``);
-        }
       }
     }
     const testSet = new Set(s.tests.map(normPath));
@@ -198,7 +209,7 @@ export function validatePlan(plan: TddPlan, cfg: SdlcConfig, t: Tier, ids: reado
       );
     }
   }
-  if (absent.length > 0) errors.push(...absent, ABSENT_HINT);
+  errors.push(...absentErrors(plan, tracked));
   const covered = new Set(plan.slices.flatMap((s) => s.covers));
   for (const id of ids) {
     if (!covered.has(id)) errors.push(`slices: requirement ${quoteJson(id)} is covered by no slice`);

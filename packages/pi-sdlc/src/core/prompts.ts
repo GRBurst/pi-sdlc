@@ -5,7 +5,7 @@ import { fenceLines, oneLine, rawLines, utf8Bytes } from "./text.ts";
 import { clip } from "./decode.ts";
 import { batchWidth } from "./config.ts";
 import type { SdlcConfig } from "./config.ts";
-import { SLICE_ID, normPath, quoteJson, quotePath } from "./plan.ts";
+import { SLICE_ID, absentPaths, quoteJson, quotePath } from "./plan.ts";
 import type { TrackedFiles } from "./plan.ts";
 import { designSuiteNote, planSuiteNote, reviewSuiteNote } from "./repo-checks.ts";
 import { flagsBlock } from "./review-flags.ts";
@@ -401,9 +401,7 @@ function newFiles(slices: readonly Slice[], tracked: TrackedFiles | null): strin
 /** The paths of the adjustment slice that are neither there nor marked as new, as a question to its reviewer: its plan has no second round, so
  * a forgotten mark does not refuse it. */
 function unmarkedFiles(slice: Slice, tracked: TrackedFiles | null): string {
-  if (tracked === null) return "";
-  const known = new Set([...tracked.paths, ...(slice.creates ?? []).map(normPath)]);
-  const unmarked = [...slice.files, ...slice.tests].filter((p) => !known.has(p));
+  const unmarked = absentPaths({ slices: [slice], suiteCheck: null }, tracked).map((a) => a.path);
   return unmarked.length === 0 ? "" : `Paths of this slice that do not exist here and that it does not mark as new:\n${bullets(unmarked)}\n\n` +
     "Does the slice make each of these? One that it expects to find is misspelled or in another repository: that is a blocker. A new file whose mark was forgotten is no finding.";
 }

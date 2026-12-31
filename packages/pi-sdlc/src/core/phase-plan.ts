@@ -18,7 +18,7 @@ import { NO_FINDINGS, reviewBlocks, worstFirst } from "./gates.ts";
 import { guidesFor } from "./languages.ts";
 import { openEffect, openedWorktree, readHead } from "./open-slice.ts";
 import { scheduleOf } from "./phase-slices.ts";
-import { validatePlan } from "./plan.ts";
+import { absentErrors, absentPaths, quotePath, validatePlan } from "./plan.ts";
 import { findingLine, planPrompt, planReviewPrompt, planSubject } from "./prompts.ts";
 import { lateRedHint, withLaunchSuite } from "./repo-checks.ts";
 import { approvedDesign, failedEffect, finish, freshAgent, handOver, proceed, sliceWorktreeName, trackedFiles, withEvidence } from "./state.ts";
@@ -199,17 +199,36 @@ function askPlan(run: RunFacts, cfg: SdlcConfig, round: number, rejected: Reject
   return proceed(state, planAgent(run, cfg, approved.tier, round, prompt));
 }
 
-/** Round `round` failed with `findings`: another round, or the plan is rejected (R2). */
+const TOLD_PATHS = 5;
+
+/** What the owner is told of the `paths` that do not exist `at` his repository: what he has to decide on comes first and is never cut. */
+function absentNote(paths: readonly string[], at: string): string {
+  const more = paths.length - TOLD_PATHS;
+  const first = paths.slice(0, TOLD_PATHS).map((p) => quotePath(clip(p, 200))).join(", ");
+  return (
+    `The plan names files that do not exist in this repository (${at}): they may belong to another repository, and a run can change only the one it is started in. ` +
+    "If so, start it there. If the plan is to make them here, say in the task that they are new.\n" +
+    `The files: ${first}${more > 0 ? ` and ${more} more` : ""}\n\n`
+  );
+}
+
+/** Round `round` failed with `findings`: another round, or the plan is rejected (R2); then its message is for the owner, who does not read
+ * what the planner was told of paths that do not exist. */
 function nextRound(state: RunState<Sub>, cfg: SdlcConfig, round: number, plan: TddPlan, findings: (Finding | string)[]): PhaseAdvance {
   const rounds = cfg.workflows.hybrid.planReviewRounds;
   if (round + 1 < rounds) return askPlan(state.run, cfg, round + 1, { plan, findings });
   const n = round + 1;
+  const tracked = trackedFiles(state.run);
+  const absent = [...new Set(absentPaths(plan, tracked).map((a) => a.path))];
+  const forPlanner = new Set<Finding | string>(absentErrors(plan, tracked));
+  const others = worstFirst(findings.filter((f) => !forPlanner.has(f))).map(findingLine).join("\n");
   return finish(
     state,
     "plan_rejected",
-    `The plan was rejected in ${n} round${n === 1 ? "" : "s"} (planReviewRounds ${rounds}) at tier ${state.run.tier ?? "unknown"}; ` +
-      "no worktree was opened. Relaunch with the feedback in the task, or in a handover file passed with --context. " +
-      `Last findings:\n${clip(worstFirst(findings).map(findingLine).join("\n"))}`,
+    (tracked === null || absent.length === 0 ? "" : absentNote(absent, tracked.at)) +
+      `The plan was rejected in ${n} round${n === 1 ? "" : "s"} (planReviewRounds ${rounds}) at tier ${state.run.tier ?? "unknown"}; ` +
+      "no worktree was opened. Relaunch with the feedback in the task, or in a handover file passed with --context." +
+      (others === "" ? "" : ` Last findings:\n${clip(others)}`),
   );
 }
 

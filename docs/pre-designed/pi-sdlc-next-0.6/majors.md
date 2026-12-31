@@ -296,7 +296,7 @@ The run works in its own worktrees, from the commit it started at. When you comm
 - What finalize knows stands in `Fin`: the findings with their states and `branchReview`. The state guard checks them.
 - A run begun by 0.5 is not affected: 0.6 asks what to do with it, as with every other version.
 
-**Waves.** Nothing changes. The review runs after the last wave, in `tipWorktree(run)`, which is right for stacked slices and for the integration branch. A slice that began again counts with its accepted attempt. A test file added by a ruling that two slices edit is a merge conflict, handled as today.
+**Waves.** Nothing changes. The review runs after the last wave, in `tipWorktree(run)`, which is right for stacked slices and for the integration branch. A slice that began again counts with the reviews since then (F2). A test file added by a ruling that two slices edit is a merge conflict, handled as today.
 
 **Property tests** (`test/support/ac4-properties.ts`, with a planted fault for each):
 

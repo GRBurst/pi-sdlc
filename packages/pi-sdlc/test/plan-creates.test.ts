@@ -147,15 +147,30 @@ describe("the plan phase", () => {
     assert.deepEqual(t.run.plan?.slices.map((s) => s.creates), [["test/alpha.test.ts"], ["src/beta.ts", "test/beta.test.ts"]]);
   });
 
-  test("a plan that stays wrong ends the run, and the owner is told the paths and the repository", () => {
+  const REJECTED = "The plan was rejected in 2 rounds (planReviewRounds 2) at tier standard; no worktree was opened. Relaunch with the feedback in the task, or in a handover file passed with --context.";
+  const toOwner = (where: string, files: string): string =>
+    `The plan names files that do not exist in this repository (${where}): they may belong to another repository, and a run can change only the one it is started in. ` +
+    `If so, start it there. If the plan is to make them here, say in the task that they are new.\nThe files: ${files}\n\n${REJECTED}`;
+
+  test("a plan that stays wrong ends the run: the owner reads first that it may be the wrong repository, and nothing meant for the planner", () => {
     const t = run({ [LISTED]: listing("src/alpha.ts") }, unmarked());
     assert.equal(t.result.status, "plan_rejected");
-    for (const part of [absent("slice #1 (alpha)", "tests", "test/alpha.test.ts"), HINT]) assert.ok(t.result.message.includes(part), t.result.message);
+    assert.equal(t.result.message, toOwner(`${REPO} at 0123456`, '"test/alpha.test.ts", "src/beta.ts", "test/beta.test.ts"'));
+  });
+
+  test("with many long paths the text for the owner is short, and what matters is not cut; other findings follow", () => {
+    const files = (id: string): string[] => Array.from({ length: 3 }, (_, i) => `modules/${id}/${"deep/".repeat(80)}${i}.nix`);
+    const plan = planOf(...["a", "b", "c", "d"].map((id, i, ids) => slice(id, files(id), [`checks/${id}.nix`], { covers: ["AC-1", "AC-2"], ...(i === 0 ? {} : { dependsOn: [ids[i - 1]] }), ...(i === 3 ? { check: "-x" } : {}) })));
+    const { message } = run({ [LISTED]: listing("src/alpha.ts") }, plan).result;
+    assert.ok(message.startsWith(`The plan names files that do not exist in this repository (${REPO} at 0123456): they may belong to another repository,`), message);
+    assert.match(message, /\nThe files: "modules\/a\/.*", "checks\/a\.nix", .* and 11 more\n/);
+    assert.ok(message.endsWith(`${REJECTED} Last findings:\nslice #4 (d): check: ${message.split("check: ").at(-1)}`), message);
+    assert.ok(!message.includes("does not exist in this repository (") && message.length < 2500, String(message.length));
   });
 
   test("a call without `repo` (of a version that had none) names the commit alone", () => {
     const t = run({ [LISTED]: listing("src/alpha.ts") }, unmarked(), null);
-    assert.ok(t.result.message.includes(absent("slice #1 (alpha)", "tests", "test/alpha.test.ts", "at 0123456")), t.result.message);
+    assert.ok(t.result.message.startsWith("The plan names files that do not exist in this repository (at 0123456): they may"), t.result.message);
   });
 
   test("AC-B8: the listing failed: the unmarked plan passes, with the warning of the listing and no other", () => {

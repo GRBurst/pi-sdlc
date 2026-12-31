@@ -1044,7 +1044,7 @@ describe(`generated runs of the real machine (${RUNS}, seeded; random gate lists
     const reached: [string, number, number][] = [
       ["an accepted plan with files that exist", having((t) => marks(t) >= 0 && marks(t) < paths(t)), 150],
       ["a second round because of a forgotten mark, then accepted", having((t) => marks(t) >= 0 && t.effects.some((e) => e.kind === "agent" && e.label === "plan:-:1" && e.prompt.includes("no slice lists it in `creates`"))), 20],
-      ["a plan rejected for it", having((t) => t.result.status === "plan_rejected" && t.result.message.includes("no slice lists it in `creates`")), 10],
+      ["a plan rejected for it", having((t) => t.result.status === "plan_rejected" && t.result.message.includes("they may belong to another repository")), 10],
       ["an unmarked plan accepted, the listing failed", having((t) => marks(t) === 0 && warned(t, "language listing:")), 5],
       ["an adjustment slice built without a mark", having((t) => t.run.adjust !== null && t.effects.some((e) => e.kind === "agent" && e.label === "plan_review:-:adj" && e.prompt.includes("does not mark as new"))), 5],
     ];
