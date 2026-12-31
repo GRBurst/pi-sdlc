@@ -3,7 +3,7 @@
 // `quit` is aborted when pi ends or opens another session: every wait here ends with it, and the session is not touched after it
 // (pi throws for a context it has replaced).
 import { join } from "node:path";
-import { checkingNotice, redNotice, redQuestion, runningStatus, runningTitle } from "../core/repo-checks.ts";
+import { checkingNotice, leftNotice, redNotice, redQuestion, runningStatus, runningTitle } from "../core/repo-checks.ts";
 import type { LaunchSuite } from "../core/types.ts";
 import type { NotifyType } from "./command.ts";
 import type { RunSuiteCheck, SuiteEnd, SuiteWork } from "./suite-check.ts";
@@ -71,7 +71,7 @@ export async function checkFirst(deps: CheckDeps, ctx: CheckContext, work: Suite
   ctx.ui.notify(checkingNotice(command, head, work.ms), "info");
   const { outcome, left } = await runShown(deps, ctx, work, quit);
   if (quit.aborted) return QUIT;
-  if (left !== null) ctx.ui.notify(`the worktree of the repository's check could not be removed: ${left} (git worktree remove --force ${left})`, "warning");
+  if (left !== null) ctx.ui.notify(leftNotice(left, work.repo), "warning");
   switch (outcome.kind) {
     case "green":
       return { ok: true, suite: { command, head, verdict: "green" } };

@@ -1,5 +1,6 @@
 // The repository's own check, named in the committed `.pi-sdlc/checks.json` and run at launch, before any model is
 // called: a strict parser, the texts the owner reads, and what the run makes of the verdict. Pure.
+import { q } from "./commands.ts";
 import { clip } from "./decode.ts";
 import { commandProblem } from "./plan.ts";
 import { ANSI, checkTail } from "./signature.ts";
@@ -78,6 +79,10 @@ export const redNotice = (command: string, head: string, why: string, output: st
 
 export const redQuestion = (command: string, head: string, why: string): string =>
   `The repository's check is red at ${shortId(head)} (${why}): ${shownCommand(command)}. The end of its output is shown above. Start the run?`;
+
+/** For the check's worktree when git and pi-sdlc could not remove it, as with the read-only directories of Go's module cache. */
+export const leftNotice = (tree: string, repo: string): string =>
+  `the worktree of the repository's check could not be removed: ${tree}. To remove it: chmod -R u+w ${q(tree)} && rm -rf ${q(tree)} && git -C ${q(repo)} worktree prune`;
 
 /** The plan with the suite check of the run: the repository's own when it was green at launch, none when it was red (no slice fails
  * because of an old error), else the planner's. */

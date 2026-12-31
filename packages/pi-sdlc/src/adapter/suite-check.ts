@@ -103,7 +103,9 @@ export async function runSuiteCheck({ repo, dir, command, head, ms }: SuiteWork,
     const added = await runGroup(underTimeout(ADD_S, "git", "worktree", "add", "--quiet", "--detach", tree, head), { cwd: repo, env, log, stop });
     if (added === null) return { kind: "stopped" };
     if (added !== 0) return { kind: "error", why: reason(`git worktree add exited ${added}`, await printed(log)) };
+    const begun = performance.now();
     const exitCode = await runGroup(checkArgv(command, ms), { cwd: tree, env, log, stop });
+    const inTime = performance.now() - begun < ms;
     if (exitCode === null) return { kind: "stopped" };
     const verdict = classifyCheck({ exitCode, stdout: "", stderr: "" }, ms);
     const output = await printed(log);
@@ -113,7 +115,7 @@ export async function runSuiteCheck({ repo, dir, command, head, ms }: SuiteWork,
       case "fail":
         return { kind: "red", why: `exited ${exitCode}`, output };
       case "timeout":
-        return { kind: "red", why: verdict.detail, output };
+        return { kind: "red", why: exitCode === 124 && inTime ? "exited 124" : verdict.detail, output }; // the command's own 124
       case "error":
         return { kind: "error", why: reason(verdict.detail, output) };
     }

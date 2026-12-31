@@ -2,11 +2,12 @@
 // stopped, and that neither a process nor a worktree is left.
 import { after, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { runSuiteCheck } from "../src/adapter/suite-check.ts";
 import type { SuiteEnd } from "../src/adapter/suite-check.ts";
+import { leftNotice } from "../src/core/repo-checks.ts";
 import { gitSandbox } from "./support/git.ts";
 
 const box = gitSandbox("sdlc-suite-");
@@ -16,8 +17,8 @@ let made = 0;
 /** A repository with one commit and an empty launch directory beside it. */
 function setup() {
   const n = ++made;
-  const repo = join(box.dir, `repo${n}`);
-  const dir = join(box.base, `launch${n}`);
+  const repo = join(box.dir, `it's repo ${n}`);
+  const dir = join(box.base, `it's launch ${n}`);
   for (const d of [repo, dir]) mkdirSync(d);
   const git = box.git(repo);
   git("init", "-q", "-b", "main");
@@ -82,6 +83,11 @@ describe("runSuiteCheck", () => {
     w.nothingLeft();
   });
 
+  test("a check that itself ends with 124, as an inner `timeout` does, was not over the limit", async () => {
+    const { outcome } = await setup().run("exit 124");
+    assert.deepEqual(outcome, { kind: "red", why: "exited 124", output: "" });
+  });
+
   test("AC-A5: a command that is not there: no verdict, and the reason", async () => {
     const w = setup();
     const { outcome } = await w.run("no-such-command --all");
@@ -129,11 +135,13 @@ describe("runSuiteCheck", () => {
     w.nothingLeft();
   });
 
-  test("a worktree that cannot be removed is named", async () => {
+  test("a worktree that cannot be removed is named, and the command that the owner is told removes it", async () => {
     const w = setup();
     const { outcome, left } = await w.run("mkdir d; touch d/f; chmod a-w d");
     assert.deepEqual([outcome.kind, left], ["green", join(w.dir, "suite")]);
-    chmodSync(join(w.dir, "suite", "d"), 0o700);
+    const command = leftNotice(left ?? "", w.repo).split("To remove it: ")[1];
+    assert.equal(box.sh(command, box.base).status, 0, command);
+    w.nothingLeft();
   });
 });
 

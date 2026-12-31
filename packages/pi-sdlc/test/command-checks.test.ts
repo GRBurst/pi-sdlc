@@ -6,6 +6,7 @@ import { makeCommand } from "../src/adapter/command.ts";
 import type { SuiteEnd } from "../src/adapter/suite-check.ts";
 import { START_NOTICE, buildLaunchCall } from "../src/core/launch.ts";
 import type { LaunchCall } from "../src/core/launch.ts";
+import { leftNotice } from "../src/core/repo-checks.ts";
 import { CHECKS_KEY, HEAD, HOME, NONCE, REPO, checksFile, cleanRepo, failedChecks, makeWorld } from "./support/command-world.ts";
 import type { WorldOptions } from "./support/command-world.ts";
 
@@ -117,7 +118,7 @@ describe("the verdict", () => {
 
   test("a worktree that is left is named, and the run starts", async () => {
     const w = await launch(withFile({ suite: { outcome: { kind: "green" }, left: `${DIR}/suite` } }));
-    assert.ok(w.log.notes.some((n) => n.type === "warning" && n.message.includes(`${DIR}/suite`)));
+    assert.ok(w.log.notes.some((n) => n.type === "warning" && n.message === leftNotice(`${DIR}/suite`, REPO)));
     assert.equal(w.log.sent.length, 1);
   });
 });
