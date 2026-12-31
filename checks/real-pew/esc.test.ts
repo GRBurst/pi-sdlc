@@ -1,11 +1,13 @@
 // Esc under the real pi and the real pew, while a run is attached in the foreground (0.6, stop.md part A): the run is kept at once, and the
 // transcript says how to go on with it and how to end it. Every way it names is walked here, and so are those that it says do not work. Also
-// Pause in `/workflow` and "Abort workflow" after a provider error. Each run has one slice; Esc in a wave is in real-pew.test.ts, a quit
+// Pause in `/workflow` and "Abort workflow" after a provider error, and a session that is loaded again while git still works for a run.
+// Each run but one has one slice; Esc in a wave is in real-pew.test.ts, a quit
 // after Esc and Stop in `/workflow` are in quit.test.ts.
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { waits } from "../../packages/pi-sdlc/src/core/stopped-run.ts";
-import { ONE_SLICE, answer, asWhole, closeAll, play, term, told, until, wait } from "./play.ts";
+import { ended, notBegun, waits } from "../../packages/pi-sdlc/src/core/stopped-run.ts";
+import type { TddPlan } from "../../packages/pi-sdlc/src/core/types.ts";
+import { ONE_SLICE, SUITE, answer, asWhole, closeAll, nothingLeft, play, sliceOf, term, told, until, wait } from "./play.ts";
 import type { End, Played, PlayOptions } from "./play.ts";
 import { world } from "./world.ts";
 import type { Answer, Pi, Terminal, World, WorldOptions } from "./world.ts";
@@ -16,6 +18,8 @@ const NEVER = new Promise<never>(() => undefined);
 const QUOTA = "quota";
 const [ESC, ENTER] = ["\x1b", "\r"];
 const HAS_ENDED = ["completed", "failed", "stopped"];
+/** A step of pew's when it makes a worktree. */
+const MAKES = "*worktree add --no-checkout*";
 const waitsOf = (w: World): string => waits({ slug: "add-a-context-flag", runId: w.run()?.runId ?? "?" });
 /** The place of a text in what a model was sent; fails when it is not there. */
 function place(request: string, text: string): number {
@@ -32,14 +36,19 @@ describe("Esc with a run in the foreground", { concurrency: true }, () => {
   });
   after(closeAll);
 
-  /** A world in which the first requests to the implementer get `first`; a failure has its log. */
-  async function inWorld(options: Omit<WorldOptions, "script">, first: readonly (() => Promise<Answer>)[], body: (w: World, asked: () => boolean) => Promise<void>): Promise<void> {
+  interface Setting extends Omit<WorldOptions, "script"> {
+    /** The request that gets the first answers. */
+    readonly at?: string;
+    readonly plan?: TddPlan;
+  }
+  /** A world in which the first requests to the implementer (or `at`) get `first`; a failure has its log. */
+  async function inWorld({ at = RED, plan = ONE_SLICE, ...options }: Setting, first: readonly (() => Promise<Answer>)[], body: (w: World, asked: (times?: number) => boolean) => Promise<void>): Promise<void> {
     let asked = 0;
     const w = await world({ approve: (prompt) => !prompt.includes("critical"), ...options, script: (r) => {
-      return told(r) === RED && asked < first.length ? first[asked++]() : answer(r, ONE_SLICE);
+      return told(r) === at && asked < first.length ? first[asked++]() : answer(r, plan);
     } });
     try {
-      await body(w, () => asked > 0);
+      await body(w, (times = 1) => asked >= times);
     } catch (e) {
       throw new Error(`${e instanceof Error ? e.message : String(e)}\n${w.log()}`, { cause: e });
     } finally {
@@ -59,7 +68,101 @@ describe("Esc with a run in the foreground", { concurrency: true }, () => {
     await pi.ask("prompt", { message: "What now?" });
     await until(() => w.main.length > length);
     assert.ok(w.main[length].indexOf("CANCELLED") < place(w.main[length], waitsOf(w)));
+    // the message says so of this tool
+    await pi.ask("prompt", { message: `Call the \`workflow_stop\` tool exactly once with\n${JSON.stringify({ runId: w.run()?.runId })}` });
+    await until(() => w.main.length > length + 2);
+    place(w.main[length + 2], '"state":"stopped","stopped":false');
+    assert.equal(w.run()?.state, "interrupted");
   }));
+
+  test("before the run has begun: it is over, the model reads so, and the call of the launch starts nothing any more", () => inWorld({ cuts: true }, [], async (w) => {
+    const pi = w.start();
+    w.launch(pi, "Add a context flag");
+    await until(() => w.run()?.state === "stopped");
+    await pi.ask("abort"); // answered once pi has come to rest
+    const { length } = w.main;
+    const [launch] = (JSON.parse(w.main[0]) as { role: string; content: string | { text: string }[] }[]).filter((m) => m.role === "user");
+    await pi.ask("prompt", { message: typeof launch.content === "string" ? launch.content : launch.content[0].text });
+    await until(() => w.main.length > length + 1);
+    place(w.main[length], notBegun({ slug: "add-a-context-flag", runId: w.run()?.runId ?? "?" }));
+    place(w.main[length + 1], "sdlcHybrid runs only from a pending launch");
+    assert.deepEqual([w.runs().length, w.requests.length], [1, 0]);
+  }));
+
+  describe("the session is loaded again in the same pi, and the run resumed", () => {
+    const again = (pi: Pi): Promise<unknown> => pi.ask("prompt", { message: "/again" });
+    const hasEnded = (w: World): Promise<void> => until(() => HAS_ENDED.includes(w.run()?.state ?? ""));
+    const cutOf = (w: World): Pick<Played, "w" | "requests"> => ({ w, requests: [w.requests.map(told)] });
+
+    test("after Esc while pew makes a worktree, which goes on: pi waits for that, and the run completes", () => inWorld({}, [], async (w) => {
+      const pi = w.start();
+      await pi.ask("get_state"); // its session has started
+      const git = w.slowGit(MAKES, 8);
+      w.launch(pi, "Add a context flag");
+      await until(() => git("begun"));
+      await pi.ask("abort");
+      assert.deepEqual([w.run()?.state, git("ended")], ["interrupted", false]);
+      await again(pi);
+      await until(() => w.offered().length === 1);
+      assert.equal(git("ended"), true);
+      assert.ok(pi.records.some((r) => r.method === "notify" && String(r.message).startsWith("pi-sdlc waits until git")));
+      await hasEnded(w);
+      asWhole(await whole, cutOf(w), []);
+    }));
+
+    test("the same with a run in the background, which pew itself stops only after that", () => inWorld({}, [], async (w) => {
+      const pi = w.start();
+      await pi.ask("get_state");
+      w.stopAt({ when: "before", args: MAKES });
+      w.launch(pi, "Add a context flag");
+      await pi.exited;
+      const git = w.slowGit(MAKES, 8);
+      const next = w.start(); // resumes it, so that it hangs on no call
+      await until(() => git("begun"));
+      await again(next);
+      await until(() => w.offered().length === 2);
+      assert.deepEqual([git("ended"), w.offered()[1].state], [true, "interrupted"]);
+      await hasEnded(w);
+      asWhole(await whole, cutOf(w), []);
+    }));
+
+    test("an agent of such a run that never answers does not hold pi", () => inWorld({}, [() => NEVER, () => NEVER], async (w, asked) => {
+      const pi = w.start();
+      w.launch(pi, "Add a context flag");
+      await until(asked);
+      pi.child.kill("SIGKILL");
+      await pi.exited;
+      const next = w.start();
+      await until(() => asked(2));
+      await again(next);
+      await until(() => w.offered().length === 2);
+      await hasEnded(w);
+      asWhole(await whole, cutOf(w), [RED, RED]);
+    }));
+
+    test("nor does such a run that is paused before it makes a worktree", () => {
+      const { choose, act } = picker();
+      const plan = { slices: [sliceOf("base", []), sliceOf("left", ["base"])], suiteCheck: SUITE };
+      return inWorld({ at: "plan_review:-:1.0", plan, choose }, [() => NEVER], async (w, asked) => {
+        const pi = w.start();
+        w.launch(pi, "Add a context flag");
+        await until(asked);
+        pi.child.kill("SIGKILL");
+        await pi.exited;
+        const git = w.slowGit("rev-parse HEAD", 5); // in the first worktree, before the second is made
+        const next = w.start();
+        await until(() => git("begun"));
+        await act(next, "Pause");
+        await until(() => w.run()?.state === "paused");
+        await wait(1_000); // it asks for the second, and pew lets it wait
+        await again(next);
+        await until(() => w.offered().length === 2);
+        await hasEnded(w);
+        assert.equal(w.result().status, "completed", w.result().message);
+        nothingLeft(w);
+      });
+    });
+  });
 
   test("pi is killed right after Esc: the next start offers the run, and it completes", async () => {
     const cut = await play({ plan: ONE_SLICE, stops: [{ asked: [RED], end: async (pi) => (await pi.ask("abort"), pi.child.kill("SIGKILL")) }] });
@@ -104,6 +207,10 @@ describe("Esc with a run in the foreground", { concurrency: true }, () => {
       assert.deepEqual([w.offered().length, w.run()?.state], [1, "interrupted"]);
       await act(next, "Stop");
       assert.equal(w.run()?.state, "stopped");
+      const { length } = w.main;
+      await next.ask("prompt", { message: "What now?" });
+      await until(() => w.main.length > length);
+      assert.ok(place(w.main[length], waitsOf(w)) < place(w.main[length], ended({ runId: w.run()?.runId ?? "?" })), "the last word");
       term(next, w);
       await next.exited;
       const last = w.start();
@@ -242,6 +349,7 @@ describe("Esc with a run in the foreground", { concurrency: true }, () => {
       await t.sees("This cannot be undone.");
       t.type(ENTER);
       await leaves(t);
+      await t.sees(ended({ runId: w.run()?.runId ?? "?" }));
       assert.equal(w.run()?.state, "stopped");
       t.type("\x03\x03");
       await t.exited;

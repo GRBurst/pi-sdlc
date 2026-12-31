@@ -5,10 +5,10 @@
 // extension's command, guards and hooks and the launch by the main model all run as in production.
 //
 // A `git` before the real one on PATH writes every call into a log and can end pi there: right before or right after the command,
-// with the shell it runs in, as a machine that loses its power does.
+// with the shell it runs in, as a machine that loses its power does. It can also take its time, as in a big repository.
 import { spawn, spawnSync } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -47,11 +47,12 @@ interface Message { role: string; content?: unknown; tool_calls?: unknown[] }
 const textOf = (content: unknown): string =>
   typeof content === "string" ? content : Array.isArray(content) ? content.map((c) => (c as { text?: string }).text ?? "").join("\n") : "";
 
-/** What the main model does: the launch message holds the call; after the tool's answer it stops. */
+/** What the main model does: the launch message holds the call, and so may a test's message in the same form for another tool; after the tool's answer it stops. */
 function mainAnswer(messages: readonly Message[]): Answer {
   const last = messages.at(-1);
   const text = textOf(last?.content);
-  if (last?.role === "user" && text.startsWith("Call the `workflow` tool exactly once")) return { tool: "workflow", args: JSON.parse(text.slice(text.indexOf("\n") + 1)) };
+  const tool = /^Call the `(\w+)` tool exactly once/.exec(text)?.[1];
+  if (last?.role === "user" && tool !== undefined) return { tool, args: JSON.parse(text.slice(text.indexOf("\n") + 1)) };
   return { text: "Noted." };
 }
 
@@ -74,18 +75,22 @@ function send(res: ServerResponse, model: string, a: Answer): void {
 
 /** pew offers the interrupted runs while the session starts. pi's RPC mode reads its input only after that (1.10.0) and would end; so
  * this extension gives the owner's answer in its place, resume it, or all, or skip it, and keeps what pew has on disk by then in a new
- * directory under `offered`. In a terminal it answers the checkpoints, too. Every other dialog goes to the client. At pi's end it takes `endsIn` ms before the next extension hears of it. */
-const owner = (workflows: string, offered: string, endsIn: number, skips: boolean): string => `import { cpSync, existsSync } from "node:fs";
+ * directory under `offered`. In a terminal it answers the checkpoints, too. Every other dialog goes to the client. At pi's end it takes `endsIn` ms before the next extension hears of it.
+ * Its command `/again` is `/reload`, which the RPC mode does not have. With `cuts` the owner presses Esc as soon as pew has made a run. */
+const owner = (workflows: string, offered: string, { endsIn = 0, skips = false, cuts = false }: WorldOptions): string => `import { cpSync, existsSync, mkdirSync, renameSync } from "node:fs";
 const next = (n) => (existsSync(${JSON.stringify(offered)} + "/" + n) ? next(n + 1) : ${JSON.stringify(offered)} + "/" + n);
-export default (pi) => (pi.on("session_shutdown", () => new Promise((done) => setTimeout(done, ${endsIn}))), pi.on("session_start", (_event, { ui, mode }) => {
+export default (pi) => (pi.on("session_shutdown", () => new Promise((done) => setTimeout(done, ${endsIn}))), pi.on("session_start", (_event, { ui, mode, abort }) => {
+  if (${cuts}) pi.events.on("workflow:run-started", () => abort());
   const select = ui.select.bind(ui);
   ui.select = (title, options, ...rest) => {
     if (mode === "tui" && options[0] === "Approve") return Promise.resolve(title.includes("critical") ? "Reject" : "Approve");
     if (!options[0].startsWith("Resume: ")) return select(title, options, ...rest);
-    cpSync(${JSON.stringify(workflows)}, next(1), { recursive: true, filter: (path) => !path.endsWith("/worktrees") });
+    cpSync(${JSON.stringify(workflows)}, ${JSON.stringify(`${offered}.part`)}, { recursive: true, filter: (path) => !path.endsWith("/worktrees") });
+    mkdirSync(${JSON.stringify(offered)}, { recursive: true });
+    renameSync(${JSON.stringify(`${offered}.part`)}, next(1));
     return Promise.resolve(${skips} ? "Skip" : options.includes("Resume all") ? "Resume all" : options[0]);
   };
-}));
+}), pi.registerCommand("again", { handler: (_args, ctx) => ctx.reload() }));
 `;
 
 const MARK = "SCRIPTED-STEP ";
@@ -174,6 +179,8 @@ export interface World {
   /** Every pi started so far; the last one is the one that runs, if one does. */
   readonly lives: readonly Pi[];
   stopAt(stop: GitStop): void;
+  /** The next git command whose arguments match the shell pattern takes this many seconds more. The function tells whether it has `begun` or `ended` that wait. */
+  slowGit(args: string, seconds: number): (is: "begun" | "ended") => boolean;
   /** Puts another version of the extension in place; a pi that starts later loads it. */
   install(version: string): void;
   /** Changes the configuration; a pi that starts later reads it. */
@@ -220,6 +227,8 @@ export interface WorldOptions {
   readonly endsIn?: number;
   /** The owner does not resume the runs that pew offers. */
   readonly skips?: boolean;
+  /** The owner presses Esc when a run is made, before its function is called. */
+  readonly cuts?: boolean;
 }
 
 /** A way to end pi: at the next git command whose arguments match the shell pattern. */
@@ -293,7 +302,7 @@ export async function world(o: WorldOptions): Promise<World> {
   symlinkSync(join(MODULES, "pi-extensible-workflows"), pewLink);
   put(join(agentDir, "pi-extensible-workflows", "settings.json"), JSON.stringify({ concurrency: local + cloud, modelAliases: cfg.aliases }));
   put(join(agentDir, "models.json"), JSON.stringify({ providers: { local: providerOf("local"), cloud: providerOf("cloud") } }));
-  put(at("owner.js"), owner(join(home, ".pi", "workflows"), at("offered"), o.endsIn ?? 0, o.skips ?? false));
+  put(at("owner.js"), owner(join(home, ".pi", "workflows"), at("offered"), o));
   put(join(agentDir, "settings.json"), JSON.stringify({
     extensions: [at("owner.js"), at("ext", "index.ts")],
     packages: [{ source: pewLink, extensions: ["-dist/starter/index.js", "-dist/subagents/index.js", "-dist/trajectory/index.js"], prompts: [], skills: [] }],
@@ -303,6 +312,12 @@ export async function world(o: WorldOptions): Promise<World> {
   const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
   put(at("bin", "git"), `#!/bin/sh
 printf '%s\\t%s\\n' "\${PWD##*/}" "$(printf '%s' "$*" | tr '\\n' ' ')" >>${at("git.log")}
+if [ -f ${at("slow")} ]; then
+  { read -r seconds; read -r pattern; } <${at("slow")}
+  case "$*" in $pattern)
+    if rm ${at("slow")} 2>/dev/null; then : >${at("slow.begun")}; sleep "$seconds"; : >${at("slow.ended")}; fi;;
+  esac
+fi
 if [ -f ${at("kill")} ]; then
   { read -r when; read -r dir; read -r pattern; } <${at("kill")}
   case "$*" in $pattern)
@@ -488,6 +503,11 @@ exec ${realGit} "$@"
       const dir = name === undefined ? "*" : worktrees().find((w) => w.name === name)?.dir;
       if (dir === undefined) throw new Error(`the run has no worktree ${name}`);
       writeFileSync(at("kill"), `${when}\n${dir}\n${args}\n`);
+    },
+    slowGit: (args, seconds) => {
+      for (const is of ["begun", "ended"]) rmSync(at(`slow.${is}`), { force: true });
+      writeFileSync(at("slow"), `${seconds}\n${args}\n`);
+      return (is) => existsSync(at(`slow.${is}`));
     },
     configure: (change) => {
       change(cfg);

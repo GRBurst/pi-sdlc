@@ -1,12 +1,12 @@
 // What becomes of a run whose call pi has aborted (`src/adapter/quit.ts`): which `stopped` is set back and what is written, that nothing is
-// written when pew's state or pew's store is not as expected, and what the transcript says. `Pew` keeps one run as pew 6.4.0 does; the real
+// written when pew's state or pew's store is not as expected, and what the transcript says; and what pi waits for when it leaves a session. `Pew` keeps one run as pew 6.4.0 does; the real
 // pew is under test in checks/real-pew/quit.test.ts and esc.test.ts.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as tick } from "node:timers/promises";
 import { makeQuit } from "../src/adapter/quit.ts";
 import type { RunStoreClass } from "../src/adapter/usage.ts";
-import { ended, over, waits } from "../src/core/stopped-run.ts";
+import { ended, notBegun, over, waits } from "../src/core/stopped-run.ts";
 
 type Run = Record<string, unknown>;
 
@@ -33,10 +33,12 @@ interface Options {
   readonly store?: Record<string, unknown>;
   /** A project whose store cannot be opened. */
   readonly gone?: string;
+  /** The nonces of the launches that no run has begun with. */
+  readonly pending?: readonly string[];
 }
 
-function pew({ states = [STOPPED], runs = ["r1"], store = {}, gone }: Options = {}) {
-  const log = { made: [] as unknown[][], reads: 0, written: [] as unknown[], slept: 0, told: [] as string[] };
+function pew({ states = [STOPPED], runs = ["r1"], store = {}, gone, pending = [] }: Options = {}) {
+  const log = { made: [] as unknown[][], reads: 0, written: [] as unknown[], slept: 0, told: [] as string[], pending: new Set(pending) };
   const now = (): unknown => structuredClone(states[Math.min(log.reads, states.length) - 1] ?? states[0]);
   class Pew {
     constructor(...args: unknown[]) {
@@ -48,6 +50,9 @@ function pew({ states = [STOPPED], runs = ["r1"], store = {}, gone }: Options = 
       log.reads++;
       return now();
     }
+    async load(): Promise<unknown> {
+      return { run: now(), snapshot: { args: { nonce: "n1", slug: "a-flag" } } };
+    }
     async updateState(update: (run: unknown) => unknown): Promise<unknown> {
       const next = await update(now());
       log.written.push(next);
@@ -57,6 +62,7 @@ function pew({ states = [STOPPED], runs = ["r1"], store = {}, gone }: Options = 
   const quit = makeQuit({
     RunStore: Pew as RunStoreClass,
     runs: new Map(runs.map((id) => [id, RUN.slug])),
+    launches: { discard: (nonce) => log.pending.delete(nonce) },
     tell: (text) => void log.told.push(text),
     sleep: async (ms) => void ((log.slept += ms), await tick()),
   });
@@ -95,8 +101,8 @@ describe("quit: which run it sets back", () => {
   const events: Record<string, unknown> = {
     "another end": { ...EVENT, state: "failed" },
     "pew's own interruption": { ...EVENT, state: "interrupted", reason: "interrupted" },
-    "a run that is not of this session's sdlc-hybrid": { ...EVENT, runId: "r2" },
-    "Stop of such a run": { ...STOP, runId: "r2" },
+    "another workflow's run": { ...EVENT, workflowName: "other" },
+    "Stop of such a run": { ...STOP, workflowName: "other" },
     "an event without the project": { ...EVENT, cwd: undefined },
     "an event without the session": { ...EVENT, sessionId: 7 },
     "no event at all": undefined,
@@ -116,6 +122,33 @@ describe("quit: which run it sets back", () => {
     assert.deepEqual(log.told, [ended(RUN)]);
     await quit.callEnded();
     assert.deepEqual([log.made, log.told.length], [[], 1]);
+  });
+
+  test("Stop of a run that this pi has not worked on, as after a reload: the same, by its id", () => {
+    const { quit, log } = pew({ runs: [] });
+    quit.stateChanged(STOP);
+    assert.deepEqual([log.told, log.made], [[ended({ runId: "r1" })], []]);
+  });
+
+  test("a new run, stopped before its function began: it is over, and its launch starts nothing any more", async () => {
+    const { quit, log } = pew({ runs: [], pending: ["n0", "n1"] });
+    quit.stateChanged(EVENT);
+    await quit.callEnded();
+    assert.deepEqual([log.written, log.told, [...log.pending]], [[], [notBegun(RUN)], ["n0"]]);
+  });
+
+  test("a run without a pending launch, so one that an earlier pi began: set back like any other", async () => {
+    const { quit, log } = pew({ runs: [], pending: ["n0"] });
+    quit.stateChanged(EVENT);
+    await quit.callEnded();
+    assert.deepEqual([log.written, log.told, [...log.pending]], [[resumable(STOPPED)], [waits(RUN)], ["n0"]]);
+  });
+
+  test("the same, but its launch cannot be read: nothing is written", async () => {
+    const { quit, log } = pew({ runs: [], store: { load: async () => { throw new Error("EIO"); } } });
+    quit.stateChanged(EVENT);
+    await quit.callEnded();
+    assert.deepEqual([log.written, log.told], [[], [over({ runId: "r1" })]]);
   });
 
   test("two runs: the one whose store fails does not keep the other from being set back", async () => {
@@ -218,7 +251,7 @@ describe("quit: only over the state that the stop leaves, once pew has written a
       async loadStatus(): Promise<unknown> { return STOPPED; }
       async updateState(update: (run: unknown) => unknown): Promise<void> { update(STOPPED); written++; }
     }
-    const quit = makeQuit({ RunStore: Pew, runs: new Map([["r1", "a-flag"]]), tell: () => { throw new Error("stale"); }, sleep: async () => undefined });
+    const quit = makeQuit({ RunStore: Pew, runs: new Map([["r1", "a-flag"]]), launches: { discard: () => false }, tell: () => { throw new Error("stale"); }, sleep: async () => undefined });
     quit.stateChanged(STOP);
     quit.stateChanged(EVENT);
     await quit.callEnded();
@@ -249,7 +282,7 @@ describe("quit: Ctrl-C while a run is set back", () => {
   test("not held for a stop that sets nothing back", () => {
     const { quit } = pew();
     quit.stateChanged(STOP);
-    quit.stateChanged({ ...EVENT, runId: "r2" });
+    quit.stateChanged({ ...EVENT, workflowName: "other" });
     assert.equal(held(), 0);
   });
 
@@ -268,4 +301,114 @@ describe("quit: Ctrl-C while a run is set back", () => {
       assert.equal(held(), 0);
     });
   }
+});
+
+describe("quit: pi leaves the session and goes on (reload, new, resume, fork)", () => {
+  const CANCELLED = { code: "CANCELLED" };
+  /** An effect of the run at work. `opens`: pew makes a worktree for it. */
+  function effect(quit: ReturnType<typeof makeQuit>, { opens = false, runId = "r1" } = {}) {
+    const stop = new AbortController();
+    let end: () => void = () => undefined;
+    const ended = new Promise<void>((done) => (end = done));
+    const done = quit.during({ runId, signal: stop.signal }, async (opening) => {
+      if (opens) await opening();
+      await ended;
+      return "its outcome";
+    });
+    return { end, done, stop: () => stop.abort() };
+  }
+  /** pi leaves; `left` tells whether it has gone on. */
+  function leaves(quit: ReturnType<typeof makeQuit>) {
+    const notes: string[] = [];
+    let isLeft = false;
+    const left = quit.leave((text) => void notes.push(text)).then(() => void (isLeft = true));
+    return { notes, left, isLeft: () => isLeft };
+  }
+
+  test("nothing at work: at once", async () => {
+    const { quit, log } = pew();
+    const { end, done } = effect(quit, { opens: true });
+    end();
+    assert.equal(await done, "its outcome");
+    await assert.rejects(quit.during({ runId: "r1" }, async () => { throw new Error("its error"); }), /its error/);
+    await leaves(quit).left;
+    assert.equal(log.slept, 0);
+  });
+
+  test("what is left of a stopped run ends first, whatever it is", async () => {
+    const { quit } = pew();
+    const [one, two] = [effect(quit), effect(quit, { opens: true })];
+    one.stop();
+    two.stop();
+    const pi = leaves(quit);
+    one.end();
+    await settle();
+    assert.equal(pi.isLeft(), false);
+    two.end();
+    await pi.left;
+  });
+
+  test("a run that works, in the background, is not waited for: pew stops it only after this", async () => {
+    const { quit, log } = pew();
+    effect(quit);
+    await leaves(quit).left;
+    assert.equal(log.slept, 0);
+  });
+
+  test("but a worktree that pew makes for it is: git hears of no stop", async () => {
+    const { quit } = pew();
+    const { end } = effect(quit, { opens: true });
+    const pi = leaves(quit);
+    await settle();
+    assert.equal(pi.isLeft(), false);
+    end();
+    await pi.left;
+  });
+
+  test("not when the run is paused: pew begins with it only after a resume", async () => {
+    const { quit, log } = pew();
+    quit.stateChanged({ ...EVENT, state: "paused", reason: "pause" });
+    effect(quit, { opens: true });
+    await leaves(quit).left;
+    assert.equal(log.slept, 0);
+    quit.stateChanged({ ...EVENT, state: "running", reason: "resume" });
+    const pi = leaves(quit);
+    await settle();
+    assert.equal(pi.isLeft(), false, "resumed: now it is made");
+    quit.stateChanged({ ...EVENT, state: "paused", reason: "pause" });
+    await pi.left;
+  });
+
+  test("from then on no worktree is begun: the effect waits for the stop, and pi does not wait for it", async () => {
+    const { quit, log } = pew();
+    await leaves(quit).left;
+    const { done, stop } = effect(quit, { opens: true });
+    await leaves(quit).left;
+    assert.equal(log.slept, 0);
+    stop();
+    await assert.rejects(done, CANCELLED);
+    const late = effect(quit, { opens: true });
+    late.stop();
+    await assert.rejects(late.done, CANCELLED);
+  });
+
+  test("the owner reads why it takes long, once; a git that never ends holds pi for ten minutes at most", async () => {
+    const { quit, log } = pew();
+    effect(quit, { opens: true });
+    const { left, notes } = leaves(quit);
+    await left;
+    assert.equal(log.slept, 600_000);
+    assert.deepEqual(notes, ["pi-sdlc waits until git has made a worktree of the run. Then pi goes on."]);
+  });
+
+  test("a session that shows nothing any more: it waits all the same", async () => {
+    const { quit } = pew();
+    const { end } = effect(quit, { opens: true });
+    let isLeft = false;
+    const left = quit.leave(() => { throw new Error("stale"); }).then(() => void (isLeft = true));
+    await settle();
+    assert.equal(isLeft, false);
+    end();
+    await left;
+  });
 });

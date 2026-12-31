@@ -67,13 +67,21 @@ So: Pause if you can wait for the step. Esc if it must stop now, for example at 
 
 After Esc there is no question. One message comes into the transcript, for the owner and the model. It starts no turn:
 
-> The run add-a-context-flag (8229785e) waits. It is not over, and what it has finished is kept. To go on, type /reload, or start pi again in this session, and choose Resume. To end it, choose Skip there, then Stop in /workflow. Before that, neither Resume nor Stop works in /workflow.
+> The run add-a-context-flag (8229785e) waits. It is not over, and what it has finished is kept. To go on, type /reload in the session in which it was started, or start pi again there, and choose Resume. To end it, choose Skip there, then Stop in /workflow. Before that, neither Resume nor Stop works in /workflow.
 >
-> For the model: Do not start the run again, do not do its work, and leave its worktrees and branches alone, unless the owner asks for it.
+> For the model: Do not start the run again, do not do its work, and leave its worktrees and branches alone, unless the owner asks for it. Until its session is loaded again, the tool workflow_stop answers "stopped" but does not end it.
+
+It names the session because a clone of the session has the message, but not the run. The last sentence is there because pew answers `"state":"stopped"`, while the run stays `interrupted` **[P]**.
 
 After Stop in `/workflow`:
 
 > The run add-a-context-flag (8229785e) has ended.
+
+It comes also for a run that has not worked in this pi, after `/reload` and Skip for example. The sentence then has the run code only.
+
+After Esc in the first moment, before the run has begun:
+
+> The run add-a-context-flag (8229785e) was stopped before it began. Nothing was done, and it cannot be resumed. To start it again, type /sdlc-hybrid with the task.
 
 With part B a line follows there, if there is something to take over (`approved.json`): `Its approved design, its plan and its accepted slices can be used again: /sdlc-hybrid --from 8229785e`. Slice E1 does not print it, because the command does not exist yet.
 
@@ -86,6 +94,8 @@ With part B a line follows there, if there is something to take over (`approved.
 - **E6.** "Abort workflow" in pew's dialog after a provider error is reported like Esc **[P]**, so the run is kept too. pew asks the model for an answer at once then; that request has our message already. The same holds for a run that was moved to the background; it hangs on no call, and its delivery is set back to `pending`.
 - **E7.** If the run cannot be set back (pew wrote something else than expected), the text is: `The run … is over and cannot be resumed. Next time use /workflow → Pause, or quit pi.` With part B the `--from` line follows, if it holds.
 - **E8.** Ctrl-C is held back only until the run is set back, no longer for 10 seconds.
+- **E9.** When pi leaves a session and goes on (`/reload`, `/new`, `/resume`, a fork), it first waits for what a stopped run still does, and for a worktree that is being made for any run. Nothing stops pew's git for that, and a Resume that meets it fails **[P]**. It does not wait for the other work of a run that nobody has stopped: that may take hours, and pew stops it only after us. No new worktree is begun meanwhile. The wait ends after 10 minutes at the latest. A quit does not wait.
+- **E10.** A run that is stopped before it has begun is over, and its launch is used up. A resumed run is not meant: it hangs on no call, and an abort does nothing to it **[P]**.
 
 ### Not chosen
 
@@ -101,6 +111,8 @@ With part B a line follows there, if there is something to take over (`approved.
 
 - `/reload` loads the other extensions again too. Processes that they started run on, but the extension that comes back does not know them unless it takes care of that. **[P]** pew interrupts its other workflows that work in the session, and offers them with this one. **[C]** If background agents work in the session, wait for them or start pi again later.
 - pi-web 1.202609.0 has its own `/reload` and shows an extension's lists in the browser. **[C]** It was not tried. **[U]**
+- A quit during the making of a worktree in a large repository, then a quick Resume in a new pi: the old git still works, and the run fails. Seen with 60,000 files and Resume after 1 to 3 seconds, in 5 of 8 trials **[P]**. The README says to wait.
+- Esc while pew still checks the launch, before there is a run: pew reports nothing, so no message comes, and the launch can still be used.
 - This writes a state that pew thinks final. 0.5 does it already for a quit; `checks/real-pew` guards it for the pinned pew.
 
 ---
@@ -341,6 +353,9 @@ After that, opening, baseline and all later phases are the same code. The baseli
 - **AC-E8** Stop in `/workflow`: `stopped`, and the model's next request says that the run has ended. (With part B: the `--from` line too.)
 - **AC-E9** (*unit*) pew's record looks different from what E1 expects: nothing is written, and the text of E7 is shown.
 - **AC-E10** Pause during an agent's step, then each of Resume, quit, Esc: the run completes, and no agent is asked twice.
+- **AC-E11** Esc while pew makes a worktree with a slow git, `/reload` at once, Resume: the worktree is made once, and the run completes. The same for a run in the background, without Esc.
+- **AC-E12** `/reload` while a run in the background waits for an agent that never answers, or is paused: pi does not hang.
+- **AC-E13** Esc before the run has begun: the message of E10, and a second call with the old arguments starts nothing.
 
 **`--from`**
 

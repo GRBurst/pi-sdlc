@@ -17,7 +17,7 @@ import type { CommandDeps } from "../src/adapter/command.ts";
 import { agentDir } from "../src/adapter/config-io.ts";
 import { RISK_SIGNAL_KINDS } from "../src/core/types.ts";
 import { makeContextTokenEntries } from "../src/adapter/context-tokens.ts";
-import { makeToolCallGuard, RETRY_REASON } from "../src/adapter/guards.ts";
+import { LAUNCH_REASON, RETRY_REASON, makeToolCallGuard } from "../src/adapter/guards.ts";
 import type { GuardDeps } from "../src/adapter/guards.ts";
 import { makeSdlcStepHook } from "../src/adapter/hook.ts";
 import { EFFECT_FUNCTION } from "../src/adapter/effect-record.ts";
@@ -36,7 +36,8 @@ import type { SdlcHybridDeps } from "../src/adapter/workflow.ts";
 import { LAUNCH_ENTRY, LAUNCH_NAME, buildLaunchCall } from "../src/core/launch.ts";
 import type { Machine } from "../src/core/machine.ts";
 import { initialFacts, resultOf } from "../src/core/state.ts";
-import { over } from "../src/core/stopped-run.ts";
+import { notBegun, over } from "../src/core/stopped-run.ts";
+import type { Effect } from "../src/core/types.ts";
 import { defaultConfig } from "./support/config-fixture.ts";
 import { gitSandbox } from "./support/git.ts";
 
@@ -118,6 +119,9 @@ function world(system: ActivateDeps["system"] = {}) {
         return { agents: [{ ...AGENT_RECORD, state: "running" }], delivery: { mode: "foreground", state: "attached" } };
       }
       return { agents: [AGENT_RECORD], delivery: { mode: "foreground", state: "attached" } };
+    }
+    async load() {
+      return { snapshot: { args: CALL.args } };
     }
   }
   const s = seams();
@@ -213,8 +217,8 @@ describe("activate: one shared object each", () => {
     const w = world();
     const [{ event, handler }] = w.log.events;
     assert.deepEqual([w.log.events.length, event], [1, RUN_STATE_EVENT]);
-    const stop = (): void => (handler as (e: unknown) => void)({ runId: "r1", cwd: "/repo", sessionId: "sess", state: "stopped", reason: "CANCELLED" });
-    stop();
+    const stop = (workflowName = LAUNCH_NAME): void => (handler as (e: unknown) => void)({ runId: "r1", workflowName, cwd: "/repo", sessionId: "sess", state: "stopped", reason: "CANCELLED" });
+    stop("other");
     assert.deepEqual(w.log.made, [], "no run of ours");
     (w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps).runs.set("r1", "a-flag");
     const message = [{ customType: LAUNCH_NAME, content: over({ slug: "a-flag", runId: "r1" }), display: true }, { triggerTurn: false }];
@@ -227,6 +231,60 @@ describe("activate: one shared object each", () => {
       assert.deepEqual(w.log.messages, Array(n + 1).fill(message), "in the transcript, and it starts no turn");
     }
     assert.equal(w.log.sleeps.length, 3 * 10, "the injected sleep: this store never shows the stop");
+  });
+
+  test("a run that is stopped before its function began takes its launch with it: G1 lets no second call through", async () => {
+    const w = world();
+    const store = w.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result;
+    await store.record(CALL);
+    (w.log.events[0].handler as (e: unknown) => void)({ runId: "r1", workflowName: LAUNCH_NAME, cwd: "/repo", sessionId: "sess", state: "stopped", reason: "CANCELLED" });
+    await w.pi.emit("tool_result", { toolName: "workflow" });
+    assert.deepEqual(w.log.messages.map(([m]) => (m as { content: string }).content), [notBegun({ slug: CALL.args.slug, runId: "r1" })]);
+    assert.deepEqual((w.log.on[0].handler as (e: unknown) => unknown)({ toolName: "workflow", input: structuredClone(CALL) }), { block: true, reason: LAUNCH_REASON });
+  });
+
+  describe("pi leaves the session while a run is at work", () => {
+    /** A run that asks for one effect, and pew at work on it until `end`; the injected sleep ends it, too. */
+    async function atWork(effect: Effect) {
+      let end = (): void => undefined;
+      let begun = (): void => undefined;
+      const ended = new Promise<void>((done) => (end = done));
+      const began = new Promise<void>((done) => (begun = done));
+      const w = world({ sleep: async () => end() });
+      await w.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result.record(CALL);
+      const deps = w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps;
+      const result = resultOf(initialFacts(CALL.args, true), "failed", "stub");
+      const machine: Machine = { start: () => ({ state: null as never, effect, result: null }), advance: () => ({ state: null as never, effect: null, result }) };
+      const works = async (): Promise<void> => (begun(), ended);
+      const inner = {
+        run: runCtx.run,
+        withWorktree: async (_name: string, enter: (ref: object) => Promise<null>) => (await works(), enter({ path: "/w", branch: "pi-extensible-workflows/r1/w" })),
+        evidence: works,
+      };
+      const ctx = { ...runCtx, invoke: (_name: string, input: { ticket: string }) => deps.record.fn.run(input, inner as never) };
+      const run = makeSdlcHybrid({ ...deps, machine }).run(structuredClone(CALL.args), ctx as never);
+      await began;
+      let isEnded = false;
+      void ended.then(() => (isEnded = true));
+      return { w, end, run, isEnded: () => isEnded };
+    }
+
+    test("it goes on once the worktree is made that pew was asked for; its end waits for nothing", async () => {
+      const { w, run, isEnded } = await atWork({ kind: "openWorktree", worktree: "slice-a" });
+      await w.pi.emit("session_shutdown", { reason: "quit" });
+      assert.equal(isEnded(), false);
+      await w.pi.emit("session_shutdown", { reason: "reload" });
+      assert.equal(isEnded(), true);
+      await run;
+    });
+
+    test("it does not wait for another step of a run that nobody has stopped", async () => {
+      const { w, run, end, isEnded } = await atWork({ kind: "evidence", label: "plan", content: "" });
+      await w.pi.emit("session_shutdown", { reason: "reload" });
+      assert.equal(isEnded(), false);
+      end();
+      await run;
+    });
   });
 
   test("one budgetMarks: the setup hook's and the run's interpreter's", async () => {

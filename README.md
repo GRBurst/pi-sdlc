@@ -607,13 +607,21 @@ fixed. The blockers of such a review are not listed: they were the reason of the
   Ctrl-D, `/quit`, a closed terminal, a `kill`. So does leaving the session with
   `/new`, `/resume`, `/fork` or `/clone`: the run waits in the session that it was
   started in. (Pew stops a foreground run then, for good; pi-sdlc sets it back to
-  interrupted at once.)
+  interrupted at once.) In a large repository, wait some seconds before you start pi
+  again and resume: a git command that was making a worktree works on after pi has
+  ended, and if the resumed run meets it, the run fails.
 - **Esc stops a foreground run at once and keeps it**, without a question. The
   agents at work are cut, and their steps start again later; what had ended is
   kept. One message in the transcript says so to you and, with your next message,
   to the main model, which is told to leave the run and its work alone.
-  - *To go on*: type `/reload`, or start pi again in this session, and choose
-    `Resume`.
+  - *To go on*: type `/reload` in the session in which the run was started, or start
+    pi again there, and choose `Resume`. A clone or a fork of the session shows the
+    message too, but it does not have the run.
+  - If git is making a worktree of the run, `/reload` (and `/new`, `/resume`,
+    `/fork`) waits until it is made. pi says so after a second.
+  - A check that ignores the signal TERM can work on for up to 10 seconds after Esc.
+  - Esc in the first moment, before the run has begun, ends it: nothing was done yet.
+    The message says so, and `/sdlc-hybrid` starts it again.
   - *To end it*: do the same, but choose `Skip`, then Stop in `/workflow`.
   - Before that, `/workflow` still lists the run, but Resume and Stop only answer
     that they do not find it: pew forgets a run that Esc has cut until the session

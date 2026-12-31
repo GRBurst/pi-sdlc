@@ -39,8 +39,9 @@ import type { ConsumeResult, LaunchStore } from "./launch-store.ts";
 import type { AskingRun, OwnerQuestion } from "./owner-question.ts";
 import { makeShowOverview } from "./overview-view.ts";
 import type { OverviewDelivery, ShowOverviewDeps } from "./overview-view.ts";
+import type { Quit } from "./quit.ts";
 import { makePerform } from "./run-effects.ts";
-import type { RunEffects } from "./run-effects.ts";
+import type { Perform, RunEffects } from "./run-effects.ts";
 import { readUsage, usageEffectValue } from "./usage.ts";
 import type { RunStoreClass } from "./usage.ts";
 import { executeWave } from "./wave-runner.ts";
@@ -87,6 +88,8 @@ export interface SdlcHybridDeps {
   sleep(ms: number): Promise<void>;
   /** Absent: the machine's clock. */
   now?(): number;
+  /** Every effect runs in it, so that pi can wait for what does not end with the run; absent: nobody waits. */
+  during?: Quit["during"];
   /** The overview display (M2.2a, U15) without its probe; absent → a checkpoint's `view` is ignored. */
   overview?: Omit<ShowOverviewDeps, "delivery">;
   /** Test seams. */
@@ -172,7 +175,12 @@ export function makeSdlcHybrid(deps: SdlcHybridDeps) {
       },
     });
 
-    const perform = makePerform(ctx, { record: deps.record, interpreter, opened, clock: { now: deps.now ?? Date.now, sleep: deps.sleep } });
+    const ask = makePerform(ctx, { record: deps.record, interpreter, opened, clock: { now: deps.now ?? Date.now, sleep: deps.sleep } });
+    const { during } = deps;
+    const perform: Perform = during === undefined ? ask : (e, ready) => during(ctx.run, (opening) => ask(e, async () => {
+      await ready?.();
+      if (e.kind === "openWorktree") await opening();
+    }));
 
     async function wave(e: RunWaveEffect): Promise<EffectResult> {
       await perform(e); // before a branch starts: other slices than the recorded ones would leave some of their entries unread, and pay for them again

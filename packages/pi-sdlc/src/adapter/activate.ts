@@ -57,7 +57,8 @@ export interface ActivatePi extends CommandPi {
   on(event: "tool_call", handler: (event: ToolCallEvent) => ToolCallVerdict): void;
   on(event: "session_start", handler: (event: unknown, ctx: SessionContext) => void): void;
   on(event: "tool_result", handler: (event: { toolName: string }) => Promise<void> | undefined): void;
-  on(event: "before_agent_start" | "session_shutdown", handler: () => Promise<void>): void;
+  on(event: "before_agent_start", handler: () => Promise<void>): void;
+  on(event: "session_shutdown", handler: (event: { reason: string }, ctx: { ui: { notify(message: string): void } }) => Promise<void>): void;
   /** The bus between extensions; pew tells there how a run goes on. */
   events?: { on(channel: string, handler: (data: unknown) => void): unknown };
   registerCommand(name: string, options: { description: string; handler(args: string, ctx: CommandContext): Promise<void> }): void;
@@ -208,6 +209,13 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
   const configs = makeRunConfigs(io);
   const record = makeEffectRecord();
   const owner = makeOwnerQuestion();
+  const quit = makeQuit({
+    RunStore: deps.RunStore,
+    runs,
+    launches,
+    tell: (content) => pi.sendMessage({ customType: LAUNCH_NAME, content, display: true }, { triggerTurn: false }),
+    sleep: sys.sleep,
+  });
 
   deps.register({
     version: VERSION,
@@ -226,6 +234,7 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
         contextTokens,
         RunStore: deps.RunStore,
         sleep: sys.sleep,
+        during: quit.during,
         overview: { pi, readText: sys.readFile },
       }),
       sdlcEffect: record.fn,
@@ -236,12 +245,6 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
 
   pi.on("tool_call", make.makeToolCallGuard({ store: launches, runs }));
   pi.on("session_start", (_event, ctx) => owner.started(ctx));
-  const quit = makeQuit({
-    RunStore: deps.RunStore,
-    runs,
-    tell: (content) => pi.sendMessage({ customType: LAUNCH_NAME, content, display: true }, { triggerTurn: false }),
-    sleep: sys.sleep,
-  });
   pi.events?.on(RUN_STATE_EVENT, quit.stateChanged);
   pi.on("tool_result", (event) => (event.toolName === "workflow" ? quit.callEnded() : undefined));
   pi.on("before_agent_start", quit.callEnded);
@@ -265,7 +268,10 @@ export function activate(pi: ActivatePi, deps: ActivateDeps): void {
     tierNotice: () => readTierNotice(launches.agentDir),
     random: sys.random,
   });
-  pi.on("session_shutdown", async () => void (await Promise.all([quit.callEnded(), command.close()])));
+  pi.on("session_shutdown", async ({ reason }, ctx) => {
+    const left = reason === "quit" ? undefined : quit.leave((text) => ctx.ui.notify(text));
+    await Promise.all([quit.callEnded(), command.close(), left]);
+  });
   pi.registerCommand(COMMAND_NAME, command);
   pi.registerEntryRenderer(OVERVIEW_ENTRY, make.makeOverviewRenderer(deps.tui));
   pi.registerEntryRenderer(LAUNCH_ENTRY, make.makeLaunchRenderer(deps.tui));

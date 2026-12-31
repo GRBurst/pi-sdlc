@@ -256,6 +256,20 @@ pi 1.10.0, pew 6.4.0; `checks/real-pew/quit.test.ts` and `esc.test.ts` hold what
   answers `Unknown workflow run …` (`pew:host-recovery.ts:212`) and Stop `Cannot stop workflow …: the run is no longer available.`
   (`pew:workflow-actions.ts:316`); Delete is not offered (by reading). pew reads its runs again at `session_start`, so after `/reload` or in a new pi.
   Then all of it works (measured).
+- **A stop does not end pew's git.** The commands that make a worktree get no signal and have no time limit (`pew:store.ts:679-705`); a command
+  of `worktreeSetup` has 10 minutes (`pew:io.ts:73`). A Resume meanwhile makes the same worktree again, and the run ends `failed` with
+  `WORKTREE_FAILED` (measured with a git slowed by 12 s). The git that keeps an agent's work is different: the stop waits for it.
+- **At `/reload` a run in the background or a resumed one still works.** pi awaits the `session_shutdown` handlers one after the other, in the
+  order in which it loaded the extensions, and pi-sdlc's is before pew's. pew's sets the run `interrupted`, aborts it and waits for its agents, not for a
+  worktree (`pew:host.ts:1605-1625`): it was offered again after 0.3 to 1.6 s, with git still at work. So a handler that waits for all work of
+  such a run never ends (measured). In a paused run every call to pew waits for Resume, one for a worktree too (`pew:host-runtime.ts:54`).
+- **No branch of a wave makes a worktree**: the run loop asks for them one by one, outside pew's `parallel`. That one rejects early only for pew's own
+  `CANCELLED` (`pew:host-runtime.ts:226-249`), so `sdlcHybrid` has not settled before the last branch has.
+- **`stopped` with `CANCELLED` is never a resumed run**: only the call that launched a run is aborted (`pew:host.ts:1437`). 142 aborts in the first
+  seconds of a resumed run did nothing.
+- **pi gone, git not**: after a SIGTERM or SIGKILL during `git checkout` of 60,000 files git worked on for some seconds, and a new pi that resumed
+  meanwhile, 1.2 to 3.3 s later, ended the run `failed` (`ENOTEMPTY`) in 5 of 8 trials. Once git had ended, both of 2 runs completed.
+- **`workflow_stop` after Esc** answers `"state":"stopped","stopped":false,"reason":"already_terminal"`; on disk the run stays `interrupted` (measured).
 - **The word to the model**: `sendMessage` with `triggerTurn: false` starts no turn. While pi works, pi holds the message until the turn's tool results
   are in, so the next request has it. pi-sdlc keeps back the result of `workflow` (`tool_result`) and a new turn (`before_agent_start`) until the
   run is dealt with; without the latter the turn that pew starts for a run in the background came first (measured).
