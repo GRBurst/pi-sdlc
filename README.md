@@ -759,9 +759,32 @@ version began (`call.json is not exactly {call, runId}`), and that run is then o
 
 ## Upgrading from 0.5
 
+`config.json` stays at version 4 and no setting is new.
+
+- **Let every run that works end first**, or quit pi, and restart pi afterwards: 0.5
+  reads `config.json` for every agent. A run that 0.5 began and that waits belongs to
+  0.5: 0.6 asks what to do with it (see "Upgrading while a run is open").
+- **`completed` can come with a warning about your checkout.** If you commit or edit in
+  it while a run works, the run no longer ends `failed` and no longer keeps its
+  worktrees. The warning says to rebase or merge the feature branch.
+- **The message of a run has more lines when findings are open** (`OPEN: …`), and the
+  result has the new field `findings`. A script that reads only the last line, or
+  checks the result against the old fields, has to be changed.
 - **Esc no longer ends a run.** It waits, and pi offers it again after `/reload` or at
   the next start. To end it, choose `Skip` there, then Stop in `/workflow` (see
   "Recovery").
+- **A plan has to mark its new files** (`creates`). The planner is told so. A plan that
+  names a file which is not there and not marked goes back to it.
+- **Flags inside a task are refused**: put `--` before a task that speaks of `--tier` or
+  `--context`.
+- **`.pi-sdlc/checks.json`** is new and optional: see "The repository's own check".
+- If you have instructions of your own for `plan`, `plan_review`, `pre_review`,
+  `final_review`, `audit` or `fix`, compare them with the package's: these changed.
+
+From 0.2, read "Upgrading from 0.3" and "Upgrading from 0.4" as well. The option
+`workflows.hybrid.riskFloor` is gone: `scoring` took its place (see "Requirements, tier
+scoring and flags"). Remove it if you had set it. End a run that 0.2
+began, and relaunch its task.
 
 ## Upgrading from 0.4
 
