@@ -135,7 +135,7 @@ The trial is in `docs/runtime-facts.md`, "A command that takes minutes". Running
 - **The command runs directly under `timeout`**, not in the wrapper of `userCheckCmd`: then its process group is known and can be ended, also what the command has left behind. Shell, limit, environment and exit codes are the same. The marking of new files is left out, because a fresh worktree has none.
 - **A second launch in the same session** is refused while the first one is not done.
 - **The hint for a repository without the file** is part of the start notice: of two notices in a row the terminal shows only the last.
-- **The plan reviewer is told too** that the suite check is not the planner's choice, or it would report it.
+- **The plan reviewer is told too** that the suite check is not the planner's choice, or it would report it. After a red check it is told what the planner was told: the slice that repairs it has this command as its check. Otherwise its own rule (a slice's check runs that slice's tests and nothing else) would make a blocker of it.
 - **The line for a late red baseline** comes only when the check was red or over its time, not when it could not run, and not for a file of more than 2 KiB.
 
 ### Work

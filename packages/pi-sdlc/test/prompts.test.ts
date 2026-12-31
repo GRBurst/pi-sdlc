@@ -460,6 +460,12 @@ describe("every prompt carries its inputs", () => {
       assert.match(planReviewPrompt(red, DESIGN, { ...PLAN, suiteCheck: null }, [], cfg), /red at launch.*no suite check.*report nothing about that/s);
     });
 
+    test("red: the plan reviewer knows what the planner was told, so that the check of a repair is no blocker", () => {
+      const REPAIR = "The planner was told: if the task repairs this, the slice that repairs it has this command as its check. That check is right, although it runs more than the slice's own tests.";
+      assert.ok(planReviewPrompt(red, DESIGN, { ...PLAN, suiteCheck: null }, [], cfg).includes(`  npm test\n${REPAIR}`));
+      assert.ok(!planReviewPrompt(green, DESIGN, PLAN, [], cfg).includes("repairs"));
+    });
+
     test("no other prompt changes", () => {
       const [plain, told] = [allPrompts(INPUT), allPrompts(red)];
       assert.deepEqual(Object.keys(plain).filter((k) => plain[k] !== told[k]), ["design", "plan", "planReview"]);

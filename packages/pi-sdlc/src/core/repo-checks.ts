@@ -116,6 +116,8 @@ export function reviewSuiteNote(suite: LaunchSuite | undefined): string {
   if (suite === undefined) return "";
   return suite.verdict === "red"
     ? "The repository's own check was red at launch, and the owner started the run all the same: so it has no suite check. The planner did " +
-        `not decide that; report nothing about that. The command:\n${indented(suite.command)}`
+        `not decide that; report nothing about that. The command:\n${indented(suite.command)}\n` +
+        "The planner was told: if the task repairs this, the slice that repairs it has this command as its check. That check is right, although " +
+        "it runs more than the slice's own tests."
     : "The suite check is the repository's own, green at launch. The planner did not choose it; report nothing about it.";
 }
