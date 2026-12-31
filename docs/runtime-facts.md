@@ -289,7 +289,7 @@ on. The handler of an extension's command awaits a program for minutes.
 - **In print and JSON mode no run begins.** pi ends when the handler has returned, before the main model gets what `pi.sendUserMessage` sent
   it. `ctx.ui.notify` does nothing there; stderr reaches the owner, and pi keeps a `process.exitCode` that an extension has set.
 - **`ctx.isProjectTrusted()`** is true for a project without `.pi/…` resources or `.agents/skills`, unless `--no-approve` or a saved
-  decision says no. In RPC, print and JSON mode pi cannot ask: a project that has some and no saved decision is not trusted.
+  decision says no. In RPC, print and JSON mode pi cannot ask: by default a project that has some and no saved decision is not trusted.
 
 ## Overview display (U15)
 

@@ -93,11 +93,11 @@ slow or needs something only one process can have, name its fast part.
 **A repository that is not yours:** launching in it runs its command with your
 rights before you approve anything, and pi does not ask whether you trust a project
 because of `.pi-sdlc/` alone, so look at the file first. Where pi does not trust the
-project (you declined, or started pi with `--no-approve`), you are asked before the
-command runs. The dialog names the repository and shows the whole command, a long one
-in parts, and each character that is not plain ASCII as its code (`<U+001B>`).
-**Do not start** comes first; Esc and a dialog that pi-web has closed by itself mean
-the same.
+project (for example because you declined, or started pi with `--no-approve`), you
+are asked before the command runs. The dialog names the repository and shows the whole
+command, a long one in parts, and each character that is not plain ASCII as its code
+(`<U+001B>`). **Do not start** comes first; Esc and a dialog that pi-web has closed by
+itself mean the same.
 
 | The check | What happens |
 |---|---|
