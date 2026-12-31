@@ -587,9 +587,9 @@ describe("activate: the production default path (no factories override)", () => 
 });
 
 describe("VERSION", () => {
-  test("equals package.json's version (0.6.0)", () => {
+  test("equals package.json's version (0.7.0)", () => {
     const pkg = JSON.parse(readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8")) as { version: string };
     assert.equal(VERSION, pkg.version);
-    assert.equal(VERSION, "0.6.0");
+    assert.equal(VERSION, "0.7.0");
   });
 });

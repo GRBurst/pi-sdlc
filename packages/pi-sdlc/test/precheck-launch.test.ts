@@ -992,11 +992,9 @@ describe("the repository's final check in the call", () => {
     }
   });
 
-  test("NEG-4: the final check is a key of the file and of the call, not of the configuration or of the version", () => {
+  test("NEG-4: the final check is a key of the file and of the call, not of the configuration", () => {
     const config = readFileSync(new URL("../src/core/config.ts", import.meta.url), "utf8");
     assert.ok(!config.includes("finalCheck"), "no configuration key");
-    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
-    assert.equal(pkg.version, "0.6.0", "the version is not changed");
   });
 });
 

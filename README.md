@@ -818,6 +818,22 @@ question has the two lines for it, and so has "Recovery" above.
 And go back only for a run that the older version began: 0.4 refuses one that a later
 version began (`call.json is not exactly {call, runId}`), and that run is then over.
 
+## Upgrading from 0.6
+
+`config.json` stays at version 4 and no setting is new.
+
+- **Let every run that works end first**, or quit pi, and restart pi afterwards. A run
+  that 0.6 began and that waits belongs to 0.6: 0.7 asks what to do with it (see
+  "Upgrading while a run is open").
+- **`finalCheck`** in `.pi-sdlc/checks.json` is new and optional (see "The repository's
+  own check"). 0.6 refuses a file with this key, so upgrade everyone who launches in the
+  repository before you add it.
+- **With `finalCheck`, a run can end `failed` after it made the feature branch.** The
+  branch stays. A file without the key works as before.
+- **The flake is checked with pi 1.12.0** (0.6.0: pi 1.10.0).
+
+From an older version, read the sections below as well.
+
 ## Upgrading from 0.5
 
 `config.json` stays at version 4 and no setting is new.
