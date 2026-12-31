@@ -955,6 +955,51 @@ describe("the repository's check in the call", () => {
   });
 });
 
+describe("the repository's final check in the call", () => {
+  const p: LaunchParams = { task: "a b", seed: "00000000", nonce: "n", startContext: [] };
+
+  test("CT-4: `finalCheck` is the last key of the call, kept as given; without it there is no key", () => {
+    const suite = { command: "npm test", head: "a".repeat(40), verdict: "green" } as const;
+    const finalCheck = "  nix flake check\n  npm test \n";
+    const { args } = buildLaunchCall({ ...p, tierFloor: "low", repo: "/w/repo", suite, finalCheck });
+    assert.deepEqual(Object.keys(args), ["task", "slug", "tierFloor", "seed", "nonce", "startContext", "repo", "suite", "finalCheck"]);
+    assert.equal(args.finalCheck, finalCheck);
+    assert.ok(!("finalCheck" in buildLaunchCall(p).args));
+    assert.ok(!("finalCheck" in buildLaunchCall({ ...p, finalCheck: undefined }).args));
+  });
+
+  test("CT-4: G2 sees a changed, an added or a dropped `finalCheck`, and never a copy", () => {
+    const rand = prng(31);
+    for (let n = 0; n < 50; n++) {
+      const finalCheck = `check ${n}`;
+      const named = rand() < 0.5;
+      const { args } = buildLaunchCall({ task: "t", seed: "00000000", nonce: "n", startContext: [], ...(named ? { finalCheck } : {}) });
+      assert.ok(sameCall(args, structuredClone(args)));
+      const m = structuredClone(args) as Record<string, any>;
+      if (named) {
+        for (const other of [`${finalCheck} `, "check", "", `check ${n}\n`]) {
+          m.finalCheck = other;
+          assert.equal(sameCall(args, m), false, other);
+        }
+        delete m.finalCheck;
+        assert.equal(sameCall(args, m), false, "a dropped key");
+        m.finalCheck = undefined;
+        assert.equal(sameCall(args, m), false, "an `undefined` key is not the absent one");
+      } else {
+        m.finalCheck = finalCheck;
+        assert.equal(sameCall(args, m), false, "an added key");
+      }
+    }
+  });
+
+  test("NEG-4: the final check is a key of the file and of the call, not of the configuration or of the version", () => {
+    const config = readFileSync(new URL("../src/core/config.ts", import.meta.url), "utf8");
+    assert.ok(!config.includes("finalCheck"), "no configuration key");
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+    assert.equal(pkg.version, "0.6.0", "the version is not changed");
+  });
+});
+
 describe("START_NOTICE", () => {
   test("is the spec's text and names `keep this checkout unchanged`", () => {
     assert.equal(START_NOTICE, "sdlc-hybrid: started; keep this checkout unchanged (no commits, no edits) until the run ends");

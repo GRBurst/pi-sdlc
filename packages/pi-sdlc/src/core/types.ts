@@ -81,6 +81,7 @@ export interface RunInput {
   startContext: StartContextItem[]; // D20 snapshot; [] without context
   repo?: string; // the top level of the checkout; absent in a call of a version before 0.6
   suite?: LaunchSuite; // absent: the repository names no check
+  finalCheck?: string; // the full suite the repository names as `finalCheck`; absent: it names none
 }
 
 /** The kinds of a requirement (spec §14.3, X2): acceptance criterion, invariant, forbidden behaviour, contract. */

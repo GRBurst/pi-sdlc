@@ -28,7 +28,7 @@ export interface LaunchCall {
   concurrency: number;
 }
 
-/** `{task, slug, tierFloor?, seed, nonce, startContext, repo?, suite?}` in this key order; `slug = slugify(task)`;
+/** `{task, slug, tierFloor?, seed, nonce, startContext, repo?, suite?, finalCheck?}` in this key order; `slug = slugify(task)`;
  * `startContext` always present (`[]` without context) and copied item by item. Throws a RangeError for a
  * `concurrency` outside the integers 1..MAX_CONCURRENCY: the parsed config never gives one. */
 export function buildLaunchCall(p: LaunchParams, concurrency = 1): LaunchCall {
@@ -45,6 +45,7 @@ export function buildLaunchCall(p: LaunchParams, concurrency = 1): LaunchCall {
     startContext,
     ...(p.repo === undefined ? {} : { repo: p.repo }),
     ...(p.suite === undefined ? {} : { suite: { ...p.suite } }),
+    ...(p.finalCheck === undefined ? {} : { finalCheck: p.finalCheck }),
   };
   return { name: LAUNCH_NAME, script: LAUNCH_SCRIPT, args, foreground: true, concurrency };
 }

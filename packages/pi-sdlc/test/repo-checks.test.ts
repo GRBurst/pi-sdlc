@@ -3,7 +3,24 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { NO_CHECKS_HINT, checkingNotice, checksFileText, consentQuestions, lateRedHint, parseChecksFile, plainOutput, redNotice, redQuestion, runningStatus, runningTitle, suiteWarning } from "../src/core/repo-checks.ts";
+import {
+  NO_CHECKS_HINT,
+  checkingNotice,
+  checksFileText,
+  consentQuestions,
+  finalCheckProblem,
+  finalConsentQuestions,
+  lateRedHint,
+  parseChecksFile,
+  plainOutput,
+  redNotice,
+  redQuestion,
+  runningStatus,
+  runningTitle,
+  shownCommand,
+  suiteWarning,
+} from "../src/core/repo-checks.ts";
+import { utf8Bytes } from "../src/core/text.ts";
 
 const HEAD = "c9d54b1000000000000000000000000000000000";
 const err = (path: string, message: string): string => `.pi-sdlc/checks.json: ${path}: ${message}`;
@@ -37,6 +54,49 @@ describe("parseChecksFile", () => {
   test("a command that `sh -c` would not run as it stands: the plan's rules", () => {
     assert.deepEqual(failure({ version: 1, suiteCheck: "a\u0000b" }), [err("suiteCheck", "contains a NUL character (a shell word cannot hold one)")]);
     assert.deepEqual(failure({ version: 1, suiteCheck: "-e x" }), [err("suiteCheck", 'starts with "-" or "+" (sh -c would read it as an option)')]);
+  });
+
+  test("CT-1: a file may name a second command, `finalCheck`, kept as written; without the key there is none", () => {
+    assert.deepEqual(parseChecksFile(JSON.stringify({ version: 1, suiteCheck: "a", finalCheck: "b" })), { ok: true, suiteCheck: "a", finalCheck: "b" });
+    const finalCheck = "  nix flake check\n  npm test \n";
+    assert.deepEqual(parseChecksFile(JSON.stringify({ version: 1, suiteCheck: "a", finalCheck })), { ok: true, suiteCheck: "a", finalCheck });
+    const none = parseChecksFile(JSON.stringify({ version: 1, suiteCheck: "a" }));
+    assert.deepEqual(none, { ok: true, suiteCheck: "a" });
+    assert.equal("finalCheck" in none, false);
+    assert.deepEqual(Object.keys(none), ["ok", "suiteCheck"]);
+  });
+
+  test("CT-2: a `finalCheck` that is no command fails the file, with the text `suiteCheck` gets", () => {
+    for (const finalCheck of ["", " \n", 1, null, ["b"]]) {
+      assert.deepEqual(failure({ version: 1, suiteCheck: "a", finalCheck }), [err("finalCheck", "must be a command (a text that is not blank)")]);
+    }
+    for (const finalCheck of ["a\u0000b", "-e x", "+e x"]) {
+      const mine = failure({ version: 1, suiteCheck: "a", finalCheck });
+      const its = failure({ version: 1, suiteCheck: finalCheck, finalCheck: "b" });
+      assert.equal(mine.length, 1, JSON.stringify(mine));
+      assert.deepEqual(mine, [its[0].replace("suiteCheck: ", "finalCheck: ")], finalCheck);
+    }
+    assert.deepEqual(failure({ version: 1, suiteCheck: "a", finalCheck: "a\u0000b" }), [
+      err("finalCheck", "contains a NUL character (a shell word cannot hold one)"),
+    ]);
+    assert.deepEqual(failure({ version: 1, suiteCheck: "a", finalCheck: "-e x" }), [
+      err("finalCheck", 'starts with "-" or "+" (sh -c would read it as an option)'),
+    ]);
+  });
+
+  test("CT-3: `suiteCheck` stays required, and the errors come in the order unknown keys, version, suiteCheck, finalCheck", () => {
+    assert.deepEqual(failure({ version: 1, finalCheck: "b" }), [err("suiteCheck", "missing")]);
+    assert.deepEqual(failure({ version: 1, finalCheck: null }), [
+      err("suiteCheck", "missing"),
+      err("finalCheck", "must be a command (a text that is not blank)"),
+    ]);
+    assert.deepEqual(failure({ z: 1, version: 2, suiteCheck: "", finalCheck: 3, a: 1 }), [
+      err("z", "unknown key"),
+      err("a", "unknown key"),
+      err("version", "must be 1"),
+      err("suiteCheck", "must be a command (a text that is not blank)"),
+      err("finalCheck", "must be a command (a text that is not blank)"),
+    ]);
   });
 
   test("a key is shown on one line, cut", () => {
@@ -80,6 +140,107 @@ describe("consentQuestions: before the command of a project that pi does not tru
 
   test("the repository's path stays one line", () => {
     assert.ok(consentQuestions("true", HEAD, "/w/a\u001b\nCommand: b")[0].includes("\nRepository: /w/a Command: b\nCommand: true"));
+  });
+});
+
+/** The command a set of dialogs shows, put together again: what stands after the `Command` label. */
+const shownIn = (questions: string[]): string => questions.map((q) => q.slice(q.indexOf(": ", q.indexOf("\nCommand")) + 2)).join("");
+const FINAL_FIRST_LINE =
+  "pi does not trust this project. The final check that its commit c9d54b1 names in .pi-sdlc/checks.json would run at the end of the run, with your rights.";
+
+describe("finalConsentQuestions: before the final check of a project that pi does not trust runs", () => {
+  const shown = (command: string): string => shownIn(finalConsentQuestions(command, HEAD, "/w/repo"));
+
+  test("AC-3: the first line says the final check runs at the end of the run, then the repository and the command", () => {
+    assert.deepEqual(finalConsentQuestions("nix flake check", HEAD, "/w/repo"), [`${FINAL_FIRST_LINE}\nRepository: /w/repo\nCommand: nix flake check`]);
+  });
+
+  test("AC-3: the layout is the `suiteCheck` dialog's: three lines, the command in numbered parts", () => {
+    const parts = finalConsentQuestions(`x\n${"y".repeat(700)}`, HEAD, "/w/repo");
+    assert.equal(parts.length, 2);
+    for (const [i, q] of parts.entries()) {
+      const lines = q.split("\n");
+      assert.equal(lines.length, 3, q);
+      assert.ok(lines[0].startsWith(FINAL_FIRST_LINE), lines[0]);
+      assert.equal(lines[1], "Repository: /w/repo");
+      assert.ok(lines[2].startsWith(`Command, part ${i + 1} of ${parts.length}: `), lines[2].slice(0, 40));
+    }
+    assert.ok(!finalConsentQuestions("true", HEAD, "/w/repo")[0].includes("part "), "a whole command is not numbered");
+  });
+
+  test("AC-3: what cannot be seen stands as its code, as the `suiteCheck` dialogs show it", () => {
+    const command = "true #\n\u001b[2Krm\t-rf\r~\u202e\u200b\u00a0\u{e0041}\ud800 n\u0456x";
+    assert.equal(shown(command), shownIn(consentQuestions(command, HEAD, "/w/repo")));
+    assert.equal(
+      shown(command),
+      "true #<U+000A><U+001B>[2Krm<U+0009>-rf<U+000D>~<U+202E><U+200B><U+00A0><U+E0041><U+D800> n<U+0456>x",
+    );
+  });
+
+  test("AC-3: every dialog is at most 1000 characters, also for a 4000-character path and a 3000-character command", () => {
+    const repo4000 = (`/w/${"long/".repeat(800)}x`).slice(0, 4000);
+    assert.equal(repo4000.length, 4000);
+    for (const repo of ["/w/repo", repo4000]) {
+      for (const command of ["true", "x".repeat(3000), `${"\n".repeat(2999)}rm -rf ~`]) {
+        const parts = finalConsentQuestions(command, HEAD, repo);
+        assert.ok(parts.length >= 1 && parts.every((q) => q.length <= 1000), `${repo.length} ${command.length} ${parts.length}`);
+        assert.equal(shownIn(parts).replaceAll("<U+000A>", "\n"), command);
+      }
+    }
+  });
+});
+
+describe("finalCheckProblem: what the owner reads when the run's final check is not green", () => {
+  const OUTPUT_LINE = "The end of its output:\n";
+  const tailOf = (text: string): string => text.slice(text.indexOf(OUTPUT_LINE) + OUTPUT_LINE.length);
+  const HEAD_LINE = "It is not run at launch, so it may have been red before this run.";
+
+  test("AC-15: why, the command, that the launch does not run it, and the end of the output", () => {
+    assert.equal(
+      finalCheckProblem("npm test", "exited 1", { stdout: "ok\n", stderr: "" }),
+      `the final check did not pass (exited 1): npm test\n${HEAD_LINE}\n${OUTPUT_LINE}ok`,
+    );
+    assert.ok(finalCheckProblem("npm test", "was ended by a signal", { stdout: "", stderr: "killed\n" }).includes("(was ended by a signal): npm test"));
+  });
+
+  test("AC-15: stdout, then stderr, without ANSI sequences or control characters; the lines and their indentation stay", () => {
+    const text = finalCheckProblem("npm test", "exited 2", {
+      stdout: "\u001b[31mred\u001b[0m\n  \tin\u0007dent\u202e",
+      stderr: "\u001b]0;title\u0007second\n",
+    });
+    assert.ok(text.endsWith(`${OUTPUT_LINE}red\n  \tindent\nsecond`), JSON.stringify(text));
+    assert.ok(!/[\u0000-\u0008\u000b-\u001f\u007f\u202e]/.test(text), text);
+    const both = finalCheckProblem("npm test", "exited 1", { stdout: "first", stderr: "second" });
+    assert.ok(tailOf(both).startsWith("first") && tailOf(both).endsWith("second"), tailOf(both));
+  });
+
+  test("AC-15: only the last 4096 UTF-8 bytes, without splitting a character", () => {
+    const shown = tailOf(finalCheckProblem("npm test", "exited 1", { stdout: `HEAD${"x".repeat(9000)}\u00e9${"y".repeat(2000)}`, stderr: "" }));
+    assert.ok(utf8Bytes(shown) <= 4096, String(utf8Bytes(shown)));
+    assert.ok(shown.endsWith(`\u00e9${"y".repeat(2000)}`) && !shown.includes("HEAD"), shown.slice(-24));
+    assert.equal(tailOf(finalCheckProblem("npm test", "exited 1", { stdout: "\u00e9".repeat(5000), stderr: "" })), "\u00e9".repeat(2048));
+  });
+
+  test("AC-15: nothing printed stands in place of the end of the output", () => {
+    for (const output of [{ stdout: "", stderr: "" }, { stdout: "\n\n\u0007 ", stderr: "\n" }]) {
+      const text = finalCheckProblem("npm test", "exited 1", output);
+      assert.ok(text.endsWith(`${HEAD_LINE}\nIt printed nothing.`), JSON.stringify(text));
+      assert.ok(!text.includes("The end of its output:"), text);
+    }
+  });
+
+  test("AC-15: the command stays one line of at most 300 bytes", () => {
+    const command = `a\n\u001b[2J${"b".repeat(9000)}`;
+    const first = finalCheckProblem(command, "exited 1", { stdout: "x", stderr: "" }).split("\n")[0] as string;
+    assert.ok(!/[\n\u001b]/.test(first) && utf8Bytes(first) < 400, first);
+    assert.ok(first.endsWith(shownCommand(command)), first);
+  });
+
+  test("a check that could not run has no output part at all", () => {
+    assert.equal(
+      finalCheckProblem("npm test", "shell: cannot run", null),
+      `the final check did not pass (shell: cannot run): npm test\n${HEAD_LINE}`,
+    );
   });
 });
 

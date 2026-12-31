@@ -266,6 +266,7 @@ const runInput = {
       required: ["command", "head", "verdict"],
       properties: { command: str, head: str, verdict: { type: "string", enum: ["green", "red"] }, output: str },
     },
+    finalCheck: str,
   },
 };
 

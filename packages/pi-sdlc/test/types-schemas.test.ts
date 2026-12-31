@@ -254,6 +254,25 @@ test("runInput: `suite` is optional; a red one names its output, nothing else is
   }
 });
 
+test("CT-4: `finalCheck` is an optional string of the call: a call of a version without it has none", () => {
+  const s = SCHEMAS.runInput as Json;
+  const input = { task: "t", slug: "t", seed: "00000000", nonce: "n", startContext: [] };
+  assert.deepEqual(schemaErrors(SCHEMAS.runInput, input), []);
+  assert.equal(s.required.includes("finalCheck"), false);
+  assert.equal(s.properties.finalCheck?.type, "string");
+  assert.deepEqual(schemaErrors(SCHEMAS.runInput, { ...input, finalCheck: "npm test" }), []);
+  for (const bad of [null, 1, true, ["npm test"], {}]) {
+    assert.notDeepEqual(schemaErrors(SCHEMAS.runInput, { ...input, finalCheck: bad }), [], JSON.stringify(bad));
+  }
+});
+
+test("NEG-4: `finalCheck` is a key of the call only: no result field and no other schema gains it", () => {
+  for (const [name, schema] of Object.entries(SCHEMAS)) {
+    assert.equal("finalCheck" in (schema as Json).properties, name === "runInput", name);
+  }
+  assert.equal("finalCheck" in (SCHEMAS.sdlcResult as Json).properties, false);
+});
+
 test("sdlcResult: required fields, overview and launchDir, enums from the consts", () => {
   const s = SCHEMAS.sdlcResult as Json;
   assert.deepEqual(s.required, [

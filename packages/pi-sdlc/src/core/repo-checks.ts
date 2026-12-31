@@ -1,5 +1,6 @@
-// The repository's own check, named in the committed `.pi-sdlc/checks.json` and run at launch, before any model is
-// called: a strict parser, the texts the owner reads, and what the run makes of the verdict. Pure.
+// The repository's own checks, named in the committed `.pi-sdlc/checks.json`: `suiteCheck`, run at launch before any model is
+// called, and `finalCheck`, run once at the end of the run. A strict parser, the texts the owner reads, and what the run
+// makes of the verdicts. Pure.
 import { q } from "./commands.ts";
 import { clip } from "./decode.ts";
 import { commandProblem } from "./plan.ts";
@@ -11,6 +12,8 @@ import type { LaunchSuite, TddPlan } from "./types.ts";
 export const CHECKS_PATH = ".pi-sdlc/checks.json";
 /** How much of a red check's output the owner is shown. */
 const SHOWN_OUTPUT_BYTES = 1024;
+/** How much of the final check's output the run's message shows (the message has a bigger share than a dialog). */
+const FINAL_SHOWN_OUTPUT_BYTES = 4096;
 /** The longest command in a line of text (pi-web refuses a dialog text over 1000 characters). */
 const SHOWN_COMMAND_BYTES = 300;
 const SHOWN_KEY_BYTES = 100;
@@ -20,12 +23,14 @@ const CONSENT_PART_CHARS = 600;
 /** The longest file content a result's message offers to copy: a cut one is no file. */
 const READY_FILE_BYTES = 2048;
 
-export type ChecksFile = { ok: true; suiteCheck: string } | { ok: false; errors: string[] };
+/** What the file said: `finalCheck` is there only when the file names one. */
+export type ChecksFile = { ok: true; suiteCheck: string; finalCheck?: string } | { ok: false; errors: string[] };
 
-const KEYS: ReadonlySet<string> = new Set(["version", "suiteCheck"]);
+const KEYS: ReadonlySet<string> = new Set(["version", "suiteCheck", "finalCheck"]);
 const line = (path: string, message: string): string => `${CHECKS_PATH}: ${path}: ${message}`;
 
-function suiteCheckProblem(v: unknown): string | null {
+/** The rule both commands follow: a text that is not blank and that `sh -c` runs as it stands. */
+function checkProblem(v: unknown): string | null {
   return typeof v !== "string" || v.trim() === "" ? "must be a command (a text that is not blank)" : commandProblem(v);
 }
 
@@ -38,13 +43,17 @@ export function parseChecksFile(text: string): ChecksFile {
     return { ok: false, errors: [line("(root)", "not JSON")] };
   }
   if (typeof doc !== "object" || doc === null || Array.isArray(doc)) return { ok: false, errors: [line("(root)", "must be an object")] };
-  const { version, suiteCheck } = doc as Record<string, unknown>;
+  const { version, suiteCheck, finalCheck } = doc as Record<string, unknown>;
   const errors = Object.keys(doc).filter((key) => !KEYS.has(key)).map((key) => line(clip(oneLine(key), SHOWN_KEY_BYTES), "unknown key"));
   if (version === undefined) errors.push(line("version", "missing"));
   else if (version !== 1) errors.push(line("version", "must be 1"));
-  const problem = suiteCheck === undefined ? "missing" : suiteCheckProblem(suiteCheck);
-  if (problem !== null) errors.push(line("suiteCheck", problem));
-  return errors.length > 0 ? { ok: false, errors } : { ok: true, suiteCheck: suiteCheck as string };
+  const suiteProblem = suiteCheck === undefined ? "missing" : checkProblem(suiteCheck);
+  if (suiteProblem !== null) errors.push(line("suiteCheck", suiteProblem));
+  const finalProblem = finalCheck === undefined ? null : checkProblem(finalCheck);
+  if (finalProblem !== null) errors.push(line("finalCheck", finalProblem));
+  return errors.length > 0
+    ? { ok: false, errors }
+    : { ok: true, suiteCheck: suiteCheck as string, ...(finalCheck === undefined ? {} : { finalCheck: finalCheck as string }) };
 }
 
 /** The content of a `.pi-sdlc/checks.json` that names `command`. */
@@ -70,11 +79,21 @@ function commandParts(command: string): string[] {
   return parts;
 }
 
-/** What the owner is asked where pi does not trust the project: one dialog after the other, until he has seen the whole command. */
-export const consentQuestions = (command: string, head: string, repo: string): string[] =>
-  commandParts(command).map((part, i, { length }) =>
-    `pi does not trust this project. The check that its commit ${shortId(head)} names in ${CHECKS_PATH} would run now, with your rights.\n` +
+/** The dialogs of one command of a project pi does not trust: one after the other, until the owner has seen the whole command.
+ * `what` and `when` say which command it is and when it would run. */
+function trustDialogs(what: string, when: string, command: string, head: string, repo: string): string[] {
+  return commandParts(command).map((part, i, { length }) =>
+    `pi does not trust this project. ${what} that its commit ${shortId(head)} names in ${CHECKS_PATH} ${when}, with your rights.\n` +
     `Repository: ${clip(oneLine(repo), SHOWN_PATH_BYTES)}\nCommand${length === 1 ? "" : `, part ${i + 1} of ${length}`}: ${part}`);
+}
+
+/** What the owner is asked where pi does not trust the project, before the repository's check runs. */
+export const consentQuestions = (command: string, head: string, repo: string): string[] =>
+  trustDialogs("The check", "would run now", command, head, repo);
+
+/** What the owner is asked where pi does not trust the project, before the final check runs at the end of the run. */
+export const finalConsentQuestions = (command: string, head: string, repo: string): string[] =>
+  trustDialogs("The final check", "would run at the end of the run", command, head, repo);
 
 const limit = (ms: number): string => (ms < 60_000 ? `${ms / 1000} s` : `${Number((ms / 60_000).toFixed(1))} min`);
 
@@ -100,6 +119,19 @@ export const redNotice = (command: string, head: string, why: string, output: st
 
 export const redQuestion = (command: string, head: string, why: string): string =>
   `The repository's check is red at ${shortId(head)} (${why}): ${shownCommand(command)}. The end of its output is shown above. Start the run?`;
+
+/** The final check's output: stdout, then stderr, in the check's own order. */
+const finalOutput = (output: { stdout: string; stderr: string }): string =>
+  [output.stdout, output.stderr].filter((t) => t.trim() !== "").join("\n");
+
+/** What the owner reads when the run's final check is not green. `output` is null when the check could not run or its result is
+ * no shell result: then there is no output to show. */
+export function finalCheckProblem(command: string, why: string, output: { stdout: string; stderr: string } | null): string {
+  const head = `the final check did not pass (${why}): ${shownCommand(command)}\nIt is not run at launch, so it may have been red before this run.`;
+  if (output === null) return head;
+  const shown = checkTail(plainOutput(finalOutput(output)), FINAL_SHOWN_OUTPUT_BYTES);
+  return `${head}\n${shown === "" ? "It printed nothing." : `The end of its output:\n${shown}`}`;
+}
 
 /** For the check's worktree when git and pi-sdlc could not remove it, as with the read-only directories of Go's module cache. */
 export const leftNotice = (tree: string, repo: string): string =>
