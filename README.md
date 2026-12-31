@@ -789,8 +789,9 @@ version began (`call.json is not exactly {call, runId}`), and that run is then o
   "Recovery").
 - **A plan has to mark its new files** (`creates`). The planner is told so. A plan that
   names a file which is not there and not marked goes back to it.
-- **Flags inside a task are refused**: put `--` before a task that speaks of `--tier` or
-  `--context`.
+- **Flags inside a task are refused**, also on a line joined by `\` and with a long dash
+  for the `--`: put `--` before a task that speaks of `--tier` or `--context`.
+- **`pi -p` and JSON mode refuse a launch**, with exit code 1: no run could begin there.
 - **`.pi-sdlc/checks.json`** is new and optional: see "The repository's own check".
 - If you have instructions of your own for `plan`, `plan_review`, `pre_review`,
   `final_review`, `audit` or `fix`, compare them with the package's: these changed.
