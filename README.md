@@ -114,12 +114,13 @@ run at launch and after each slice:
   "finalCheck": "node --test --experimental-strip-types packages/pi-sdlc/test/*.test.ts" }
 ```
 
-Finalize runs the final check once at the end of the run, on a clean checkout of
-the feature branch's commit, after the cleanup and the artifacts and before any
+Finalize runs the final check once at the end of the run, with the feature
+branch's commit checked out, after the cleanup and the artifacts and before any
 worktree is removed. It is ended after `timeouts.checkMs` (15 min by default),
-the limit of every other check: raise `checkMs` for a slower suite. It follows
-the suite check's rules (`/bin/sh -c`, a fresh worktree, prepare what git
-ignores). The launch does not run it, so a full suite that was already red at
+the limit of every other check: raise `checkMs` for a slower suite. It runs with
+`/bin/sh -c` and must prepare what git ignores, but not in a fresh worktree: it
+reuses one of the run's, where ignored files that agents and earlier checks left
+are still there. The launch does not run it, so a full suite that was already red at
 the launch commit is noticed only here, at the end.
 
 When the final check is red, over its time or cannot run, the run does not end

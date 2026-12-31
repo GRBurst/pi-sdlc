@@ -137,6 +137,7 @@ test("AC-20: the section keeps its first example, adds one with both keys, and s
   assert.match(section, /finalize/i, "when it runs");
   assert.match(section, /The launch does not run it/, "not at launch");
   assert.match(section, /final check[\s\S]{0,300}?timeouts\.checkMs/, "its limit");
+  assert.match(section, /not in a fresh worktree[\s\S]{0,200}?ignored files[\s\S]{0,100}?still there/, "the run's leftovers stay");
   assert.match(section, /reported, not repaired/, "a red one is not repaired");
   assert.match(section, /the feature branch and the worktrees stay/, "what stays");
   assert.match(section, /visible before the verdict/, "the branch is visible before the verdict");

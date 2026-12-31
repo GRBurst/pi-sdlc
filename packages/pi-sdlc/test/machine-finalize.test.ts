@@ -3938,7 +3938,7 @@ describe("the final check (finalCheck in the call)", () => {
     assert.ok(e.cmd.includes("refs/heads/sdlc/context-flag"), e.cmd);
     assert.ok(e.cmd.includes(GATE_CLEAN), e.cmd);
     assert.ok(e.cmd.includes("exit 125") && e.cmd.endsWith(check.cmd), e.cmd);
-    assert.equal(e.timeoutMs, Math.min(GIT_TIMEOUT_MS + CHECK_MS, MAX_TIMER_MS));
+    assert.equal(e.timeoutMs, Math.min(GIT_TIMEOUT_MS + check.timeoutMs, MAX_TIMER_MS));
   });
 
   test("AC-8: in a real repository the command sees exactly the feature branch's tree although an earlier, cut run of it left a changed tracked file, a new untracked file and a detached HEAD; after a green check the worktree is on its own branch and removeCmd removes it", () => {

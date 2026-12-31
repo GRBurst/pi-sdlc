@@ -635,7 +635,7 @@ function askFinalCheck(run: RunFacts, cfg: SdlcConfig, c: Ctx, fin: Fin): PhaseA
   if (finalCheck === undefined) return askRemove(run, cfg, c, fin, 0);
   return inLast(
     run, { step: "final_check", fin }, c, cfg, "final-check:-:0",
-    () => branchGateCmd(c.last.branch, featureName(cfg, run), userCheckCmd(finalCheck, cfg.timeouts.checkMs), cfg.timeouts.checkMs),
+    () => branchGateCmd(c.last.branch, featureName(cfg, run), userCheckCmd(finalCheck, cfg.timeouts.checkMs)),
   );
 }
 

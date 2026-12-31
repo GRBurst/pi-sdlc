@@ -179,9 +179,9 @@ export function gateCmd(commitOid: string, check: ShellCommand): ShellCommand {
 /** `check` on a clean checkout of the commit `feature` is at, in the worktree of `branch`, all in one shell: the sibling of
  * `gateCmd` for a run's final check, which must leave the worktree on its own branch (`removeCmd` refuses another) and moves no
  * branch. A preparation that fails — a checkout refused, HEAD at another commit than `feature`'s, a tree that will not clean —
- * is exit 125 before the check has started: the check could not run, and its reason is the one line on stderr. `checkMs` is
- * the bound the check was built with; the timer is the sum of the git bound and it, at most `MAX_TIMER_MS`, as in `gateCmd`. */
-export function branchGateCmd(branch: string, feature: string, check: ShellCommand, checkMs: number): ShellCommand {
+ * is exit 125 before the check has started: the check could not run, and its reason is the one line on stderr. The timer is
+ * the sum of the git bound and the check's, at most `MAX_TIMER_MS`, as in `gateCmd`. */
+export function branchGateCmd(branch: string, feature: string, check: ShellCommand): ShellCommand {
   if (!isSafeBranch(branch)) throw new RangeError(`branchGateCmd: unsafe branch ${JSON.stringify(branch)}`);
   const ref = `refs/heads/${feature}`;
   if (!isSafeBranchRef(ref)) throw new RangeError(`branchGateCmd: unsafe ref ${JSON.stringify(ref)}`);
@@ -192,7 +192,7 @@ export function branchGateCmd(branch: string, feature: string, check: ShellComma
   return {
     cmd: `{ ${prep}; } || exit 125; ${check.cmd}`,
     bare: `{ ${prep}; } || exit 125; ${check.bare}`,
-    timeoutMs: Math.min(GIT_TIMEOUT_MS + checkMs, MAX_TIMER_MS),
+    timeoutMs: Math.min(GIT_TIMEOUT_MS + check.timeoutMs, MAX_TIMER_MS),
   };
 }
 
