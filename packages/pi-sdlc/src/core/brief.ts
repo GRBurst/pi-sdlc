@@ -369,7 +369,7 @@ export function tidyBrief(overview: string): string {
     if (line.trim() !== "" && item !== null && indent < item && afterBlank) item = null; // the list item has ended
     if (open !== null) {
       const run = FENCE_CLOSE.exec(line)?.[1];
-      if (run?.[0] === open.run[0] && run.length >= open.run.length && indent <= open.width + 3) open = null;
+      if (run?.[0] === open.run[0] && run.length >= open.run.length && indent <= (open.inItem && item !== null ? item : 0) + 3) open = null;
       continue;
     }
     const start = ITEM_START.exec(line);

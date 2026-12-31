@@ -994,6 +994,8 @@ describe("tidyBrief: what the owner sees is what the gate counts and what the co
     assert.equal(tidyBrief("   `````\ncode\n```\nmore"), "   `````\ncode\n```\nmore\n   `````", "a shorter run does not close it");
     assert.equal(tidyBrief("```\ncode\n    ```\nmore"), "```\ncode\n    ```\nmore\n```", "nor one four columns further in");
     assert.equal(tidyBrief("```\ncode\n   ```\nmore"), "```\ncode\n   ```\nmore", "but one three columns in");
+    assert.equal(tidyBrief("  ```\n    ```"), "  ```\n    ```\n  ```", "however far in the fence began");
+    assert.equal(tidyBrief("- a\n\n  ```\n  b\n     ```\nc"), "- a\n\n  ```\n  b\n     ```\nc", "in a list item it counts from the item's text");
     assert.equal(tidyBrief("~~~\ncode\n```\nmore"), "~~~\ncode\n```\nmore\n~~~", "another character does not close it");
     assert.equal(tidyBrief("```\na\n```\n\n```\nb"), "```\na\n```\n\n```\nb\n```", "the second fence is the open one");
   });
