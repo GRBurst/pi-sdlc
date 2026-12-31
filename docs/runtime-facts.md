@@ -2,7 +2,8 @@
 
 These facts hold for **pi 1.10.0** and **pew 6.4.0** only. They were measured by running small probe workflows
 against both (plus a reading of pew's source where a `pew:` citation stands without a probe result); the raw evidence
-stays outside this repository. Notation: `pew:<file>:<line>` is `src/<file>` of the
+stays outside this repository. The checks now run pi 1.12.0 (`checks/npm`): `checks/real-pew` and `checks/inline-render` hold
+what they cover on it; the other facts were not measured again. Notation: `pew:<file>:<line>` is `src/<file>` of the
 pew 6.4.0 npm tarball, `pi:` is pi's documentation. Paths are generic: `<agentDir>` is pi's agent directory
 (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`), `<linkDir>` a directory of extension links below it, `<name>` an
 install name, `<pewLink>` = `<agentDir>/pi-sdlc/pi-extensible-workflows` (a link to pew's package root). Extension

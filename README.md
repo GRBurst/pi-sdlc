@@ -1047,7 +1047,7 @@ on stdout:
 
 ## Prerequisites
 
-pi 1.10.0 and pew 6.4.0 (this flake pins pew), `git` 2.41 or newer (merging slices
+pi 1.12.0 and pew 6.4.0 (this flake pins pew), `git` 2.41 or newer (merging slices
 built in parallel needs it, and the launch checks it; at `slices.maxParallel = 1`
 nothing is merged, and pi-sdlc's own git commands also work with 2.36), and GNU
 coreutils (`timeout`, `mktemp`, `tail`, `wc`, `cat`, `rm`) and `/bin/sh` on the pi

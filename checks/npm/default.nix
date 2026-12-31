@@ -15,7 +15,7 @@
       root = ./.;
       fileset = lib.fileset.unions [./package.json ./package-lock.json];
     };
-    npmDepsHash = "sha256-cWkyhIOqeByyKGTK04kk2I2FGz+UepfoK4kR9ucKwSk=";
+    npmDepsHash = "sha256-Tp65ReoZSAyWFuwvLXHcIh4aaKNi5BGqYz95I6/Ce2A=";
     dontNpmBuild = true;
     installPhase = ''
       runHook preInstall
