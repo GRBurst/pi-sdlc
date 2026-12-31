@@ -156,3 +156,10 @@ export function makePerform(ctx: Invoker & Pick<EffectContext, "run"> & { log(me
     return outcome;
   };
 }
+
+/** `ask`, with every effect inside `during`, which is told before pew makes a worktree (`quit.ts`). */
+export const tracked = (ask: Perform, during: (effect: (opening: () => Promise<void>) => Promise<EffectResult>) => Promise<EffectResult>): Perform =>
+  (e, ready) => during((opening) => ask(e, async () => {
+    await ready?.();
+    if (e.kind === "openWorktree") await opening();
+  }));

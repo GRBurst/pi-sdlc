@@ -117,17 +117,17 @@ export function makeQuit({ RunStore, runs, launches, tell, sleep }: QuitDeps) {
     await store.updateState(interrupted);
   }
 
-  /** Deals with a run that was cancelled; resolves with the word for it. `slug` is unknown when the workflow function was not called for it in
-   * this pi. Then it is a new one if its launch is still open, and nobody may start it by that any more. */
+  /** Deals with a run that was cancelled; resolves with the word for it. `slug` is unknown when the workflow function was not called for it.
+   * It never was then: pew cancels only the call that launched a run (6.4.0 `host.ts:1437`), so this is no resumed one. Nobody may start it
+   * by its launch any more. */
   async function cancel(store: Store, call: Call, { slug, runId }: StoppedRun): Promise<string> {
-    const run = { slug, runId };
     if (slug === undefined) {
       const { args } = (await store.load()).snapshot;
-      run.slug = slugify(args.slug);
-      if (launches.discard(args.nonce)) return notBegun(run);
+      launches.discard(args.nonce);
+      return notBegun({ slug: slugify(args.slug), runId });
     }
     await setBack(store, call);
-    return waits(run);
+    return waits({ slug, runId });
   }
 
   return {

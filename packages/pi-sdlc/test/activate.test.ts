@@ -244,13 +244,13 @@ describe("activate: one shared object each", () => {
   });
 
   describe("pi leaves the session while a run is at work", () => {
-    /** A run that asks for one effect, and pew at work on it until `end`; the injected sleep ends it, too. */
+    /** A run that asks for one effect, and pew at work on it until `end`; the injected sleep ends it a moment later, too. */
     async function atWork(effect: Effect) {
       let end = (): void => undefined;
       let begun = (): void => undefined;
       const ended = new Promise<void>((done) => (end = done));
       const began = new Promise<void>((done) => (begun = done));
-      const w = world({ sleep: async () => end() });
+      const w = world({ sleep: () => new Promise((done) => setImmediate(() => (end(), done()))) });
       await w.one<ReturnType<typeof createLaunchStore>>("createLaunchStore").result.record(CALL);
       const deps = w.one("makeSdlcHybrid").args[0] as SdlcHybridDeps;
       const result = resultOf(initialFacts(CALL.args, true), "failed", "stub");

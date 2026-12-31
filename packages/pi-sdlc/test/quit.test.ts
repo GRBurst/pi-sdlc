@@ -137,11 +137,12 @@ describe("quit: which run it sets back", () => {
     assert.deepEqual([log.written, log.told, [...log.pending]], [[], [notBegun(RUN)], ["n0"]]);
   });
 
-  test("a run without a pending launch, so one that an earlier pi began: set back like any other", async () => {
-    const { quit, log } = pew({ runs: [], pending: ["n0"] });
+  test("two such runs of one launch, whose tool the model called twice: both are over", async () => {
+    const { quit, log } = pew({ runs: [], pending: ["n1"] });
     quit.stateChanged(EVENT);
+    quit.stateChanged({ ...EVENT, runId: "r2" });
     await quit.callEnded();
-    assert.deepEqual([log.written, log.told, [...log.pending]], [[resumable(STOPPED)], [waits(RUN)], ["n0"]]);
+    assert.deepEqual([log.written, log.told], [[], [notBegun(RUN), notBegun({ ...RUN, runId: "r2" })]]);
   });
 
   test("the same, but its launch cannot be read: nothing is written", async () => {
@@ -341,10 +342,10 @@ describe("quit: pi leaves the session and goes on (reload, new, resume, fork)", 
     one.stop();
     two.stop();
     const pi = leaves(quit);
-    one.end();
+    two.end();
     await settle();
     assert.equal(pi.isLeft(), false);
-    two.end();
+    one.end();
     await pi.left;
   });
 

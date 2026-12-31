@@ -9,7 +9,7 @@ import { setImmediate as tick } from "node:timers/promises";
 import { EFFECT_FUNCTION, OtherStep, RecordError, makeEffectRecord } from "../src/adapter/effect-record.ts";
 import { makeInterpreter } from "../src/adapter/interpreter.ts";
 import { createLaneScheduler } from "../src/adapter/lanes.ts";
-import { makePerform } from "../src/adapter/run-effects.ts";
+import { makePerform, tracked } from "../src/adapter/run-effects.ts";
 import type { RunEffects } from "../src/adapter/run-effects.ts";
 import { executeWave, isAllowedBranchSession } from "../src/adapter/wave-runner.ts";
 import type { WorktreeRef } from "../src/adapter/workflow.ts";
@@ -220,7 +220,8 @@ function rig(o: RigOptions = {}) {
     ...(o.lanes === undefined ? {} : { lanes: { scheduler: createLaneScheduler(o.lanes), laneOf: (alias: string) => (alias === LOCAL ? "local" as const : "cloud" as const) } }),
   });
   const interpreter: typeof real = { replayed: real.replayed, run: (e, inner) => (interpreted.push(e), real.run(e, inner)) };
-  const perform = makePerform(ctx, { record, interpreter, opened, clock: { now: Date.now, sleep: async () => {} } });
+  const ask = makePerform(ctx, { record, interpreter, opened, clock: { now: Date.now, sleep: async () => {} } });
+  const perform = tracked(ask, (effect) => effect(async () => undefined)); // as the workflow does it
   const wave = (branches: readonly WaveBranchSpec[], waveIndex = 0): Promise<EffectResult> => executeWave({ kind: "runWave", waveIndex, branches }, { ctx, perform, opened });
   return { ctx, opened, interpreted, wave, stop: () => stopper.abort() };
 }

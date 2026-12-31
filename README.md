@@ -618,7 +618,9 @@ fixed. The blockers of such a review are not listed: they were the reason of the
     pi again there, and choose `Resume`. A clone or a fork of the session shows the
     message too, but it does not have the run.
   - If git is making a worktree of the run, `/reload` (and `/new`, `/resume`,
-    `/fork`) waits until it is made. pi says so after a second.
+    `/fork`) waits until it is made, for 10 minutes at most. pi says so after a
+    second. While `/reload` waits, pi takes no keys; a `kill` of pi still works, and
+    the run is kept.
   - A check that ignores the signal TERM can work on for up to 10 seconds after Esc.
   - Esc in the first moment, before the run has begun, ends it: nothing was done yet.
     The message says so, and `/sdlc-hybrid` starts it again.
