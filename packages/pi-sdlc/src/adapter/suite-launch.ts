@@ -3,7 +3,7 @@
 // `quit` is aborted when pi ends or opens another session: every wait here ends with it, and the session is not touched after it
 // (pi throws for a context it has replaced).
 import { join } from "node:path";
-import { checkingNotice, consentQuestions, leftNotice, redNotice, redQuestion, runningStatus, runningTitle } from "../core/repo-checks.ts";
+import { checkingNotice, consentQuestions, finalConsentQuestions, leftNotice, redNotice, redQuestion, runningStatus, runningTitle } from "../core/repo-checks.ts";
 import type { LaunchSuite } from "../core/types.ts";
 import type { NotifyType } from "./command.ts";
 import type { RunSuiteCheck, SuiteEnd, SuiteWork } from "./suite-check.ts";
@@ -45,18 +45,22 @@ const NEXT_PART = "Show the next part";
 export const QUIT = { ok: false, why: "pi has ended", type: "info" } as const satisfies Checked;
 const noRun = (why: string, type: "error" | "info"): Checked => ({ ok: false, why, type });
 
-/** Asks before the command of a project that pi does not trust runs. Null: it may. */
-async function refusal(ctx: CheckContext, { command, head, repo }: SuiteWork, quit: AbortSignal): Promise<Checked | null> {
+/** Asks before the commands of a project that pi does not trust run: the check's dialogs, then, when a final check is named, its own.
+ * Null: they may. */
+async function refusal(ctx: CheckContext, { command, head, repo }: SuiteWork, finalCheck: string | undefined, quit: AbortSignal): Promise<Checked | null> {
   if (ctx.isProjectTrusted?.() === true) return null;
   if (!ctx.hasUI) return noRun("pi does not trust this project, and there is no dialog here to ask whether the repository's check may run", "error");
-  const questions = consentQuestions(command, head, repo);
-  for (const [i, question] of questions.entries()) {
-    const yes = i === questions.length - 1 ? RUN_IT : NEXT_PART;
-    const answer = await ctx.ui.select(question, [DO_NOT_START, yes], { signal: quit });
-    if (quit.aborted) return QUIT;
-    if (answer !== yes) return noRun("you did not let the repository's check run", "info");
-  }
-  return null;
+  const ask = async (questions: string[], what: string): Promise<Checked | null> => {
+    for (const [i, question] of questions.entries()) {
+      const yes = i === questions.length - 1 ? RUN_IT : NEXT_PART;
+      const answer = await ctx.ui.select(question, [DO_NOT_START, yes], { signal: quit });
+      if (quit.aborted) return QUIT;
+      if (answer !== yes) return noRun(`you did not let the repository's ${what} run`, "info");
+    }
+    return null;
+  };
+  const suite = await ask(consentQuestions(command, head, repo), "check");
+  return suite ?? (finalCheck === undefined ? null : await ask(finalConsentQuestions(finalCheck, head, repo), "final check"));
 }
 
 /** The check, shown while it runs. */
@@ -84,9 +88,9 @@ async function runShown(deps: CheckDeps, ctx: CheckContext, work: SuiteWork, qui
   }
 }
 
-export async function checkFirst(deps: CheckDeps, ctx: CheckContext, work: SuiteWork, quit: AbortSignal): Promise<Checked> {
+export async function checkFirst(deps: CheckDeps, ctx: CheckContext, work: SuiteWork, quit: AbortSignal, finalCheck?: string): Promise<Checked> {
   const { command, head } = work;
-  const refused = await refusal(ctx, work, quit);
+  const refused = await refusal(ctx, work, finalCheck, quit);
   if (refused !== null) return refused;
   ctx.ui.notify(checkingNotice(command, head, work.ms), "info");
   const { outcome, left } = await runShown(deps, ctx, work, quit);

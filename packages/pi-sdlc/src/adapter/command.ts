@@ -317,9 +317,9 @@ export function makeCommand(deps: CommandDeps) {
   /** The launch that is not done yet. */
   let active: Promise<void> | null = null;
 
-  /** The check, then, minutes later, what the first prechecks said once more. */
-  async function checked(text: string, ctx: CommandContext, work: SuiteWork): Promise<Checked> {
-    const r = await checkFirst(deps, ctx, work, quit);
+  /** The check, then, minutes later, what the first prechecks said once more. `finalCheck` is named for the call, not for this. */
+  async function checked(text: string, ctx: CommandContext, work: SuiteWork, finalCheck: string | undefined): Promise<Checked> {
+    const r = await checkFirst(deps, ctx, work, quit, finalCheck);
     if (!r.ok) return r;
     if (!ctx.isIdle()) ctx.ui.notify("The repository's check is done. The run starts when this session is idle.", "info");
     await Promise.race([ctx.waitForIdle(), quitting]);
@@ -363,8 +363,10 @@ export function makeCommand(deps: CommandDeps) {
       if (!quit.aborted) ctx.ui.notify(type === "error" ? cannotStart(text) : notStarted(text), type);
     };
     let suite: Pick<LaunchParams, "suite"> = {};
+    // the final check runs at the end of the run, never here: it goes into the call as the launch commit names it
+    const finalCheck = facts.checks?.ok === true ? facts.checks.finalCheck : undefined;
     if (check !== null) {
-      const first = await checked(text, ctx, { ...check, dir: dir.dir, ms: cfg.timeouts.checkMs })
+      const first = await checked(text, ctx, { ...check, dir: dir.dir, ms: cfg.timeouts.checkMs }, finalCheck)
         .catch((e: unknown): Checked => ({ ok: false, why: message(e), type: "error" }));
       if (!first.ok) return giveUp(first.why, first.type);
       suite = { suite: first.suite };
@@ -375,7 +377,7 @@ export function makeCommand(deps: CommandDeps) {
     let recorded = false;
     let why: string;
     try {
-      const call = buildLaunchCall({ task: args.task, ...tier, seed, nonce, startContext: dir.startContext, ...repo, ...suite }, launchConcurrency(cfg));
+      const call = buildLaunchCall({ task: args.task, ...tier, seed, nonce, startContext: dir.startContext, ...repo, ...suite, ...(finalCheck === undefined ? {} : { finalCheck }) }, launchConcurrency(cfg));
       const r = await deps.launches.record(call);
       recorded = r.ok;
       if (!r.ok) why = r.reason;

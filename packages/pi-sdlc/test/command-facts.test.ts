@@ -89,6 +89,11 @@ test("the checks file is read from the commit HEAD names, not from the checkout"
   assert.deepEqual((await gatherFacts(w.deps, TASK, w.ctx)).checks, { ok: true, suiteCheck: "npm test" });
 });
 
+test("a `finalCheck` beside the `suiteCheck` is read from the commit HEAD names, as written", async () => {
+  const w = makeWorld({ git: repoWith(checksFile(JSON.stringify({ version: 1, suiteCheck: "npm test", finalCheck: "  npm run test:all\n" }))) });
+  assert.deepEqual((await gatherFacts(w.deps, TASK, w.ctx)).checks, { ok: true, suiteCheck: "npm test", finalCheck: "  npm run test:all\n" });
+});
+
 test("P14 names what git said; without a commit nothing is read", async () => {
   const w = await runHandler({ git: repoWith({ [CHECKS_KEY]: { code: 128, stderr: "fatal: not a tree object" } }) });
   assert.ok(w.log.notes.some((n) => n.message.includes("P14 cannot read .pi-sdlc/checks.json (git ls-tree exited 128: fatal: not a tree object)")), JSON.stringify(w.log.notes));

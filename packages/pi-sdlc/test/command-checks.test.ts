@@ -7,7 +7,7 @@ import type { SuiteEnd, SuiteWork } from "../src/adapter/suite-check.ts";
 import { checkFirst } from "../src/adapter/suite-launch.ts";
 import { START_NOTICE, buildLaunchCall } from "../src/core/launch.ts";
 import type { LaunchCall } from "../src/core/launch.ts";
-import { consentQuestions, leftNotice } from "../src/core/repo-checks.ts";
+import { consentQuestions, finalConsentQuestions, leftNotice } from "../src/core/repo-checks.ts";
 import { CHECKS_KEY, HEAD, HOME, NONCE, REPO, checksFile, cleanRepo, failedChecks, makeWorld } from "./support/command-world.ts";
 import type { WorldOptions } from "./support/command-world.ts";
 
@@ -23,6 +23,13 @@ const STOP = "Stop the check, do not start";
 const CONSENT = /^pi does not trust this project/;
 const LAST_PART = /, part 3 of 3: /;
 const withFile = (o: WorldOptions = {}): WorldOptions => ({ git: { ...cleanRepo(), ...checksFile(JSON.stringify({ version: 1, suiteCheck: COMMAND })) }, ...o });
+/** The second command a repository may name, and a world whose HEAD names both. */
+const FINAL_COMMAND = "npm run test:all";
+const FINAL_ASK = /^pi does not trust this project\. The final check /;
+const withBoth = (o: WorldOptions = {}): WorldOptions => ({
+  git: { ...cleanRepo(), ...checksFile(JSON.stringify({ version: 1, suiteCheck: COMMAND, finalCheck: FINAL_COMMAND })) },
+  ...o,
+});
 
 async function launch(o: WorldOptions) {
   const w = makeWorld(o);
@@ -123,6 +130,84 @@ describe("the verdict", () => {
     const w = await launch(withFile({ suite: { outcome: { kind: "green" }, left: `${DIR}/suite` } }));
     assert.ok(w.log.notes.some((n) => n.type === "warning" && n.message === leftNotice(`${DIR}/suite`, REPO)));
     assert.equal(w.log.sent.length, 1);
+  });
+});
+
+describe("a repository that names `finalCheck` beside `suiteCheck`", () => {
+  test("AC-1: green: the call carries the final check as written and the verdict on the suite check, and nothing else changes", async () => {
+    const w = await launch(withBoth());
+    assert.deepEqual(w.log.events, ["launchDir", "notify:info", "ask", "suite", "notify:info", "record", "entry", "send"]);
+    assert.deepEqual(w.log.asked.map((d) => d.title), ["The repository's check is running: nix flake check. Esc stops it."]);
+    assert.deepEqual(sent(w), [buildLaunchCall({ task: TASK, seed: "deadbeef", nonce: NONCE, startContext: [], repo: REPO, suite: { command: COMMAND, head: HEAD, verdict: "green" }, finalCheck: FINAL_COMMAND }, 4)]);
+    assert.deepEqual(w.log.records, sent(w));
+  });
+
+  test("AC-1: the suite check is red and the owner starts anyway: the call still carries the final check and the red verdict", async () => {
+    const w = await launch(withBoth({ suite: RED, answers: [[IS_RED, START]] }));
+    assert.deepEqual(sent(w)[0].args.suite, { command: COMMAND, head: HEAD, verdict: "red", output: `${DIR}/suite.txt` });
+    assert.equal(sent(w)[0].args.finalCheck, FINAL_COMMAND);
+    assert.deepEqual(w.log.records, sent(w));
+  });
+
+  test("NEG-1: the final check never runs at launch: the runner is called once, with the suite check, and the notices name only it", async () => {
+    const w = await launch(withBoth());
+    assert.deepEqual(w.log.suites, [{ repo: REPO, dir: DIR, command: COMMAND, head: HEAD, ms: 900_000 }]);
+    assert.deepEqual(w.log.notes.filter((n) => n.message.includes(FINAL_COMMAND)), [], "no notice names the final check");
+    assert.ok(w.log.notes.some((n) => n.message.startsWith("Checking the repository first: nix flake check at 0123456 (at most 15 min)")));
+  });
+
+  test("AC-2: untrusted: the final check's dialogs come after the check's, all before anything runs; all allowed, it runs and the call is sent", async () => {
+    const w = await launch(withBoth({ trusted: false, answers: [[FINAL_ASK, "Run it"], [CONSENT, "Run it"]] }));
+    assert.deepEqual(w.log.events, ["launchDir", "ask", "ask", "notify:info", "ask", "suite", "notify:info", "record", "entry", "send"]);
+    assert.deepEqual(w.log.asked.map((d) => [d.title, d.options]), [
+      [consentQuestions(COMMAND, HEAD, REPO)[0], ["Do not start", "Run it"]],
+      [finalConsentQuestions(FINAL_COMMAND, HEAD, REPO)[0], ["Do not start", "Run it"]],
+      ["The repository's check is running: nix flake check. Esc stops it.", ["Keep checking, close this dialog", STOP]],
+    ]);
+    assert.deepEqual(w.log.suites, [{ repo: REPO, dir: DIR, command: COMMAND, head: HEAD, ms: 900_000 }]);
+    assert.equal(w.log.sent.length, 1);
+  });
+
+  test("AC-2: a long final check: its parts are shown one after the other, and it runs only after the last part was allowed", async () => {
+    const finalCheck = "x".repeat(1500);
+    const git = { ...cleanRepo(), ...checksFile(JSON.stringify({ version: 1, suiteCheck: COMMAND, finalCheck })) };
+    const next = "Show the next part";
+    const all = await launch({ git, trusted: false, answers: [[LAST_PART, "Run it"], [FINAL_ASK, next], [CONSENT, "Run it"]] });
+    assert.deepEqual(all.log.asked.map((d) => d.options), [
+      ["Do not start", "Run it"],
+      ["Do not start", next],
+      ["Do not start", next],
+      ["Do not start", "Run it"],
+      ["Keep checking, close this dialog", STOP],
+    ]);
+    assert.deepEqual(all.log.suites, [{ repo: REPO, dir: DIR, command: COMMAND, head: HEAD, ms: 900_000 }]);
+    assert.equal(all.log.sent.length, 1);
+    const some = await launch({ git, trusted: false, answers: [[LAST_PART, "Do not start"], [FINAL_ASK, next], [CONSENT, "Run it"]] });
+    notStarted(some);
+    assert.deepEqual(some.log.suites, []);
+    assert.deepEqual(lastNote(some), { message: "sdlc-hybrid: not started: you did not let the repository's final check run", type: "info" });
+  });
+
+  test("AC-4: `Do not start`, Esc or a closed dialog on a final check question: nothing runs, no call is sent, the launch dir is removed", async () => {
+    for (const [mode, answer] of [["tui", "Do not start"], ["tui", undefined], ["rpc", undefined]] as const) {
+      const w = await launch(withBoth({ mode, trusted: false, answers: [[FINAL_ASK, answer], [CONSENT, "Run it"]] }));
+      notStarted(w);
+      assert.deepEqual(w.log.suites, []);
+      assert.deepEqual(w.log.notes, [{ message: "sdlc-hybrid: not started: you did not let the repository's final check run", type: "info" }]);
+    }
+  });
+
+  test("AC-2: `checkFirst` takes the final check as its fifth argument: its dialogs come after the check's, before the check runs", async () => {
+    const w = makeWorld({ trusted: false, answers: [[FINAL_ASK, "Run it"], [CONSENT, "Run it"]] });
+    const r = await checkFirst(w.deps, w.ctx, WORK, new AbortController().signal, FINAL_COMMAND);
+    assert.ok(r.ok);
+    assert.deepEqual(r.suite, { command: COMMAND, head: HEAD, verdict: "green" });
+    assert.deepEqual(w.log.asked.map((d) => d.title), [
+      consentQuestions(COMMAND, HEAD, REPO)[0],
+      finalConsentQuestions(FINAL_COMMAND, HEAD, REPO)[0],
+      "The repository's check is running: nix flake check. Esc stops it.",
+    ]);
+    assert.deepEqual(w.log.suites, [WORK]);
   });
 });
 
