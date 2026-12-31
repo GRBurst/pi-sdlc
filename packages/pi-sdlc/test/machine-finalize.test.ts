@@ -3988,7 +3988,7 @@ describe("the final check (finalCheck in the call)", () => {
         const walk = walkReal(r, defaultConfig(), { input: { ...INPUT, finalCheck: "touch ran-final.txt" } });
         let at = walk.next();
         let feature = "";
-        let out: { status: number; stderr: string } | null = null;
+        let out: { status: number | null; stderr: string } | null = null;
         while (at.done !== true) {
           const { e, cwd } = at.value;
           const x = r.box.sh(e.cmd, cwd);

@@ -433,7 +433,7 @@ describe("a run that names a finalCheck", () => {
       const whole = await lives(withFinal(final), []);
       const cut = await lives(withFinal(final), [{ killRecorded: (e) => keyOf(e) === "final-check:-:0" }]);
       assert.equal(cut.result, whole.result, name);
-      const last = cut.worlds.at(-1);
+      const last = cut.worlds.at(-1)!;
       const fin = last.asked.filter((x) => keyOf(x.effect) === "final-check:-:0");
       assert.ok(fin.length > 0, name);
       assert.ok(fin.every((x) => x.replayed), `${name}: the recorded verdict stands`);
