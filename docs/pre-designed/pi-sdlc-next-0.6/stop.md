@@ -1,7 +1,7 @@
 # Stopping a run, and taking over an earlier one
 
 Design record for pi-sdlc 0.6, written 2026-12-25 at `cc72310`.
-Evidence: a study of ten real runs (not published) (cause 2, section 5), probes under the real pi 1.10.0 and pew 6.4.0, and the stored state of the ten real runs.
+Evidence: a study of ten real runs (not published), probes under the real pi 1.10.0 and pew 6.4.0, and the stored state of the ten real runs.
 
 ## Summary for approval
 

@@ -15,7 +15,7 @@
 11. No new setting is needed. You decide three things: section 9.
 
 Marks: **[P]** proven by a file or a command, **[I]** inferred, **[U]** unknown.
-"Run 1" to "run 10" are those of a study of ten real runs (not published).
+"Run 1" to "run 10" are the ten real runs of December 2026, from a study that is not published.
 
 ## 1. What the runs show
 
@@ -264,7 +264,7 @@ Now the guardian decides, and the edit is shown whole to the reviewer.
 | run 10, `options-wiring` | 7 | 6 | 2 | $1.69 |
 | **all** | 15 | 7 | 3 | **$2.00 of $84.65** |
 
-The forensics' "at most $6.66" shrinks to $1.69. And the second look at two unchanged chunks of `options-wiring` found two new, true majors.
+The study's "at most $6.66" shrinks to $1.69. And the second look at two unchanged chunks of `options-wiring` found two new, true majors.
 
 Look again if reviews of unchanged, passed chunks cost more than a tenth of ten runs.
 

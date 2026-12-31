@@ -5,15 +5,17 @@
 # 1. Over the whole repository, docs/ and README.md included, content and file
 #    names: the public install names of the setups' extensions, each spelled
 #    with a hyphen, an underscore or none. A consumer's own extensions are the
-#    consumer's business; private names, the search extension and host paths are
-#    scanned by the consumers' own checks, and a term here would be their hit.
+#    consumer's business; private names and the search extension are scanned by
+#    the consumers' own checks, and a term here would be their hit.
 #    Tool names such as web_search are not install names and pass.
 # 2. Over shipped code and tests, the vendor terms: no model id and no provider
 #    in the code (spec §13). Paths, relative to the root: packages/pi-sdlc/{src,
 #    test,steps,lang,index.ts,package.json}, modules/, checks/**/*.{nix,ts} (not checks/npm) and flake.nix.
 #    docs/ and README.md hold neutral placeholders by rule, not by this scan.
+# 3. Over the whole repository, a home directory of a real user: only the
+#    fixtures' /home/u and /home/user may be written.
 #
-# Skipped by both: .git, node_modules, .worktrees and lock files (flake.lock,
+# Skipped by all: .git, node_modules, .worktrees and lock files (flake.lock,
 # checks/npm/package-lock.json, which holds pi's vendor SDKs).
 {
   lib,
@@ -39,11 +41,11 @@
       # grep exits 1 on no match, 2 on an error; -a reads a binary file as text.
       hits() {
         local out rc=0
-        out=$(grep -rnaiF "''${skip[@]}" "$@" | tr -d '\000') || rc=$?
+        out=$(grep -rnai "''${skip[@]}" "$@" | tr -d '\000') || rc=$?
         [ "$rc" -le 1 ] || { echo "pi-sdlc-boundary-scan: grep failed ($rc)" >&2; exit 2; }
         printf '%s\n' "$out" | grep -vE "^(\./)?$own:" | grep -v '^$' || true
       }
-      found=$(hits ${args names} -- .)
+      found=$(hits -F ${args names} -- .)
       # The names of files and directories (find's own output, not the content).
       rc=0
       byname=$(find . \( -name .git -o -name node_modules -o -name .worktrees \) -prune -o -print |
@@ -55,11 +57,17 @@
         echo "pi-sdlc-boundary-scan: a public install name is spelled out (lines above)" >&2
         exit 1
       fi
+      found=$(hits -P -e '/(home|Users)/(?!(u|user)(?![A-Za-z0-9._-]))[A-Za-z0-9._-]' -- .)
+      if [ -n "$found" ]; then
+        printf '%s\n' "$found"
+        echo "pi-sdlc-boundary-scan: the home directory of a real user (lines above): write /home/u" >&2
+        exit 1
+      fi
       paths=(packages/pi-sdlc/src packages/pi-sdlc/test packages/pi-sdlc/steps packages/pi-sdlc/lang packages/pi-sdlc/index.ts \
         packages/pi-sdlc/package.json flake.nix)
       [ ! -d modules ] || paths+=(modules)
       mapfile -t top < <(find checks -type f \( -name '*.nix' -o -name '*.ts' \) -not -path 'checks/npm/*' | LC_ALL=C sort)
-      found=$(hits ${args vendor} -- "''${paths[@]}" "''${top[@]}")
+      found=$(hits -F ${args vendor} -- "''${paths[@]}" "''${top[@]}")
       if [ -n "$found" ]; then
         printf '%s\n' "$found"
         echo "pi-sdlc-boundary-scan: a vendor term is in shipped code or tests (lines above)" >&2
@@ -82,6 +90,9 @@ in {
     "boundary-install-name-camel-readme" = "echo 'needs QuotaWait' >> README.md";
     "boundary-install-name-docs" = "echo 'Infinite_Context' >> docs/runtime-facts.md";
     "boundary-install-name-file-name" = "mkdir -p docs && : > docs/claude-auth.md";
+    "boundary-home-docs" = "echo 'in /home/someone/projects' >> docs/runtime-facts.md";
+    "boundary-home-prefix" = "echo '// /home/user2' >> packages/pi-sdlc/test/steps.test.ts";
+    "control-home-fixture" = "echo '/home/u/x, /home/user/x and /home/user' >> docs/runtime-facts.md";
     "boundary-vendor-routing" = "echo '// qwen' >> packages/pi-sdlc/src/core/routing.ts";
     "boundary-vendor-module" = "mkdir -p modules && echo '# Anthropic' > modules/pi-sdlc.nix";
     "boundary-vendor-test" = "echo '// sonnet' >> packages/pi-sdlc/test/steps.test.ts";

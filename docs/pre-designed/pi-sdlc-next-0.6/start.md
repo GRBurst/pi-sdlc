@@ -1,7 +1,7 @@
 # Start of a run: checks first, the right repository, the owner's plan
 
 Design record for pi-sdlc 0.6, written 2026-12-25 at `cc72310`.
-Evidence: a study of ten real runs (not published) (causes 3 and 4, section 5) and the stored state of the ten real runs.
+Evidence: a study of ten real runs (not published) and their stored state.
 
 Names: C1, C2 and C3 are the questions a run asks you today (approve the design, raise to critical, confirm the tier). `S-A1` is a slice of work. `AC-A1` is an acceptance criterion.
 
