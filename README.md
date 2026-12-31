@@ -106,6 +106,38 @@ itself mean the same.
 | cannot run (exit 125 to 127, or git makes no worktree) | The launch ends with the reason. |
 | is not named | The run starts as before, with a line that shows how to add the file. If the plan's suite check is then red before the first slice, the result has the ready file for you to copy: look at the command first, a model wrote it. |
 
+A file may name a second command, `finalCheck`, the full test suite, too slow to
+run at launch and after each slice:
+
+```json
+{ "version": 1, "suiteCheck": "nix flake check",
+  "finalCheck": "node --test --experimental-strip-types packages/pi-sdlc/test/*.test.ts" }
+```
+
+Finalize runs the final check once at the end of the run, on a clean checkout of
+the feature branch's commit, after the cleanup and the artifacts and before any
+worktree is removed. It is ended after `timeouts.checkMs` (15 min by default),
+the limit of every other check: raise `checkMs` for a slower suite. It follows
+the suite check's rules (`/bin/sh -c`, a fresh worktree, prepare what git
+ignores). The launch does not run it, so a full suite that was already red at
+the launch commit is noticed only here, at the end.
+
+When the final check is red, over its time or cannot run, the run does not end
+`completed`: it is reported, not repaired — the message shows the end of its
+output — and ends `failed`: the feature branch and the worktrees stay, so you
+can look at what the suite left, and nothing is deleted after a failure.
+There is no archive and no `report.md` for such a run. Nothing repairs it either: a
+fix round needs a slice with its ladder and review gates, and at finalize none
+is left.
+
+The feature branch is made before the check, so it is
+visible before the verdict: wait for the run's result before merging it. A stop during the check
+is not recorded; the resumed run checks again. Where pi does not trust the
+project, the final check is shown whole in its own dialogs, after those of the
+`suiteCheck` and before anything runs. 0.6.0 refuses a file with this key (an
+unknown key), so a launch of this repository's own file needs the build that
+reads it.
+
 While it runs, a dialog names the command, and the footer of the terminal counts
 the time. Esc, or **Stop the check, do not start**, ends it at once. **Keep
 checking, close this dialog** gives you the input line back; what you send then
@@ -211,8 +243,9 @@ is refused, or waits in the terminal's queue. Limits:
    run then builds one slice at a time, each on top of the one before it, ordered
    by `dependsOn` and then by slice id. No two of its checks overlap and nothing is
    merged. The planner and the plan's reviewer are told so. One exception: if pi is
-   killed during a check, the check may still be running when you resume, and the
-   resumed run starts it again. Wait for it to end, or stop it, first.
+   killed during a check — a slice's check, the suite check or the final check —
+   the check may still be running when you resume, and the resumed run starts it
+   again. Wait for it to end, or stop it, first.
 
    Set the limit before you launch: a run that was stopped is resumed under another
    one only as far as "Changing settings of a stopped run" says.
@@ -222,7 +255,10 @@ is refused, or waits in the terminal's queue. Limits:
    and the adjustment slice").
 6. **Finalize.** Optional cleanup (re-checked against every slice's check and
    the suite; the adjustment slice is a slice like the others), optional
-   committed artifacts, the feature branch, removal of the slice and integration
+   committed artifacts, the feature branch, then the repository's `finalCheck`
+   once on the feature branch's commit (see "The repository's own check"):
+   removals follow only on a green one; a red, timed-out or unrunnable one ends
+   the run `failed` and keeps the branch and the worktrees. Then removal of the slice and integration
    worktrees (and of the worktree of an adjustment slice that could not be opened
    because the checkout had moved; its branch is deleted even when nothing else
    points at its commit, which your reflog keeps), the usage report.

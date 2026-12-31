@@ -105,10 +105,43 @@ describe("parseChecksFile", () => {
   });
 });
 
-const README = join(import.meta.dirname, "..", "..", "..", "README.md"); // not beside the package in its own nix build
+const ROOT = join(import.meta.dirname, "..", "..", ".."); // not beside the package in its own nix build
+const README = join(ROOT, "README.md");
+const OWN_CHECKS = join(ROOT, ".pi-sdlc", "checks.json");
 test("the file the README shows is one the parser accepts", { skip: !existsSync(README) }, () => {
   const section = readFileSync(README, "utf8").split("### The repository's own check")[1] ?? "";
   assert.deepEqual(parseChecksFile(/```json\n(.*?)```/s.exec(section)?.[1] ?? ""), { ok: true, suiteCheck: "nix flake check" });
+});
+
+test("AC-19: this repository names its full suite as `finalCheck` and keeps its `suiteCheck`", { skip: !existsSync(OWN_CHECKS) }, () => {
+  const r = parseChecksFile(readFileSync(OWN_CHECKS, "utf8"));
+  assert.ok(r.ok, JSON.stringify(r));
+  assert.equal(r.finalCheck, "node --test --experimental-strip-types packages/pi-sdlc/test/*.test.ts");
+  assert.equal(
+    r.suiteCheck,
+    "node --test --experimental-strip-types $(ls packages/pi-sdlc/test/*.test.ts | grep -vE '/(config-resume|e2e|machine-finalize|machine-properties|machine-wave|machine-wave-git|partial-branch-git|resume|slice-merge|slice-wave)[.]test[.]ts$')",
+  );
+});
+
+test("AC-20: the section keeps its first example, adds one with both keys, and says what the final check is", { skip: !existsSync(README) }, () => {
+  const section = (readFileSync(README, "utf8").split("### The repository's own check")[1] ?? "").split("\n## ")[0];
+  const blocks = [...section.matchAll(/```json\n(.*?)```/gs)].map((m) => m[1]);
+  assert.ok(blocks.length >= 2, `${blocks.length} JSON examples in the section`);
+  assert.deepEqual(parseChecksFile(blocks[0]), { ok: true, suiteCheck: "nix flake check" }, "the first example stays the suite check's");
+  const second = parseChecksFile(blocks[1]);
+  assert.ok(second.ok, JSON.stringify(second));
+  assert.equal(second.suiteCheck, "nix flake check");
+  assert.equal(second.finalCheck, "node --test --experimental-strip-types packages/pi-sdlc/test/*.test.ts");
+  // what the section says about the final check
+  assert.match(section, /at the end of the run/, "when it runs");
+  assert.match(section, /finalize/i, "when it runs");
+  assert.match(section, /The launch does not run it/, "not at launch");
+  assert.match(section, /final check[\s\S]{0,300}?timeouts\.checkMs/, "its limit");
+  assert.match(section, /reported, not repaired/, "a red one is not repaired");
+  assert.match(section, /the feature branch and the worktrees stay/, "what stays");
+  assert.match(section, /visible before the verdict/, "the branch is visible before the verdict");
+  assert.match(section, /its own dialogs/, "the extra dialog");
+  assert.match(section, /0\.6\.0 refuses/, "0.6.0 refuses a file with this key");
 });
 
 describe("consentQuestions: before the command of a project that pi does not trust runs", () => {
