@@ -12,11 +12,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1794775600,
-        "narHash": "sha256-udcaBr6lCi7TsPXOtfjPZE8zIO2ffJUwlCNujs468EI=",
+        "lastModified": 1798231921,
+        "narHash": "sha256-r6nUYK/f5+759TNEQkkUIQFYFgJyKAvUsNe1aDopr9k=",
         "owner": "GRBurst",
         "repo": "ai-sandbox",
-        "rev": "115b36176397358c126619fa26d22e94fe598ade",
+        "rev": "4e364d32f573cf85fe3b9967e3b0a843e7f402d6",
         "type": "github"
       },
       "original": {
@@ -96,17 +96,17 @@
     "pi-actor-subagents": {
       "flake": false,
       "locked": {
-        "lastModified": 1795787674,
-        "narHash": "sha256-P/pMz8WGiaOUP4MwzN6rF2YypiCnMlf4rdvlROq684E=",
+        "lastModified": 1797963124,
+        "narHash": "sha256-ktiLT3i1qgWwagXvL2fX9BYGKNJE9LxkC44ZKJdB3WQ=",
         "owner": "fdietze",
         "repo": "pi-actor-subagents",
-        "rev": "6fa47dad8e66bca3e5cf0fcb94fde771e3536637",
+        "rev": "97657344e6b9ab91523d5f1e966d14e90a583fc8",
         "type": "github"
       },
       "original": {
         "owner": "fdietze",
         "repo": "pi-actor-subagents",
-        "rev": "6fa47dad8e66bca3e5cf0fcb94fde771e3536637",
+        "rev": "97657344e6b9ab91523d5f1e966d14e90a583fc8",
         "type": "github"
       }
     },
@@ -130,33 +130,33 @@
     "pi-question": {
       "flake": false,
       "locked": {
-        "lastModified": 1794680217,
-        "narHash": "sha256-7KWULCNQ3EkFJBHNdrc4zG/rEitkGJ2bHtY1LQiHqJU=",
+        "lastModified": 1798659457,
+        "narHash": "sha256-y56OpLfcSVYRwFlOpi0peyaa5UgqSm3VOjWlUA+NjQY=",
         "owner": "fdietze",
         "repo": "pi-question",
-        "rev": "983cb2cd6566cf33a65b3d11f06529d886ae51e7",
+        "rev": "ab5fbf59d460256867c1aaef3c82ab28954008b4",
         "type": "github"
       },
       "original": {
         "owner": "fdietze",
         "repo": "pi-question",
-        "rev": "983cb2cd6566cf33a65b3d11f06529d886ae51e7",
+        "rev": "ab5fbf59d460256867c1aaef3c82ab28954008b4",
         "type": "github"
       }
     },
     "pi-quota-wait": {
       "flake": false,
       "locked": {
-        "lastModified": 1796306279,
-        "narHash": "sha256-hu96KznJf/aBDuEJ9M7lwTzGffQG4OMtFPfY60tch/Y=",
+        "lastModified": 1797160882,
+        "narHash": "sha256-Q+mlq0VZQWNUHo9E9srCwBm8xl1L8Q4ge6tnqrq9p1s=",
         "owner": "GRBurst",
         "repo": "pi-quota-wait",
-        "rev": "04098417d881910bdb7b56491ac0a1d46e68ae87",
+        "rev": "7066fcdb98e583d121f16c3e2c4ad1936ebea6fe",
         "type": "github"
       },
       "original": {
         "owner": "GRBurst",
-        "ref": "v0.1.0",
+        "ref": "v0.2.0",
         "repo": "pi-quota-wait",
         "type": "github"
       }
@@ -195,11 +195,11 @@
         "pi-upstream": "pi-upstream"
       },
       "locked": {
-        "lastModified": 1796731296,
-        "narHash": "sha256-SfNOOGIzkXAq/XgBVoXUhzPu3MJx1MoAh+cTzr9JNW4=",
+        "lastModified": 1798726417,
+        "narHash": "sha256-w0sTeRGGauHv5jDSc+qFdb1wpl5l7CEQsoNkkNmGyU8=",
         "owner": "GRBurst",
         "repo": "pi-setup",
-        "rev": "18d095b90fea13f0ae090c06ff87d22c28ab7926",
+        "rev": "6a48afe805b8a3026c74a495c159ea16ab808f10",
         "type": "github"
       },
       "original": {
@@ -214,17 +214,17 @@
         "nixpkgs-darwin-x64": "nixpkgs-darwin-x64"
       },
       "locked": {
-        "lastModified": 1796299966,
-        "narHash": "sha256-2ED0qTKjbaIRfHq5Y8Rj72gGQHsTWwtDz3/cT5MwHc0=",
+        "lastModified": 1798223198,
+        "narHash": "sha256-ivbJVyL22LtbPofPM7DuOa0G54Vq6iHL6gAtwnRBVfk=",
         "owner": "earendil-works",
         "repo": "pi",
-        "rev": "867444aa64f64a5dd69efe74a620530fa5fd37ea",
+        "rev": "145f6b3a1f9239e82e587ad60a17290227ae1b55",
         "type": "github"
       },
       "original": {
         "owner": "earendil-works",
         "repo": "pi",
-        "rev": "867444aa64f64a5dd69efe74a620530fa5fd37ea",
+        "rev": "145f6b3a1f9239e82e587ad60a17290227ae1b55",
         "type": "github"
       }
     },
