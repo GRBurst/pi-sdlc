@@ -314,14 +314,14 @@ test("sdlcResult (v0.2.0, spec §11, §14.3): ledger and proposal nullable strin
 });
 
 test("sdlcResult: findings is a closed array of blockers and majors, open or wrong (majors.md §2.5)", () => {
-  const f = { id: "F1", severity: "major", state: "open", from: "review:final_review:alpha:0", file: "README.md", message: "m", why: null };
+  const f = { id: "F1", severity: "major", state: "open", from: "review:final_review:alpha:0", earlier: false, file: "README.md", message: "m", why: null };
   const base = {
     status: "completed", tier: "critical", featureBranch: "b", partialBranch: null, checks: [], slices: [], worktrees: [], findings: [f], warnings: [],
     cleanup: null, usage: null, usageError: null, evidence: [], archive: null, overview: null, launchDir: null, message: "m", ledger: null, proposal: null, shifts: null,
   };
   const errors = (findings: unknown): string[] => schemaErrors(SCHEMAS.sdlcResult, { ...base, findings });
   assert.deepEqual(errors([f, { ...f, severity: "blocker", state: "wrong", why: "the file says so" }]), []);
-  for (const bad of [{ ...f, severity: "minor" }, { ...f, state: "closed" }, { ...f, extra: 1 }, { ...f, why: 1 }, (({ from: _, ...r }) => r)(f)]) assert.notDeepEqual(errors([bad]), [], JSON.stringify(bad));
+  for (const bad of [{ ...f, severity: "minor" }, { ...f, state: "closed" }, { ...f, extra: 1 }, { ...f, why: 1 }, { ...f, earlier: 0 }, (({ earlier: _, ...r }) => r)(f)]) assert.notDeepEqual(errors([bad]), [], JSON.stringify(bad));
   assert.notDeepEqual(schemaErrors(SCHEMAS.sdlcResult, (({ findings: _, ...r }) => r)(base)), []);
 });
 

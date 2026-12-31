@@ -894,6 +894,16 @@ describe("a slice that does not land (C5, C6)", () => {
     assert.deepEqual(d.run.slices.map((s) => [s.id, s.attempts, s.checks.map((c) => c.status)]), [["alpha", 1, ["PASS", "PASS"]], ["beta", 2, ["PASS", "PASS"]]]);
   });
 
+  test("the merged tree fails: the fix gets the majors that the attempt's reviews left; a slice that begins again does not", () => {
+    const leaves: Script = { "pre_review:beta:0:1": ok({ verdict: "pass", findings: [{ severity: "major", file: "src/beta.ts", message: "the token is logged" }] }) };
+    const promptsOf = (d: Driven): string[] => innerOf(d, 1, "beta").flatMap((e) => (e.kind === "agent" && (e.step === "fix" || e.step === "implement") ? [e.prompt] : []));
+    const [fix] = promptsOf(drive(TWO, { ...leaves, "merge-suite:beta:0": FAIL }));
+    assert.ok(fix.includes('Also found: fix what is right\n- [major] "src/beta.ts": the token is logged\n'), fix);
+    const again = drive(TWO, { ...leaves, "merge-tree:beta:0": shell(1, `${"3e9e".repeat(10)}\u0000src/shared.ts\u0000\u0000`), "final_review:beta:1:1": ok({ verdict: "fail", findings: [{ severity: "blocker", file: "src/beta.ts", message: "no" }] }) });
+    assert.equal(promptsOf(again).length, 3);
+    assert.ok(promptsOf(again).every((p) => !p.includes("the token is logged")), "its work is thrown away");
+  });
+
   test("the suite fails on the merged tree: the slice is reworked too, and the integration branch never held that merge", () => {
     const d = drive(TWO, { "merge-suite:beta:0": FAIL });
     assert.deepEqual(wavesOf(d), ["0 alpha beta", "1 beta"]);

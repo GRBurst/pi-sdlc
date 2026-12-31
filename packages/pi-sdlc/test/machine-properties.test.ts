@@ -1404,6 +1404,7 @@ describe(`generated runs with waves (${WAVE_RUNS}, seeded: the same generator, s
       ["a slice inline before the wave", having((t) => t.effects.some(labelled(/^sync:/))), 9],
       ["a resumed slice", having((t) => inBranch(t, isResume)), 13],
       ["an open finding", having((t) => t.result.findings.length > 0), 20],
+      ["an open finding of an earlier attempt", having((t) => t.result.findings.some((f) => f.earlier)), 2],
       ["an open finding of a slice that began again", having((t) => t.result.findings.some((f) => t.run.restarts?.some((r) => f.from.split(":")[2] === r.sliceId) ?? false)), 3],
       ["a slice that begins again", having((t) => inBranch(t, labelled(/^start:\w+:[1-9]/))), 12],
       ["a scope extended for a slice of a wave", having((t) => t.run.ledger.some((e) => e.scopeDelta.length > 0 && inBranch(t, labelled(new RegExp(`^start:${e.sources[0].sliceId}:`))))), 1],
@@ -1431,9 +1432,10 @@ const rich = (): Trace =>
   );
 /** The owner committed on his branch while the run worked. */
 const visited = (): Trace => sim.runScripted(infoOf({ name: "visited", status: "completed" }), { "caller:-:0": shell(0, `${MOVED}\n`) });
-/** Both attempts of alpha leave a major behind, the first one beside a blocker. */
+/** Both attempts of alpha leave a major behind, the first one beside a blocker; so has the pre-review, which runs at the first only. */
 const leaving = (): Trace =>
   sim.runScripted(infoOf({ name: "leaving", status: "completed" }), {
+    "pre_review:alpha:0:1": ok({ verdict: "pass", findings: [MAJOR("the token is logged")] }),
     "final_review:alpha:0:1": ok({ verdict: "fail", findings: [MAJOR("of the attempt that failed"), { severity: "blocker", file: "src/alpha.ts", message: "a swallowed error" }] }),
     "final_review:alpha:1:1": ok({ verdict: "pass", findings: [MAJOR("not documented")] }),
   });
@@ -1529,7 +1531,7 @@ const C1_AFTER = P("every C1 after the brief agent and the launch write");
 const LISTING = P("the context listing only in recon, design, brief and plan");
 const CP_VALID = P("every checkpoint passes the validateCheckpoint mirror");
 const GATES = P("gate agents: active gates, list order, gate names");
-const FINDINGS = P("the findings of the accepted attempts, and no others, are told");
+const FINDINGS = P("what the last reviews of the accepted slices left, and nothing else, is told");
 const OVERVIEW_GATE = P("the overview gate: checks, one correction, a warning, the core's section");
 
 const listing = contextListing([SENTINEL]);
@@ -1605,6 +1607,10 @@ const MUTATIONS: Mutation[] = [
   { name: "slice work after the partial branch of beta", property: CONTIGUOUS, base: exhausted, mutate: (t) => withEffects(t, (es) => { es.splice(find(es, isPartial, "beta's partial branch") + 1, 0, { kind: "shell", label: "slice-work:beta:4", cmd: "true", bare: "true", worktree: "slice-beta", timeoutMs: 1000 }); return es; }) },
   { name: "a major is not in the result", property: FINDINGS, base: leaving, mutate: (t) => ({ ...t, result: { ...t.result, findings: [] } }) },
   { name: "the major of the attempt that failed is in the result too", property: FINDINGS, base: leaving, mutate: (t) => ({ ...t, result: { ...t.result, findings: [{ ...t.result.findings[0], message: "of the attempt that failed" }, ...t.result.findings] } }) },
+  { name: "the major of a gate that ran in an earlier attempt only is not in the result", property: FINDINGS, base: leaving, mutate: (t) => ({ ...t, result: { ...t.result, findings: t.result.findings.filter((f) => !f.earlier) } }) },
+  { name: "nothing marks the major of an earlier attempt", property: FINDINGS, base: leaving, mutate: (t) => ({ ...t, result: { ...t.result, findings: t.result.findings.map((f) => ({ ...f, earlier: false })) } }) },
+  { name: "the message does not say that a major is of an earlier attempt", property: FINDINGS, base: leaving, mutate: (t) => ({ ...t, result: { ...t.result, message: t.result.message.replace(/ 1 of them is from an earlier attempt [^\n]*/, "") } }) },
+  { name: "the blocker of an earlier attempt, which was the reason of a fix, is in the result", property: FINDINGS, base: leaving, mutate: (t) => ({ ...t, result: { ...t.result, findings: [{ ...t.result.findings[0], severity: "blocker" as const }, ...t.result.findings] } }) },
   { name: "the message does not say that a finding is open", property: FINDINGS, base: leaving, mutate: (t) => ({ ...t, result: { ...t.result, message: t.result.message.split("\n")[0] } }) },
   {
     name: "a sample-0.5 gate ran on a seed whose sampling says no",

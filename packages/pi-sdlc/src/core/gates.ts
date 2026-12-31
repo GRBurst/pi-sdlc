@@ -35,7 +35,7 @@ export function blockingFindings(reviews: readonly Review[]): Finding[] {
   });
 }
 
-/** The majors of every review of a failed gate, a passing one too, that are not among `blockingFindings`: the fix is told of them, the
+/** The majors of every review of a gate, a passing one too, that are not among `blockingFindings`: the fix is told of them, the
  * failure and its signature are not made of them. */
 export function otherMajors(reviews: readonly Review[]): Finding[] {
   const blocking = new Set(blockingFindings(reviews));

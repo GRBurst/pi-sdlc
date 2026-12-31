@@ -589,13 +589,14 @@ export interface KeptWorktree {
   branch: string;
 }
 
-/** A blocker or major that the review of an accepted attempt left behind (majors.md §2.2). `from` is the label of the evidence that
- * holds it; `why` is the reason of whoever judged it again, null when nobody did. */
+/** A blocker or major that the last review of an accepted slice left behind (majors.md §2.2). `from` is the label of the evidence that
+ * holds it; `earlier`: it is of an attempt before the accepted one, its gate has not run again, and it may be fixed; `why` is the reason of whoever judged it again, null when nobody did. */
 export interface RunFinding {
   id: string; // F1, F2, …
   severity: Exclude<Finding["severity"], "minor">;
   state: "open" | "wrong";
   from: string;
+  earlier: boolean;
   file: string;
   message: string;
   why: string | null;

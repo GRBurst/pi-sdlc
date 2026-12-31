@@ -312,7 +312,7 @@ function landed(before: RunFacts, cfg: SdlcConfig, tally: Tally, q: MergeQueueRe
     }
     const fail: AttemptFailure = { kind: "regression", detail: e.detail, findings: [] };
     const n = nextAttempt(cfg, c.ctx, w, fail);
-    if ("next" in n) rest.push({ kind: "rework", w: n.next, fail });
+    if ("next" in n) rest.push({ kind: "rework", w: n.next, fail: n.fail });
     else ends.push({ status: "human_stop", message: n.stop, at: { id: e.sliceId, attempt: w.a } });
   }
   if (q.infraError !== null) ends.push({ status: "failed", message: q.infraError, at: null });

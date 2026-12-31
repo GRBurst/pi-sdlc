@@ -1,4 +1,4 @@
-// The open findings of a run (majors.md §2.2 F2, §2.5; AC-2, AC-3, AC-13): what the accepted attempts' reviews left behind,
+// The open findings of a run (majors.md §2.2 F2, §2.5; AC-2, AC-3, AC-13): what the last reviews of the accepted slices left behind,
 // in the result, in its message and in the report.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
@@ -24,9 +24,10 @@ const evidence = (gate: string, id: string, attempt: number, ...reviews: Review[
 });
 const planOf = (...ids: string[]): TddPlan => ({ slices: ids.map((id) => slice(id)), suiteCheck: "npm test" });
 const facts = (over: Partial<RunFacts>): RunFacts => ({ ...initialFacts(baseInput(), true), ...over });
-const open = (id: string, from: string, f: Finding): RunFinding => ({ id, severity: f.severity as "major", state: "open", from, file: f.file, message: f.message, why: null });
+const open = (id: string, from: string, f: Finding, earlier = false): RunFinding =>
+  ({ id, severity: f.severity as "major", state: "open", from, earlier, file: f.file, message: f.message, why: null });
 
-describe("openFindings: the blockers and majors of the accepted attempts", () => {
+describe("openFindings: the blockers and majors of the last run of each gate", () => {
   test("ids in the order of plan, gate and chunk; minors are counted only", () => {
     const run = facts({
       plan: planOf("alpha", "beta"),
@@ -50,6 +51,40 @@ describe("openFindings: the blockers and majors of the accepted attempts", () =>
     assert.equal(minorFindings(run), 2);
   });
 
+  test("a gate that did not run in the accepted attempt: the majors of its last run, marked, and no blocker, which was the reason of a fix", () => {
+    const run = facts({
+      plan: planOf("alpha"),
+      slices: [outcome("alpha", 4)],
+      evidence: [
+        evidence("pre_review", "alpha", 0, { verdict: "fail", findings: [blocker("b1"), major("m1"), minor("n1")] }),
+        evidence("final_review", "alpha", 1, passing(major("told again or fixed"))),
+        evidence("audit", "alpha", 1, passing(major("older"))),
+        evidence("audit", "alpha", 2, passing(), passing(major("m2"))),
+        evidence("final_review", "alpha", 3, passing(major("m3"))),
+      ],
+    });
+    assert.deepEqual(openFindings(run), [
+      open("F1", "review:pre_review:alpha:0", major("m1"), true),
+      open("F2", "review:audit:alpha:2", major("m2"), true),
+      open("F3", "review:final_review:alpha:3", major("m3")),
+    ]);
+    assert.equal(minorFindings(run), 1);
+  });
+
+  test("a slice that began again from scratch: only the runs since the last time count", () => {
+    const again = (sliceId: string, attempt: number) => ({ sliceId, attempt, why: "conflict" as const, files: [], more: 0 });
+    const run = facts({
+      plan: planOf("alpha"),
+      slices: [outcome("alpha", 12)],
+      restarts: [again("alpha", 2), again("alpha", 10), again("beta", 11)],
+      evidence: [
+        evidence("pre_review", "alpha", 0, passing(major("thrown away"))), evidence("audit", "alpha", 9, passing(major("thrown away too"))),
+        evidence("pre_review", "alpha", 10, passing(major("m1"))), evidence("final_review", "alpha", 11, passing(major("m2"))),
+      ],
+    });
+    assert.deepEqual(openFindings(run).map((f) => [f.message, f.earlier]), [["m1", true], ["m2", false]]);
+  });
+
   test("a slice that was not accepted has none; a run without a plan has none", () => {
     const kept = [evidence("final_review", "alpha", 0, passing(major("a1")))];
     assert.deepEqual(openFindings(facts({ plan: planOf("alpha"), evidence: kept })), []);
@@ -70,7 +105,7 @@ describe("openFindings: the blockers and majors of the accepted attempts", () =>
 });
 
 const many = (n: number, over: Partial<RunFinding> = {}): RunFinding[] =>
-  Array.from({ length: n }, (_, i) => ({ id: `F${i + 1}`, severity: "major", state: "open", from: "review:final_review:alpha:0", file: "src/alpha.ts", message: `m${i + 1}`, why: null, ...over }));
+  Array.from({ length: n }, (_, i) => ({ id: `F${i + 1}`, severity: "major", state: "open", from: "review:final_review:alpha:0", earlier: false, file: "src/alpha.ts", message: `m${i + 1}`, why: null, ...over }));
 
 describe("listedFindings: what the result holds", () => {
   test("at most 30, the first ones", () => {
@@ -113,6 +148,18 @@ describe("findingsNote: what the message says", () => {
     assert.equal(head([{ ...a, severity: "blocker" }, b, c]), "OPEN: 1 blocker and 2 major findings. Read them before you merge.");
   });
 
+  test("of an earlier attempt: the first line says that it may be fixed, its own line which one it is", () => {
+    const early = many(3, { earlier: true });
+    const [now] = many(1, { id: "F4" });
+    const says = (l: readonly RunFinding[]): string => head(l).replace(/^OPEN: .* before you merge\./, "").trim();
+    assert.equal(says([now]), "");
+    assert.equal(says([early[0]]), "It is from an earlier attempt and nobody has looked at it again since: it may be fixed.");
+    assert.equal(says([early[0], now]), "1 of them is from an earlier attempt and nobody has looked at it again since: it may be fixed.");
+    assert.equal(says([early[0], early[1], now]), "2 of them are from an earlier attempt and nobody has looked at them again since: they may be fixed.");
+    assert.equal(says(early), "They are from an earlier attempt and nobody has looked at them again since: they may be fixed.");
+    assert.deepEqual(findingsNote([early[0], now]).slice(1), ["- F1 major (earlier attempt) `src/alpha.ts`: m1", "- F4 major `src/alpha.ts`: m1"]);
+  });
+
   test("at most ten lines, then how many more there are", () => {
     assert.equal(findingsNote(many(10)).length, 11);
     const note = findingsNote(many(60));
@@ -152,11 +199,35 @@ describe("a run tells its open findings (AC-2, AC-3)", () => {
     assert.doesNotMatch(result.message, /OPEN|finding|\n/);
   });
 
-  test("AC-3: a major of a failed attempt that the accepted one does not repeat is not open", () => {
+  test("AC-3: a major of a failed attempt that its gate does not repeat is not open", () => {
     const failed: Script = { "final_review:alpha:0:1": ok({ verdict: "fail", findings: [blocker("b"), major("gone")] }) };
     assert.deepEqual(runScripted(info("standard", ONE), failed).result.findings, []);
     const { result } = runScripted(info("standard", ONE), { ...failed, "final_review:alpha:1:1": answer(major("new")) });
     assert.deepEqual(result.findings, [open("F1", "review:final_review:alpha:1", major("new"))]);
+  });
+
+  describe("a major of the pre-review, which runs at the first attempt only, is told when the attempt fails later", () => {
+    const PRE = answer(major("the token is logged"));
+    const told = open("F1", "review:pre_review:alpha:0", major("the token is logged"), true);
+    for (const [name, plan, script] of [
+      ["a later gate blocks", ONE, { "final_review:alpha:0:1": ok({ verdict: "fail", findings: [blocker("wrong exit code")] }) }],
+      ["the commit fails", ONE, { "commit:alpha:0": shell(1, "", "a hook says no") }],
+      ["the merged tree fails", planOf("alpha", "beta"), { "merge-suite:alpha:0": shell(1, "FAIL\n") }],
+    ] satisfies [string, TddPlan, Script][]) {
+      test(name, () => {
+        const { result } = runScripted(info("standard", plan), { "pre_review:alpha:0:1": PRE, ...script });
+        assert.equal(result.status, "completed", result.message);
+        assert.equal(result.slices[0].attempts, 2);
+        assert.deepEqual(result.findings, [told]);
+        assert.match(result.message, /\nOPEN: 1 major finding\. .* it may be fixed\.\n- F1 major \(earlier attempt\) `src\/alpha\.ts`: the token is logged$/);
+        assert.deepEqual(schemaErrors(SCHEMAS.sdlcResult, result), []);
+      });
+    }
+
+    test("the pre-review blocks: its blocker was the reason of the fix and is not listed, its major is", () => {
+      const both = ok({ verdict: "fail", findings: [blocker("no test"), major("the token is logged")] });
+      assert.deepEqual(runScripted(info("standard", ONE), { "pre_review:alpha:0:1": both }).result.findings, [told]);
+    });
   });
 
   test("a run that ends early tells those of the slices it accepted, after its reason", () => {
@@ -176,11 +247,11 @@ describe("a run tells its open findings (AC-2, AC-3)", () => {
     assert.match(result.message, /\nOPEN: 1 major finding\./);
   });
 
-  test("in waves: the plan's order, and of a slice that began again the accepted attempt", () => {
+  test("in waves: the plan's order, and of a slice that began again the attempts since then", () => {
     const conflict = shell(1, `${"3e9e".repeat(10)}\0src/shared.ts\0\0`);
     const { result } = runScripted(info("standard", planOf("alpha", "beta")), {
       "final_review:alpha:0:1": answer(major("of alpha")), "final_review:beta:0:1": answer(major("of the first attempt")),
-      "final_review:beta:1:1": answer(major("of the second")), "merge-tree:beta:0": conflict,
+      "pre_review:beta:0:1": answer(major("thrown away")), "final_review:beta:1:1": answer(major("of the second")), "merge-tree:beta:0": conflict,
     });
     assert.equal(result.status, "completed", result.message);
     assert.deepEqual(result.slices.map((s) => [s.id, s.attempts]), [["alpha", 1], ["beta", 2]]);

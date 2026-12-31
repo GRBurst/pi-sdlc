@@ -604,7 +604,7 @@ export function implementPrompt(
 /** What a fix attempt is told about the failure (§5.2): the kind and the kind's detail text — the
  * check's output, the paths outside the scope, the commit's output, the agent's failure. `blocking`: the text of
  * each question still blocking when a turn ended at the round cap (spec R7), in id order; the prompt lists them
- * in place of the detail (M6.21a review M2). `also`: the majors of the failed gate that did not block. */
+ * in place of the detail (M6.21a review M2). `also`: the majors of the attempt's gates that did not block. */
 export interface FixFailure {
   kind: FailureKind;
   detail: string;
@@ -706,7 +706,7 @@ const FAILURE_NOTE: Readonly<Record<FailureKind, { label: string; gloss: string 
 
 /** The fix prompt (§5.2): the slice, the failure (its kind, a gloss and the detail, cut to its last
  * 8 KiB like a check output), the findings of the reviews that blocked the attempt, the other majors of
- * that gate under a heading of their own, and the diff (at most 100 KiB; `null`: too large to read). A cut says so in the prompt. */
+ * its gates under a heading of their own, and the diff (at most 100 KiB; `null`: too large to read). A cut says so in the prompt. */
 export function fixPrompt(
   input: TaskOnly,
   slice: Slice,

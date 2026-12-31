@@ -203,7 +203,7 @@ function drive(script: Script = {}, o: Options = {}): Driven {
 /** A run that ends at the hand-over to finalize. */
 function finalized(script: Script = {}, o: Options = {}) {
   const d = drive(script, o);
-  assert.equal(d.result.message, "finalize stub", `the run reached finalize: ${d.result.message}`);
+  assert.equal(d.result.message.split("\n", 1)[0], "finalize stub", `the run reached finalize: ${d.result.message}`);
   assert.equal(d.seen.length, 1);
   return { ...d, run: d.seen[0] };
 }
@@ -368,6 +368,27 @@ describe("a failed attempt is followed by a fix on the next rung (spec §3 row 7
       drive(world(second), { cfg, plan }).states.flatMap((x) => (x.sub as { w?: { history: { failure: unknown }[] } } | null)?.w?.history.map((h) => h.failure) ?? [])[0]);
     assert.notEqual(failures[0], undefined);
     assert.deepEqual(failures[0], failures[1], "the signature of the blocker alone");
+  });
+
+  describe("the majors of a gate that passed before the attempt failed reach the fix", () => {
+    const leaves: Script = { "pre_review:alpha:0:1": ok({ verdict: "pass", findings: [{ severity: "major", file: "src/alpha.ts", message: "the token is logged" }] }) };
+    const LINE = '- [major] "src/alpha.ts": the token is logged\n';
+    test("a later gate blocks: before its own majors", () => {
+      const own: Review = { verdict: "fail", findings: [finding("wrong exit code"), { severity: "major", file: "src/alpha.ts", message: "no test of it" }] };
+      const { prompt } = agentOf(finalized({ ...leaves, "final_review:alpha:0:1": ok(own) }).effects, "fix:alpha:1");
+      assert.ok(prompt.includes(`Why the attempt failed:\n- [blocker] "src/alpha.ts": wrong exit code\n\nAlso found: fix what is right\n${LINE}- [major] "src/alpha.ts": no test of it\n`), prompt);
+    });
+
+    test("the commit fails", () => {
+      const { prompt } = agentOf(finalized({ ...leaves, "commit:alpha:0": shell(1, "", "a hook says no") }).effects, "fix:alpha:1");
+      assert.ok(prompt.includes(`Findings: none\n\nAlso found: fix what is right\n${LINE}`), prompt);
+    });
+
+    test("a fix is told of the attempt before it only: those of an older one are not repeated", () => {
+      const { effects } = finalized({ ...leaves, "final_review:alpha:0:1": ok(blocker("one")), "final_review:alpha:1:1": ok(blocker("two")) });
+      assert.ok(agentOf(effects, "fix:alpha:1").prompt.includes(LINE));
+      assert.ok(!agentOf(effects, "fix:alpha:2").prompt.includes("Also found"));
+    });
   });
 
   test("a diff too large to read (the read answers 125) is told to the fix as not available, the fix still runs", () => {
@@ -1052,6 +1073,7 @@ describe("a malformed sub-state of the escalation fails the run instead of throw
     ["a fix_diff step whose findings are no list", { step: "fix_diff", w: w1, fail: { ...fail, findings: "x" } }],
     ["a fix_diff step whose findings are of no shape", { step: "fix_diff", w: w1, fail: { ...fail, findings: [{ severity: "blocker" }] } }],
     ["a fix_diff step whose other majors are of no shape", { step: "fix_diff", w: w1, fail: { ...fail, also: [{ severity: "major" }] } }],
+    ["a step whose attempt has left majors of no shape", { step: "settle_head", w: { ...w1, left: [{ severity: "major" }] }, fail }],
     ["a reset step of the first attempt", { step: "reset", w: { ...w1, a: 0, rung: 0, history: [] } }],
     ["a fix step without its attempt", { step: "fix", guides: [], fail }],
     ["a fix step of the first attempt", { step: "fix", guides: [], fail, w: { ...w1, a: 0, rung: 0, history: [] } }],

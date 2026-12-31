@@ -10,7 +10,7 @@ import { QUEUE_BATCH_MAX } from "../../src/core/guardian.ts";
 import { roleAlias } from "../../src/core/routing.ts";
 import { contextListing } from "../../src/core/prompts.ts";
 import { GATE_STEPS } from "../../src/core/types.ts";
-import type { Effect, EffectResult, Review, ReviewGate, RunWaveEffect, Slice, TddPlan, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../../src/core/types.ts";
+import type { Effect, EffectResult, Finding, Review, ReviewGate, RunWaveEffect, Slice, TddPlan, WaveBranchFinish, WaveBranchSpec, WaveBranchStep } from "../../src/core/types.ts";
 import { PARTS } from "./overview-fixture.ts";
 import { PewValidationError, jsonValue, pewInput, validateCheckpoint } from "./pew-validation.ts";
 import type { Trace } from "./sim.ts";
@@ -689,22 +689,39 @@ export const acceptedSlicesInSight: Check = ({ info, steps, result, run }) => {
   return out;
 };
 
-/** The run tells what the reviews of its accepted attempts found (majors.md §6, P3), read from the reviewers' own answers: every blocker and
- * major of theirs, in the plan's order, no other one, in the result (30 at most) and in the message (ten lines at most). */
-export const findingsTold: Check = ({ steps, result }) => {
-  const answers = steps.flatMap((s) => [{ effect: s.effect, result: s.result }, ...(s.inner ?? [])]);
-  const want = result.slices.flatMap((s) => answers.flatMap(({ effect: e, result: r }) => {
-    if (e.kind !== "agent" || !(GATE_STEPS as readonly string[]).includes(e.step) || !r.ok) return [];
-    const [, id, attempt] = e.label.split(":");
-    return id === s.id && Number(attempt) === s.attempts - 1 ? (r.value as Review).findings.filter((f) => f.severity !== "minor") : [];
-  }));
+/** What the last run of each gate found on the accepted slices, read from the reviewers' own answers, in the plan's order: the majors, and of
+ * the accepted attempt the blockers. The work that was accepted begins with the last red turn: whatever was reviewed before that is gone. */
+function leftByGates({ steps, result }: Trace): (Pick<Finding, "severity" | "file" | "message"> & { earlier: boolean })[] {
+  const agents = steps.flatMap((s) => [{ effect: s.effect, result: s.result }, ...(s.inner ?? [])]).flatMap(({ effect: e, result: r }) => {
+    if (e.kind !== "agent") return [];
+    const [gate, id, attempt] = e.label.split(":");
+    return [{ gate, id, a: Number(attempt), step: e.step as string, r }];
+  });
+  return result.slices.flatMap((s) => {
+    const own = agents.filter((x) => x.id === s.id);
+    const begun = Math.max(...own.filter((x) => x.step === "implement").map((x) => x.a));
+    const reviews = own.filter((x) => (GATE_STEPS as readonly string[]).includes(x.step) && x.a >= begun);
+    return reviews.filter((x) => reviews.every((y) => y.gate !== x.gate || y.a <= x.a)).flatMap(({ a, r }) => {
+      const earlier = a < s.attempts - 1;
+      const found = r.ok ? (r.value as Review).findings : [];
+      return found.filter((f) => f.severity === "major" || (f.severity === "blocker" && !earlier)).map(({ severity, file, message }) => ({ severity, file, message, earlier }));
+    });
+  });
+}
+
+/** The run tells what the last reviews of its accepted slices left (majors.md §6, P3): all of it and nothing else, in the result (30 at most)
+ * and in the message (ten lines at most), each with whether it is of an earlier attempt. */
+export const findingsTold: Check = (t) => {
+  const { result } = t;
+  const want = leftByGates(t);
   const out: string[] = [];
-  const told = result.findings.map(({ severity, file, message }) => ({ severity, file, message }));
-  if (!isDeepStrictEqual(told, want.slice(0, 30))) out.push(`the result lists ${JSON.stringify(told)}, the reviews of the accepted attempts found ${JSON.stringify(want)}`);
+  const told = result.findings.map(({ severity, file, message, earlier }) => ({ severity, file, message, earlier }));
+  if (!isDeepStrictEqual(told, want.slice(0, 30))) out.push(`the result lists ${JSON.stringify(told)}, the last reviews of the accepted slices found ${JSON.stringify(want)}`);
   const lines = result.message.split("\n");
   if (lines.filter((l) => l.startsWith("OPEN: ")).length !== (want.length === 0 ? 0 : 1) || lines.filter((l) => /^- F\d+ /.test(l)).length !== Math.min(10, want.length)) {
     out.push(`${want.length} open findings, and the message says: ${result.message}`);
   }
+  if (result.message.includes("from an earlier attempt") !== want.some((f) => f.earlier)) out.push(`${want.filter((f) => f.earlier).length} findings of an earlier attempt, and the message says: ${result.message}`);
   return out;
 };
 
@@ -763,7 +780,7 @@ export const SYNC_PROPERTIES: Record<string, Check> = {
   "the context listing only in recon, design, brief and plan": listingOnlyInFourPrompts,
   "every checkpoint passes the validateCheckpoint mirror": checkpointsValid,
   "gate agents: active gates, list order, gate names": gateAgents,
-  "the findings of the accepted attempts, and no others, are told": findingsTold,
+  "what the last reviews of the accepted slices left, and nothing else, is told": findingsTold,
 };
 
 // --- the consult properties of every run (spec §16 AC15 "∀ runs", §5.6 Consult count and limit, Queue resolution; plan M6.26) ---

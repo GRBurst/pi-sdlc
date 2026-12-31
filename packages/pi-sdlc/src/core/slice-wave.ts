@@ -56,7 +56,7 @@ export function isBranchStart(x: unknown): x is BranchStart {
 export const whereOf = (s: BranchStart): Where => (s.kind === "resume" ? s.turn.w : s.w);
 
 /** The slice of attempt `w` begins again, through no fault of the model's: the next attempt, on the same rung, no failure recorded. */
-export const beginAgain = (w: Where, again: Again): BranchStart => ({ kind: "fresh", w: { ...w, a: w.a + 1, red: false, again } });
+export const beginAgain = ({ left: _left, ...w }: Where, again: Again): BranchStart => ({ kind: "fresh", w: { ...w, a: w.a + 1, red: false, again } });
 
 // ---- the batch ----
 

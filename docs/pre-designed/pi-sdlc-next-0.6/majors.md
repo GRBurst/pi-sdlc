@@ -4,7 +4,7 @@
 
 1. The ten real runs passed 21 different major findings without telling you. I checked each: all 21 were true.
 2. **Every run lists its open findings** in the result and at the top of its message, whatever the tier.
-3. **A fix turn gets all majors of the review that failed**, not only the blockers. Three of the 21 were known and not passed on.
+3. **A fix turn gets all majors that the failed attempt's reviews found**, not only the blockers. Three of the 21 were known and not passed on.
 4. **At `critical`, one agent reviews the whole branch** before the feature branch is made. It can run the program.
 5. What it confirms gets **one** fix turn, all checks again, and **one** closing look. Then the run ends. There is no loop.
 6. `completed` never stands over an open blocker: such a run ends `human_stop`, with its feature branch.
@@ -71,7 +71,7 @@ The price depends little on the size: $3 to $7.50.
 
 ### 2.1 In plain words
 
-A slice passes as today: only a blocker or `fail` stops it. Its majors are now remembered.
+A slice passes as today: only a blocker or `fail` stops it. Its majors are now remembered, also when the attempt fails later for another reason and the gate that found them does not run again.
 
 When all slices are in and the cleanup is done, a critical run asks one fresh agent to read the whole change. It gets the list of remembered majors and says of each: still true, closed, or wrong. It adds what it finds itself. If blockers or majors are left, one agent gets them all in one turn and repairs what it can. All checks run again. One more fresh agent looks at the repair. What is still open then is written into the result.
 
@@ -81,9 +81,16 @@ At `low` and `standard` there is no such review. The remembered majors are liste
 
 **Words.** A *finding* here is a `blocker` or a `major`. Minors stay in the evidence, as today. A finding is `open`, `closed` (no longer true in the final code) or `wrong` (never was a defect).
 
-**F1. More in the fix prompt.** When a gate fails, the fix prompt carries its blockers, then the majors of **all** its chunks, passing ones too. They stand under two headings: "Why the attempt failed" and "Also found: fix what is right". The failure's kind and signature stay as they are (blockers only), so the ladder climbs as today.
+**F1. More in the fix prompt.** When a gate fails, the fix prompt carries its blockers, then the majors of **all** chunks of **all** gates that ran in that attempt, passing ones too, in the order the gates ran. An attempt that fails for another reason after its reviews (a commit hook, a red check on the merged tree) gives its fix their majors in the same way. The attempt's state keeps them (`Where.left`). They are told once, to the fix that follows that attempt; a slice that begins again from scratch has none. They stand under two headings: "Why the attempt failed" and "Also found: fix what is right". The failure's kind and signature stay as they are (blockers only), so the ladder climbs as today.
 
-**F2. What a run remembers.** For each accepted slice: the blockers and majors in the evidence of the gates that ran in its **accepted** attempt. This is worked out from `run.evidence` and `run.slices` by one pure function, `openFindings(run)`. No new field in the attempt's state. Ids are `F1`, `F2`, … in the order of plan, gate, chunk.
+**F2. What a run remembers.** For each accepted slice and each gate: the blockers and majors in the evidence of that gate's **last** run, whichever attempt it was.
+
+- *Why not the accepted attempt alone:* `pre_review` runs at the first attempt only. When that attempt failed later, its majors were in no result, and nobody was told.
+- A finding from a gate that has not run in the accepted attempt is still `open`, with `earlier: true`. The message and the report say that it is from an earlier attempt and that nobody has looked at it again since: it may be fixed.
+- Of such a gate only the **majors** count. Its blockers were the reason of the fix that followed, and every gate after it had to pass. To list them would contradict what `completed` is to mean (F9).
+- A slice that began again from scratch threw its work away, so only the runs since then count. The evidence label ends with the attempt's number and `run.restarts` holds the number of the attempt that began again: runs with a smaller number are left out. No other label is needed.
+
+This is worked out from `run.evidence`, `run.slices` and `run.restarts` by one pure function, `openFindings(run)`. Ids are `F1`, `F2`, … in the order of plan, gate (in the order of their last runs), chunk.
 
 **F3. When the branch is reviewed.** At tier `critical`, always, also for one slice. Place: in finalize, after the cleanup (committed, discarded or skipped) and before the artifacts and the feature branch.
 
@@ -158,7 +165,7 @@ It begins with the command that sets the worktree to the last commit (a resumed 
 ### 2.5 Result, report, texts
 
 - `SdlcResult` gets two fields:
-  - `findings`: `[{id, severity, state: "open" | "wrong", from, file, message, why}]`, open ones first, at most 30, `message` cut at 600 bytes. This stays below 40 KB of the 96 KiB limit.
+  - `findings`: `[{id, severity, state: "open" | "wrong", from, earlier, file, message, why}]`, open ones first, at most 30, `message` cut at 600 bytes. This stays below 40 KB of the 96 KiB limit.
   - `branchReview`: `"none"`, `"done"` or `"failed"`.
 - Every end of a run fills `findings`, also `failed` and `human_stop` with a partial branch.
 - The message of a finished run:
@@ -295,7 +302,7 @@ The run works in its own worktrees, from the commit it started at. When you comm
 
 - P1: no result is `completed` with an open blocker in `findings`.
 - P2: at most two `branch_review` agents and one `branch_fix`; none below `critical`; none before the last slice is accepted.
-- P3: every blocker and major of an accepted attempt's evidence is in `findings`, or a branch review called it `closed`.
+- P3: every major of a gate's last run on an accepted slice since the slice last began, and every blocker of its accepted attempt, is in `findings` and nothing else is, or a branch review called it `closed`. The oracle reads the reviewers' answers, and takes the last red turn as the beginning. Planted faults: a major is missing; one of a gate that ran in an earlier attempt only is missing, or not marked; the message does not mark it; one that a later run of its gate did not repeat is listed; the blocker of an earlier attempt is listed.
 - P4: between the last commit (artifacts aside) and the feature branch no agent leaves a change: after each `branch_review` comes a reset.
 - P5: another answer about the owner's checkout changes the warnings only.
 - P6: a ruling routed by T2 adds nothing but marked test paths.
@@ -312,9 +319,9 @@ The run works in its own worktrees, from the commit it started at. When you comm
 
 **Findings and branch review**
 
-- AC-1: a gate with a blocker in chunk 1 and a major in the passing chunk 2 gives a fix prompt with both, under the two headings. The failure's signature equals that of the blocker alone.
+- AC-1: a gate with a blocker in chunk 1 and a major in the passing chunk 2 gives a fix prompt with both, under the two headings. The failure's signature equals that of the blocker alone. A major of a gate that passed before is in the prompt too, also when the commit or the merged tree is what failed.
 - AC-2: a `standard` run whose accepted attempt has a major ends `completed`, with the major in `findings` as `open` and in the message's second part, and with `branchReview: "none"`.
-- AC-3: a major of a failed attempt that the accepted attempt does not repeat is not in `findings`.
+- AC-3: a major of a failed attempt that a later run of the same gate does not repeat is not in `findings`. One whose gate did not run again is, as `earlier`; a blocker of such a gate is not.
 - AC-4: a `critical` run asks `branch_review:-:0` after the cleanup and before the artifacts, in the worktree of the last slice, and with waves in that of the integration.
 - AC-5: a review without open findings leads to no fix, no second review, and `completed`.
 - AC-6: one open major leads to one fix turn, then each slice's check, the suite check, the commit and one closing look. If the look says `closed`, `findings` is empty.

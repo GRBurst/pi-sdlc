@@ -610,8 +610,8 @@ describe("renderReport (v0.2.0, spec §11): the sections and their order", () =>
     ]);
   });
   const FOUND: RunFinding[] = [
-    { id: "F1", severity: "major", state: "open", from: "review:final_review:alpha:0", file: "README.md", message: "The V10 bullet says **the opposite**.\n## of it", why: null },
-    { id: "F2", severity: "blocker", state: "wrong", from: "review:audit:beta:1", file: "src/a`b.ts", message: "It leaks.", why: "It is a *false* key." },
+    { id: "F1", severity: "major", state: "open", from: "review:final_review:alpha:0", earlier: false, file: "README.md", message: "The V10 bullet says **the opposite**.\n## of it", why: null },
+    { id: "F2", severity: "blocker", state: "wrong", from: "review:audit:beta:1", earlier: false, file: "src/a`b.ts", message: "It leaks.", why: "It is a *false* key." },
   ];
   test("Findings: each with its state, its evidence and the reason; then the number of minors", () => {
     assert.deepEqual(sectionOf(v2Lines(V2, { ...FACTS, findings: FOUND, minors: 3 }), "Findings"), [
@@ -622,6 +622,11 @@ describe("renderReport (v0.2.0, spec §11): the sections and their order", () =>
     ]);
     assert.deepEqual(sectionOf(v2Lines(V2, { ...FACTS, findings: FOUND.slice(0, 1), minors: 1 }), "Findings").at(-1), "- 1 minor finding, in the evidence only");
     assert.deepEqual(sectionOf(v2Lines(), "Findings"), ["none"]);
+  });
+  test("Findings: one of an earlier attempt says that nobody has looked at it again", () => {
+    assert.deepEqual(sectionOf(v2Lines(V2, { ...FACTS, findings: [{ ...FOUND[0], earlier: true, message: "m" }] }), "Findings"), [
+      "- F1 major, open, `README.md`: m (`review:final_review:alpha:0`, an earlier attempt: nobody has looked at it again since, it may be fixed)",
+    ]);
   });
   test("Message: says that findings are open and leaves their lines to the section", () => {
     const open = FOUND.slice(0, 1);

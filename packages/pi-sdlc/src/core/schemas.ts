@@ -369,12 +369,13 @@ const sdlcResult = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["id", "severity", "state", "from", "file", "message", "why"],
+        required: ["id", "severity", "state", "from", "earlier", "file", "message", "why"],
         properties: {
           id: str,
           severity: { type: "string", enum: ["blocker", "major"] },
           state: { type: "string", enum: ["open", "wrong"] },
           from: str,
+          earlier: { type: "boolean" },
           file: str,
           message: str,
           why: nullableStr,

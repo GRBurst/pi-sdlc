@@ -66,7 +66,8 @@ export interface FailedAttempt extends Attempt {
  * is a fix, which follows an attempt whose red was established, R4) and the attempts that failed before it: at most `a`, for one
  * that ended without a failure and was begun again counts in `a` only. `base` is the commit the slice starts from; `wave` the
  * wave the attempt runs in, whose number its sessions carry (no session is used in two waves), or null in the serial run.
- * `again`: why the slice began again, the last time it did (the red and green turns are told); absent: it never did. */
+ * `again`: why the slice began again, the last time it did (the red and green turns are told); absent: it never did.
+ * `left`: the majors of the gates that this attempt has passed, for the fix if it fails later; absent: none. */
 export interface Where {
   readonly index: number;
   readonly a: number;
@@ -77,6 +78,7 @@ export interface Where {
   readonly base: string;
   readonly wave: number | null;
   readonly again?: Again;
+  readonly left?: readonly Finding[];
 }
 
 /** How many paths of an `Again` are kept, and how much of each. */
@@ -91,7 +93,7 @@ export const againFor = (why: Again["why"], files: readonly string[]): Again => 
 
 /** What a failed attempt leaves (spec §5.2): its kind, the text that identifies it (the signature's
  * detail) and the findings of the reviews that blocked it (a fix prompt carries them), with the other majors of the
- * failed gate in `also`; after a round cap the
+ * attempt's gates in `also`; after a round cap the
  * text of each question still blocking, in id order (the fix prompt lists them, M6.21a review M2). */
 export interface AttemptFailure extends FailureDetail {
   readonly findings: readonly Finding[];
@@ -223,7 +225,7 @@ export function isWhere(x: unknown): x is Where {
   if (!isStr(x.base) || !COMMIT_ID.test(x.base) || !(x.wave === null || isCount(x.wave))) return false;
   if (!isStrs(x.rungs) || x.rung >= x.rungs.length) return false;
   if (!Array.isArray(x.history) || x.history.length > x.a || !x.history.every(isFailedAttempt)) return false;
-  if (x.again !== undefined && !isAgain(x.again)) return false;
+  if ((x.again !== undefined && !isAgain(x.again)) || (x.left !== undefined && !isFindings(x.left))) return false;
   return climbs(x.rung, x.history);
 }
 
@@ -419,17 +421,18 @@ export function exitMessage(what: string, out: ShellOutput): string {
 
 // ---- after a failure ----
 
-/** What follows a failed attempt: the attempt that runs next, or the message of the slice's stop. */
-export type NextAttempt = { readonly next: Where } | { readonly stop: string };
+/** What follows a failed attempt: the attempt that runs next with the failure its fix is told, or the message of the slice's stop. */
+export type NextAttempt = { readonly next: Where; readonly fail: AttemptFailure } | { readonly stop: string };
 
 /** The attempt `w` failed with `f` (spec §3 R3, §5.2): the ladder answers with the next rung or
  * the end. The failure goes into the history with whether red was established (R4); the next attempt is
- * red-first (`red` false) iff `redRequired` over that history, else a fix on the rung. */
+ * red-first (`red` false) iff `redRequired` over that history, else a fix on the rung, which is told of the majors in `left` too. */
 export function nextAttempt(cfg: SdlcConfig, c: AttemptCtx, w: Where, f: AttemptFailure): NextAttempt {
   const history = [...w.history, { rung: w.rung, failure: { kind: f.kind, sig: sigOf(f.kind, f.detail) }, red: w.red }];
   const next = nextRung(cfg, w.rungs, history);
   if ("stop" in next) return { stop: endMessage(c, w, f, next.why) };
-  return { next: { ...w, a: w.a + 1, rung: next.rung, red: !redRequired(history), history } };
+  const { left, ...rest } = w;
+  return { next: { ...rest, a: w.a + 1, rung: next.rung, red: !redRequired(history), history }, fail: left === undefined ? f : { ...f, also: [...left, ...(f.also ?? [])] } };
 }
 
 /** The attempt `w` failed with `f`: the next one, or the slice's stop. `settle`: the checkout may not be what the attempt left at
@@ -437,8 +440,8 @@ export function nextAttempt(cfg: SdlcConfig, c: AttemptCtx, w: Where, f: Attempt
 function failAttempt(cfg: SdlcConfig, c: AttemptCtx, w: Where, f: AttemptFailure, settle: boolean): Unasked {
   const n = nextAttempt(cfg, c, w, f);
   if ("stop" in n) return stopped(w.a, n.stop);
-  if (settle || !n.next.red) return ask(cfg, c, { step: "settle_head", w: n.next, fail: f }, `verify:${c.slice.id}:${n.next.a}`, () => headCmd(w.base));
-  return askFixDiff(cfg, c, n.next, f);
+  if (settle || !n.next.red) return ask(cfg, c, { step: "settle_head", w: n.next, fail: n.fail }, `verify:${c.slice.id}:${n.next.a}`, () => headCmd(w.base));
+  return askFixDiff(cfg, c, n.next, n.fail);
 }
 
 /** The run's message when the ladder ends (spec §5.2): the failed attempt's kind, whether the rungs ran out or
@@ -497,7 +500,7 @@ const turnPrompt = (cfg: SdlcConfig, c: AttemptCtx, w: Where, turn: "red" | "gre
   implementPrompt(c.input, c.design, c.slice, turn, c.suiteCheck, redOutput, { ...extrasOf(cfg, c, null), again: w.again });
 
 /** The fix turn's prompt (spec §3 row 7, R4): the failure's kind and detail, the findings of every blocking chunk, the other majors
- * of the gate and the staged diff (`null`: too large to read). After a `test_tamper` it carries the flags of the diff it shows: those that
+ * of the attempt's gates and the staged diff (`null`: too large to read). After a `test_tamper` it carries the flags of the diff it shows: those that
  * failed the attempt, or, for a turn that is asked again, what is left of them; after a round cap the questions still blocking, by their text. */
 function fixText(cfg: SdlcConfig, c: AttemptCtx, f: AttemptFailure, diff: string | null): string {
   const flags = f.kind === "test_tamper" && diff !== null ? diffFlags(diff, cfg.review, c.slice) : null;
@@ -746,8 +749,9 @@ export function advanceAttempt(cfg: SdlcConfig, c: AttemptCtx, s: AttemptState, 
     case "evidence": {
       const j = judgeEvidence(cfg, c, s);
       if ("lost" in j) return failed(lostFact(j.lost));
-      const next = j.failure !== null ? failOn(j.failure) : j.more ? gateStep(askReview(cfg, c, w, s, s.gate + 1, 1, [])) : askCommit(cfg, c, w, s);
-      return withNews(next, { evidence: [j.kept] });
+      if (j.failure !== null) return withNews(failOn(j.failure), { evidence: [j.kept] });
+      const on: Where = j.majors.length === 0 ? w : { ...w, left: [...(w.left ?? []), ...j.majors] };
+      return withNews(j.more ? gateStep(askReview(cfg, c, on, s, s.gate + 1, 1, [])) : askCommit(cfg, c, on, s), { evidence: [j.kept] });
     }
   }
   const out = shellValue(r.value);

@@ -234,10 +234,10 @@ function messageLines(result: SdlcResult, f: ReportFacts): string[] {
   return result.message.split(/\r\n|\r|\n/).filter((l) => !listed.has(l)).map((l) => `> ${inline(l)}`.trimEnd());
 }
 
-/** The blockers and majors of the accepted attempts, and how many minors there are. */
+/** The open findings, and how many minors there are. */
 function findingLines(f: ReportFacts): string[] {
   const lines = f.findings.flatMap((x) => [
-    `- ${x.id} ${x.severity}, ${x.state}, ${span(x.file)}: ${inline(x.message)} (${code(x.from)})`,
+    `- ${x.id} ${x.severity}, ${x.state}, ${span(x.file)}: ${inline(x.message)} (${code(x.from)}${x.earlier ? ", an earlier attempt: nobody has looked at it again since, it may be fixed" : ""})`,
     ...(x.why === null ? [] : [`  - reason: ${inline(x.why)}`]),
   ]);
   const minors = f.minors === 0 ? [] : [`- ${count(f.minors, "minor finding")}, in the evidence only`];

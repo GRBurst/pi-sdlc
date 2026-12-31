@@ -173,11 +173,11 @@ export function afterReview<W extends ReviewWhere>(cfg: SdlcConfig, c: ReviewCtx
   };
 }
 
-/** What the stored evidence says: the evidence that is kept now, and either the failure of a blocked gate or whether
- * another gate follows. */
+/** What the stored evidence says: the evidence that is kept now, and either the failure of a blocked gate or the majors it has passed
+ * with and whether another gate follows. */
 export type Judged =
   | { kept: KeptEvidence; failure: FailureDetail & { findings: readonly Finding[]; also: readonly Finding[] } }
-  | { kept: KeptEvidence; failure: null; more: boolean };
+  | { kept: KeptEvidence; failure: null; majors: readonly Finding[]; more: boolean };
 
 export function judgeEvidence<W extends ReviewWhere>(cfg: SdlcConfig, c: ReviewCtx, sub: EvidenceStep<W>): Judged | Lost {
   const gates = gatesOf(cfg, c, sub.w);
@@ -188,5 +188,5 @@ export function judgeEvidence<W extends ReviewWhere>(cfg: SdlcConfig, c: ReviewC
     const findings = blockingFindings(sub.reviews);
     return { kept, failure: { ...gateFailure(gate, findings), findings, also: otherMajors(sub.reviews) } };
   }
-  return { kept, failure: null, more: sub.gate + 1 < gates.length };
+  return { kept, failure: null, majors: otherMajors(sub.reviews), more: sub.gate + 1 < gates.length };
 }
